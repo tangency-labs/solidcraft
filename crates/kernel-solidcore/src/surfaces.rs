@@ -3344,8 +3344,14 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
 /// first section `first` gives it: each segment's direction crossed with the section plane's
 /// normal, that direction counted counter-clockwise about the normal when the section is
 /// `closed` (so out of the region it bounds). Each segment is sampled at its middle and
-/// solidcore judges the faces through it (`Query::faces_against`); a face no sample lies on
-/// keeps its side. The history is carried through the turn.
+/// solidcore judges the faces through it (`Query::faces_against`). The history is carried
+/// through the turn.
+///
+/// The skin splits a curve with a joint that is not smooth across the sections into several
+/// faces, and only the one at the curve's middle is judged (#36364); walls can also leave the
+/// section's plane to both sides. Turning just the faces judged would then leave neighbours
+/// facing apart. The faces are cut from one skin, which faces one way as built, so there the
+/// sheet is turned whole or not at all, as the face at the section's first sample asks.
 fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: bool) -> Result<Body> {
     let Some(plane) = first.plane else {
         return Ok(sheet);
@@ -3372,13 +3378,22 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
         .collect();
     let r = sheet.record();
     let accept = 4.0 * r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max).max(1e-6);
-    let against = solidcore_ops::query::Query::new(r).faces_against(plane.normal(), &samples, accept);
+    let query = solidcore_ops::query::Query::new(r);
+    let against = query.faces_against(plane.normal(), &samples, accept);
     if against.is_empty() {
         return Ok(sheet);
     }
-    let picked: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, against.contains(&f))).collect();
-    let turned = taken(&sheet, r, &picked)?;
-    Ok(record::after(turned, &sheet, &[]))
+    let turned = |turn: &dyn Fn(usize) -> bool| {
+        let picked: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, turn(f))).collect();
+        taken(&sheet, r, &picked).map(|t| record::after(t, &sheet, &[]))
+    };
+    let judged = turned(&|f| against.contains(&f))?;
+    let apart = |b: &Brep| solidcore_ops::record_check::faces_facing_apart(b).is_some();
+    if !apart(judged.record()) || apart(r) {
+        return Ok(judged);
+    }
+    let first = samples.iter().find_map(|(p, _)| query.faces_at(*p, accept).first().map(|(_, f)| *f));
+    if first.is_some_and(|f| against.contains(&f)) { turned(&|_| true) } else { Ok(sheet) }
 }
 
 /// Closed sections matched as the solid loft matches them ([`crate::build::loft_numbered_loops`]),
@@ -5505,6 +5520,88 @@ mod tests {
             let n = normal(&strip, Vec3::new(5.0, 0.0, 2.5));
             assert!((n.y - side).abs() < 1e-9, "{first:?}: {n:?}");
         }
+    }
+
+    /// A lofted sheet of several faces faces one way (#36364). One curve with two corners,
+    /// (0, 0) to (10, 0) to (10, 10) to (20, 10), is skinned into three flat walls, of which only
+    /// the middle one holds the curve's middle. Along the curve they face its direction crossed
+    /// with +z, so -y, +x and -y, and the other way round when it runs backwards, whether the
+    /// loft goes up or down. The walls keep the order and the names the skin made them with, and
+    /// the sheet thickens.
+    #[test]
+    fn loft_sheet_faces_split_from_one_curve_face_one_way() {
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (20.0, 10.0)];
+        // the middles of the three walls of a loft 5 high, and the way they face
+        let walls = [
+            (Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)),
+            (Vec3::new(10.0, 5.0, 0.0), Vec3::X),
+            (Vec3::new(15.0, 10.0, 0.0), Vec3::new(0.0, -1.0, 0.0)),
+        ];
+        for (backwards, height) in [(false, 5.0), (false, -5.0), (true, 5.0), (true, -5.0)] {
+            let section = |z: f64, number: usize| {
+                let mut ctrl: Vec<[f64; 4]> = corners.iter().map(|(x, y)| [*x, *y, z, 1.0]).collect();
+                if backwards {
+                    ctrl.reverse();
+                }
+                let segs = ctrl.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) }).collect();
+                let curve = solidcraft_geom::bspline::CurveN { degree: 1, knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0], ctrl };
+                crate::loft_rails::Section {
+                    plane: Some(Plane::XY.offset(z)),
+                    curves: vec![curve],
+                    numbers: vec![vec![number]],
+                    segs,
+                    pieces: vec![3],
+                }
+            };
+            let matched = [section(0.0, 0), section(height, 1)];
+            let rows: Vec<_> = matched.iter().map(|s| s.curves.clone()).collect();
+            let build = |faced: bool| {
+                let (r, sources) = imp::lofted(&rows, [Default::default(); 2], false, false).unwrap();
+                named_sheet(r, sources, &matched, false, faced).unwrap()
+            };
+            // each face's wall (by its place in `walls`) and its normal there
+            let faces = |body: &Body| -> Vec<(usize, Vec3)> {
+                let faces = crate::blend::Faces::of(body).unwrap();
+                let on = |f: usize| {
+                    walls.iter().enumerate().find_map(|(k, (p, _))| Some((k, faces.normal_at(f, *p + Vec3::Z * (0.5 * height), 1e-6)?))).unwrap()
+                };
+                (0..body.face_count()).map(on).collect()
+            };
+            let (plain, sheet) = (build(false), build(true));
+            let what = format!("backwards {backwards}, height {height}");
+            assert_eq!(sheet.face_count(), 3, "{what}");
+            let order = |b: &Body| faces(b).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+            assert_eq!(order(&sheet), order(&plain), "{what}");
+            assert_eq!(faces_from(&sheet), vec![vec![0, 1]; 3], "{what}");
+            for (k, n) in faces(&sheet) {
+                let want = walls[k].1 * if backwards { -1.0 } else { 1.0 };
+                assert!(n.dist(want) < 1e-9, "{what}, wall {k}: {n:?}");
+            }
+            // 30 along the curve and 5 high; 1 thick, a mitre adds a square at one corner and
+            // takes one off at the other
+            let solid = thicken(&sheet, 1.0, false).unwrap();
+            assert!(rel(measure(&solid).unwrap().volume, 150.0) < 1e-9, "{what}: {}", measure(&solid).unwrap().volume);
+        }
+    }
+
+    /// Two walls that leave the first section's plane to both sides: from (0, 0) to (10, 0) to
+    /// (10, 10) at z = 0, to a chain in a tilted plane, at z = 5 along the first wall and falling
+    /// to z = -15 along the second. The sheet still faces one way (#36364): the way its first
+    /// wall does, +x crossed with +z, so -y.
+    #[test]
+    fn loft_sheet_walls_leaving_to_both_sides_face_one_way() {
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let fall = Vec3::new(0.0, 10.0, -20.0);
+        let tilted = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X, fall.normalized().unwrap()).unwrap();
+        let first = vec![line([0.0, 0.0], [10.0, 0.0]), line([10.0, 0.0], [10.0, 10.0])];
+        let second = vec![line([0.0, 0.0], [13.0, 0.0]), line([13.0, 0.0], [13.0, fall.len()])];
+        let sheet = loft_sheet(&[(Plane::XY, first), (tilted, second)]).unwrap();
+        assert_eq!(sheet.face_count(), 2);
+        assert_eq!(solidcore_ops::record_check::faces_facing_apart(sheet.record()), None);
+        let faces = crate::blend::Faces::of(&sheet).unwrap();
+        // only the first wall lies in y = 0 there
+        let normals: Vec<Vec3> = (0..2).filter_map(|f| faces.normal_at(f, Vec3::new(5.0, 0.0, 2.5), 1e-6)).collect();
+        assert!(matches!(normals[..], [n] if n.dist(Vec3::new(0.0, -1.0, 0.0)) < 1e-9), "{normals:?}");
     }
 
     /// Sheets lofted between open lines and closed loops: a ruled strip (even when the second
