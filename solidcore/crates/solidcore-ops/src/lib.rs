@@ -146,6 +146,7 @@ pub mod revolve_plane;
 pub mod round_end;
 pub mod ruled_strip;
 pub mod seam_ends;
+pub mod seam_room;
 pub mod section_corners;
 pub mod section_nearest;
 pub mod session;
