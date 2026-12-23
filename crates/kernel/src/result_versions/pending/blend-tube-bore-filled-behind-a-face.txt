@@ -1,0 +1,1 @@
+blend: a round or chamfer built with the flat face beside its edge carried on is refused where it would fill a bore behind the other face, instead of filling it (#36808)

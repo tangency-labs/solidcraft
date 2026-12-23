@@ -162,7 +162,7 @@ fn a_round_on_a_smooth_side_picked_as_a_face_stays_on_that_side() {
 #[test]
 fn a_chamfer_that_cannot_keep_to_its_edges_asks_for_them() {
     let (_, errors) = reopened("patch-boss-two-0.69.0.sc");
-    assert!(matches!(errors.as_slice(), [e] if e.contains("no longer exists")), "{errors:?}");
+    assert!(matches!(errors.as_slice(), [e] if e.contains("a side of `Patch1`") && e.contains("select the rest of those outlines")), "{errors:?}");
 }
 
 /// `patch-two-slots-0.69.0.sc`: two such slots, each patched and thickened in steps of its own, and one round of 0.5
