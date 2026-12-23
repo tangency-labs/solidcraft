@@ -293,7 +293,13 @@ pub enum ProfileSel {
     /// to it nor cutting it (as for `All`). Worked out again from the sketch on
     /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
     /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
+    /// A gap is told apart from material by even-odd containment in each drawn loop, so what a
+    /// self-crossing loop covers twice stays out, as 0.69.0 built it.
     DrawnMaterial,
+    /// [`Self::DrawnMaterial`] that keeps what a self-crossing loop covers twice (nonzero
+    /// winding, #31336): what a feature made or picked now saves. Saved as
+    /// `{"type": "drawn_material_filled"}`.
+    DrawnMaterialFilled,
     /// Profiles by index in the solved sketch's profile list.
     Indices { indices: Vec<usize> },
     /// Profiles whose outer loop is made of exactly these curves, or pieces of them where other
@@ -336,6 +342,13 @@ pub enum ProfileSel {
     /// finds its region and a curve pick its curves after a parameter change. An entry is a
     /// selection of one profile and never a mixed list itself; the profiles come in entry order.
     Mixed { picks: Vec<ProfileSel> },
+}
+
+impl ProfileSel {
+    /// Whether this is the default pick, with or without its twice-covered regions.
+    pub fn is_drawn_material(&self) -> bool {
+        matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
+    }
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -2747,6 +2760,11 @@ pub enum FeatureKind {
         /// when the profile's size changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locate: Option<[f64; 2]>,
+        /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn
+        /// (mirrored when the member is). Measured from the anchor at every rebuild, so the member
+        /// keeps its place when the profile's size changes. `locate` goes before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<[f64; 2]>,
         /// How two members ending at one point are cut (default none: ends square to their lines).
         #[serde(default, skip_serializing_if = "crate::frame::CornerType::is_none")]
         corner: crate::frame::CornerType,

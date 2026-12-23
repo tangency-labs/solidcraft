@@ -4591,11 +4591,10 @@ fn round_corner(sk: &mut Sketch, p: &Value, r: f64, opened: Option<usize>, cmd: 
     };
     let (ca, cb, q) = if let Some(rf) = str_(p, "point") {
         let Some(q) = sk.resolve_point(rf) else { return Ok(None) };
-        let cs: Vec<usize> = (0..sk.curves.len())
-            .filter(|i| ends(*i).is_some_and(|(a, b)| a == q || b == q) && !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i))
-            .collect();
-        match cs[..] {
-            [a, b] => (a, b, q),
+        // The sides are the corner's own, as `corner_sides` takes them: a construction curve
+        // ending here too is not one of them (#35322).
+        match corner_sides(sk, q)[..] {
+            [a, b] if ends(a).is_some() && ends(b).is_some() => (a, b, q),
             _ => return Ok(None),
         }
     } else {
