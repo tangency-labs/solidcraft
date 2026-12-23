@@ -2103,13 +2103,21 @@ impl ProceduralBlend {
     ///
     /// Those of the supports', the leader's and the net's transforms.
     pub(crate) fn translated(&self, k: &Kernel, by: Vec3) -> Result<Self> {
-        let place = Axis2Placement::from_stored(by, Vec3::X, Vec3::Y);
+        self.placed_by(k, &Axis2Placement::from_stored(by, Vec3::X, Vec3::Y))
+    }
+
+    /// [`ProceduralBlend::translated`] for any rigid motion, `place`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProceduralBlend::translated`].
+    pub(crate) fn placed_by(&self, k: &Kernel, place: &Axis2Placement) -> Result<Self> {
         let mut moved = self.clone();
         for support in &mut moved.def.supports {
-            support.transform_at_depth(k, &place, None, 1)?;
+            support.transform_at_depth(k, place, None, 1)?;
         }
-        moved.def.leader.transform(&place, None)?;
-        moved.net.transform(&place, None)?;
+        moved.def.leader.transform(place, None)?;
+        moved.net.transform(place, None)?;
         moved.def.shared = moved.def.shared_again(k)?;
         moved.renew();
         Ok(moved)

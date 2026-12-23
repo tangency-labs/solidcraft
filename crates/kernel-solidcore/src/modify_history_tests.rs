@@ -1139,6 +1139,53 @@ mod smlib {
         assert!(!e.contains("shell_brep") && !e.contains("status") && !e.contains("1001"), "{e}");
     }
 
+    /// The thinner walls are tried beside each other, and the answer is the one of trying them in
+    /// turn: the first that builds, though a later one is done sooner; and a wall that builds
+    /// stops the kernel work of those after it, never of those before.
+    #[test]
+    fn thinner_walls_tried_beside_each_other_name_the_first_that_builds() {
+        use crate::offset_backend::first_that_builds;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+        let pause = std::time::Duration::from_millis(30);
+        let late_first = |w: f64| {
+            if w > 1.5 {
+                std::thread::sleep(pause);
+            }
+            !stopped()
+        };
+        assert_eq!(first_that_builds(&[2.0, 1.0], late_first), Some(2.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0, 0.5], |w| w < 1.5), Some(1.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0], |_| false), None);
+        assert_eq!(first_that_builds(&[], |_| true), None);
+        // The first wall waits for the second to begin, and the second goes on until the first
+        // stops it (each for a limited time: on one thread the second is never begun).
+        let (begun, ended) = (AtomicBool::new(false), AtomicBool::new(false));
+        let found = first_that_builds(&[2.0, 1.0], |w| {
+            let first = w > 1.5;
+            if !first {
+                begun.store(true, Ordering::Relaxed);
+            }
+            for _ in 0..200 {
+                if if first { begun.load(Ordering::Relaxed) } else { stopped() } {
+                    break;
+                }
+                std::thread::sleep(pause);
+            }
+            if !first {
+                ended.store(stopped(), Ordering::Relaxed);
+            }
+            first
+        });
+        assert_eq!(found, Some(2.0));
+        assert_eq!(ended.into_inner(), begun.into_inner());
+        // Where the kernel counts its work the walls are tried in turn, on this thread.
+        let here = std::thread::current().id();
+        let (found, _) =
+            solidcraft_smlib::stop::within_polls(1000, || first_that_builds(&[2.0, 1.0], |w| std::thread::current().id() == here && w < 1.5));
+        assert_eq!(found, Some(1.0));
+    }
+
     /// Where the kernel refused a wall for folding and no thinner wall builds, the refusal says
     /// the wall is not the obstacle, in exactly these words.
     #[test]

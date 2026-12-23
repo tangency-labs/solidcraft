@@ -4485,7 +4485,7 @@
   "prefs.origin_display": "Sichtbarkeit des Ursprungs",
   "prefs.origin_display_automatic": "Automatisch",
   "prefs.origin_display_hidden": "Ausgeblendet",
-  "prefs.origin_display_note": "„Automatisch“ zeigt den Ursprung, bis das Design einen Körper hat. Sobald Sie den Ursprung in einem Design ein- oder ausblenden, behält dieses Design Ihre Auswahl. Werkzeuge, die eine Ebene auswählen, zeigen ihn weiterhin.",
+  "prefs.origin_display_note": "„Automatisch“ (Standard) blendet den Ursprung aus, sobald die erste Skizze beginnt oder das Design einen Körper hat, damit er beim Skizzieren nicht im Weg ist. „Eingeblendet“ lässt ihn sichtbar. Sobald Sie den Ursprung in einem Design ein- oder ausblenden, behält dieses Design Ihre Auswahl. Werkzeuge, die eine Ebene auswählen, zeigen ihn weiterhin.",
   "prefs.origin_display_shown": "Eingeblendet",
   "prefs.origin_plane_names": "Namen der Ursprungsebenen",
   "prefs.origin_plane_names_note": "Namen in Browser, Dialogen und Listen. {top} ist XY, {front} ist XZ und {right} ist YZ, mit Z nach oben. Befehle, Skripte und gespeicherte Konstruktionen behalten XY, XZ und YZ.",
