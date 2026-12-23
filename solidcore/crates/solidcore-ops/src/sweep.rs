@@ -2598,7 +2598,8 @@ fn matched(homogeneous_spacing: bool) -> SkinStarts {
 }
 
 /// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
-/// says.
+/// says. A ruled wall between two arcs that is exactly a cylinder or a cone is made one
+/// ([`create_loft_primitive`]).
 fn skinned_loft(
     sections: &[Vec<Curve>],
     degree: u32,

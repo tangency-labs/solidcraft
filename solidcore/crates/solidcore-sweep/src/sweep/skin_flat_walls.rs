@@ -62,7 +62,7 @@ fn wall_flatness(tol: f64) -> f64 {
 /// is replaced, that is the result, the same one face-by-face rollbacks keep, since each
 /// replacement then runs on the same B-rep. When one fails, the snapshot is put back and the
 /// faces are replaced again one at a time, each rolled back on its own failure
-/// ([`flat_walls_one_by_one`]), as before. Each replacement notifies through the kernel's
+/// ([`walls_one_by_one`]), as before. Each replacement notifies through the kernel's
 /// reused records ([`with_reused_arena_env`]), not a record for every object of `b` made
 /// again for each face.
 ///
@@ -75,15 +75,29 @@ pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> R
         .iter()
         .filter_map(|&f| Some((f, wall_plane(k, b, f, flat)?)))
         .collect();
-    if planes.is_empty() {
+    walls_replaced(k, b, planes)
+}
+
+/// Each face of `walls` given its new surface, on one snapshot of `b`, or one at a time where
+/// that fails (see [`flat_walls_as_planes`]). Returns the faces that took theirs.
+///
+/// # Errors
+///
+/// Those of [`Brep::snapshot`] only.
+pub(super) fn walls_replaced(
+    k: &mut Kernel,
+    b: &mut Brep,
+    walls: Vec<(FaceId, Surface)>,
+) -> Result<Vec<FaceId>> {
+    if walls.is_empty() {
         return Ok(Vec::new());
     }
     k.work_counters.add_flat_wall_snapshot();
     let all = b.with_rollback(
         |b| {
             let mut made = Vec::new();
-            for (f, plane) in &planes {
-                replace_wall(k, b, *f, plane.clone())?;
+            for (f, surface) in &walls {
+                replace_wall(k, b, *f, surface.clone())?;
                 made.push(*f);
             }
             Ok(made)
@@ -92,21 +106,17 @@ pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> R
     );
     match all {
         Ok(made) => Ok(made),
-        Err(_) => Ok(flat_walls_one_by_one(k, b, planes)),
+        Err(_) => Ok(walls_one_by_one(k, b, walls)),
     }
 }
 
-/// [`flat_walls_as_planes`] one face at a time: each replacement on its own snapshot, rolled
-/// back when it fails.
-fn flat_walls_one_by_one(
-    k: &mut Kernel,
-    b: &mut Brep,
-    planes: Vec<(FaceId, Surface)>,
-) -> Vec<FaceId> {
+/// [`walls_replaced`] one face at a time: each replacement on its own snapshot, rolled back when
+/// it fails.
+fn walls_one_by_one(k: &mut Kernel, b: &mut Brep, walls: Vec<(FaceId, Surface)>) -> Vec<FaceId> {
     let mut made = Vec::new();
-    for (f, plane) in planes {
+    for (f, surface) in walls {
         k.work_counters.add_flat_wall_snapshot();
-        if b.with_rollback(|b| replace_wall(k, b, f, plane), Result::is_ok)
+        if b.with_rollback(|b| replace_wall(k, b, f, surface), Result::is_ok)
             .is_ok()
         {
             made.push(f);
@@ -124,12 +134,12 @@ fn wall_plane(k: &Kernel, b: &Brep, f: FaceId, flat: f64) -> Option<Surface> {
         .and_then(|s| flat_spline_plane_within(k, s, flat).or_else(|| flat_spline_plane(k, s)))
 }
 
-/// Face `f` of `b` given the surface `plane`, its old surface deleted and its UV trims made from
+/// Face `f` of `b` given the surface `new`, its old surface deleted and its UV trims made from
 /// its edges ([`replace_surface`]), notifying through the kernel's reused records.
-fn replace_wall(k: &mut Kernel, b: &mut Brep, f: FaceId, plane: Surface) -> Result<()> {
+fn replace_wall(k: &mut Kernel, b: &mut Brep, f: FaceId, new: Surface) -> Result<()> {
     with_reused_arena_env(k, b, |k, b, env| {
         let face_ref = (env.key_of)(EntityRef::Face(f));
-        replace_surface(k, b, env, f, plane, face_ref, OldSurface::Delete, true).map(|_| ())
+        replace_surface(k, b, env, f, new, face_ref, OldSurface::Delete, true).map(|_| ())
     })
 }
 

@@ -1,4 +1,5 @@
-//! Lofted round tubes through sections that are not evenly spaced.
+//! Lofted round tubes through sections that are not evenly spaced, and the round walls of a loft
+//! between two sections.
 //!
 //! A loft's surface used to pass through its sections at uniform parameters, so a section close to
 //! its neighbour (a bore that runs 5 mm past the end of a tube whose other sections are 12 mm
@@ -190,4 +191,55 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
         let got = volume(&mut moved);
         assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
     }
+}
+
+/// The faces of the design's one body: cylinders, cones, planes and others.
+fn face_kinds(s: &mut Session) -> [u64; 4] {
+    let m = run(s, "inspect.measure", json!({}));
+    ["cylinder", "cone", "plane", "other"].map(|kind| m["bodies"][0]["face_types"][kind].as_u64().unwrap_or(0))
+}
+
+/// #14421: a loft from a circle of radius 10 at z = 0 to one 10 above it has a true round wall
+/// where it is one. To radius 5: one cone and two planes, 10 π / 3 (100 + 50 + 25). To radius 10:
+/// one cylinder and two planes, 1000 π. To radius 5 centred 2 along x the wall is no cone and
+/// stays free-form; every section is still a circle, of radius 10 - 5 t, so the volume is the
+/// cone's.
+#[test]
+fn a_loft_between_two_circles_has_a_cone_or_cylinder_wall_where_it_is_one() {
+    let frustum = 10.0 * PI / 3.0 * 175.0;
+    for (x, r, kinds, want) in [(0, 5, [0, 1, 2, 0], frustum), (0, 10, [1, 0, 2, 0], 1000.0 * PI), (2, 5, [0, 0, 2, 1], frustum)] {
+        let mut s = Session::default();
+        for (name, z, x, r) in [("Low", 0, 0, 10), ("High", 10, x, r)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": r}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new"}));
+        assert_eq!(face_kinds(&mut s), kinds, "radius {r}, {x} off the axis");
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "radius {r}, {x} off the axis: {got} vs {want}");
+    }
+}
+
+/// #14421: `loft-bent-strip-0.69.0.sc`, saved by the 0.69.0 release, lofts a strip 2 thick, bent
+/// about (6, 6) (radii 6 and 4) with legs to x = 20 and y = 20, to the same strip 30 above with
+/// its leg to x = 30. The two bends are the same arcs moved straight up, but 0.69.0 made them
+/// spline walls that sagged inside their own edges: 2450.960 mm³. By hand the section is
+/// 14 · 2 + 14 · 2 + π (36 - 16) / 4 = 56 + 5 π below and 20 more above, growing evenly, so
+/// V = 30 (56 + 5 π) + 300 = 2451.239. Opened, the design is shown as saved, the rebuild says
+/// the strip came out differently and keeps it, and Undo shows it with its two cylinders.
+#[test]
+fn a_bent_strip_loft_saved_by_0_69_0_is_rebuilt_with_cylinders() {
+    let (saved, want) = (2450.960081916697, 30.0 * (56.0 + 5.0 * PI) + 300.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-bent-strip-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(face_kinds(&mut opened), [0, 0, 8, 2], "shown as 0.69.0 saved it at first");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Strip came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(face_kinds(&mut opened), [2, 0, 8, 0], "rebuilt with its bends round");
+    assert!((volume(&mut opened) - want).abs() < 1e-4, "rebuilt: {} vs {want}", volume(&mut opened));
 }

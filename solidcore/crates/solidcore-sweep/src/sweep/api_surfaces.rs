@@ -236,7 +236,9 @@ pub fn create_skin_primitive_with_ends(
 }
 
 /// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
-/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+/// between them reverses. A ruled wall between two arcs that is exactly a cylinder or a cone is
+/// made one ([`crate::sweep::skin_round_walls::ruled`]). General skin constructors retain their
+/// geometry and acceptance rules.
 ///
 /// # Errors
 /// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross.
@@ -274,6 +276,11 @@ pub fn create_loft_primitive(
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
     }
+    crate::sweep::skin_round_walls::ruled::ruled_walls_as_round(
+        k,
+        &mut skin.brep,
+        &skin.side_faces,
+    )?;
     Ok(skin)
 }
 

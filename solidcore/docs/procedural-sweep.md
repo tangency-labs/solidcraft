@@ -62,6 +62,7 @@ The rules that follow from it, decided on [#2572](https://github.com/tangency-la
 | screw (`sweep::screw`: threads, coils) | `ProceduralSweep`, `Motion::Screw`, certified net (§6) | **in** |
 | screw, a profile line along the axis | the exact cylinder (a `Cone`): ledger `screw-cylinder` | ledger |
 | loft (`create_skin_primitive`) | the B-spline through its sections | out (below) |
+| a solid loft's ruled wall between two arcs of one cylinder or cone (`sweep::skin_round_walls::ruled`) | the exact cylinder or cone (a `Cone`) | out: exact without a definition |
 
 A "planar-path" sweep is the general-path case on a path in a plane. There the rotation-minimizing
 frame keeps one axis on the plane's normal and needs no rule of its own; the path's spans decide
