@@ -2690,9 +2690,10 @@ fn given_back(
     let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&space), tol, tol, None).map_err(|e| e.to_string());
     let (before, after) = (read(was, qa)?, read(now, qb)?);
     let cut = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map_err(|e| e.to_string());
-    // Slivers the booleans leave along shared edges are no material.
+    // Slivers the booleans leave along shared edges are no material. They are told by their width
+    // alone, so that a tiny corner still counts.
     let solid = |list: Vec<Region2>| -> Vec<Region2> {
-        list.into_iter().filter(|r| area(std::slice::from_ref(r)) > tol * 10.0 * perimeter(std::slice::from_ref(r)).max(1.0)).collect()
+        list.into_iter().filter(|r| area(std::slice::from_ref(r)) > tol * 10.0 * perimeter(std::slice::from_ref(r))).collect()
     };
     let had = |own: &[Region2], floors: &[(f64, Region2)]| own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect::<Vec<_>>();
     let gained = solid(cut(&after.near, &had(&before.near, &before.near_floors))?);
@@ -2701,7 +2702,7 @@ fn given_back(
         return Ok(None);
     }
     // Square walls: each face sees the new material wherever the other does.
-    let slack = tol * 10.0 * perimeter(&gained).max(1.0);
+    let slack = tol * 10.0 * perimeter(&gained);
     if area(&cut(&gained, &far)?) > slack || area(&cut(&far, &gained)?) > slack {
         return Ok(None);
     }

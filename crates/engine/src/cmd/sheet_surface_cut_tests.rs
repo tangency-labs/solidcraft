@@ -435,6 +435,21 @@ fn a_chamfer_or_round_in_an_inside_corner_of_a_notch_adds_its_material() {
     }
 }
 
+/// However small the chamfer or round, an inside corner far from any bend takes it (#37307).
+#[test]
+fn a_tiny_chamfer_or_round_in_an_inside_corner_is_kept() {
+    for size in [0.05, 0.01, 0.005] {
+        for (command, key, share) in [("solid.chamfer", "distance", 0.5), ("solid.fillet", "radius", 1.0 - PI / 4.0)] {
+            let mut s = plate();
+            engrave(&mut s, "Notch", T, [40.0, -10.0], [60.0, 20.0], T, true);
+            let before = exact_volume(&s);
+            run(&mut s, command, json!({"edges": [[60, 20, 1]], key: size, "tangent_chain": false}));
+            let (more, want) = (exact_volume(&s) - before, share * size * size * T);
+            assert!((more - want).abs() < 0.02 * want, "{command} by {size}: {more} vs {want}");
+        }
+    }
+}
+
 /// Beside the end of a bend, in a corner a cut of the flat left right on the bend's tangent line, a
 /// chamfer would fill in metal that neither the panel nor the bend can fold: refused with the
 /// reason, and the sheet stays as it was (#37307).
