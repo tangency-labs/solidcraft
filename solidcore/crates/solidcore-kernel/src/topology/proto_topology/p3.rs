@@ -3281,7 +3281,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Those of [`edge_piece_in_face_band`]; [`SolidError::InvalidInput`] for a deleted
     /// listed object.
-    fn is_same_edge_face_crossing(
+    pub(super) fn is_same_edge_face_crossing(
         &self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
