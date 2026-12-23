@@ -1594,6 +1594,16 @@ fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
         Err(e) if stopped() => return Err(e),
         Err(e) => log::debug!("delete_faces: the point in the cone's plug could not be classified: {e}"),
     }
+    // A pin's tip that only just reaches other material shares too little with it for a volume to
+    // show (the last hundredth of its height is a millionth of it): its point says so.
+    if walls.is_empty() {
+        match body.classify_point(Vec3::from(p.origin)) {
+            Ok(crate::PointClass::Inside) => return run(p, true),
+            Ok(_) => {}
+            Err(e) if stopped() => return Err(e),
+            Err(e) => log::debug!("delete_faces: the cone's point could not be classified: {e}"),
+        }
+    }
     let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
     // Past a deleted floor the cone runs through, missing material says that the cone needs
     // trimming there (a thin floor, a bore under it), not that the shape is another.
@@ -4428,43 +4438,43 @@ mod tests {
         assert!((b.max.z - 19.0).abs() < 1e-6, "{:?}", b.max);
     }
 
-    /// A small tip on a larger part: a pin of radius 2 chamfered by 1 has a tip 1 high, and a roof
-    /// 0.975 over its top is reached by its last 0.025 only, pi 0.025³ / 3 mm³, less than the
-    /// slack the part's own volume gives the union's check. It is refused all the same, and under
-    /// a roof 1.025 over the top the pin gets its tip.
+    /// A small tip on a large part: a pin of radius 2 chamfered by 1, its tip 1 high, on a 200 x
+    /// 200 plate. A slab beside the axis cuts a sliver of about 1e-4 mm³ off the tip's foot, less
+    /// than the slack the part's own volume gives the union's check, and the tip's point is
+    /// clear: what the two share is measured on its own, and the pick refused. With the slab clear
+    /// of the tip the pin gets it.
     #[test]
-    fn a_small_tip_just_reaching_the_roof_of_a_larger_part_is_refused() {
-        let under_roof = |gap: f64| {
-            let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 5.0)).unwrap();
-            let pin = cylinder(Vec3::new(30.0, 25.0, 5.0), Vec3::Z, 2.0, 10.0).unwrap();
+    fn a_small_tip_grazing_a_slab_on_a_large_part_is_refused() {
+        let beside_slab = |x0: f64| {
+            let plate = box_solid(Vec3::ZERO, Vec3::new(200.0, 200.0, 5.0)).unwrap();
+            let pin = cylinder(Vec3::new(100.0, 100.0, 5.0), Vec3::Z, 2.0, 10.0).unwrap();
             let pinned = boolean(&plate, &pin, BoolOp::Union).unwrap().unwrap();
-            let chamfered = chamfer(&pinned, &[Vec3::new(32.0, 25.0, 15.0)], 1.0).unwrap();
-            let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 50.0, 18.0 + gap)).unwrap();
-            let roof = box_solid(Vec3::new(0.0, 0.0, 15.0 + gap), Vec3::new(60.0, 50.0, 18.0 + gap)).unwrap();
-            let part = boolean(&boolean(&chamfered, &wall, BoolOp::Union).unwrap().unwrap(), &roof, BoolOp::Union).unwrap().unwrap();
+            let chamfered = chamfer(&pinned, &[Vec3::new(102.0, 100.0, 15.0)], 1.0).unwrap();
+            let wall = box_solid(Vec3::new(195.0, 0.0, 5.0), Vec3::new(200.0, 200.0, 18.0)).unwrap();
+            let slab = box_solid(Vec3::new(x0, 0.0, 15.01), Vec3::new(200.0, 200.0, 18.0)).unwrap();
+            let part = boolean(&boolean(&chamfered, &wall, BoolOp::Union).unwrap().unwrap(), &slab, BoolOp::Union).unwrap().unwrap();
             let top = faces_where(&part, |p| (p.z - 15.0).abs() < 1e-6);
             assert_eq!(top.len(), 1, "{top:?}");
-            let added = delete_faces(&part, &top).map(|b| b.volume_at(1e-3).unwrap() - part.volume_at(1e-3).unwrap());
-            added.map_err(|e| e.to_string())
+            delete_faces(&part, &top).map(|b| b.face_count() == part.face_count() - 1).map_err(|e| e.to_string())
         };
-        let refused = under_roof(0.975).unwrap_err();
+        let refused = beside_slab(100.96).unwrap_err();
         assert!(refused.ends_with(super::CONE_OVERLAP), "{refused}");
-        let added = under_roof(1.025).unwrap();
-        assert!((added - std::f64::consts::PI / 3.0).abs() < 1e-3, "{added}");
+        assert_eq!(beside_slab(101.04), Ok(true));
     }
 
-    /// The plug's union fails on a chamfered pin. Under a roof 3 over its top the neighbours'
-    /// extension is a wrong body: it adds the whole tip, 64 pi / 3, though the last 1 of it,
-    /// pi / 3, is in the roof already. So the pick is refused: for the overlap where the plug's
-    /// intersection with the part shows it, and as unchecked where that fails too. The same pin
-    /// with nothing over it still heals by the extension where the intersection finds nothing.
+    /// The plug's union fails on a chamfered pin. A slab that cuts into the tip's side (the tip's
+    /// point is clear) makes the neighbours' extension a wrong body: it adds the whole tip,
+    /// 64 pi / 3, though part of it is in the slab already. So the pick is refused: for the
+    /// overlap where the plug's intersection with the part shows it, and as unchecked where that
+    /// fails too. The same pin with nothing beside it still heals by the extension where the
+    /// intersection finds nothing.
     #[test]
-    fn a_pin_whose_plug_does_not_unite_is_never_run_into_the_roof() {
+    fn a_pin_whose_plug_does_not_unite_is_never_run_into_the_part() {
         use std::f64::consts::PI;
         let pin = chamfered_pin();
-        let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 30.0, 20.0)).unwrap();
-        let roof = box_solid(Vec3::new(0.0, 0.0, 18.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
-        let bracket = boolean(&boolean(&pin, &wall, BoolOp::Union).unwrap().unwrap(), &roof, BoolOp::Union).unwrap().unwrap();
+        let wall = box_solid(Vec3::new(35.0, 0.0, 5.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let slab = box_solid(Vec3::new(21.0, 0.0, 16.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let bracket = boolean(&boolean(&pin, &wall, BoolOp::Union).unwrap().unwrap(), &slab, BoolOp::Union).unwrap().unwrap();
         let top_of = |b: &crate::Body| {
             let top = faces_where(b, |p| (p.z - 15.0).abs() < 1e-6);
             assert_eq!(top.len(), 1, "{top:?}");
@@ -4474,11 +4484,10 @@ mod tests {
             let rec = crate::native::brep_record(b).unwrap();
             super::heal_extending_curved(b, &rec, &top_of(b).into_iter().collect()).unwrap().unwrap()
         };
-        // what the extension alone gives under the roof counts pi / 3 of it twice
-        let tip =
-            crate::ops::transform(&turned(&[(0.0, 15.0), (4.0, 15.0), (0.0, 19.0)]), Vec3::new(20.0, 15.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        let shared = boolean(&bracket, &tip, BoolOp::Intersect).unwrap().unwrap().volume_at(1e-3).unwrap();
-        assert!((shared - PI / 3.0).abs() < 1e-3, "{shared}");
+        // what the extension alone gives counts the part of the tip in the slab twice
+        let tip = crate::ops::transform(&turned(&[(0.0, 15.0), (4.0, 15.0), (0.0, 19.0)]), Vec3::new(20.0, 15.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        let shared = boolean(&bracket, &tip.unwrap(), BoolOp::Intersect).unwrap().unwrap().volume_at(1e-3).unwrap();
+        assert!(shared > 1.0, "{shared}");
         let added = extended(&bracket).volume_at(1e-3).unwrap() - bracket.volume_at(1e-3).unwrap();
         assert!((added - 64.0 * PI / 3.0).abs() < 1e-2, "{added}");
 
@@ -4579,9 +4588,11 @@ mod tests {
     /// The chamfered pin under an overhang of the same part, 3 over its top or 1 (the tip's apex
     /// is 4 over the top, its middle too in the roof for the second): the tip would run into it,
     /// so the refusal stands. The neighbours extended alone would leave the tip inside the roof.
+    /// A roof 3.97 over the top is reached by the last 0.03 of the tip only, a millionth of its
+    /// volume, and refused too; 4.03 over it the pin gets its tip.
     #[test]
     fn a_chamfered_pins_top_under_an_overhang_keeps_the_plain_refusal() {
-        for roof_at in [18.0, 16.0] {
+        for roof_at in [18.0, 16.0, 18.97, 19.03] {
             let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 30.0, 20.0)).unwrap();
             let roof = box_solid(Vec3::new(0.0, 0.0, roof_at), Vec3::new(40.0, 30.0, 20.0)).unwrap();
             let walled = boolean(&chamfered_pin(), &wall, BoolOp::Union).unwrap().unwrap();
@@ -4589,7 +4600,12 @@ mod tests {
             let top = faces_where(&bracket, |p| (p.z - 15.0).abs() < 1e-6);
             assert_eq!(top.len(), 1, "{roof_at}: {top:?}");
             let plain = super::heal_selection(&bracket, &top).map(|_| ()).map_err(|e| e.to_string());
-            assert!(plain.is_err(), "{roof_at}");
+            if roof_at > 19.0 {
+                let added = delete_faces(&bracket, &top).unwrap().volume_at(1e-3).unwrap() - bracket.volume_at(1e-3).unwrap();
+                assert!((added - 64.0 * std::f64::consts::PI / 3.0).abs() < 1e-2, "{roof_at}: {added}");
+                continue;
+            }
+            assert!(plain.as_ref().is_err_and(|e| e.ends_with(super::CONE_OVERLAP)), "{roof_at}: {plain:?}");
             assert_eq!(delete_faces(&bracket, &top).map(|_| ()).map_err(|e| e.to_string()), plain, "{roof_at}");
         }
     }
