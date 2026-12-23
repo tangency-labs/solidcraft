@@ -2871,18 +2871,24 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // the other within the tolerance, the two can stay that near all the way between: pieces of
     // them between the same two nodes are one path. Kept both, their directions at the node the
     // end made do not tell which side of each other they are on further along, and the walk
-    // round a region beside them leaves it (#31446). Between two corners where both curves end,
-    // they are the two sides of what was drawn there (a flat curve closed by its chord), however
-    // thin.
-    let ends_at = |e: &Edge, p: Vec2| {
-        let whole = match e.tag {
-            Some((ci, k, _, _)) => exact.get(&ci).and_then(|ex| ex.get(k)).map(|ex| (ex.start(), ex.end())),
-            None => sk.curves.get(e.curve).and_then(|c| c.kind.ends()).and_then(|(a, b)| sk.point(a).zip(sk.point(b))),
-        };
-        whole.is_some_and(|(from, to)| from.dist(p) <= tol || to.dist(p) <= tol)
+    // round a region beside them leaves it (#31446). Without such an end they are the two sides
+    // of what was drawn, however thin: a flat curve and the chord closing it meet only where both
+    // end, though its samples cut the chord between those corners too.
+    let drawn_ends = |e: &Edge| sk.curves.get(e.curve).and_then(|c| c.kind.ends()).and_then(|(a, b)| sk.point(a).zip(sk.point(b)));
+    // The whole segment a piece is part of.
+    let whole = |e: &Edge| match e.tag {
+        Some((ci, k, _, _)) => exact.get(&ci).and_then(|ex| ex.get(k)).copied(),
+        None => drawn_ends(e).map(|(a, b)| Seg2::Line { a, b }),
+    };
+    // Whether a curve ends on `other`'s segment at a point where `other`'s curve does not end.
+    let ends_on = |e: &Edge, other: &Edge| {
+        let their_ends = drawn_ends(other);
+        drawn_ends(e).zip(whole(other)).is_some_and(|((a, b), seg)| {
+            [a, b].into_iter().any(|p| seg.distance_to(p) <= tol && !their_ends.is_some_and(|(c, d)| c.dist(p) <= tol || d.dist(p) <= tol))
+        })
     };
     let shared = |a: &Edge, b: &Edge| {
-        if [a.seg.start(), a.seg.end()].into_iter().all(|p| ends_at(a, p) && ends_at(b, p)) {
+        if !(ends_on(a, b) || ends_on(b, a)) {
             return false;
         }
         let key = |e: &Edge| e.tag.map_or((e.curve, 0), |(ci, k, _, _)| (ci, k));
