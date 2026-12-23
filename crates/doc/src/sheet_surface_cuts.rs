@@ -2458,7 +2458,8 @@ fn onto_panels(
         // chart lies over the next panel's flat material. What the panel's reading sees there,
         // with none of it on the panel's own pieces, is another panel's cut: taken as its own it
         // would be left out under the bend, and carried into the bend as a slit (#37412).
-        let (own, others): (Vec<_>, Vec<_>) = laid.iter().partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
+        let (own_pieces, other_pieces): (Vec<_>, Vec<_>) =
+            laid.iter().partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
         let back = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse());
         let elsewhere = |g: &Region2| -> std::result::Result<bool, String> {
             let Some(back) = back else { return Ok(false) };
@@ -2473,7 +2474,7 @@ fn onto_panels(
                 }
                 Ok(false)
             };
-            Ok(on(&others)? && !on(&own)?)
+            Ok(on(&other_pieces)? && !on(&own_pieces)?)
         };
         // A recess's floor lies in the flat material: one reaching into a bend has no one place.
         let floors = |list: Vec<(f64, Region2)>| -> std::result::Result<Vec<(f64, Region2)>, String> {
