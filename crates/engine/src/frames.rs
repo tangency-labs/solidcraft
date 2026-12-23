@@ -523,7 +523,7 @@ fn vec3(v: &Value) -> Option<Vec3> {
 
 /// The world axis an `axis` parameter names, and its direction: X, Y or Z, or
 /// `{type: world, axis: X|Y|Z}` as `timeline.inspect` prints it.
-pub(crate) fn world_axis(v: &Value) -> Option<(&'static str, Vec3)> {
+pub(crate) fn named_world_axis(v: &Value) -> Option<(&'static str, Vec3)> {
     let name = if v.get("type").and_then(Value::as_str) == Some("world") { v.get("axis")? } else { v };
     match name.as_str()? {
         "X" => Some(("X", Vec3::X)),
@@ -2213,7 +2213,7 @@ fn map_local_with_input(
             (cmd, &feature.kind)
             && let Some(given) = params.get("params").and_then(|p| p.get("axis"))
             && let saved = serde_json::json!({"type": "world", "axis": axis.to_ascii_uppercase()})
-            && let Some((name, dir)) = world_axis(&saved)
+            && let Some((name, dir)) = named_world_axis(&saved)
         {
             let frame = context.active_component_frame();
             // To float dust, as an untouched line is compared above.
@@ -2222,7 +2222,7 @@ fn map_local_with_input(
                 given.get(key).and_then(crate::params::vec3).is_some_and(|g| close(g.x, shown.x) && close(g.y, shown.y) && close(g.z, shown.z))
             };
             let shown = || !is_identity(&frame) && near("origin", apply_point(&frame, Vec3::ZERO)) && near("dir", apply_vector(&frame, dir));
-            let named = (given.is_object() || is_identity(&frame)) && world_axis(given).is_some_and(|(given, _)| given == name);
+            let named = (given.is_object() || is_identity(&frame)) && named_world_axis(given).is_some_and(|(given, _)| given == name);
             if named || shown() {
                 inner["axis"] = saved;
             }
@@ -2618,7 +2618,7 @@ fn map_local_with_input(
                     // A revolve's X, Y or Z is the world's axis (#37646). In a component placed
                     // elsewhere that is a line, taken into its frame as an `{origin, dir}` axis is.
                     let world_line = if matches!(id, "solid.revolve" | SURFACE_REVOLVE_EDIT) && (m.design.is_some() || !is_identity(&m.f.active)) {
-                        world_axis(v).map(|(_, dir)| serde_json::json!({"origin": pt(Vec3::ZERO), "dir": pt(dir)}))
+                        named_world_axis(v).map(|(_, dir)| serde_json::json!({"origin": pt(Vec3::ZERO), "dir": pt(dir)}))
                     } else {
                         None
                     };

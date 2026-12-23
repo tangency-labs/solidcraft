@@ -515,7 +515,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.revolve";
     let sketch = feature_sketch(s, p, cmd)?;
     let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
-    let axis = match p.get("axis").and_then(crate::frames::world_axis) {
+    let axis = match p.get("axis").and_then(crate::frames::named_world_axis) {
         // The world's X, Y or Z in a component placed elsewhere is a line, which `add_feature`
         // takes into the component's frame (#37646).
         Some((_, dir)) if super::component::moves_into_active_frame(s) => {

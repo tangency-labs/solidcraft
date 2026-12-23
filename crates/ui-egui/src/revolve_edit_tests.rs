@@ -219,8 +219,8 @@ fn rotated_owner_explicit_axis_is_lossless_with_another_component_active() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds(), bounds);
 }
 
-/// The design's Z axis picked for a revolve in a moved component: the handles, the command and the
-/// body all turn about the world's Z (#37646).
+/// The design's Y axis picked for a revolve in a moved component: the handles, the command and the
+/// body all turn about the world's Y (#37646).
 #[test]
 fn a_picked_world_axis_is_the_worlds_in_a_moved_component() {
     let mut h = Harness::new();
