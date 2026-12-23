@@ -8816,8 +8816,10 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
 
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
-/// given points, and cross.
+/// given points, and cross. A bare distance or offset is in the design's unit, as the feature
+/// keeps it ([`in_design_units`]).
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3) -> Result<Vec3> {
+    let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")));
     let st = s.model.state();
     // A reference circle (#18047): on its centre, moved by the offset.
     if let [r] = references
@@ -8825,14 +8827,14 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = length(e)?;
         }
         let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
         return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(length(&r.distance)?);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().map(|r| (r.edge.0, None)).collect();
     let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;
