@@ -7052,6 +7052,86 @@ fn align_axes_are_world_axes_on_a_placed_component() {
     assert!(near(after.min.z, before.min.z) && near(after.max.z, before.max.z), "z: {after:?}");
 }
 
+/// A post of radius 25 and height 60, and rectangles on `plane`, embossed 1 mm onto its wall,
+/// picked at (0, -25, 30).
+fn post_marks(plane: Value, rects: &[[[f64; 2]; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "body_name": "Post"}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Marks"}));
+    for [p0, p1] in rects {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The integral of √(r² - x²) from 0 to x.
+fn under_circle(r: f64, x: f64) -> f64 {
+    0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin())
+}
+
+/// #37064: a plane square to the axis has no direction along the wall, so two rectangles apart
+/// along the sketch's y were laid on top of each other. That is refused, with or without an
+/// offset. Profiles level in y keep their places round the wall, and a plane along the axis keeps
+/// both coordinates.
+#[test]
+fn an_emboss_from_across_the_axis_never_stacks_profiles_at_one_height() {
+    let across = json!({"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let upright = json!({"origin": [0, -25, 30], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let apart = [[[-4.0, 5.0], [4.0, 11.0]], [[-4.0, -15.0], [4.0, -5.0]]];
+    let params = json!({"sketch": "Marks", "depth": 1, "face": [0, -25, 30]});
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+
+    let mut s = post_marks(across.clone(), &apart);
+    for offset in [0, 9] {
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        let error = s.execute("solid.emboss", &p).unwrap_err().to_string();
+        assert!(error.contains("would all land at one height"), "{error}");
+    }
+    assert!((volume(&mut s) - post).abs() < 1e-3);
+
+    // Wrapped, each 8 wide rectangle spans 8 / 25 rad between r 25 and r 26, 6 and 10 tall:
+    // (0.32 / 2) (26² - 25²) (6 + 10) = 130.56.
+    for offset in [0, 9] {
+        let mut s = post_marks(upright.clone(), &apart);
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        run(&mut s, "solid.emboss", p);
+        assert!((volume(&mut s) - post - 130.56).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+
+    // Across the axis, a rectangle is a flat prism 8 wide, square to the wall at its middle:
+    // the ring under it has the section 2 ∫₀⁴ (√(26² - x²) - √(25² - x²)) dx, and it is 6 tall.
+    let patch = 6.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    let level = [[[-9.0, 5.0], [-1.0, 11.0]], [[1.0, 5.0], [9.0, 11.0]]];
+    for (rects, count) in [(&level[..], 2.0), (&apart[..1], 1.0)] {
+        let mut s = post_marks(across.clone(), rects);
+        run(&mut s, "solid.emboss", params.clone());
+        assert!((volume(&mut s) - post - count * patch).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+}
+
+/// #37064: `emboss-across-axis-stacked-0.69.0.sc`, saved by SolidCraft 0.69.0, holds the two
+/// rectangles above stacked at z = 30: the taller, 10, covers the other, so it added 10 / 6 of one
+/// 6 tall patch. It opens as saved, the rebuild refuses the step and keeps the body, and Undo
+/// shows the plain post.
+#[test]
+fn a_stacked_emboss_saved_by_0_69_0_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/emboss-across-axis-stacked-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+    let saved = post + 10.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - post).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("would all land at one height"))), "{:?}", s.model.results);
+}
+
 /// #10940: an Emboss or Deboss whose tool misses the body was recorded as a success that changed
 /// nothing, with no warning. It now says that it changed nothing; one that works says nothing.
 #[test]
