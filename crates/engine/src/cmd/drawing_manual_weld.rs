@@ -44,7 +44,7 @@ const MANUAL_WELD_CONTRACT: TypedContract<ManualWeldParams> = TypedContract::new
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(MANUAL_WELD_ADD, "Add Manual Weld Symbol", crate::checked!("drawing.manual_weld.add", weld_add))
         .icon("new").in_drawing().doc_only().contract(&MANUAL_WELD_ADD_CONTRACT).output(output_schema_for::<ManualWeldResult>)
-        .params("view: id; controls: {edge: pick} or {face: {face: pick, end: [x, y]}} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; system_b?: ISO 2553 system B instead of system A (default false; drawn only on an ISO-profile drawing — the drawing's drafting profile otherwise picks the convention: AWS A2.4 on asme_y14_5, ISO 2553-A, identification line below, elsewhere); dry_run? → {weld, view, record, drawn_to, text?, status, attention, dry_run}. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls: {edge: pick} or {face: {face: pick, end: [x, y]}} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; system_b?: ISO 2553 system B instead of system A (default false; drawn only on an ISO-profile drawing — the drawing's drafting profile otherwise picks the convention: AWS A2.4 on asme_y14_5, ISO 2553-A, identification line below, elsewhere); dry_run? → {weld, view, record, drawn_to, text?, status, attention, dry_run}. One undo step."),
     CommandSpec::new(MANUAL_WELD_EDIT, "Edit Manual Weld Symbol", crate::checked!("drawing.manual_weld.edit", weld_edit))
         .icon("edit").in_drawing().doc_only().contract(&MANUAL_WELD_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("weld: id; set: {controls?, at?, weld?, system_b?}; dry_run? → what changed. Editing weld, system_b or at succeeds even if the model reference is lost; changing controls requires a live reference. One undo step if changed."),
@@ -105,7 +105,7 @@ fn probe_draw(s: &Session, record: &Drawing, weld: &Weld, convention: Convention
 fn weld_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ManualWeldAddParams = crate::schema::read(MANUAL_WELD_ADD, p)?;
     let record = s.drawing(MANUAL_WELD_ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, MANUAL_WELD_ADD)?;
     record.view(view).ok_or_else(|| bad(MANUAL_WELD_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let controls = read_controls(s, &record, view, &request.controls, MANUAL_WELD_ADD)?;
     // The profile decides the drawn convention; `system_b` is only saved, to be honoured on an
