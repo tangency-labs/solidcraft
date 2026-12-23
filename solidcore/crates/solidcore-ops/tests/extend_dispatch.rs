@@ -222,7 +222,7 @@ fn a_hole_is_extended_into_and_pulled_back_from() {
     .unwrap();
     let (_, order) = holed.to_record().unwrap();
     let rim = edge_through(&holed, &order, [6.0, 4.0, 0.0]);
-    let pi = std::f64::consts::PI;
+    let pi = PI;
     let area = |b: &Body| b.area(1e-9).unwrap();
     assert!((area(&holed) - (72.0 - 4.0 * pi)).abs() < 1e-6);
     let less = extend_hole(&holed, &order, &[rim], 1.0).unwrap();
