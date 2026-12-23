@@ -1,0 +1,1 @@
+offset: a shell whose walls are thicker than half the bridge between two in-line slots builds instead of being refused (#19551)

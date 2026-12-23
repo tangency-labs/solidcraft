@@ -2255,6 +2255,8 @@ fn onto_panels(
     // Folded, the pieces of the flat (by their places in its list) that some wall of the cut
     // reaches.
     let mut touched: BTreeSet<usize> = BTreeSet::new();
+    // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
+    let mut laid: Vec<(Piece, Region2)> = Vec::new();
     if let Some(walls) = walls.filter(|w| !w.is_empty()) {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
@@ -2321,7 +2323,10 @@ fn onto_panels(
             taken.shadowed = true;
         }
         drop(folded);
-        whole = fold.map(|f| (f, pieces));
+        match fold {
+            Some(f) => whole = Some((f, pieces)),
+            None => laid = pieces,
+        }
     }
     let rest: Option<Vec<usize>> = walls.map(|w| w.iter().copied().filter(|f| !crossing.contains(f)).collect());
     for (p, (panel, frame)) in sk.sheet.panels.iter().zip(&frames).enumerate() {
@@ -2448,10 +2453,40 @@ fn onto_panels(
             }
             Ok(off)
         };
+        // Unfolded, a panel's region runs on under each of its bends to the sharp, and where the
+        // sharp lies farther than the bend is wide (folded past about 150°), that stretch of its
+        // chart lies over the next panel's flat material. What the panel's reading sees there,
+        // with none of it on the panel's own pieces, is another panel's cut: taken as its own it
+        // would be left out under the bend, and carried into the bend as a slit (#37412). The
+        // other pieces are the other panels and their tabs only: a bend is no one panel's, and
+        // what lies on it alone is read by the panels beside it.
+        let (own_pieces, other_pieces): (Vec<_>, Vec<_>) = laid
+            .iter()
+            .filter(|(piece, _)| !matches!(piece, Piece::Zone(_)))
+            .partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
+        let back = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse());
+        let elsewhere = |g: &Region2| -> std::result::Result<bool, String> {
+            let Some(back) = back else { return Ok(false) };
+            let slack = tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0);
+            let on = |pieces: &[&(Piece, Region2)]| -> std::result::Result<bool, String> {
+                for (_, r) in pieces {
+                    let shared =
+                        planar_regions_boolean(std::slice::from_ref(g), &[back.region(r)], BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+                    if area(&shared) > slack {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            Ok(on(&other_pieces)? && !on(&own_pieces)?)
+        };
         // A recess's floor lies in the flat material: one reaching into a bend has no one place.
         let floors = |list: Vec<(f64, Region2)>| -> std::result::Result<Vec<(f64, Region2)>, String> {
             let mut kept = Vec::new();
             for (depth, r) in list {
+                if elsewhere(&r)? {
+                    continue;
+                }
                 if apart(std::slice::from_ref(&r), &footprint)? > slack {
                     return Err(format!("leaves a recess reaching into a bend from {}: not supported yet", panel.name));
                 }
@@ -2503,6 +2538,13 @@ fn onto_panels(
             taken.shadowed = true;
             union(through.into_iter().chain(bands.iter().cloned()).collect(), tol).map_err(|e| e.to_string())?
         };
+        let mut mine = Vec::with_capacity(through.len());
+        for g in through {
+            if !elsewhere(&g)? {
+                mine.push(g);
+            }
+        }
+        let through = mine;
         if region != panel.region {
             out.set_panel_region(p, region.clone(), origins.clone()).map_err(|e| e.to_string())?;
         }
@@ -2550,14 +2592,13 @@ fn onto_panels(
             recesses.retain(|r| r.panel != p);
             recesses.extend(fresh);
         }
-        let fresh_cs: Vec<Countersink> = after
-            .countersinks
-            .into_iter()
-            .map(|(mut c, _)| {
+        let mut fresh_cs: Vec<Countersink> = Vec::new();
+        for (mut c, _) in after.countersinks {
+            if !elsewhere(&Region2 { outer: Loop2::circle(c.center, c.outer_radius).ccw(), holes: Vec::new() })? {
                 c.panel = p;
-                c
-            })
-            .collect();
+                fresh_cs.push(c);
+            }
+        }
         if !same_countersinks(&fresh_cs, countersinks.iter().filter(|c| c.panel == p).collect(), tol * 10.0) {
             countersinks.retain(|c| c.panel != p);
             countersinks.extend(fresh_cs);
