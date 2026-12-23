@@ -695,7 +695,7 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     let under = match source {
-        Source::Silhouette { face } => edge_under_outline(s, &d, view, &body, face, &path, point_mm),
+        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point),
         Source::Edge { .. } => None,
     };
     // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
@@ -706,29 +706,32 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
 /// How near on paper, in mm, a model edge lies to a torus's outline to run along it.
 const OUTLINE_EDGE_MM: f64 = 1e-3;
 
-/// The edge a torus's straight outline runs along at `point_mm`, where it meets the face beside it.
+/// The edge a torus's straight outline runs along at `point`, where it meets the face beside it.
 /// A view that hides tangent edges draws only the outline there, and the pick is the edge all the
 /// same (#37684): a height is measured from it, and the torus's radius from its curved outline.
-/// `path` is the outline's stroke on paper. None where the outline stands alone.
-fn edge_under_outline(s: &Session, d: &Drawing, view: u64, body: &Shown, face: usize, path: &[Seg2], point_mm: Vec2) -> Option<usize> {
+/// `outline` is its stroke and `point` the pointer, both on paper from the view's centre. The edges
+/// are placed by the frame `entry`'s lines were drawn through, so they lie where the sheet shows the
+/// outline. None where the outline stands alone.
+fn edge_under_outline(s: &Session, entry: &Entry, body: &Shown, face: usize, outline: &[Seg2], point: Vec2) -> Option<usize> {
     use solidcraft_feature_drawing::view_break;
-    let seg = path.iter().min_by(|x, y| x.distance_to(point_mm).total_cmp(&y.distance_to(point_mm)))?;
+    let seg = outline.iter().min_by(|x, y| x.distance_to(point).total_cmp(&y.distance_to(point)))?;
     let Seg2::Line { a, b } = *seg else { return None };
-    let on = crate::drawing_view::view_on_sheet(s, d, view, true, CMD).ok()?;
-    let at = seg.point_at(seg.closest_param(point_mm)) - on.centre;
+    let at = seg.point_at(seg.closest_param(point));
+    let frame = entry.drawn.frame?;
+    let breaks = entry.view.breaks.as_ref().map(|b| b.map(entry.view.scale.value)).transpose().ok()?;
     let mut sessions = ViewSessions::new(s);
-    let from = sessions.of_view(d, view);
+    let from = sessions.of(&entry.view).ok()?;
     let mut left = view_break::MAX_CUT_WORK;
     for (edge, points) in from.doc.torus_face_edges(&from.model, &body.body, face, &body.path) {
-        let paper: Vec<Vec2> = points.into_iter().map(|p| on.frame.to_paper(p)).collect();
+        let paper: Vec<Vec2> = points.into_iter().map(|p| frame.to_paper(p)).collect();
         let mut drawn: Vec<Seg2> = paper.iter().zip(paper.iter().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
-        if let Some(breaks) = &on.breaks {
-            let Ok(cut) = view_break::stroke(&on.frame, breaks, &drawn, OUTLINE_EDGE_MM, &mut left) else { continue };
+        if let Some(breaks) = &breaks {
+            let Ok(cut) = view_break::stroke(&frame, breaks, &drawn, OUTLINE_EDGE_MM, &mut left) else { continue };
             drawn = cut.runs.into_iter().flatten().collect();
         }
         // A stretch of the edge through the point and along the outline, not one that only crosses it.
         let lies = |seg: &Seg2| {
-            let ends = [seg.point_at(0.0) + on.centre, seg.point_at(1.0) + on.centre];
+            let ends = [seg.point_at(0.0), seg.point_at(1.0)];
             seg.distance_to(at) <= OUTLINE_EDGE_MM && cad_geom::circle_points::on_line(a, b, &ends, OUTLINE_EDGE_MM)
         };
         if drawn.iter().any(lies) {
