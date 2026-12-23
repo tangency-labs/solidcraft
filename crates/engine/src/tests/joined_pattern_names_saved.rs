@@ -562,6 +562,14 @@ fn moves_stay_with_their_copies_whichever_command_changes_the_pattern() {
     redefine(&mut s, 6, &[3, 5], "sp");
     assert_eq!((up(&mut s), lost(&s)), (vec![(200, 240, 50)], lifts(&[3, 6])), "copies 3 and 5 skipped");
 
+    // Other copies skipped while apart, then together by the parameter alone: copy 4 is a piece of
+    // its own both times, and its move doesn't go to copy 6.
+    let mut s = start(&[2, 5]);
+    redefine(&mut s, 6, &[3, 5], "sp");
+    assert_eq!((up(&mut s), lost(&s)), (vec![(300, 340, 40), (500, 540, 60)], lifts(&[3])), "copies 3 and 5 skipped, apart");
+    run(&mut s, "parameters.change", json!({"name": "sp", "expression": "40 mm"}));
+    assert_eq!((up(&mut s), lost(&s)), (vec![(120, 160, 40), (200, 240, 60)], lifts(&[3])), "then 40 apart");
+
     // Together and apart again, by the parameter and by the length of the plate.
     for (command, there, back) in [
         ("parameters.change", json!({"name": "sp", "expression": "40 mm"}), json!({"name": "sp", "expression": "100 mm"})),
