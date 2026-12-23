@@ -1079,6 +1079,44 @@ fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
     assert_eq!(s.doc.to_json(), before, "contour");
 }
 
+/// A negative bend radius on an edge flange or a path flange is refused for what it is, as it is on a fold, a jog
+/// and a contour flange, and not as a joint that "turns more than 0 and at most a half turn, round a radius of 0 or
+/// more". A radius of 0 keeps its own refusal. Each refusal leaves the design as it was.
+#[test]
+fn a_negative_bend_radius_on_an_edge_or_path_flange_is_refused_as_negative() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.2, "bend_radius": 1.2, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    let mut path = Session::default();
+    path_sketch(&mut path, json!([[0, 10], [-20, 30]]));
+    let edge = json!({"edges": [[50, 0, 1.2]], "height": 20});
+    let along = json!({"edge": [1, 0, 20], "sketch": "Path", "curves": ["p1"]});
+    let mut wrong = Vec::new();
+    for (what, session, command, params) in
+        [("an edge flange", &mut s, "sheet.flange", edge), ("a path flange", &mut path, "sheet.path_flange", along)]
+    {
+        for radius in [json!(-1), json!("-0.001 mm"), json!("-1 mm"), json!(0)] {
+            let mut p = params.clone();
+            p["radius"] = radius.clone();
+            let before = session.doc.to_json();
+            let want = if radius == json!(0) { "the bend radius must be more than 0" } else { "the bend radius must not be negative" };
+            match session.execute(command, &p) {
+                Ok(_) => wrong.push(format!("{what}, radius {radius}: was built")),
+                Err(e) => {
+                    let says = e.to_string();
+                    if !says.contains(want) || says.contains("joint") {
+                        wrong.push(format!("{what}, radius {radius}: {says}"));
+                    }
+                    if session.doc.to_json() != before {
+                        wrong.push(format!("{what}, radius {radius}: the design changed"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A bend's angle, radius, gap or setback given as no number or expression (a number past 1e9,
 /// `true`, a list) is refused naming it, never read as left out. Before, an angle of 1e10 bent a
 /// flange or a fold to the default 90° and a radius of `true` took the rule's. Each refusal leaves

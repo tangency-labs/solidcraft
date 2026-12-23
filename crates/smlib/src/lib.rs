@@ -192,6 +192,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
+pub use solidcore_ops::offset::ThickWall;
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
