@@ -3496,10 +3496,11 @@ fn all_fixes() {
 /// by turning a flat one: the union of the ring with what its faces sweep is right or refused,
 /// never short of the hole's track. At each height the ring covers the stadium of its outer disc
 /// less the lens that disc's hole has in common with itself moved by `L`, as in
-/// [`a_torus_carried_along_a_line_keeps_its_holes_track`].
-#[test]
+/// [`a_torus_carried_along_a_line_keeps_its_holes_track`]. Each ring is moved by each of its
+/// lengths sideways, down and aslant. The moves are shared among the tests below, which run side by
+/// side: together they take minutes. Returns how many were built.
 #[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
-fn a_standing_ring_moved_a_little_is_whole() {
+fn standing_rings_moved(ways: &[&str], rings: &[(f64, f64, &[f64])]) -> usize {
     let revolved = |big: f64, r: f64| {
         let circle = Curve::Arc {
             center: [0.0, big, 0.0],
@@ -3544,18 +3545,13 @@ fn a_standing_ring_moved_a_little_is_whole() {
     // as the app runs the kernel
     all_fixes();
     let (mut built, mut wrong) = (0, Vec::new());
-    for (big, r, lengths) in [
-        (3.0, 1.0, vec![0.1, 0.2, 0.3, 0.5, 1.0, 2.5]),
-        (2.0, 0.419, vec![0.4]),
-        (3.0, 1.128, vec![0.6]),
-        // moves of about 1% of the ring: straight down, the union of what the halves sweep loses
-        // one of them and is refused
-        (3.0, 0.898, vec![0.032]),
-        (2.0, 0.865, vec![0.0276]),
-        (3.0, 1.172, vec![0.0359]),
-    ] {
-        for (name, ring) in [("revolved", revolved(big, r)), ("turned", turned(big, r))] {
-            for &l in &lengths {
+    for &(big, r, lengths) in rings {
+        for &name in ways {
+            let ring = match name {
+                "revolved" => revolved(big, r),
+                _ => turned(big, r),
+            };
+            for &l in lengths {
                 let volume = expected(big, r, l);
                 for by in [[0.0, l, 0.0], [0.0, 0.0, -l], [0.0, 0.6 * l, 0.8 * l]] {
                     let case = format!("{name} {big} / {r} by {by:?}");
@@ -3573,9 +3569,42 @@ fn a_standing_ring_moved_a_little_is_whole() {
             }
         }
     }
-    println!("rings built {built} of 66");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 63, "{built} of 66 built");
+    built
+}
+
+const RING_MOVES: &[f64] = &[0.1, 0.2, 0.3, 0.5, 1.0, 2.5];
+
+#[test]
+fn a_standing_revolved_ring_moved_a_little_is_whole() {
+    let built = standing_rings_moved(&["revolved"], &[(3.0, 1.0, RING_MOVES)]);
+    assert_eq!(built, 18, "of 18 moves");
+}
+
+#[test]
+fn a_standing_turned_ring_moved_a_little_is_whole() {
+    let built = standing_rings_moved(&["turned"], &[(3.0, 1.0, RING_MOVES)]);
+    assert_eq!(built, 18, "of 18 moves");
+}
+
+#[test]
+fn standing_rings_of_other_sizes_moved_a_little_are_whole() {
+    let rings: [(f64, f64, &[f64]); 2] = [(2.0, 0.419, &[0.4]), (3.0, 1.128, &[0.6])];
+    let built = standing_rings_moved(&["revolved", "turned"], &rings);
+    assert_eq!(built, 12, "of 12 moves");
+}
+
+/// Moves of about 1% of the ring: straight down, the union of what the halves sweep loses one of
+/// them and is refused.
+#[test]
+fn standing_rings_moved_a_hundredth_are_whole() {
+    let rings: [(f64, f64, &[f64]); 3] = [
+        (3.0, 0.898, &[0.032]),
+        (2.0, 0.865, &[0.0276]),
+        (3.0, 1.172, &[0.0359]),
+    ];
+    let built = standing_rings_moved(&["revolved", "turned"], &rings);
+    assert!(built >= 15, "{built} of 18 built");
 }
 
 /// A slide that only another way round builds: `swept_volume_direct` refuses it, so a search that
@@ -3595,7 +3624,7 @@ fn a_slide_that_does_not_join_directly_is_refused_directly() {
     let little = Motion::Slide {
         by: [0.0, 0.3, 0.0],
     };
-    // 66.4156: see `a_standing_ring_moved_a_little_is_whole`
+    // 66.4156: see `standing_rings_moved`
     let v = swept_volume(&ring, &little).unwrap().volume(1e-10).unwrap();
     assert!((v - 66.415_574_118).abs() < 1e-6 * v, "{v}");
     let refused = swept_volume_direct(&ring, &little);
