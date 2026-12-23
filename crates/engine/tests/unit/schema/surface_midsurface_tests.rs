@@ -471,6 +471,29 @@ fn a_rib_that_starts_at_the_plates_edge_and_stops_short_builds() {
     }
 }
 
+/// The plate's side is one edge again where the rib starts on it: extending it by 5 beside the rib
+/// moves all of it, 100 x 5 more, as on the plate whose rib touches no edge.
+#[test]
+fn a_plates_side_extends_whole_past_the_rib_that_starts_on_it() {
+    for ribs in [[48.5, 0.0, 3.0, 40.0], [48.5, 10.0, 3.0, 40.0]] {
+        for x in [25.0, 90.0] {
+            let mut s = ribbed_plate(&[ribs]);
+            let p = json!({"body": "Part", "max_thickness": 7, "body_name": "Mid", "stitch": false});
+            s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+            let areas = |s: &Session| -> Vec<(String, f64)> {
+                let state = s.model.state();
+                let area = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure(b).unwrap_or_else(|e| panic!("{e}")).area;
+                state.bodies.iter().filter(|b| b.name.starts_with("Mid")).map(|b| (b.name.clone(), area(&b.body))).collect()
+            };
+            let plate = areas(&s).into_iter().find(|(_, a)| (a - 6000.0).abs() < 1e-6).map(|(name, _)| name);
+            let plate = plate.unwrap_or_else(|| panic!("no sheet of 6000: {:?}", areas(&s)));
+            s.execute("surface.extend", &json!({"body": plate, "edges": [[x, 0, 2]], "distance": 5})).unwrap_or_else(|e| panic!("{e}"));
+            let after = areas(&s);
+            assert!(after.iter().any(|(name, a)| *name == plate && (a - 6500.0).abs() < 1e-6), "{ribs:?}, picked at {x}: {after:?}");
+        }
+    }
+}
+
 /// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
 /// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
 /// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
