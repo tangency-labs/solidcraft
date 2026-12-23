@@ -16,6 +16,7 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
+use cad_geom::vector::box_distance_lower_bound;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -691,6 +692,14 @@ pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<
     let on = reach * 2e-8 + 1e-9;
     let mut best: Option<(f64, bool, usize)> = None;
     for (i, e) in record.edges.iter().enumerate() {
+        // An edge whose box is farther than the reach, or than the best so far, is not the nearest:
+        // the closest point is solved only for the few edges near `p`.
+        let mut held = solidcraft_geom::Aabb3::EMPTY;
+        if crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut held).is_some()
+            && box_distance_lower_bound(held.min.into(), held.max.into(), p.into(), on) > best.map_or(reach, |(bd, ..)| bd.min(reach) + on)
+        {
+            continue;
+        }
         let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
         if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
             best = Some((d, inside, i));
@@ -5997,6 +6006,43 @@ mod tests {
                 assert!((back[k].fraction - asked).abs() < 1e-6, "{asked}: {pair:?} {back:?}");
             }
         }
+    }
+
+    /// A pick skips the edges whose box is too far, and takes the same edge at the same distance as
+    /// measuring every edge does: on a rod with a cross hole (circles, lines and splines), at points
+    /// on each edge, beside it, at its ends, and out of reach of all of them.
+    #[test]
+    fn a_pick_that_skips_far_edges_takes_the_edge_that_measuring_all_of_them_gives() {
+        let rod = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 60.0).unwrap();
+        let drill = cylinder(Vec3::new(-20.0, 0.7, 30.0), Vec3::new(1.0, 0.0, 0.0), 3.0, 40.0).unwrap();
+        let body = crate::boolean(&rod, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
+        let on = reach * 2e-8 + 1e-9;
+        let every = |p: Vec3| {
+            let mut best: Option<(f64, bool, usize)> = None;
+            for (i, e) in record.edges.iter().enumerate() {
+                let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
+                if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
+                    best = Some((d, inside, i));
+                }
+            }
+            best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+        };
+        let mut found = 0;
+        for e in &record.edges {
+            let c = ExactCurve::read(e.parameters()).unwrap();
+            for u in [0.0, 0.001, 0.2, 0.5, 0.9, 1.0] {
+                let q = c.point(e.interval[0] + (e.interval[1] - e.interval[0]) * u).unwrap();
+                for off in [0.0, 1e-4, 0.5, 2.0, 1000.0] {
+                    let p = q + Vec3::new(0.6, -0.48, 0.64) * off;
+                    let got = nearest_record_edge(record, p, reach);
+                    assert_eq!(got, every(p), "{p:?}");
+                    found += usize::from(got.is_some());
+                }
+            }
+        }
+        assert!(found >= 12 * record.edges.len(), "{found} picks of {} edges", record.edges.len());
+        assert_eq!(nearest_record_edge(record, Vec3::new(1000.0, 0.0, 0.0), reach), None);
     }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample
