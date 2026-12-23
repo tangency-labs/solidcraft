@@ -43,10 +43,11 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::surface::procedural_blend::bead::sagitta_fit_at_throats;
 use solidcore::surface::procedural_blend::bead::{
     equal_legs_for_throat, half_bound, half_rows, half_sagitta_bound, legs_for_throat,
-    other_face_bound, sagitta_bound, sagitta_fit_at_throats, section_area_of, throat_of, BeadArc,
-    BeadDefinition, BeadFace, BeadSpan,
+    other_face_bound, sagitta_bound, section_area_of, throat_of, BeadArc, BeadDefinition, BeadFace,
+    BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::exact_to_record;
@@ -3957,9 +3958,7 @@ fn the_bound_enclosed_over_a_joint_is_below_the_bound_at_every_parameter() {
                     blend.bound_at(&k, t, legs, h).unwrap()
                 })
                 .fold(f64::INFINITY, f64::min);
-            println!(
-                "{what}, sagitta {h}: enclosed {enclosed:?}, least of 2001 parameters {least}, {took:?}"
-            );
+            println!("{what}, sagitta {h}: enclosed {enclosed:?}, least of 2001 parameters {least}, {took:?}");
             if let Ok((lower, _)) = enclosed {
                 // the lower end is below the bound at every parameter; the reference is
                 // `bound_at` in floats at 2001 of them, a few last places off the bound
