@@ -163,6 +163,7 @@ fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
         font: None,
         style: Default::default(),
         exprs: Default::default(),
+        color: None,
     };
     let mut sketch = Sketch::default();
     if sketch.add_link(LinkKind::Text, source, &geom).is_err() {

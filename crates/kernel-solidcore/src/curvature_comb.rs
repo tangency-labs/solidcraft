@@ -18,9 +18,8 @@ use crate::body::Body;
 use crate::iso::IsoLine;
 use crate::{KernelError, Result};
 
-/// Fewest and most teeth along one curve.
-pub const MIN_COMB_TEETH: usize = 2;
-pub const MAX_COMB_TEETH: usize = 2000;
+/// Fewest and most teeth along one curve, and one tooth: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::body_values::{CombTooth, MAX_COMB_TEETH, MIN_COMB_TEETH};
 
 /// Samples along each edge for the first, coarse look for the edge nearest a point.
 const PICK_SAMPLES: usize = 32;
@@ -28,16 +27,6 @@ const PICK_SAMPLES: usize = 32;
 const PICK_REFINED: usize = 8;
 /// Golden-section steps of the exact distance: the bracket shrinks to 0.618⁹⁰ ≈ 10⁻¹⁹ of a sample step.
 const PICK_STEPS: usize = 90;
-
-/// One tooth of a comb.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CombTooth {
-    /// Where the tooth stands, on the curve.
-    pub at: Vec3,
-    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
-    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
-    pub curvature: Vec3,
-}
 
 fn check_density(density: usize) -> Result<()> {
     if (MIN_COMB_TEETH..=MAX_COMB_TEETH).contains(&density) {
@@ -160,9 +149,29 @@ fn coarse_near(body: &Body, edge: usize, at: Vec3) -> Option<(crate::EdgeCurve, 
     Some((curve, d, k))
 }
 
-/// The distance from `at` to `curve` over its interval, by golden-section search on the sample steps
-/// either side of sample `k` (the nearest of [`PICK_SAMPLES`] + 1), ends included.
+/// The distance from `at` to `curve` over its interval: beside sample `k` (the nearest of
+/// [`PICK_SAMPLES`] + 1, [`nearest_beside`]). The two ends of a closed curve are one point, so where
+/// the nearest sample is an end, `at` may lie by the curve's first step or by its last, and both are
+/// searched.
 fn nearest_on(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
+    let near = nearest_beside(curve, k, at)?;
+    let other = match k {
+        0 => PICK_SAMPLES,
+        PICK_SAMPLES => 0,
+        _ => return Some(near),
+    };
+    let [t0, t1] = curve.interval();
+    let (start, end, next) = (curve.point(t0)?, curve.point(t1)?, curve.point(t0 + (t1 - t0) / PICK_SAMPLES as f64)?);
+    // ends nearer each other than the first step is long: closed, or as good as
+    if start.dist(end) < start.dist(next) {
+        return Some(nearest_beside(curve, other, at).map_or(near, |d| near.min(d)));
+    }
+    Some(near)
+}
+
+/// The distance from `at` to `curve`, by golden-section search on the sample steps either side of
+/// sample `k`, ends included.
+fn nearest_beside(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
     let [t0, t1] = curve.interval();
     let step = (t1 - t0) / PICK_SAMPLES as f64;
     let mid = t0 + step * k as f64;

@@ -742,8 +742,12 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let radius = self.length(p.get(2), "radius")?;
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
-                if radius < 0.0 || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < std::f64::consts::FRAC_PI_2 - 1e-12) {
-                    return Err("cone with a negative radius or a semi angle outside (0, 90°)".into());
+                // ISO 10303-42 rules only the cone's radius (>= 0), not its semi-angle: at a
+                // zero semi-angle the cone formula is the cylinder formula's, so the cone is
+                // read as written and the topology layer reads one within the file's tolerance
+                // of a cylinder as that cylinder (#33823).
+                if radius < 0.0 || semi_angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-12 {
+                    return Err("cone with a negative radius or a semi angle outside (-90°, 90°)".into());
                 }
                 Ok(Surface::Cone { position: position(self)?, radius, semi_angle })
             }

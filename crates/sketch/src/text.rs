@@ -1635,6 +1635,7 @@ mod tests {
                 font: None,
                 style: Default::default(),
                 exprs: Default::default(),
+                color: None,
             };
             let mut sketch = Sketch::default();
             sketch.add_link(LinkKind::Text, source, &geom).unwrap();

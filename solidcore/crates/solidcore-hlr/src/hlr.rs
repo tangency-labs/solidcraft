@@ -1402,7 +1402,8 @@ fn lines_of_within(
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
     // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
     // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
@@ -1433,30 +1434,47 @@ fn lines_of_within(
     // The curves each tracing adds, once per placement sharing it, are counted as they are
     // found, so the budget holds while the workers trace.
     let curves = AtomicUsize::new(edge_tracks);
-    let parallel_sets = uses.len() < 2;
-    let traced = ctx.map(&uses, 1, |((body, x, y, z), (placements, faces))| {
-        let placements = *placements;
+    // Each tracing's sets of curved faces, then every set of every tracing traced on its own
+    // worker: one body with hundreds of curved faces no longer traces them all on one thread while
+    // the others wait. The curves come back in the order of the tracings and their sets, as before.
+    let sets_of = ctx.map(&uses, 16, |((body, ..), (_, faces))| {
+        defs.get(*body)
+            .map(|def| silhouette_sets(def, faces.as_deref(), opts, &ctx))
+            .transpose()
+    })?;
+    let items: Vec<(usize, &(usize, Vec<usize>))> = sets_of
+        .iter()
+        .enumerate()
+        .flat_map(|(u, sets)| sets.iter().flatten().map(move |set| (u, set)))
+        .collect();
+    let curves_of = ctx.map(&items, 1, |&(u, set)| {
+        let Some(((body, x, y, z), (placements, _))) = uses.get(u) else {
+            return Ok(None);
+        };
         let Some(def) = defs.get(*body) else {
             return Ok(None);
         };
-        let sets = body_silhouettes(
-            def,
-            Vec3::new(f64::from_bits(*x), f64::from_bits(*y), f64::from_bits(*z)),
-            faces.as_deref(),
-            opts,
-            &ctx,
-            parallel_sets,
-        )?;
-        let n = sets
+        let dl = Vec3::new(f64::from_bits(*x), f64::from_bits(*y), f64::from_bits(*z));
+        let traced = trace_silhouette_set(def, dl, set, &ctx)?;
+        let n = traced
             .iter()
             .flat_map(|(_, _, _, sils)| sils)
             .fold(0usize, |n, s| n.saturating_add(s.ranges.len()))
-            .saturating_mul(placements);
+            .saturating_mul(*placements);
         if curves.fetch_add(n, Ordering::Relaxed).saturating_add(n) > opts.max_tracks {
             return Err(HlrError::Budget("curve"));
         }
-        Ok(Some(sets))
+        Ok(traced)
     })?;
+    let mut traced: Vec<Option<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>>> = sets_of
+        .iter()
+        .map(|sets| sets.as_ref().map(|_| Vec::new()))
+        .collect();
+    for ((u, _), found) in items.iter().zip(curves_of) {
+        if let (Some(Some(list)), Some(found)) = (traced.get_mut(*u), found) {
+            list.push(found);
+        }
+    }
     let traced: std::collections::BTreeMap<_, _> =
         uses.into_iter().map(|(k, _)| k).zip(traced).collect();
     let mut tracks: Vec<Track> = Vec::new();
@@ -1909,6 +1927,31 @@ fn body_silhouettes(
     ctx: &Ctx,
     parallel: bool,
 ) -> Result<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
+    let sets = silhouette_sets(def, needed, opts, ctx)?;
+    let trace_set = |set: &(usize, Vec<usize>)| trace_silhouette_set(def, dl, set, ctx);
+    let traced = if parallel {
+        ctx.map(&sets, 4, trace_set)?
+    } else {
+        sets.iter()
+            .map(|s| {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                trace_set(s)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(traced.into_iter().flatten().collect())
+}
+
+/// A body's supported curved faces in sets on one surface, keyed by the set's first face, the
+/// sets with a face `needed` only (all when `None`): what [`body_silhouettes`] traces.
+fn silhouette_sets(
+    def: &Prepared,
+    needed: Option<&[bool]>,
+    opts: &Options,
+    ctx: &Ctx,
+) -> Result<Vec<(usize, Vec<usize>)>, HlrError> {
     let supported: Vec<bool> = def
         .faces
         .iter()
@@ -1951,65 +1994,62 @@ fn body_silhouettes(
             needed.is_none_or(|n| members.iter().any(|j| n.get(*j) == Some(&true)))
         })
         .collect();
-    let trace_set = |(fi, members): &(usize, Vec<usize>)| -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
-        let Some(f) = def.faces.get(*fi) else {
-            return Ok(None);
-        };
-        let parts: Vec<(&S3, &Trim)> = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| (&m.surface, &m.trim))
-            .collect();
-        let size = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| (m.hi - m.lo).len())
-            .fold(0., f64::max);
-        let bound = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| m.bound)
-            .fold(0., f64::max);
-        let mut sils = Vec::new();
-        // Once cancellation is seen the tracing stops and its partial curves are dropped, even
-        // if the callback would answer false later.
-        let stopped = std::cell::Cell::new(false);
-        let stop = || {
-            if !stopped.get() && ctx.cancelled() {
-                stopped.set(true);
-            }
-            stopped.get()
-        };
-        silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
-        if !def.silhouette_clips.is_empty() {
-            for sil in &mut sils {
-                if let C3::Line { a, b } = sil.curve {
-                    let mut ranges = std::mem::take(&mut sil.ranges);
-                    for clip in &def.silhouette_clips {
-                        ranges = clip.remaining(a, b, ranges);
-                    }
-                    sil.ranges = ranges;
+    Ok(sets)
+}
+
+/// The silhouettes of one set of [`silhouette_sets`] seen along `dl`: the set's first face, its
+/// largest face's size, its largest bound and the traced curves (`None` for a face index the
+/// body lacks).
+fn trace_silhouette_set(
+    def: &Prepared,
+    dl: Vec3,
+    (fi, members): &(usize, Vec<usize>),
+    ctx: &Ctx,
+) -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
+    let Some(f) = def.faces.get(*fi) else {
+        return Ok(None);
+    };
+    let parts: Vec<(&S3, &Trim)> = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| (&m.surface, &m.trim))
+        .collect();
+    let size = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| (m.hi - m.lo).len())
+        .fold(0., f64::max);
+    let bound = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| m.bound)
+        .fold(0., f64::max);
+    let mut sils = Vec::new();
+    // Once cancellation is seen the tracing stops and its partial curves are dropped, even
+    // if the callback would answer false later.
+    let stopped = std::cell::Cell::new(false);
+    let stop = || {
+        if !stopped.get() && ctx.cancelled() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
+    silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
+    if !def.silhouette_clips.is_empty() {
+        for sil in &mut sils {
+            if let C3::Line { a, b } = sil.curve {
+                let mut ranges = std::mem::take(&mut sil.ranges);
+                for clip in &def.silhouette_clips {
+                    ranges = clip.remaining(a, b, ranges);
                 }
+                sil.ranges = ranges;
             }
         }
-        if stopped.get() {
-            return Err(HlrError::Cancelled);
-        }
-        Ok(Some((*fi, size, bound, sils)))
-    };
-    let traced = if parallel {
-        ctx.map(&sets, 4, trace_set)?
-    } else {
-        sets.iter()
-            .map(|s| {
-                if ctx.cancelled() {
-                    return Err(HlrError::Cancelled);
-                }
-                trace_set(s)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(traced.into_iter().flatten().collect())
+    }
+    if stopped.get() {
+        return Err(HlrError::Cancelled);
+    }
+    Ok(Some((*fi, size, bound, sils)))
 }
 
 /// A track's screen samples and, per chord between them, the distance of the exact projected
@@ -3197,6 +3237,11 @@ fn piece_geometry(
 /// A cell of the crossing grid holding more chords than this finds its pairs through a finer
 /// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
 const CROWDED: usize = 32;
+/// The groups crossings are gathered in by pair, each on its own worker ([`crossings`]).
+const PAIR_GROUPS: usize = 64;
+/// A crossing of two tracks: the first track, its chord and the fraction along it, then the
+/// second track's.
+type Crossing = (usize, usize, f64, usize, usize, f64);
 /// The entries a crowded cell's finer grid holds at most, for each chord on it.
 const CROWD_ENTRIES: usize = 16;
 
@@ -3974,65 +4019,106 @@ fn crossings_past_of(
     let tests = found
         .iter()
         .fold(0usize, |n, (_, tests)| n.saturating_add(*tests));
-    let found: Vec<(usize, usize, f64, usize, usize, f64)> =
-        found.into_iter().flat_map(|(found, _)| found).collect();
+    let rows_found: Vec<Vec<Crossing>> = found.into_iter().map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
     // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
-    let mut by_pair: std::collections::BTreeMap<
-        (usize, usize),
-        Vec<(usize, usize, f64, usize, usize, f64)>,
-    > = std::collections::BTreeMap::new();
-    for c in found {
-        by_pair
-            .entry((c.0.min(c.3), c.0.max(c.3)))
-            .or_default()
-            .push(c);
-    }
-    let mut found = Vec::new();
-    for (_, mut list) in by_pair {
-        if list.len() > 8 {
-            list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
-            // Collapse only when the curves stay within their sag of each other between every
-            // pair of consecutive crossings (one curve seen twice); a curve that weaves across
-            // another keeps all its crossings.
-            let together = list.windows(2).all(|w| {
-                let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
-                    return false;
-                };
-                let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
-                    return false;
-                };
-                let mid = 0.5
-                    * (sample_param(tracks_ro, x.0, x.1, x.2)
-                        + sample_param(tracks_ro, y.0, y.1, y.2));
-                let Some(pa) = ctx.scene.get(ta.placement) else {
-                    return false;
-                };
-                let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
-                let sag = |t: &Track| t.sags.iter().fold(0., |m: f64, v| m.max(*v));
-                let reach = 4. * (sag(ta) + sag(tb)) + tol;
-                // Only the other curve's chords between its two crossings (and one either side).
-                let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
-                tb.samples
-                    .get(j0..j1.min(tb.samples.len()))
-                    .is_some_and(|run| {
-                        run.windows(2).any(|w| match (w.first(), w.get(1)) {
-                            (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
-                            _ => false,
-                        })
-                    })
-            });
-            if together {
-                let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
-                else {
-                    continue;
-                };
-                list = vec![first, last];
+    //
+    // Each pair's crossings are gathered in the order found (row by row), into one of
+    // [`PAIR_GROUPS`] groups by pair, every group on its own worker. Which order the pairs come in
+    // changes nothing: a track's cuts are sorted before they are read ([`classify_track`]).
+    let pair = |c: &Crossing| (c.0.min(c.3), c.0.max(c.3));
+    let group_of = |c: &Crossing| {
+        let (a, b) = pair(c);
+        // In u64, so the mix is the same where usize is 32 bits wide (wasm).
+        let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        mix.checked_rem(PAIR_GROUPS as u64).unwrap_or(0) as usize
+    };
+    let parted = ctx.map(&rows_found, 1, |row| {
+        let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
+        for c in row {
+            if let Some(part) = parts.get_mut(group_of(c)) {
+                part.push(*c);
             }
         }
-        found.extend(list);
-    }
+        Ok(parts)
+    })?;
+    drop(rows_found);
+    // Each curve's largest chord sag, read by every pair of crossings tested below: worked out
+    // once here instead of over all its chords for each pair.
+    let max_sag: Vec<f64> = tracks_ro
+        .iter()
+        .map(|t| t.sags.iter().fold(0., |m: f64, v| m.max(*v)))
+        .collect();
+    let sag = |t: usize| max_sag.get(t).copied().unwrap_or(0.);
+    let groups: Vec<usize> = (0..PAIR_GROUPS).collect();
+    let kept = ctx.map(&groups, 1, |&g| {
+        // The group's crossings, in the order found, then by pair (a stable sort keeps each
+        // pair's in the order found).
+        let mut all: Vec<Crossing> = parted
+            .iter()
+            .flat_map(|parts| parts.get(g).into_iter().flatten().copied())
+            .collect();
+        all.sort_by_key(pair);
+        let mut kept = Vec::new();
+        let mut from = 0usize;
+        while let Some(first) = all.get(from) {
+            let key = pair(first);
+            let to = all
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|d| pair(d) != key))
+                .map_or(all.len(), |n| from + n);
+            let mut list = all.get(from..to).unwrap_or(&[]).to_vec();
+            from = to;
+            if list.len() > 8 {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
+                // Collapse only when the curves stay within their sag of each other between every
+                // pair of consecutive crossings (one curve seen twice); a curve that weaves across
+                // another keeps all its crossings.
+                let together = list.windows(2).all(|w| {
+                    let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
+                        return false;
+                    };
+                    let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
+                        return false;
+                    };
+                    let mid = 0.5
+                        * (sample_param(tracks_ro, x.0, x.1, x.2)
+                            + sample_param(tracks_ro, y.0, y.1, y.2));
+                    let Some(pa) = ctx.scene.get(ta.placement) else {
+                        return false;
+                    };
+                    let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
+                    let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
+                    // Only the other curve's chords between its two crossings (and one either side).
+                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
+                    tb.samples
+                        .get(j0..j1.min(tb.samples.len()))
+                        .is_some_and(|run| {
+                            run.windows(2).any(|w| match (w.first(), w.get(1)) {
+                                (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
+                                _ => false,
+                            })
+                        })
+                });
+                if together {
+                    let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
+                    else {
+                        continue;
+                    };
+                    list = vec![first, last];
+                }
+            }
+            kept.extend(list);
+        }
+        Ok(kept)
+    })?;
+    drop(parted);
+    let found: Vec<Crossing> = kept.into_iter().flatten().collect();
     let count = found.len();
     let refined = ctx.map(&found, 256, |&(ta, ia, u, tb, ib, v)| {
         Ok(refine(
