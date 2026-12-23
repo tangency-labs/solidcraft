@@ -1,0 +1,1 @@
+offset: coincident unmerged offset corner vertices share their largest clear tolerance before piecewise merge (#35124)
