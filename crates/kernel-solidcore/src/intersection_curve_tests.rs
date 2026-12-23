@@ -2,6 +2,7 @@
 //! panics nor gives non-finite points.
 
 use solidcore_record::brep::{self as b, Curve, Curve2, Surface};
+use solidcraft_geom::Vec3Geom;
 
 /// A plane at height `z` with its parameters along x and y.
 fn plane(z: f64) -> Surface {
