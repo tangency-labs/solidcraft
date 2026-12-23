@@ -9158,3 +9158,101 @@ fn a_visibility_ray_does_not_test_every_face_of_a_faceted_body() {
         }
     }
 }
+
+/// A placement is accepted with a rotation up to 1e-9 from one, and the exact tests see a point
+/// that much, times its distance from the body's origin, from where the scene does. That is more
+/// than the box of a face a thousand times smaller than that distance is grown. The grid over a
+/// body's faces is asked where the exact tests look, so a ray at the side of such a face, there
+/// also the side of a cell, meets the faces a scan of every face finds. Nothing is gridded before
+/// a ray asks.
+#[test]
+fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tolerance() {
+    // Squares of 0.1 on a board of 2400: one at each corner, and six on the left side of each
+    // inner column of the grid's 6 by 6 cells, 4e-7 inside it.
+    let size = 0.1;
+    let mut corners = Vec::new();
+    for x in [-1200., 1200. - size] {
+        corners.extend([-1200., 1200. - size].map(|y| [x, y]));
+    }
+    let sides = [1, 2, 3, 4, 5].map(|k| -1200. + 400. * k as f64 + 4e-7);
+    let rows = [-1100., -700., -300., 300., 700., 1100.];
+    for x in sides {
+        corners.extend(rows.map(|y| [x, y]));
+    }
+    let shells = corners
+        .iter()
+        .map(|&[x, y]| {
+            let vertices = vec![
+                [x, y, 0.],
+                [x + size, y, 0.],
+                [x + size, y + size, 0.],
+                [x, y + size, 0.],
+            ];
+            let edges = (0..4usize)
+                .map(|a| Edge {
+                    vertices: [a as u32, ((a + 1) % 4) as u32],
+                    curve: Curve::Line {
+                        start: vertices[a],
+                        end: vertices[(a + 1) % 4],
+                    },
+                })
+                .collect();
+            let face = Face {
+                loops: vec![(0..4)
+                    .map(|edge| EdgeUse {
+                        edge,
+                        forward: true,
+                    })
+                    .collect()],
+                surface: Surface::Plane {
+                    origin: [x, y, 0.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                },
+                forward: true,
+            };
+            Shell {
+                vertices,
+                edges,
+                faces: vec![face],
+            }
+        })
+        .collect();
+    let defs = [prepare(&Brep { shells }, &Options::default()).unwrap()];
+    assert_eq!(defs[0].offset, Vec3::ZERO);
+    let e = 4.9e-10;
+    let turned = Placement {
+        body: 0,
+        rotation: [
+            Vec3::new(1., e, 0.),
+            Vec3::new(e, 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ],
+        translation: Vec3::ZERO,
+    };
+    let scene = [turned];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let opts = Options::default();
+    let gridded = context(&defs, &scene, &view, &opts, &never).unwrap();
+    let scanned = context(&defs, &scene, &view, &opts, &never).unwrap();
+    assert!(gridded.face_grids.iter().all(|g| g.get().is_none()));
+    for g in &scanned.face_grids {
+        assert!(g.set(FaceGrid { seen: None }).is_ok());
+    }
+    let (mut met, mut all) = (RayTests::default(), RayTests::default());
+    let (mut hidden, mut visible) = (0, 0);
+    for x in sides {
+        for y in rows {
+            for step in -20..=20 {
+                let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
+                let a = classify_point_counted(&gridded, 0, &[], gridded.eps_own, p, &mut met);
+                let b = classify_point_counted(&scanned, 0, &[], scanned.eps_own, p, &mut all);
+                assert_eq!(a, b, "at {p:?}");
+                hidden += usize::from(b == Visibility::Hidden);
+                visible += usize::from(b == Visibility::Visible);
+            }
+        }
+    }
+    assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
+    assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
+}

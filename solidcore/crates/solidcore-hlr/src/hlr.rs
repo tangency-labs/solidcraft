@@ -44,6 +44,7 @@ pub(crate) mod vec;
 
 use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -1061,15 +1062,15 @@ struct Ctx<'a> {
     /// Screen-space uniform grid over `boxes` for large scenes, so visibility rays test only
     /// overlapping placements instead of linearly scanning the entire scene (#20484).
     placement_index: Option<ScreenGrid>,
-    /// Screen-space grids over the boxes of a body's faces, for a body turned one way and
-    /// standing at the origin, so a visibility ray tests only the faces it can meet instead of
-    /// every face of the body. `None` for a body of few faces.
-    face_grids: Vec<Option<ScreenGrid>>,
+    /// The faces of a body seen along the visibility rays, for a body turned one way, so a ray
+    /// tests only the faces it can meet instead of every face of the body. Each is built by the
+    /// first ray that reaches such a body: a call that casts no rays builds none.
+    face_grids: Vec<OnceLock<FaceGrid>>,
     /// The grid of each placement: placements of one body turned alike share it.
     face_grid_of: Vec<usize>,
-    /// What tells a point inside each body from one outside; `None` for a body the scene does
-    /// not place or that cannot tell.
-    insides: Vec<Option<Inside>>,
+    /// What tells a point inside each body from one outside, built for the first point that
+    /// needs it; `None` for a body that cannot tell.
+    insides: Vec<OnceLock<Option<Inside>>>,
     // Totals over all workers. Each worker adds its share as it goes, so a budget holds for
     // the whole call and the sums do not depend on which thread did what.
     rays: AtomicUsize,
@@ -1246,7 +1247,6 @@ fn context<'a>(
     };
     let eps_other = 1e-12 * scale;
     let placement_index = ScreenGrid::new(&boxes, eps_other);
-    let mut face_grids = Vec::new();
     let mut face_grid_of = Vec::new();
     let mut grid_at: std::collections::BTreeMap<(usize, [u64; 9]), usize> =
         std::collections::BTreeMap::new();
@@ -1254,28 +1254,12 @@ fn context<'a>(
         let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
         let [a, b, c] = p.rotation;
         let turn = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z].map(bits);
-        let at = match grid_at.get(&(p.body, turn)) {
-            Some(&at) => at,
-            None => {
-                // Asked between two grids: each is one pass over a body's faces.
-                if !face_grids.is_empty() && cancel() {
-                    return Err(HlrError::Cancelled);
-                }
-                let faces = defs.get(p.body).map_or(&[][..], |d| d.faces.as_slice());
-                face_grids.push(face_grid(faces, p, view, eps_other));
-                grid_at.insert((p.body, turn), face_grids.len() - 1);
-                face_grids.len() - 1
-            }
-        };
-        face_grid_of.push(at);
+        let next = grid_at.len();
+        face_grid_of.push(*grid_at.entry((p.body, turn)).or_insert(next));
     }
+    let face_grids = grid_at.iter().map(|_| OnceLock::new()).collect();
+    let insides = defs.iter().map(|_| OnceLock::new()).collect();
     let eps_own = 1e-6 * scale;
-    let mut insides: Vec<Option<Inside>> = defs.iter().map(|_| None).collect();
-    for p in scene {
-        if let (Some(def), Some(inside @ None)) = (defs.get(p.body), insides.get_mut(p.body)) {
-            *inside = Inside::of(def, eps_own);
-        }
-    }
     Ok(Ctx {
         defs,
         scene,
@@ -4864,37 +4848,63 @@ struct RayTests {
     surfaces: usize,
 }
 
-/// The grid over the screen boxes of `faces`, of a body turned as `p` turns it and standing at
-/// the origin.
-fn face_grid(faces: &[FaceData], p: &Placement, view: &View, pad: f64) -> Option<ScreenGrid> {
-    let boxes: Vec<_> = faces
-        .iter()
-        .map(|f| {
-            let (mut slo, mut shi, mut dmin) = ([f64::MAX; 2], [f64::MIN; 2], f64::MAX);
-            for k in 0..8 {
-                let w = p.world_dir(Vec3::new(
-                    if k & 1 == 0 { f.lo.x } else { f.hi.x },
-                    if k & 2 == 0 { f.lo.y } else { f.hi.y },
-                    if k & 4 == 0 { f.lo.z } else { f.hi.z },
-                ));
-                let s = view.screen(w);
-                slo = [slo[0].min(s[0]), slo[1].min(s[1])];
-                shi = [shi[0].max(s[0]), shi[1].max(s[1])];
-                dmin = dmin.min(w.dot(view.d));
-            }
-            (slo, shi, dmin)
-        })
-        .collect();
-    ScreenGrid::new(&boxes, pad)
+/// The faces of one body seen along the rays cast in one direction. It is all in the body's
+/// frame, where the rays are tested against the faces: a placement's rotation is only nearly
+/// one, so a point carried through it and back is not quite where it was.
+struct FaceGrid {
+    /// A view along the rays, and the grid over the faces' boxes on its screen. `None` for a
+    /// body of few faces.
+    seen: Option<(View, ScreenGrid)>,
+}
+
+impl FaceGrid {
+    /// For rays along `d`, seen with `up` up the screen, with each face's box grown by twice
+    /// `pad` there.
+    fn new(faces: &[FaceData], d: Vec3, up: Vec3, pad: f64) -> FaceGrid {
+        let seen = || {
+            let view = View::new(d, up).ok()?;
+            let boxes: Vec<_> = faces
+                .iter()
+                .map(|f| {
+                    let (mut slo, mut shi, mut dmin) = ([f64::MAX; 2], [f64::MIN; 2], f64::MAX);
+                    for k in 0..8 {
+                        let c = Vec3::new(
+                            if k & 1 == 0 { f.lo.x } else { f.hi.x },
+                            if k & 2 == 0 { f.lo.y } else { f.hi.y },
+                            if k & 4 == 0 { f.lo.z } else { f.hi.z },
+                        );
+                        let s = view.screen(c);
+                        slo = [slo[0].min(s[0]), slo[1].min(s[1])];
+                        shi = [shi[0].max(s[0]), shi[1].max(s[1])];
+                        dmin = dmin.min(c.dot(view.d));
+                    }
+                    (slo, shi, dmin)
+                })
+                .collect();
+            Some((view, ScreenGrid::new(&boxes, pad)?))
+        };
+        FaceGrid { seen: seen() }
+    }
+
+    /// The faces a ray through `p` may meet, each at most once; `None` when it may be any.
+    fn candidates(&self, p: Vec3, pad: f64) -> Option<impl Iterator<Item = usize> + '_> {
+        let (view, grid) = self.seen.as_ref()?;
+        let at = view.screen(p);
+        if !(at[0].is_finite() && at[1].is_finite()) {
+            return None;
+        }
+        let (bucket, large) = grid.candidates(at, pad);
+        Some(bucket.iter().chain(large).copied())
+    }
 }
 
 /// How a point is told to be inside a body: the directions rays are cast in from it, in the
-/// body's frame, each with the grid of the body's faces seen along it (`None` for a body of few
-/// faces), so a ray tests only the faces it can meet.
+/// body's frame, each with the body's faces seen along it, so a ray tests only the faces it can
+/// meet.
 struct Inside {
     /// How far along the visibility ray the point tested lies.
     step: f64,
-    rays: Vec<(View, Option<ScreenGrid>)>,
+    rays: Vec<(Vec3, FaceGrid)>,
 }
 
 impl Inside {
@@ -4921,24 +4931,12 @@ impl Inside {
             Vec3::new(-0.612_3, 0.701_9, -0.363_8),
             Vec3::new(0.243_6, -0.857_2, 0.453_9),
         ];
-        let standing = Placement {
-            body: 0,
-            rotation: [
-                Vec3::new(1., 0., 0.),
-                Vec3::new(0., 1., 0.),
-                Vec3::new(0., 0., 1.),
-            ],
-            translation: Vec3::ZERO,
-        };
         let rays = directions
             .iter()
-            .filter_map(|&d| View::new(d, Vec3::new(0., 0., 1.)).ok())
-            .map(|view| {
-                // The grid grows its boxes by twice the pad: more than the faces' boxes, grown
-                // by the step on each axis, reach past their own on the screen.
-                let grid = face_grid(&def.faces, &standing, &view, step);
-                (view, grid)
-            })
+            .filter_map(|d| d.normalized())
+            // The grid grows its boxes by twice the pad: more than the faces' boxes, grown by
+            // the step on each axis, reach past their own on the screen.
+            .map(|d| (d, FaceGrid::new(&def.faces, d, Vec3::new(0., 0., 1.), step)))
             .collect();
         Some(Inside { step, rays })
     }
@@ -5071,7 +5069,7 @@ fn classify_point_counted(
                 return false;
             };
             let (p0, dl) = (q.local(world), q.local_dir(toward));
-            let mut check_face = |fi: usize| -> bool {
+            let check_face = |fi: usize| -> bool {
                 let Some(f) = def.faces.get(fi) else {
                     return false;
                 };
@@ -5161,15 +5159,15 @@ fn classify_point_counted(
                 .face_grid_of
                 .get(qi)
                 .and_then(|&at| ctx.face_grids.get(at))
-                .and_then(Option::as_ref);
-            // The grid is of the body standing at the origin.
-            let at = ctx.view.screen(world - q.translation);
-            match grid {
-                Some(grid) if at[0].is_finite() && at[1].is_finite() => {
-                    let (bucket, large) = grid.candidates(at, ctx.eps_other);
-                    bucket.iter().chain(large).any(|&fi| check_face(fi))
-                }
-                _ => (0..def.faces.len()).any(check_face),
+                .map(|g| {
+                    g.get_or_init(|| {
+                        let up = q.local_dir(ctx.view.y);
+                        FaceGrid::new(&def.faces, dl, up, ctx.eps_other)
+                    })
+                });
+            match grid.and_then(|g| g.candidates(p0, ctx.eps_other)) {
+                Some(mut faces) => faces.any(check_face),
+                None => (0..def.faces.len()).any(check_face),
             }
         };
         match &ctx.placement_index {
@@ -5214,7 +5212,9 @@ fn runs_inside_its_body(
     let Some(def) = ctx.defs.get(q.body) else {
         return false;
     };
-    let Some(Some(Inside { step, rays })) = ctx.insides.get(q.body) else {
+    let inside = ctx.insides.get(q.body);
+    let inside = inside.and_then(|i| i.get_or_init(|| Inside::of(def, ctx.eps_own)).as_ref());
+    let Some(Inside { step, rays }) = inside else {
         return false;
     };
     let step = *step;
@@ -5224,10 +5224,10 @@ fn runs_inside_its_body(
     // its box's side through the point.
     let pad = Vec3::new(step, step, step);
     // The first direction whose every crossing is clear answers; one that is not is left.
-    let parity = rays.iter().find_map(|(view, grid)| {
-        let d = view.d;
+    let parity = rays.iter().find_map(|(d, grid)| {
+        let d = *d;
         // Whether the ray crosses face `fi`, as a count; `None` where that is unsure.
-        let mut crossings_of = |fi: usize| -> Option<usize> {
+        let crossings_of = |fi: usize| -> Option<usize> {
             let Some(f) = def.faces.get(fi) else {
                 return Some(0);
             };
@@ -5264,17 +5264,9 @@ fn runs_inside_its_body(
             }
             Some(crossings)
         };
-        let at = view.screen(inside);
-        let crossings: usize = match grid {
-            Some(grid) if at[0].is_finite() && at[1].is_finite() => {
-                let (bucket, large) = grid.candidates(at, 2. * step);
-                bucket
-                    .iter()
-                    .chain(large)
-                    .map(|&fi| crossings_of(fi))
-                    .sum::<Option<usize>>()?
-            }
-            _ => (0..def.faces.len())
+        let crossings: usize = match grid.candidates(inside, 2. * step) {
+            Some(faces) => faces.map(crossings_of).sum::<Option<usize>>()?,
+            None => (0..def.faces.len())
                 .map(crossings_of)
                 .sum::<Option<usize>>()?,
         };
