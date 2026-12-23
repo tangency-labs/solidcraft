@@ -665,6 +665,27 @@ fn project_edges_bodies_sketches_and_origin() {
     assert!(s.execute("sketch.project", &json!({"refs": [{"plane": "XY"}]})).is_err(), "parallel plane projects to nothing");
 }
 
+/// #34442: a sketch made on a selected construction plane, then Project with that plane still in
+/// the selection next to a face. The plane has no line on itself, and it refused the whole
+/// projection ("the Plane1 plane projects to nothing on this sketch plane"), the face too. The
+/// face projects its four edges and the plane is named as left out; picked alone, the plane is
+/// refused as before.
+#[test]
+fn the_sketchs_own_plane_picked_with_a_face_leaves_the_face_projected() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    run(&mut s, "construct.plane.offset", json!({"base": "xy", "offset": "5"}));
+    run(&mut s, "sketch.create", json!({"plane": "Plane1"}));
+    let alone = s.execute("sketch.project", &json!({"refs": [{"plane": "Plane1"}]})).unwrap_err().to_string();
+    assert!(alone.contains("projects to nothing on this sketch plane"), "{alone}");
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"plane": "Plane1"}, {"body": "Body1", "face": [0, 0, 10]}], "projection_link": true}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{r}");
+    assert_eq!(links[0]["curves"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["projects_to_nothing"], json!(["Plane1 plane"]), "{r}");
+    assert!(r.get("already_projected").is_none(), "{r}");
+}
+
 /// A construction axis projects as an origin axis does, as its line in the sketch plane, and stays
 /// linked to it: the projection follows when the axis moves and when it is renamed. The report's
 /// steps (#9324): the axis made after the sketch, then moved before it.

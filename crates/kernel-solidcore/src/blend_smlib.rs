@@ -327,8 +327,12 @@ mod imp {
         if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
             return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
         }
-        if sizes.iter().any(|s| !(s.is_finite() && *s > 1e-6 && *s < 1e6)) {
-            return Err(KernelError::Invalid(format!("{what}: the size must be positive and finite")));
+        if let Some(bad) = sizes.iter().find(|s| !crate::checks::blend_size_ok(**s)) {
+            return Err(crate::checks::blend_size_refusal(
+                *bad,
+                &format!("{what}: the size"),
+                &format!("{what}: the size must be positive and finite"),
+            ));
         }
         Ok(())
     }
