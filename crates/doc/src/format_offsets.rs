@@ -9,37 +9,68 @@ fn invalid() -> DocError {
     DocError::Invalid("damaged design: invalid analytic offset topology or boundary reference".into())
 }
 
-/// A profile reference of one of `kinds`, judged by the design validator's own check of profile
-/// references ([`crate::format::validate_profile_selection`]), then decoded.
-fn selection_from_value(value: &Value, kinds: &[&str]) -> Result<ProfileSel> {
-    if !value.get("type").and_then(Value::as_str).is_some_and(|kind| kinds.contains(&kind)) {
-        return Err(invalid());
+/// A profile reference of the form `kind`, judged by the design validator's own check of profile
+/// references ([`crate::format::validate_profile_selection`]), then decoded. It is a value given
+/// to a command here, not a saved design, so a refusal names what is wrong with the value
+/// ([`refused_selection`]) instead of calling the design damaged.
+fn selection_from_value(value: &Value, kind: &str) -> Result<ProfileSel> {
+    if value.get("type").and_then(Value::as_str) != Some(kind) || crate::format::validate_profile_selection(&value.to_string()).is_err() {
+        return Err(refused_selection(value, kind));
     }
-    crate::format::validate_profile_selection(&value.to_string())?;
-    serde_json::from_value(value.clone()).map_err(|_| invalid())
+    serde_json::from_value(value.clone()).map_err(|_| refused_selection(value, kind))
+}
+
+/// Why `value` is no profile reference of the form `kind`: the field it lacks, the field it does
+/// not take, or the first entry of its list that is not of the list's form.
+fn refused_selection(value: &Value, kind: &str) -> DocError {
+    let (field, form) = match kind {
+        "whole_boundaries" => ("profiles", r#"`{"outer": [curve ids], "holes": [[curve ids]]}` (`"holes": []` for none)"#),
+        "sided_curves" => ("loops", r#"lists of `{"curve": curve id, "side": side}` (inside, outside, left, right or both)"#),
+        _ => ("links", "link ids"),
+    };
+    let form_of = format!(r#"a profile selection of type "{kind}""#);
+    let why = if let Some(other) = value.as_object().and_then(|fields| fields.keys().find(|key| *key != "type" && *key != field)) {
+        // (a key is the caller's text, of any length: its start is enough to find it)
+        format!("{form_of} takes `{field}` alone, not `{}`", other.chars().take(40).collect::<String>().escape_debug())
+    } else {
+        match value.get(field) {
+            None => format!("{form_of} needs `{field}`, a list of {form}; to take every profile, leave the selection out or give \"all\""),
+            Some(Value::Array(entries)) if !entries.is_empty() => {
+                let alone = |entry: &Value| serde_json::json!({"type": kind, field: [entry]}).to_string();
+                match entries.iter().position(|entry| crate::format::validate_profile_selection(&alone(entry)).is_err()) {
+                    Some(at) => {
+                        format!("{form_of}: `{field}[{at}]` cannot be read: `{field}` is a list of {form}, each id once and 1 to 512 bytes long")
+                    }
+                    None => format!("{form_of}: `{field}` lists an entry twice or is too long"),
+                }
+            }
+            Some(_) => format!("{form_of}: `{field}` must be a list of {form}, with at least one entry"),
+        }
+    };
+    DocError::Invalid(why)
 }
 
 /// Validate a complete-source profile reference before copying or decoding it.
 pub fn whole_profile_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    selection_from_value(value, &["whole_boundaries"])
+    selection_from_value(value, "whole_boundaries")
 }
 
 /// Validate a text profile reference (`text_regions`: the letters of whole sketch texts) before
 /// decoding it.
 pub fn text_regions_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    selection_from_value(value, &["text_regions"])
+    selection_from_value(value, "text_regions")
 }
 
 /// Validate a face profile reference (`linked_faces`: the whole faces a sketch's face projections
 /// outline) before decoding it.
 pub fn linked_faces_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    selection_from_value(value, &["linked_faces"])
+    selection_from_value(value, "linked_faces")
 }
 
 /// Validate a sided profile reference (`sided_curves`: each profile's curves with the side of each
 /// it lies on) before decoding it.
 pub fn sided_curves_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    selection_from_value(value, &["sided_curves"])
+    selection_from_value(value, "sided_curves")
 }
 
 pub(crate) fn validate_typed(document: &Document) -> Result<()> {
@@ -149,6 +180,38 @@ mod tests {
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":aggregate})).is_ok());
         aggregate.push(json!({"outer":["one more"],"holes":[]}));
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":aggregate})).is_err());
+    }
+
+    /// A profile selection given to a command is a parameter, not a design: a refusal says what is
+    /// wrong with the value, where `{"type": "whole_boundaries"}` read "damaged design: invalid
+    /// analytic offset topology or boundary reference". A design that holds the same value is
+    /// still damaged.
+    #[test]
+    fn a_refused_selection_value_says_what_is_wrong_with_it() {
+        let whole = |profiles: Value| json!({"type":"whole_boundaries","profiles":profiles});
+        let good = json!({"outer":["a"],"holes":[]});
+        for (value, said) in [
+            (json!({"type":"whole_boundaries"}), "needs `profiles`, a list of"),
+            (whole(json!([])), "`profiles` must be a list of"),
+            (whole(json!("all")), "`profiles` must be a list of"),
+            (whole(json!([good.clone(), {"outer":["b"]}])), "`profiles[1]` cannot be read"),
+            (whole(json!([good.clone(), good.clone()])), "`profiles` lists an entry twice"),
+            (json!({"type":"whole_boundaries","profiles":[good],"links":["a"]}), "takes `profiles` alone, not `links`"),
+        ] {
+            let error = whole_profile_selection_from_value(&value).unwrap_err().to_string();
+            assert!(error.contains(said) && error.contains("whole_boundaries"), "{value}: {error}");
+            assert!(!error.contains("damaged design"), "{value}: {error}");
+            let saved = validate_raw(&json!({"features":[{"type":"extrude","profiles":value}]})).unwrap_err().to_string();
+            assert!(saved.contains("damaged design"), "{value} in a design: {saved}");
+        }
+        for (read, value, said) in [
+            (text_regions_selection_from_value as fn(&Value) -> Result<ProfileSel>, json!({"type":"text_regions"}), "needs `links`"),
+            (linked_faces_selection_from_value, json!({"type":"linked_faces","links":["f",""]}), "`links[1]` cannot be read"),
+            (sided_curves_selection_from_value, json!({"type":"sided_curves","loops":[[{"curve":"c","side":"up"}]]}), "`loops[0]` cannot be read"),
+        ] {
+            let error = read(&value).unwrap_err().to_string();
+            assert!(error.contains(said) && !error.contains("damaged design"), "{value}: {error}");
+        }
     }
 
     #[test]
