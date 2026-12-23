@@ -354,12 +354,13 @@ fn windowed() -> Session {
     Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() }
 }
 
-/// An edit made in the window before the rebuild beside it ended does not take the saved body away
-/// either: when the rebuild ends, the saved body is kept with what was built on it since, once said,
-/// and the rebuilt one is there to use, as for an edit made after it. The edited design is 12 mm
-/// long, and the saved body 10 x 20 x 40.
+/// An edit made in the window before the rebuild beside it ended stays in the model (#37013): the
+/// body it changed is shown edited, which is said once, with how to see it as it was saved. A hole
+/// added alone changes no feature behind the saved body: that body is kept with the hole in it, and
+/// the rebuilt one is there to use. The edited design is 12 mm long and 20 x 30, and the saved body
+/// 10 x 20 x 40.
 #[test]
-fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
+fn an_edit_before_the_rebuild_ended_stays_and_a_hole_alone_keeps_the_saved_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = block_saved_taller(dir.path());
     let hole = std::f64::consts::PI * 4.0;
@@ -384,15 +385,21 @@ fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
         }
         let said = s.settle_recheck(true).join(" ");
         assert_eq!(said.matches("Block came out differently").count(), 1, "{said}");
-        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && said.contains("The body as it was saved is kept"), "{said}");
-        assert!(!said.contains("fails"), "{said}");
+        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && !said.contains("fails"), "{said}");
+        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && !s.rechecking());
         let cut = |depth: f64| if drilled { hole * depth } else { 0.0 };
-        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {edits} {drilled} {:?}", volumes(&s));
-        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && s.kept_as_saved().len() == 1 && !s.rechecking());
+        if edits > 0 {
+            assert!(said.contains("Block is shown as rebuilt") && said.contains("open the file again"), "{said}");
+            assert!(s.kept_as_saved().is_empty());
+            assert!((volume(&s, "Block") - (7200.0 - cut(30.0))).abs() < 1e-3, "edited: {edits} {drilled} {:?}", volumes(&s));
+            continue;
+        }
+        assert!(said.contains("The body as it was saved is kept"), "{said}");
+        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {:?}", volumes(&s));
+        assert_eq!(s.kept_as_saved().len(), 1);
         let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!(reply.get("failing").is_none(), "{reply}");
-        let long = if edits > 0 { 12.0 } else { 10.0 };
-        assert!((volume(&s, "Block") - (long * 600.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {edits} {drilled} {:?}", volumes(&s));
+        assert!((volume(&s, "Block") - (6000.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {:?}", volumes(&s));
     }
     crate::wait_for_kept_designs();
 }
