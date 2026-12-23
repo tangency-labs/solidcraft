@@ -29,6 +29,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
@@ -45,9 +46,9 @@ use crate::topology::face::{
     p2::{interior_line_samples, outer_faceuse},
 };
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{edge, Brep, BrepId, FaceId};
 use crate::{Result, SolidError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const OP: &str = "offset::wall_room::shell_wall_room";
 
@@ -356,6 +357,154 @@ pub(crate) fn feature_wall_room(
     wall: f64,
 ) -> Result<WallRoom> {
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
+}
+
+/// How far, in walls, a point of an open face has to be from every offset face to be sure to lie
+/// over the hollow ([`opening_lost`]). The wall is one wall thick beside a face. Outside a corner
+/// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
+const CLEAR_OF_WALLS: f64 = 2.0;
+
+/// The angle in degrees up to which a wall runs on over an open face for longer than
+/// [`CLEAR_OF_WALLS`]: at the angle `a` its inner side meets the face `1 / sin a` walls in.
+const SHALLOW: f64 = 30.0;
+
+/// The faces of `open` on which a wall can keep a rim wider than [`CLEAR_OF_WALLS`]: those a wall
+/// meets within [`SHALLOW`] degrees of straight on, and every open face joined to one by edges.
+/// A dome split near the height its side's inner wall comes out at keeps one part whole.
+///
+/// # Errors
+/// Those of the tangency test and of listing the edges.
+fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTreeSet<FaceId>> {
+    let mut found: BTreeSet<FaceId> = smooth_openings(k, b, open, SHALLOW)?
+        .into_iter()
+        .map(|at| at.open)
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let mut joined = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.retain(|f| open.contains(f));
+        if faces.len() > 1 {
+            joined.push(faces);
+        }
+    }
+    loop {
+        let before = found.len();
+        for faces in &joined {
+            if faces.iter().any(|f| found.contains(f)) {
+                found.extend(faces);
+            }
+        }
+        if found.len() == before {
+            return Ok(found);
+        }
+    }
+}
+
+/// (not upstream, solidcraft#37404) Whether the inward shell `made` of the solid `b` left one of
+/// the faces `open` closed where the wall leaves room for an opening: the face has points
+/// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
+/// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
+/// Faces [`under_a_wide_rim`] are not judged.
+///
+/// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
+///
+/// # Errors
+/// Those of the classifications, evaluations and closest-point solves but operation failures,
+/// whose samples and faces are skipped.
+pub(crate) fn opening_lost(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() || !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    if walls.faces.is_empty() {
+        return Ok(false);
+    }
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
+    // the classifications may make UV trims on the body they read
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    for (i, &f) in open.iter().enumerate() {
+        let domain = probe.face(f)?.uv_domain;
+        sample_wall(k, &mut probe, f, domain, 1.0, i, &mut samples)?;
+    }
+    let wide = match under_a_wide_rim(k, &mut probe, open) {
+        Ok(wide) => wide,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let query = BrepQuery::of_brep(&probe);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut probe, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    let result_query = BrepQuery::of_brep(&result);
+    let result_identity = result_query.effective_identity();
+    let on = 10.0 * made.tolerance().max(b.tolerance());
+    let mut near = Vec::new();
+    for f in brep_p1::faces(made, None)? {
+        let bx = match face_bounding_box(k, made, f, false) {
+            Ok(bx) => bx,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        near.push((f, (bx.min(), bx.max()), None::<Shape>));
+    }
+    let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    for (i, face) in open.iter().enumerate() {
+        if wide.contains(face) {
+            continue;
+        }
+        let mut closed = false;
+        let mut opened = false;
+        for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {
+            k.check_cancelled(OP)?;
+            if !walls.clear_of(k, &objects, p, CLEAR_OF_WALLS * wall, usize::MAX)? {
+                continue;
+            }
+            let mut touches = false;
+            for (f, bx, shape) in &mut near {
+                if touches || box_distance(bx, p) > on {
+                    continue;
+                }
+                if shape.is_none() {
+                    *shape = match Shape::new(k, &(ONE, made), &[], &[(ONE, *f)], &[], &[]) {
+                        Ok(s) => Some(s),
+                        Err(e) if e.is_operation_failure() => return Ok(false),
+                        Err(e) => return Err(e),
+                    };
+                }
+                let Some(shape) = shape.as_ref() else {
+                    continue;
+                };
+                match face_closest_point_in_shape(k, shape, &result_objects, (ONE, *f), p) {
+                    Ok(c) => touches = c.distance <= on,
+                    Err(e) if e.is_operation_failure() => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+            if !touches {
+                opened = true;
+                break;
+            }
+            closed = true;
+        }
+        if closed && !opened {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid

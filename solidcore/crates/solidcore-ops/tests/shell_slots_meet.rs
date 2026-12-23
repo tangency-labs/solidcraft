@@ -5,7 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{make_box, shell, BooleanOp, CheckLevel};
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+use solidcore_ops::{make_box, shell, Body, BooleanOp, CheckLevel};
 
 /// A box: its lowest corner and its sizes.
 type Block = ([f64; 3], [f64; 3]);
@@ -66,4 +67,87 @@ fn a_block_with_two_slots_that_meet_is_hollowed_on_both_sides_of_them() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The prism of the convex outline `corners`, counterclockwise, from `z` up by `height`.
+fn prism(corners: &[[f64; 2]], z: f64, height: f64) -> Body {
+    let n = corners.len();
+    let sides: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a[0], a[1], z],
+                end: [b[0], b[1], z],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
+/// The convex outline `corners`, counterclockwise, with every side moved in by `d`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn moved_in(corners: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
+    let n = corners.len();
+    // each side as its unit direction, and its height along the normal to the left of it
+    let side = |i: usize| {
+        let (a, b) = (corners[i % n], corners[(i + 1) % n]);
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let l = (x * x + y * y).sqrt();
+        ([x / l, y / l], (x * a[1] - y * a[0]) / l + d)
+    };
+    (0..n)
+        .map(|i| {
+            let ((u, h), (v, g)) = (side(i + n - 1), side(i));
+            let cross = u[0] * v[1] - u[1] * v[0];
+            [(h * v[0] - g * u[0]) / cross, (h * v[1] - g * u[1]) / cross]
+        })
+        .collect()
+}
+
+/// `body` shelled `wall` with the face at `top` open: its volume, or the refusal.
+fn shelled(body: &Body, top: [f64; 3], wall: f64) -> Result<f64, String> {
+    let order = body.to_record().unwrap().1;
+    let open = body.face_at(&order, top, 1e-3).unwrap().expect("the top");
+    shell(body, &order, &[open], -wall).map_err(|e| e.to_string())?;
+    Ok(body.volume(1e-10).unwrap())
+}
+
+/// A block with four slanted sides and one slanted slot, right before the insets were cut where
+/// they cross again: the cut there does not close, so the shell is made without it. What is left
+/// is the body less its hollow, and the hollow is the block's outline moved in by the wall, from
+/// the wall up, less the slot moved out by it.
+#[test]
+fn a_slanted_block_with_a_slanted_slot_is_still_hollowed() {
+    let outline = [[0.0, 0.0], [34.0, -4.0], [35.0, 27.0], [-3.0, 28.0]];
+    let slot = [[12.0, -8.0], [25.0, -1.0], [21.0, 8.0], [8.0, 2.0]];
+    let (h, wall) = (14.0, 1.6);
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let body = less(prism(&outline, 0.0, h), prism(&slot, 4.6, 3.9));
+    let hollow = less(
+        prism(&moved_in(&outline, wall), wall, h - wall),
+        prism(&moved_in(&slot, -wall), 4.6 - wall, 3.9 + 2.0 * wall),
+    );
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+    assert!((want - 4686.416139).abs() < 1e-5, "{want}");
+    let got = shelled(&body, [16.5, 12.75, h], wall).unwrap();
+    assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
+}
+
+/// A 24 x 26 x 16.5 block with a slot and two bosses, the top open. Its walls do not close at 1.9,
+/// and once came out as the whole block with a sound but tiny change (10327.482 of 10340.25), the
+/// open top still there. By hand 5024.358 is left. A shell may be refused, but never so.
+#[test]
+fn a_shell_that_leaves_its_open_face_closed_is_refused() {
+    let add = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    for wall in [1.8, 1.9, 2.0, 2.2] {
+        let mut b = make_box([0.0; 3], [24.0, 26.0, 16.5]).unwrap();
+        b = add(b, make_box([23.0, 18.0, 6.0], [7.0, 7.0, 4.5]).unwrap());
+        b = less(b, make_box([11.0, 9.5, 7.0], [9.5, 17.5, 2.0]).unwrap());
+        b = add(b, make_box([23.0, 4.5, 5.0], [6.0, 13.5, 2.5]).unwrap());
+        if let Ok(v) = shelled(&b, [2.0, 3.0, 16.5], wall) {
+            assert!(v < 7000.0, "{wall}: {v}, the hollow is lost");
+        }
+    }
 }
