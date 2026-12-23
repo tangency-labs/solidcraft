@@ -6733,6 +6733,83 @@ fn transform_face_does_not_keep_a_hollow_as_the_part() {
     }
 }
 
+/// solidcraft#37118: the block of [`transform_face_does_not_keep_a_hollow_as_the_part`] inside the
+/// closed hollow of a box around it, both one body. The bore keeps the turned floor from closing,
+/// so the move is refused as it is without the box; the block's open skin was dropped, and the
+/// box, its hollow filled, came back as the part (1 056 000). The same with a hollow in the block
+/// itself, and with the pair inside the hollow of a second box. With no bore the floor goes down 1
+/// at its middle line and the move builds, and the box's own outer wall still moves.
+#[test]
+fn transform_face_does_not_lose_a_piece_inside_another_pieces_hollow() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let cut = |a: Body, b: Body| op(a, b, crate::BooleanOp::Subtract);
+    let block = |bored: bool, hollow: bool| {
+        let pocket = make_box([16.44, 10.52, 4.36], [13.86, 11.39, 20.0]).unwrap();
+        let mut b = cut(make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap(), pocket);
+        if bored {
+            let bore = make_cylinder([0.0; 3], 0.91, 52.0).unwrap();
+            let along_y = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+            bore.transform(&along_y).unwrap();
+            let to = crate::affine::translation([29.79, -1.0, 4.03]).unwrap();
+            bore.transform(&to).unwrap();
+            b = cut(b, bore);
+        }
+        if hollow {
+            b = cut(b, make_box([40.0, 34.0, 4.0], [12.0; 3]).unwrap());
+        }
+        b
+    };
+    let inside = |b: Body, corner: f64, size: [f64; 3]| {
+        let outer = make_box([corner - 20.0; 3], size.map(|s| s + 40.0)).unwrap();
+        let shell = cut(outer, make_box([corner; 3], size).unwrap());
+        op(shell, b, crate::BooleanOp::Union)
+    };
+    let boxed = |b: Body| inside(b, -10.0, [80.0, 70.0, 40.0]);
+    let twice = |b: Body| inside(boxed(b), -40.0, [140.0, 130.0, 100.0]);
+    let middle = [23.37, 16.215, 4.36];
+    let turn = |b: &Body, by: f64, degrees: f64| {
+        let o = order(b);
+        let floor = through(b, &o, middle);
+        let (by, axis) = ([0.0, 0.0, by], [0.0, 1.0, 0.0]);
+        transform_face(b, &o, floor, by, middle, axis, degrees * PI / 180.0)
+    };
+    for b in [
+        boxed(block(true, false)),
+        boxed(block(true, true)),
+        twice(block(true, false)),
+    ] {
+        for (by, degrees) in [(-1.0, 3.0), (-5.95, 8.64)] {
+            let (whole, counts) = (volume(&b), b.counts().unwrap());
+            let moved = turn(&b, by, degrees);
+            assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+            assert_eq!(b.counts().unwrap(), counts);
+            assert!(rel(volume(&b), whole) <= 1e-12);
+            b.check_solid().unwrap();
+        }
+    }
+    let shell = 120.0 * 110.0 * 80.0 - 80.0 * 70.0 * 40.0;
+    let second = 180.0 * 170.0 * 140.0 - 140.0 * 130.0 * 100.0;
+    let moved = 60_000.0 - 13.86 * 11.39 * 16.64;
+    for (b, want) in [
+        (boxed(block(false, false)), shell + moved),
+        (boxed(block(false, true)), shell + moved - 1728.0),
+        (twice(block(false, false)), second + shell + moved),
+    ] {
+        assert!(turn(&b, -1.0, 3.0).unwrap());
+        assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+    }
+    // the outer box's top 1 up: the block inside it has the bore, and stays
+    let b = boxed(block(true, false));
+    let (whole, o) = (volume(&b), order(&b));
+    let top = [30.0, 25.0, 50.0];
+    let face = through(&b, &o, top);
+    let up = [0.0, 0.0, 1.0];
+    assert!(transform_face(&b, &o, face, up, top, [0.0, 1.0, 0.0], 0.0).unwrap());
+    let want = whole + 120.0 * 110.0;
+    assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+}
+
 #[test]
 fn transform_face_checks_inputs_before_accepting_identity() {
     all_fixes();
