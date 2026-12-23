@@ -1887,3 +1887,74 @@ fn a_distance_and_angle_chamfer_into_a_slanted_rounded_end_saved_by_0_69_0_rebui
     let taken = 2674.6423992422006 - volume(&mut s);
     assert!((taken - 1.2402132).abs() < 1e-5, "the chamfer takes {taken}");
 }
+
+/// #29740: the mouth of a slanted, rounded pocket through a block, chamfered by a distance and 45
+/// degrees along the picked wall (`flip`: along the block's bottom) and on round the mouth, whose
+/// four flat walls meet the bottom at three different angles. Every wall gets the distance and the
+/// angle asked, and nothing is said.
+#[test]
+fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
+    use solidcraft_kernel::api::record::Vec3;
+    for (distance, flip) in [(0.4, false), (0.005, false), (0.4, true)] {
+        let what = format!("distance {distance}, flip {flip}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [-20, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 16.431062, -4.823142], "x_dir": [1, 0, 0], "y_dir": [0, 0.803857, -0.594823]}}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        // The sketch lies far enough below the block that the low wall reaches the mouth.
+        run(&mut s, "solid.extrude", json!({"distance": 26, "operation": "cut", "targets": ["Block"]}));
+        let before = volume(&mut s);
+        let reply =
+            run(&mut s, "solid.chamfer", json!({"edges": [[7.5, 20, 0]], "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}));
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
+        assert_eq!(chamfer_error(&s), None, "{what}");
+        {
+            let state = s.model.state();
+            let body = &state.body("Block").unwrap().body;
+            assert_eq!(body.shell_count(), 1);
+            assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+            assert!(body.topology().open_face_shells().is_empty());
+
+            let query = solidcraft_kernel::query::Query::of(body);
+            let tolerance = distance * 1e-9;
+            // Both rails are on the chamfer's face and on the face beside it, and its normal makes
+            // the angle with the bottom's whose cosine is given.
+            let section = |bottom: Vec3, wall: Vec3, cosine: f64| {
+                let middle = Vec3::new((bottom.x + wall.x) / 2.0, (bottom.y + wall.y) / 2.0, wall.z / 2.0);
+                let face = (0..query.face_count())
+                    .find(|&f| query.face_contains(f, middle, tolerance))
+                    .unwrap_or_else(|| panic!("{what}: no chamfer at {middle:?}"));
+                for rail in [bottom, wall] {
+                    assert!(query.face_contains(face, rail, tolerance), "{what}: {rail:?}");
+                    assert!(query.faces_at(rail, tolerance).iter().any(|&(_, f)| f != face), "{what}: {rail:?}");
+                }
+                let uv = query.face_uv(face, middle, tolerance).unwrap();
+                let normal = query.face_normal(face, uv).unwrap();
+                assert!((normal.z.abs() - cosine).abs() <= 1e-9, "{what}: {normal:?}, not {cosine}");
+            };
+
+            // The mouth's centre: the line through the sketch's centre along the cut, at z = 0.
+            let y = 17.025885 + 4.019285 * 0.594823 / 0.803857;
+            let half = 0.5_f64.sqrt();
+            // The picked wall x = 7.5 is square to the bottom: both setbacks are the distance.
+            section(Vec3::new(7.5 + distance, y, 0.0), Vec3::new(7.5, y, distance), half);
+
+            // The two slanted walls run up along (b, c) in y and z, at y = centre -/+ 7.5 / c, so
+            // their wedges have cos w = -/+ b and sin w = c. The setback on the face the angle is
+            // not measured from is d sin 45 / sin(w + 45) = d / (sin w + cos w). The chamfer
+            // makes 45 degrees with the face it is measured from, so with the bottom
+            // 180 - w - 45 when that is the wall, whose cosine is (sin w - cos w) / sqrt 2.
+            let length = (0.803857_f64 * 0.803857 + 0.594823 * 0.594823).sqrt();
+            let (c, b) = (0.803857 / length, 0.594823 / length);
+            for sign in [-1.0, 1.0] {
+                let edge_y = y + sign * 7.5 / c;
+                let other = distance / (c + sign * b);
+                let (along_bottom, up_wall, cosine) = if flip { (distance, other, half) } else { (other, distance, (c - sign * b) * half) };
+                section(Vec3::new(0.0, edge_y + sign * along_bottom, 0.0), Vec3::new(0.0, edge_y + b * up_wall, c * up_wall), cosine);
+            }
+        }
+        let after = volume(&mut s);
+        assert!(after > 0.0 && after < before, "{what}: {before} -> {after}");
+    }
+}
