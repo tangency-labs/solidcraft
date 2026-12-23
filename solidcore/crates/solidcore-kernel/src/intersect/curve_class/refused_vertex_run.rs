@@ -38,6 +38,10 @@
 //! - outside a blend, or on a seam;
 //! - the vertex was met, or the rail itself starts or ends where it passes the vertex, and no
 //!   run ends part way;
+//! - the rail starts or ends at one vertex of the edge and passes the other (a round's rail
+//!   along the arc of a D-shaped hole, from the arc's own corner): that end is on the edge's
+//!   vertex already, so settling only the other would read the two ends of one run by two
+//!   distances;
 //! - the edge is looser than the rail: its tolerance is the model's own (an imported
 //!   edge's), not a blend's allowance;
 //! - neither case above is proved.
@@ -76,6 +80,8 @@ struct RunEnds<O> {
     refused: Vec<Refused<O>>,
     /// Whether a run ends part way along both curves.
     part_way: bool,
+    /// Whether a run ends at an end of the classified curve and a vertex of the edge.
+    from_vertex: bool,
 }
 
 /// Settles the runs among `solutions` (the classified curve `source` on `edge`) that pass a
@@ -101,9 +107,12 @@ pub(crate) fn settle_runs<O: ClassObject>(
     if !cc.doing_fillets() || edge.seam.is_some() || !blend_allowance {
         return Ok(());
     }
-    let RunEnds { refused, part_way } =
-        run_ends(k, geometry, cc, source, source_zone, edge, solutions)?;
-    if refused.is_empty() && !part_way {
+    let RunEnds {
+        refused,
+        part_way,
+        from_vertex,
+    } = run_ends(k, geometry, cc, source, source_zone, edge, solutions)?;
+    if refused.is_empty() && !part_way || !refused.is_empty() && from_vertex {
         return Ok(());
     }
     if !refused.is_empty() && refused.iter().all(|r| r.one_place) {
@@ -148,6 +157,7 @@ fn run_ends<O: ClassObject>(
     let mut ends = RunEnds {
         refused: Vec::new(),
         part_way: false,
+        from_vertex: false,
     };
     let (Some((brep, EntityRef::Edge(e))), Some(target)) = (
         geometry.topology_entity(edge.edge),
@@ -165,11 +175,14 @@ fn run_ends<O: ClassObject>(
         for run_end in [&run.start, &run.end] {
             let (at, on_edge) = (run_end.param(0)?, run_end.param(1)?);
             let near = map_to_1d_on_curve(k, reach, at, source)?;
-            if cc.interval().is_value_on_boundary(at, near).0 {
+            let at_curve_end = cc.interval().is_value_on_boundary(at, near).0;
+            let near = map_to_1d_on_curve(k, reach, on_edge, target)?;
+            let at_vertex = edge.interval.is_value_on_boundary(on_edge, near).0;
+            if at_curve_end {
+                ends.from_vertex |= at_vertex;
                 continue;
             }
-            let near = map_to_1d_on_curve(k, reach, on_edge, target)?;
-            ends.part_way |= !edge.interval.is_value_on_boundary(on_edge, near).0;
+            ends.part_way |= !at_vertex;
             for (vertex, bound) in [(start, edge.interval.min()), (end, edge.interval.max())] {
                 let Some(v) = vertex.filter(|_| (on_edge - bound).abs() <= near) else {
                     continue;

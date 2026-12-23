@@ -2706,3 +2706,79 @@ fn issue_32351_a_top_round_ends_a_hair_from_a_bores_rim() {
         }
     }
 }
+
+/// Issue #32350, a rim with corners: a boss with a D-shaped bore, its top round ending `gap`
+/// outside the bore's arc. Where the round's edge passes the arc's corners within the two
+/// tolerances' larger (4e-5) it meets them, farther than the body's own 2e-5; the full check
+/// holds the corners to their faces there. A round's edge that starts at one of the corners
+/// (the boss's seam) and passes the other is read as before, and still builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_32350_a_round_passes_the_corners_of_a_d_shaped_bore() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (boss_r, h, round, seam) = (14.0, 20.0, 3.0, 0.6131);
+    // (half the angle the flat side spans, the direction it faces, the ring's width)
+    let cases = [
+        (0.6, 0.3, 2.1e-5),
+        (0.6, 0.3, 3e-5),
+        (0.6, 0.3, 3.9e-5),
+        (0.6, 0.3, 4.5e-5),
+        (1.3, 2.0, 4.9e-5),
+        (2.4, seam - 2.4, 3e-5),
+        (2.4, seam - 2.4, 4.5e-5),
+        (2.4, seam - 2.4, 4.9e-5),
+    ];
+    for (half, facing, gap) in cases {
+        for bore_first in [true, false] {
+            let label = format!("half {half} facing {facing} gap {gap} bore first {bore_first}");
+            let r = boss_r - round - gap;
+            let (from, to) = (facing + half, facing + 2.0 * pi - half);
+            let at = |a: f64| [r * det::cos(a), r * det::sin(a), -1.0];
+            let mut b = seamed_cylinder(boss_r, 0.0, 1.0, h, seam);
+            for bore in [bore_first, !bore_first] {
+                if bore {
+                    let arc = sweep::Curve::Arc {
+                        center: [0.0, 0.0, -1.0],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [det::cos(from), det::sin(from), 0.0],
+                        radius: r,
+                        start: 0.0,
+                        end: to - from,
+                    };
+                    let flat = sweep::Curve::Line {
+                        start: at(to),
+                        end: at(from),
+                    };
+                    let up = [0.0, 0.0, 1.0];
+                    let corner = sweep::DraftCorner::default();
+                    let tool = sweep::extrude(&[arc, flat], up, h + 2.0, 0.0, corner, true);
+                    b = boolean(b, tool.unwrap(), BooleanOp::Subtract)
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    let a = facing + pi + 0.1;
+                    let e = edge_at(&b, [boss_r * det::cos(a), boss_r * det::sin(a), h]);
+                    blend(&b, Blend::Round, &[e], &[round], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                }
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            // the boss, less the round's spandrel (as in the test above), less the bore: the
+            // arc's sector and the triangle on the flat side
+            let area = 1.0 - pi / 4.0;
+            let centroid = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
+            let bore = r * r * (pi - half + det::sin(half) * det::cos(half));
+            let want = pi * boss_r * boss_r * h
+                - 2.0 * pi * (boss_r - centroid * round) * area * round * round
+                - bore * h;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-12 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
