@@ -1,5 +1,5 @@
 //! SprutCAM's OSD: a recorded OpenGL drawing. Its triangles come in as mesh bodies, in
-//! millimetres, one body for each colour of each drawing in the file.
+//! millimetres, one body for each colour of each drawing when the parts fit the body limit.
 //!
 //! After a preamble of 170 bytes the file is a row of records, each an opcode and its values:
 //!
@@ -37,8 +37,8 @@ const PREAMBLE: usize = 170;
 const MAX_TRIANGLES: usize = 5_000_000;
 /// More colours than this in one drawing are shades of a picture, not parts: it stays one body.
 const MAX_COLORS: usize = 256;
-/// Far more drawings than a machine has parts.
-const MAX_DRAWINGS: usize = 10_000;
+/// Leave room in the saved design for other parts. Each mesh body needs a package entry.
+const MAX_BODIES: usize = 2_048;
 
 struct Reader;
 
@@ -68,55 +68,88 @@ struct Corner {
 }
 
 type Triangle = [Corner; 3];
+type ColorGroup<'a> = (Option<Rgb>, Vec<&'a Triangle>);
+
+struct Drawings {
+    placement: Mat,
+    triangles: Vec<Triangle>,
+    ranges: Vec<std::ops::Range<usize>>,
+}
 
 /// The meshes of an OSD file called `name`, and what to tell about them.
 fn read_osd(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
-    let (placement, drawings) = drawings(bytes)?;
-    let mut objects = Vec::new();
+    let Drawings { placement, triangles, ranges } = drawings(bytes)?;
+    if triangles.is_empty() {
+        return Err(invalid("it has no triangles"));
+    }
+    if ranges.len() > MAX_BODIES {
+        let warning = format!("{name}: more than {MAX_BODIES} drawings, so the file came in as one body without colors");
+        return Ok((vec![body(name.to_string(), None, triangles.iter(), &placement)], vec![warning]));
+    }
+    // Count the bodies before building any. If splitting by colour would make too many,
+    // keep the drawings separate, including the ones we have already counted.
+    let drawings: Vec<_> = ranges.into_iter().filter_map(|range| triangles.get(range)).collect();
+    let mut groups = Vec::new();
+    let mut count = 0;
+    for drawing in &drawings {
+        let colors = color_groups(drawing);
+        count += colors.as_ref().map_or(1, Vec::len);
+        if count > MAX_BODIES {
+            let warning = format!("{name}: splitting by color would exceed {MAX_BODIES} bodies, so each drawing came in as one body without colors");
+            let objects = (1..).zip(drawings).map(|(i, d)| body(format!("{name} {i}"), None, d.iter(), &placement)).collect();
+            return Ok((objects, vec![warning]));
+        }
+        groups.push(colors);
+    }
+    let mut objects = Vec::with_capacity(count);
     let mut warnings = Vec::new();
     let many = drawings.len() > 1;
-    for (i, triangles) in (1..).zip(&drawings) {
+    for (i, (drawing, colors)) in (1..).zip(drawings.into_iter().zip(groups)) {
         let name = if many { format!("{name} {i}") } else { name.to_string() };
-        add_bodies(&mut objects, &mut warnings, &name, triangles, &placement);
-    }
-    if objects.is_empty() {
-        return Err(invalid("it has no triangles"));
+        let Some(colors) = colors else {
+            warnings.push(format!("{name}: has {} colors or more, so it came in as one body without them", MAX_COLORS + 1));
+            objects.push(body(name, None, drawing.iter(), &placement));
+            continue;
+        };
+        let split = colors.len() > 1;
+        if split {
+            warnings.push(format!("{name}: came in as {} bodies, one for each of its colors", colors.len()));
+        }
+        for (color, group) in colors {
+            let part = match color {
+                _ if !split => name.clone(),
+                Some([r, g, b]) => format!("{name} #{r:02X}{g:02X}{b:02X}"),
+                None => format!("{name} (no color)"),
+            };
+            objects.push(body(part, color, group.iter().copied(), &placement));
+        }
     }
     Ok((objects, warnings))
 }
 
-/// The bodies of one drawing: one for each of its colours, in the order they are first used.
-fn add_bodies(objects: &mut Vec<MeshObject>, warnings: &mut Vec<String>, name: &str, triangles: &[Triangle], placement: &Mat) {
+/// Groups in first-use order. Stop as soon as the drawing has too many colours to split.
+fn color_groups(triangles: &[Triangle]) -> Option<Vec<ColorGroup<'_>>> {
     // A triangle has a colour when its corners agree on one.
     let color_of = |t: &Triangle| t[0].color.filter(|_| t[0].color == t[1].color && t[0].color == t[2].color);
-    let mut groups: Vec<(Option<Rgb>, Vec<&Triangle>)> = Vec::new();
+    let mut groups: Vec<ColorGroup<'_>> = Vec::new();
     let mut place = HashMap::new();
     for t in triangles {
         let color = color_of(t);
         let k = *place.entry(color).or_insert(groups.len());
         match groups.get_mut(k) {
             Some((_, group)) => group.push(t),
-            None => groups.push((color, vec![t])),
+            None => {
+                groups.push((color, vec![t]));
+                if groups.len() > MAX_COLORS {
+                    return None;
+                }
+            }
         }
     }
-    if groups.len() > MAX_COLORS {
-        warnings.push(format!("{name}: has {} colors, too many to make a body of each, so it came in as one body without them", groups.len()));
-        groups = vec![(None, triangles.iter().collect())];
-    } else if groups.len() > 1 {
-        warnings.push(format!("{name}: came in as {} bodies, one for each of its colors", groups.len()));
-    }
-    let split = groups.len() > 1;
-    for (color, group) in groups {
-        let name = match color {
-            _ if !split => name.to_string(),
-            Some([r, g, b]) => format!("{name} #{r:02X}{g:02X}{b:02X}"),
-            None => format!("{name} (no color)"),
-        };
-        objects.push(body(name, color, &group, placement));
-    }
+    Some(groups)
 }
 
-fn body(name: String, color: Option<Rgb>, group: &[&Triangle], placement: &Mat) -> MeshObject {
+fn body<'a>(name: String, color: Option<Rgb>, group: impl Iterator<Item = &'a Triangle> + Clone, placement: &Mat) -> MeshObject {
     let mut positions = Vec::new();
     let mut ids = HashMap::new();
     // Corners at one point are one vertex, so that faces that meet are joined.
@@ -128,17 +161,17 @@ fn body(name: String, color: Option<Rgb>, group: &[&Triangle], placement: &Mat) 
             (positions.len() - 1) as u32
         })
     };
-    let triangles = group.iter().map(|t| t.map(|c| vertex(c.at))).collect();
+    let triangles = group.clone().map(|t| t.map(|c| vertex(c.at))).collect();
     // Shaded as the file says, or flat when it has no normals. A corner without one beside others
     // that have theirs is shaded flat.
-    let normals = |t: &&Triangle| {
+    let normals = |t: &Triangle| {
         t.map(|c| {
             let normal = c.normal.map(vec3).or_else(|| triangle_unit_normal(t.map(|c| vec3(c.at)))).unwrap_or(Vec3::Z);
             apply_vector(placement, normal)
         })
     };
-    let shaded = group.iter().any(|t| t.iter().any(|c| c.normal.is_some()));
-    let corner_normals = if shaded { group.iter().map(normals).collect() } else { Vec::new() };
+    let shaded = group.clone().any(|t| t.iter().any(|c| c.normal.is_some()));
+    let corner_normals = if shaded { group.map(normals).collect() } else { Vec::new() };
     MeshObject { name, positions, triangles, corner_normals, color: color.map(|c| c.map(|x| f32::from(x) / 255.0)), ..MeshObject::default() }
 }
 
@@ -239,7 +272,7 @@ impl Primitive {
 }
 
 /// The file's placement, and the triangles of each drawing in it.
-fn drawings(bytes: &[u8]) -> Result<(Mat, Vec<Vec<Triangle>>)> {
+fn drawings(bytes: &[u8]) -> Result<Drawings> {
     if !Reader.detects(bytes) {
         return Err(invalid("it is no SprutCAM drawing of version 2.00"));
     }
@@ -249,8 +282,15 @@ fn drawings(bytes: &[u8]) -> Result<(Mat, Vec<Vec<Triangle>>)> {
     let mut r = Records { bytes, at: PREAMBLE + 1 };
     let placement = placement(r.doubles()?)?;
     let mut triangles: Vec<Triangle> = Vec::new();
-    // Where each drawing's triangles start.
-    let mut starts = Vec::new();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut finish_drawing = |end| {
+        // Empty passes cost no bodies. One extra range tells us to combine them all.
+        if start < end && ranges.len() <= MAX_BODIES {
+            ranges.push(start..end);
+        }
+        start = end;
+    };
     let mut last_pass = None;
     // Whether the file is nothing but drawings, each a fill and then its outline.
     let mut in_turn = bytes.get(r.at) == Some(&5);
@@ -307,7 +347,7 @@ fn drawings(bytes: &[u8]) -> Result<(Mat, Vec<Vec<Triangle>>)> {
             (5, _) => {
                 let [pass] = r.take()?;
                 match (last_pass, pass) {
-                    (None | Some(0), 1) => starts.push(triangles.len()),
+                    (None | Some(0), 1) => finish_drawing(triangles.len()),
                     (Some(1), 0) => {}
                     _ => in_turn = false,
                 }
@@ -323,17 +363,13 @@ fn drawings(bytes: &[u8]) -> Result<(Mat, Vec<Vec<Triangle>>)> {
     if drawn.is_some() {
         return Err(invalid("it ends in the middle of a primitive"));
     }
+    finish_drawing(triangles.len());
     // Anything else than one fill and outline after the other is taken for a single drawing.
-    if !in_turn || last_pass != Some(0) || starts.len() < 2 {
-        return Ok((placement, vec![triangles]));
+    if !in_turn || last_pass != Some(0) || ranges.len() < 2 {
+        ranges.clear();
+        ranges.push(0..triangles.len());
     }
-    if starts.len() > MAX_DRAWINGS {
-        return Err(invalid(format!("it has more than {MAX_DRAWINGS} drawings")));
-    }
-    let mut rest = triangles;
-    let mut drawings: Vec<Vec<Triangle>> = starts.iter().rev().map(|start| rest.split_off(*start)).collect();
-    drawings.reverse();
-    Ok((placement, drawings))
+    Ok(Drawings { placement, triangles, ranges })
 }
 
 #[cfg(test)]

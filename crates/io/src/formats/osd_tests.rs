@@ -212,6 +212,64 @@ fn passes_out_of_turn_are_one_drawing() {
     assert_eq!(count(fill(Stream::new(UNIT)).pass(1).pass(0)), 1);
 }
 
+#[test]
+fn the_next_fill_inherits_color_and_normal_independently_from_the_outline() {
+    let green = [0., 1., 0.];
+    let blue = [0., 0., 1.];
+    let normal = [0., 0.8, 0.6];
+    for (color, direction) in [(None, None), (Some(blue), None), (None, Some([0., 0., 1.])), (Some(blue), Some([0., 0., 1.]))] {
+        let mut s = Stream::new(UNIT)
+            .pass(1)
+            .triple(4, [1., 0., 0.])
+            .triple(2, [0.6, 0., 0.8])
+            .draw(4, &TRIANGLE)
+            .pass(0)
+            .triple(4, green)
+            .triple(2, normal)
+            .draw(1, &TRIANGLE[..2])
+            .pass(1);
+        if let Some(c) = color {
+            s = s.triple(4, c);
+        }
+        if let Some(n) = direction {
+            s = s.triple(2, n);
+        }
+        let (objects, warnings) = s.draw(4, &TRIANGLE).pass(0).read();
+        let [_, second] = objects.as_slice() else { panic!("two drawings") };
+        assert!(warnings.is_empty());
+        assert_eq!(second.color, Some(color.unwrap_or(green)));
+        assert_eq!(second.corner_normals, [[vec3(direction.unwrap_or(normal)); 3]]);
+    }
+}
+
+#[test]
+fn too_many_bodies_from_colors_keep_one_mesh_per_drawing() {
+    let mut s = Stream::new(UNIT);
+    for _ in 0..40 {
+        s = s.pass(1);
+        for i in 0..256 {
+            s = s.triple(4, [i as f32 / 255., 0., 0.]).draw(4, &TRIANGLE);
+        }
+        s = s.pass(0);
+    }
+    let (objects, warnings) = s.read();
+    assert_eq!(objects.len(), 40);
+    assert!(objects.iter().all(|o| o.triangles.len() == 256 && o.color.is_none()));
+    assert_eq!(warnings, ["Part: splitting by color would exceed 2048 bodies, so each drawing came in as one body without colors"]);
+}
+
+#[test]
+fn too_many_drawings_keep_every_triangle_in_one_mesh() {
+    let mut s = Stream::new(UNIT);
+    for _ in 0..10_001 {
+        s = s.pass(1).draw(4, &TRIANGLE).pass(0);
+    }
+    let (objects, warnings) = s.read();
+    let [part] = objects.as_slice() else { panic!("one body") };
+    assert_eq!((part.name.as_str(), part.triangles.len()), ("Part", 10_001));
+    assert_eq!(warnings, ["Part: more than 2048 drawings, so the file came in as one body without colors"]);
+}
+
 /// Corners of different colours give no colour, and shades of many colours stay one body.
 #[test]
 fn mixed_and_countless_colors_make_no_body_each() {
