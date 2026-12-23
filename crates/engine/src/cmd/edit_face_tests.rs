@@ -628,3 +628,45 @@ fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
     let error = format!("{:?}", s.model.results.last().unwrap().error);
     assert!(error.contains("now trimmed") && error.contains("Convert to NURBS"), "{error}");
 }
+
+/// `edit-face-triangle-0.70.0.sc`, saved by the 0.70.0 release CLI: a prism 8 mm tall on the
+/// triangle with two sides of 20 at 60° (100√3 mm²), one corner of its top raised by 2 by a freeform
+/// Edit Face (its area by 2/3 on average: 200/√3 mm³ more), then a hole of radius 1 and
+/// 3 mm deep in its bottom (3π mm³). The top's net has a side in the triangle's first corner, whose
+/// two points 0.70.0 left 8e-10 mm apart and the edit put on the second; they are one point now, the
+/// first. The design is evaluated again on open and gives the same body, its points moved by no more
+/// than that gap.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-triangle-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let net = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let b = &world.body("P").unwrap().body;
+        let nets: Vec<_> = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok()).collect();
+        assert_eq!(nets.len(), 1, "one spline face");
+        nets.into_iter().next().unwrap()
+    };
+    let saved = net(&s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently the saved body is shown again: Undo gives the rebuilt
+    // one, so what is checked below is always the rebuild
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+    let now = net(&s);
+    assert_eq!((now.degree, now.count, &now.ties), (saved.degree, saved.count, &saved.ties));
+    assert_eq!(now.point(0, 0), now.point(0, 1), "the side in the corner is one point");
+    for (a, b) in now.points.iter().zip(&saved.points) {
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 2e-9), "{a:?} was {b:?}");
+    }
+    let area = 100.0 * 3.0_f64.sqrt();
+    let want = 8.0 * area + 2.0 * area / 3.0 - 3.0 * std::f64::consts::PI;
+    assert!((volume(&s, "P") - want).abs() <= 1e-6 * want, "{} not {want}", volume(&s, "P"));
+}

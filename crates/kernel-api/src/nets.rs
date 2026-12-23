@@ -643,6 +643,10 @@ pub enum ConvertRefused {
     /// The face's surface has no exact NURBS form the kernel holds.
     #[error("face {number} (index {face}) is a {kind} surface with no exact NURBS form", number = .face.saturating_add(1))]
     NoForm { face: usize, kind: &'static str },
+    /// The converted body fails tests of the kernel's check that the body passed, so the next
+    /// operation on it would be refused: the tests, by the kernel's names.
+    #[error("the converted body would fail the kernel's check, and the next feature on it would be refused: {0}")]
+    Check(String),
     /// The body has no exact faces (a mesh body).
     #[error("the body has no exact faces")]
     NoRecord,
@@ -665,6 +669,7 @@ impl ConvertRefused {
             ConvertRefused::NoFace { .. } => "no_face",
             ConvertRefused::Definition { .. } => "definition",
             ConvertRefused::NoForm { .. } => "no_form",
+            ConvertRefused::Check(_) => "check",
             ConvertRefused::NoRecord => "no_record",
             ConvertRefused::Unsupported => "unsupported",
             ConvertRefused::Failed(_) => "failed",
@@ -845,7 +850,8 @@ pub trait ControlNets: Backend {
     /// it is, the same faces, edges, vertices and loops in the same order, every point where it
     /// was. A face [`ControlNets::edit_net`] reads a net of is on that net after, untrimmed, its
     /// points at the same indices, but for a plane with an edge that does not run along the net's
-    /// side at its own pace within its tolerance (an arc cut from a longer arc): that
+    /// side at its own pace within its tolerance (an arc cut from a longer arc), or whose net the
+    /// kernel's check refuses (two edges that run on smoothly at a corner): that
     /// plane, and a face with no such net (a plane with a hole, or of five edges, a round face that
     /// is only a part of its surface), keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. With the
     /// result, what was done to each face, in the order asked.
@@ -854,7 +860,8 @@ pub trait ControlNets: Backend {
     ///
     /// # Errors
     /// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact
-    /// NURBS form, a mesh body, the kernel's failure.
+    /// NURBS form, a result that fails a test of the kernel's check the body passed, a mesh body,
+    /// the kernel's failure.
     fn convert_to_nurbs(&self, body: &Self::Form, faces: &[usize]) -> Result<(Self::Form, Vec<FaceConverted>), ConvertRefused> {
         let _ = (body, faces);
         Err(ConvertRefused::Unsupported)

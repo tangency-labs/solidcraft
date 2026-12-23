@@ -309,7 +309,9 @@ pub struct ConvertedFace {
     /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
     /// point of the face moved.
     pub exact: bool,
-    /// Whether the face is trimmed on its surface now. The net edits refuse a trimmed face, and so
+    /// Whether the face is trimmed on its surface now: a flat face on the rectangle around it (a
+    /// hole, five edges, two edges that run on smoothly at a corner), a round one that is part of
+    /// its surface. The net edits refuse a trimmed face, and so
     /// does a `surface.edit_face` of it later in the timeline; null where its net is too large to
     /// read.
     pub trimmed: Option<bool>,

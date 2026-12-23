@@ -101,11 +101,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              point stays where it was, so model.control_net, inspect.control_net_check and the net edits read it. The net \
              is the one model.control_net gives with edit: true and surface.edit_face moves with freeform: true, so an \
              edit saved on it holds. A plane with a hole, with other than three or four edges, whose outline folds that \
-             net, or with an edge the net doesn't follow at the edge's own pace within its tolerance (an arc cut from a \
-             longer arc) is instead put on the rectangle around it, trimmed; a round face that is only a part of its \
+             net, with an edge the net doesn't follow at the edge's own pace within its tolerance (an arc cut from a \
+             longer arc), or with two edges that run on smoothly at a corner (a round end, a slot, a corner within half a degree \
+             of straight: the body check refuses that net) is instead put on the rectangle around it, trimmed; a round face that is only a part of its \
              surface (the wall of a hole cut by a longer tool) stays trimmed too. The reply says so (trimmed: true): the net \
-             edits refuse such a face, and so does a surface.edit_face later in the timeline (code trimmed). A face already on a B-spline surface is left \
-             as it is (the feature's warning says how many); a blend or sweep face is refused (code definition). A later \
+             edits refuse such a face, and so does a surface.edit_face later in the timeline (code trimmed). \
+             solid.offset_face doesn't move a converted flat face yet: offset it before the conversion. A face already on a B-spline surface is left \
+             as it is (the feature's warning says how many); a blend or sweep face is refused (code definition), and so is a \
+             conversion whose body would fail the body check where it passed before (code check). A later \
              feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
              cylinder: the shape stays exact, but its control net no longer reads (surface.edit_face takes it with \
              freeform: true). → the feature's result, plus body and \

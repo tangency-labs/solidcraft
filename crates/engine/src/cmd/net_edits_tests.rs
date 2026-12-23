@@ -1100,3 +1100,61 @@ fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
     let back = shown(&s);
     assert!(near(back.min, moved.min) && near(back.max, moved.max), "{back:?} vs {moved:?}");
 }
+
+/// A converted flat face leaves a body the next features take (each volume by hand). 8 mm tall
+/// prisms, their top converted, then drilled through (radius 1), joined to a 2 mm square post 2 mm
+/// out of the top, and cut 3 mm deep by that square:
+/// - a 15 by 10 plate with a round end of radius 5, 150 + 25π/2 mm²: 1514.159 - 8π = 1489.0265 mm³
+///   after the hole. Its arc runs on smoothly from its sides, where the net of its edges fails the
+///   body check, so the reply says `trimmed: true`;
+/// - the slot with a round end on both sides, 150 + 25π mm², the same;
+/// - the triangle with two sides of 20 at 60°, 100√3 mm²: on the whole net of its edges
+///   (`trimmed: false`).
+///
+/// The hole goes in with every other face converted as well.
+#[test]
+fn a_body_with_a_converted_flat_face_takes_the_next_features() {
+    use std::f64::consts::PI;
+    let line = |points: Value| ("sketch.line", json!({"points": points}));
+    let arc = |start: Value, through: Value, end: Value| ("sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+    let end = arc(json!([15, 0]), json!([20, 5]), json!([15, 10]));
+    let round = vec![line(json!([[0, 10], [0, 0], [15, 0]])), end.clone(), line(json!([[15, 10], [0, 10]]))];
+    let slot = vec![line(json!([[0, 0], [15, 0]])), end, line(json!([[15, 10], [0, 10]])), arc(json!([0, 10]), json!([-5, 5]), json!([0, 0]))];
+    let triangle = vec![("sketch.line", json!({"points": [[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]], "closed": true}))];
+    let wall = |at: [f64; 3]| json!(at);
+    let (half, root) = (25.0 * PI / 2.0, 100.0 * 3.0_f64.sqrt());
+    let cases = [
+        ("round end", round, 150.0 + half, true, vec![wall([0.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("slot", slot, 150.0 + 2.0 * half, true, vec![wall([-5.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("triangle", triangle, root, false, vec![wall([10.0, 0.0, 4.0])]),
+    ];
+    let hole =
+        || ("solid.cylinder", json!({"base": [10, 5, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}));
+    let square =
+        |z: f64, op: &str| ("solid.box", json!({"corner": [9, 4, z], "length": 2, "width": 2, "height": 3, "operation": op, "targets": ["P"]}));
+    for (what, sides, area, trimmed, walls) in cases {
+        let top = json!([10, 5, 8]);
+        let mut all = vec![top.clone(), json!([10, 5, 0])];
+        all.extend(walls);
+        for (faces, (command, tool), more) in [
+            (vec![top.clone()], hole(), -8.0 * PI),
+            (all, hole(), -8.0 * PI),
+            (vec![top.clone()], square(7.0, "join"), 8.0),
+            (vec![top], square(5.0, "cut"), -12.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            for (draw, params) in &sides {
+                run(&mut s, draw, params.clone());
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+            let r = convert(&mut s, json!({"faces": faces, "body": "P"}));
+            assert_eq!(r["faces"][0]["trimmed"], json!(trimmed), "{what}: {r}");
+            assert!(near(volume(&s, "P"), 8.0 * area), "{what}: {}", volume(&s, "P"));
+            run(&mut s, command, tool);
+            let want = 8.0 * area + more;
+            assert!(near(volume(&s, "P"), want), "{what}, {command}: {}, not {want}", volume(&s, "P"));
+        }
+    }
+}

@@ -21,10 +21,13 @@
 //! plane only within a tolerance, so its points are put square on the plane
 //! ([`solidcore::eval::form::on_plane`]): the face stays on the surface it had. Each edge is then
 //! proved against that surface, the one the face gets, within the edge's
-//! tolerance. Every other plane keeps its own affine
+//! tolerance. The net must also pass the kernel's check of a body, as a face of its own over its
+//! whole box ([`net_passes`]): two edges that run on smoothly at a corner (the arc and a side of a
+//! plate with a round end) make a net whose two directions are parallel there, which the check
+//! refuses, and with it every later operation on the body. Every other plane keeps its own affine
 //! parameters: a hole, five edges, a circle or an outline whose Coons patch folds has no such net,
-//! and an edge not proved to run along its side at the side's even pace (an arc cut from
-//! a longer one) would leave the face trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
+//! an edge not proved to run along its side at the side's even pace (an arc cut from
+//! a longer one) would leave the face trimmed on it, and a net the check refuses is no net to keep. The plane's form is the kernel's bilinear B-spline on the face's box
 //! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
 //! ([`reach`]: its own box, and every pcurve that runs a hair past it), the face trimmed on it.
 //!
@@ -32,14 +35,23 @@
 //! without one (a record written elsewhere, its pcurves in the analytic surface's own angles) is
 //! refused, never re-parameterised here.
 //!
+//! The converted body is checked whole before it is given ([`stays_valid`]): one that fails a test
+//! the body passed is refused, so a conversion never gives a body the next operation refuses.
+//!
 //! A face already on a B-spline surface is left as it is. A blend or sweep face is its
 //! definition, and its net only that definition's certified stand-in: it is refused.
 
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, OrientedEdge, Surface};
 
-use super::{face_sheet_of, surface_kind, untrimmed_face};
+use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::topology::brep::sheet::sheet_on;
+
+use super::{face_sheet_of, kernel_surface, surface_kind, untrimmed_face};
 use crate::body::Body;
+use crate::check::CheckLevel;
 use crate::curve_gap::GapFace;
+use crate::error::status;
+use crate::session::run;
 use crate::Error;
 
 /// What [`convert_faces`] did to one face.
@@ -88,6 +100,12 @@ pub enum ConvertRefusal {
         face: usize,
         /// Its kind.
         kind: &'static str,
+    },
+    /// The converted body fails tests of the kernel's check that the body passed
+    /// ([`stays_valid`]), so the next operation on it would be refused.
+    Check {
+        /// Each such test, by the kernel's name for it.
+        tests: Vec<String>,
     },
     /// The kernel's failure, or a cancellation.
     Failed(Error),
@@ -173,12 +191,47 @@ fn side_line(
     Ok(held.then_some(line))
 }
 
+/// Whether the kernel's check ([`Body::check`], every test) takes the face `f`, on its whole box, as a
+/// sheet of its own at `tolerance`: the check a body with the face on it gets, its tests of the
+/// surface among them (no corner whose two directions are parallel, no side nearly a point and not
+/// one), decided on the net before the face is put on it.
+fn net_passes(f: &Face, tolerance: f64) -> crate::Result<bool> {
+    let ((u, v), net) = untrimmed_face(f)?;
+    let surface = BSplineSurface::from_gw_nurb(&kernel_surface(u, v, net)?);
+    let sheet = run("surface_cvs::convert_faces", |k| {
+        Ok(sheet_on(k, surface.into(), tolerance)
+            .map(|(b, _)| b)
+            .map_err(status))
+    })??;
+    Ok(Body::new(sheet).check(CheckLevel::All)?.is_valid())
+}
+
+/// Refuses `after`, the record `before` converted, where the kernel's check ([`Body::check`], every
+/// test) finds a test failing there more often than in `before` (each read with its blend faces
+/// `unchecked` as built): the check every modelling operation makes of its result, which a
+/// conversion must pass as well, since the operation after it is refused for what it finds. A body
+/// that fails the check as it comes (an import) may still be converted, as long as the conversion
+/// adds nothing to it. `before` is checked only where `after` fails.
+fn stays_valid(before: &Brep, after: &Body, unchecked: &[usize]) -> Result<(), ConvertRefusal> {
+    let now = after.check(CheckLevel::All)?;
+    if now.is_valid() {
+        return Ok(());
+    }
+    let (was, _) = Body::from_record_unchecked(before, true, unchecked)?;
+    let tests = now.failing_more_than(&was.check(CheckLevel::All)?);
+    if tests.is_empty() {
+        return Ok(());
+    }
+    Err(ConvertRefusal::Check { tests })
+}
+
 /// Planar face `face` of `body` on the net of `sheet`, its one-face sheet as the net edits make it
 /// ([`super::face_sheet`]): the sheet's surface, put on the face's own plane ([`on_own_plane`]), and
 /// its box, and each edge along the side of that box its place in the loop has, from corner to corner
 /// ([`side_line`]). The sheet lists its edges in the face's order and its surface faces the way the
 /// plane does (the kernel's `face_spline_sheet`), so the loop and the shells' uses of the face stay
-/// as they are. `None` where an edge is not proved to run along its side at its own pace and to lie
+/// as they are. `None` where the net does not pass the kernel's check ([`net_passes`]), and where an
+/// edge is not proved to run along its side at its own pace and to lie
 /// on the face it gets, each within its tolerance: the face would not be the net's whole box, which
 /// the net edits ask for.
 ///
@@ -221,7 +274,7 @@ fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> crate::Result<Option<F
         domain: net.domain,
         loops: vec![Loop::Edges { edges: laid }],
     };
-    Ok(untrimmed_face(&f).is_ok().then_some(f))
+    Ok(net_passes(&f, body.tolerance)?.then_some(f))
 }
 
 /// The box face `f`'s trims reach in its surface's parameters ([`solidcore::eval::form::reach`]:
@@ -274,16 +327,19 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
 /// exact NURBS form (module docs), with what was done to each, in the order asked. The record's
 /// faces, edges, vertices and loops keep their indices; every face not asked for stays as it is. A
 /// converted face keeps its box and pcurves, but a planar one that [`super::face_edit_net`] reads
-/// a net of and whose edges run along that net's sides at an even pace, within their tolerances of
-/// the face it gets, which is put on that net, untrimmed ([`on_edit_net`]). A face already on a
+/// a net of, whose edges run along that net's sides at an even pace, within their tolerances of
+/// the face it gets, and whose net passes the kernel's check, which is put on that net, untrimmed
+/// ([`on_edit_net`]). A face already on a
 /// B-spline surface is left as it is and reported so ([`FaceConverted::already`]).
 ///
-/// The result is read by the kernel once before it is given, so a record the kernel would not
-/// take is never returned.
+/// The result is read and checked by the kernel once before it is given ([`stays_valid`]), so a
+/// record the kernel would not take, or whose next operation it would refuse for the conversion, is
+/// never returned.
 ///
 /// # Errors
 /// [`ConvertRefusal`]: no faces, a face past the list, a blend or sweep face, a face whose
-/// record carries no exact NURBS form, and the kernel's failure to read the result.
+/// record carries no exact NURBS form, a result that fails a test of the kernel's check the body
+/// passed, and the kernel's failure to read or check the result.
 pub fn convert_faces(
     body: &Brep,
     faces: &[usize],
@@ -345,7 +401,8 @@ pub fn convert_faces_unchecked(
                         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => {
                             return Err(e.into())
                         }
-                        // no net the net edits take (a hole, five edges, a fold); a record that is
+                        // no net the net edits take (a hole, five edges, a fold) or none the
+                        // kernel makes a sheet on; a record that is
                         // refused is no net either: the plane's own form then says what is wrong
                         Err(_) => None,
                     },
@@ -371,8 +428,11 @@ pub fn convert_faces_unchecked(
             now: surface_kind(&face.surface),
         });
     }
-    // the kernel takes the result as it takes the body
-    Body::from_record_unchecked(&out, true, unchecked)?;
+    // the kernel takes the result as it takes the body, and finds no more wrong with it
+    let (converted, _) = Body::from_record_unchecked(&out, true, unchecked)?;
+    if !report.iter().all(FaceConverted::already) {
+        stays_valid(body, &converted, unchecked)?;
+    }
     Ok((out, report))
 }
 

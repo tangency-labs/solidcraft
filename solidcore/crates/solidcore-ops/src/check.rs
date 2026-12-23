@@ -69,6 +69,35 @@ impl CheckReport {
             })
             .collect()
     }
+
+    /// The tests that fail here more often than in `before`, each once, by the kernel's name
+    /// (`SmSurface::Test #1 Bad Surf FlatCorner`, a line up to its values and its owner); a failure
+    /// without a test's name counts by its whole line. Empty where this check fails nothing `before`
+    /// does not.
+    #[must_use]
+    pub fn failing_more_than(&self, before: &CheckReport) -> Vec<String> {
+        let had = before.failures_by_test();
+        self.failures_by_test()
+            .into_iter()
+            .filter(|(test, times)| had.get(test).is_none_or(|was| times > was))
+            .map(|(test, _)| test.to_owned())
+            .collect()
+    }
+
+    /// How often each test fails, by [`CheckReport::failing_more_than`]'s names.
+    fn failures_by_test(&self) -> BTreeMap<&str, usize> {
+        let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in self.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let end = [" (", " [owner", " [edge"]
+                .iter()
+                .filter_map(|mark| line.find(mark))
+                .min();
+            let test = end.and_then(|end| line.get(..end)).unwrap_or(line);
+            let n = times.entry(test).or_default();
+            *n = n.saturating_add(1);
+        }
+        times
+    }
 }
 
 impl std::fmt::Display for CheckReport {
