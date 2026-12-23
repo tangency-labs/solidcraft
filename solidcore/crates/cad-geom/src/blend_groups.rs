@@ -19,14 +19,52 @@ use cad_values::Vec3;
 /// their faces would fall in one group: the boxes hold their faces, so groups apart hold blends
 /// apart.
 ///
+/// `old` and `new` may be loose boxes: a turned circle boxed by its control points reaches up
+/// to √2 times its radius, so two blends that stay apart can have boxes that meet. Where the
+/// loose boxes do not show the copies apart, the faces are grouped once more, and two whose
+/// boxes meet are joined only if their tight boxes meet too. `tight` gives the tight box of the
+/// face at a place in `new`, or `None` where it has none (the pair then stays joined). Faces
+/// that share an edge or a vertex have tight boxes that meet, so blends that meet stay in one
+/// group. Which copies a face lies near is judged from the boxes of `new` both times.
+///
 /// `false` when a group lies within `tol` of two copies' picks, or of none (a change no copy
 /// explains); `true` otherwise, also when nothing changed. Both the matching and the grouping sort
 /// the boxes along x and sweep them, so the cost is about `n log n` for `n` faces when the boxes
 /// do not pile up along x.
 #[must_use]
-pub fn blends_kept_apart(old: &[Aabb3], new: &[Aabb3], copies: &[Vec<Vec3>], tol: f64) -> bool {
-    let changed = changed_boxes(old, new, tol);
-    let groups = groups_of_meeting(&changed);
+pub fn blends_kept_apart(
+    old: &[Aabb3],
+    new: &[Aabb3],
+    copies: &[Vec<Vec3>],
+    tol: f64,
+    mut tight: impl FnMut(usize) -> Option<Aabb3>,
+) -> bool {
+    let (places, changed): (Vec<usize>, Vec<Aabb3>) =
+        changed_boxes(old, new, tol).into_iter().unzip();
+    let loose = groups_of_meeting(&changed, |_, _| true);
+    if one_copy_each(&changed, &loose, copies, tol) {
+        return true;
+    }
+    // Each changed face's tight box, widened as the loose one is; asked for once, when needed.
+    let mut known: BTreeMap<usize, Option<Aabb3>> = BTreeMap::new();
+    let mut tight_of = |i: usize| {
+        *known.entry(i).or_insert_with(|| {
+            places
+                .get(i)
+                .and_then(|&f| tight(f))
+                .map(|b| b.inflated(tol))
+        })
+    };
+    let groups = groups_of_meeting(&changed, |i, j| match (tight_of(i), tight_of(j)) {
+        (Some(a), Some(b)) => a.meets(&b),
+        _ => true,
+    });
+    one_copy_each(&changed, &groups, copies, tol)
+}
+
+/// Whether every group of `changed` faces, `groups` naming the group of each, lies within `tol`
+/// of the picks of one copy of `copies`, and of no other's.
+fn one_copy_each(changed: &[Aabb3], groups: &[usize], copies: &[Vec<Vec3>], tol: f64) -> bool {
     // The copy each group lies near: one at most, and at least one.
     let mut owner: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     for (b, group) in changed.iter().zip(groups.iter()) {
@@ -48,9 +86,9 @@ pub fn blends_kept_apart(old: &[Aabb3], new: &[Aabb3], copies: &[Vec<Vec3>], tol
     owner.values().all(Option::is_some)
 }
 
-/// The boxes of `new` with no match in `old` within `tol`, each widened by `tol`. Each box of
-/// `old` matches one box of `new` at most.
-fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
+/// The boxes of `new` with no match in `old` within `tol`, each with its place in `new` and
+/// widened by `tol`. Each box of `old` matches one box of `new` at most.
+fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<(usize, Aabb3)> {
     let mut old: Vec<Aabb3> = old.to_vec();
     old.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
     let mut used = vec![false; old.len()];
@@ -59,7 +97,7 @@ fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
         ga.contains(b.min) && ga.contains(b.max) && gb.contains(a.min) && gb.contains(a.max)
     };
     let mut changed = Vec::new();
-    for b in new {
+    for (place, b) in new.iter().enumerate() {
         // The old boxes that can match start within `grown` along x, and stop past it.
         let grown = b.inflated(tol);
         let from = old.partition_point(|o| o.min.x < grown.min.x);
@@ -73,16 +111,16 @@ fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
             .map(|(i, _)| i);
         match found.and_then(|i| used.get_mut(i)) {
             Some(u) => *u = true,
-            None => changed.push(grown),
+            None => changed.push((place, grown)),
         }
     }
     changed
 }
 
-/// For each box of `boxes`, the group it falls in: boxes whose boxes meet, directly or through
-/// others, share one group (a union-find over a sweep along x). A group is named by one of its
-/// boxes' places.
-fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
+/// For each box of `boxes`, the group it falls in: boxes that meet and that `joins` (asked with
+/// their places) joins, directly or through others, share one group (a union-find over a sweep
+/// along x). A group is named by one of its boxes' places.
+fn groups_of_meeting(boxes: &[Aabb3], mut joins: impl FnMut(usize, usize) -> bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&a, &b| {
         let x = |i: usize| boxes.get(i).map_or(f64::INFINITY, |b| b.min.x);
@@ -98,6 +136,9 @@ fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
             }
             if a.meets(b) {
                 let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if ri == rj || !joins(i, j) {
+                    continue;
+                }
                 if let Some(slot) = parent.get_mut(ri) {
                     *slot = rj;
                 }
@@ -154,14 +195,14 @@ mod tests {
             cube(10.5, 9.5, 9.0, 1.0),
             cube(22.0, 9.0, 9.0, 2.0),
         ];
-        assert!(blends_kept_apart(&old, &apart, &copies, tol));
+        assert!(blends_kept_apart(&old, &apart, &copies, tol, |_| None));
         let meeting = [
             top,
             cube(10.0, 9.0, 9.0, 2.0),
             cube(11.5, 9.0, 9.0, 11.0),
             cube(22.0, 9.0, 9.0, 2.0),
         ];
-        assert!(!blends_kept_apart(&old, &meeting, &copies, tol));
+        assert!(!blends_kept_apart(&old, &meeting, &copies, tol, |_| None));
     }
 
     /// A face whose box moved by less than the tolerance is one the blends left alone; moved by
@@ -173,16 +214,48 @@ mod tests {
         let copies = vec![vec![Vec3::new(1.0, 1.0, 1.0)]];
         let round = cube(0.0, 0.0, 0.0, 2.0);
         let nudged = cube(100.0 + 0.5e-6, 0.0, 0.0, 5.0);
-        assert!(blends_kept_apart(&[wall], &[nudged, round], &copies, tol));
+        assert!(blends_kept_apart(
+            &[wall],
+            &[nudged, round],
+            &copies,
+            tol,
+            |_| None
+        ));
         let moved = cube(100.1, 0.0, 0.0, 5.0);
-        assert!(!blends_kept_apart(&[wall], &[moved, round], &copies, tol));
+        assert!(!blends_kept_apart(
+            &[wall],
+            &[moved, round],
+            &copies,
+            tol,
+            |_| None
+        ));
     }
 
     /// No face changed (nothing to judge) is kept; a change with no copies is not.
     #[test]
     fn nothing_changed_is_kept() {
         let wall = cube(0.0, 0.0, 0.0, 5.0);
-        assert!(blends_kept_apart(&[wall], &[wall], &[], 1e-6));
-        assert!(!blends_kept_apart(&[], &[wall], &[], 1e-6));
+        assert!(blends_kept_apart(&[wall], &[wall], &[], 1e-6, |_| None));
+        assert!(!blends_kept_apart(&[], &[wall], &[], 1e-6, |_| None));
+    }
+
+    /// Two copies' faces whose loose boxes meet are kept apart when their tight boxes do not,
+    /// and not when the tight boxes meet too or one of the faces has none.
+    #[test]
+    fn loose_boxes_that_meet_are_judged_again_by_tight_ones() {
+        let tol = 1e-6;
+        let copies = vec![
+            vec![Vec3::new(0.5, 0.5, 0.5)],
+            vec![Vec3::new(5.5, 0.5, 0.5)],
+        ];
+        let loose = [cube(0.0, 0.0, 0.0, 4.0), cube(3.0, 0.0, 0.0, 4.0)];
+        let apart = [cube(0.0, 0.0, 0.0, 2.0), cube(5.0, 0.0, 0.0, 2.0)];
+        let meeting = [cube(0.0, 0.0, 0.0, 4.0), cube(3.0, 0.0, 0.0, 4.0)];
+        let judged = |tight: &[Aabb3]| {
+            blends_kept_apart(&[], &loose, &copies, tol, |f| tight.get(f).copied())
+        };
+        assert!(judged(&apart));
+        assert!(!judged(&meeting));
+        assert!(!judged(&apart[..1]));
     }
 }

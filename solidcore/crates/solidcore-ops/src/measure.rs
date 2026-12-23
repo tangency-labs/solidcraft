@@ -2365,6 +2365,21 @@ impl Body {
         })
     }
 
+    /// Record face `face`'s tight box, least corner then greatest
+    /// ([`solidcore::query::api_queries::face_tight_reach_box`]): [`Body::face_boxes`]' box of one
+    /// face, made from its tight box. The body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error for a face it cannot
+    /// box.
+    pub fn face_tight_box(&self, order: &Order, face: usize) -> Result<[[f64; 3]; 2]> {
+        let f = order::face(order, face)?;
+        let x = read_body("face_tight_box", self, |k, b| {
+            q::face_tight_reach_box(k, b, f)
+        })?;
+        Ok([array(x.min()), array(x.max())])
+    }
+
     /// The rim of record faces `faces`: the record edges with a face of the set on one side only,
     /// in record order. A seam (its face on both sides) and an edge between two faces of the set
     /// are not on it, whether the faces meet smoothly there or not. Empty when the faces close up

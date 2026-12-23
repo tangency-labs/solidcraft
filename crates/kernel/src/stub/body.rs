@@ -1373,7 +1373,7 @@ impl Body {
     /// Whether blends made in one call on `before` kept to their copies: never in the stub
     /// build, so the copies are blended one by one.
     #[must_use]
-    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>], _reach: Option<f64>) -> bool {
         unanswered("Body::blends_kept_apart_from", false)
     }
 

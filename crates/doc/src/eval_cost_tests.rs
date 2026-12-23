@@ -21861,3 +21861,103 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         }
     }
 }
+
+/// Circular hole/chamfer replay: distinguish repeated whole-body blends from the
+/// joint path without relying on elapsed time, and compare the resulting solid.
+#[test]
+fn circular_hole_chamfer_replay_work_and_result() {
+    for (count, radius) in [(8usize, 20.0), (17, 20.0), (17, 40.0)] {
+        let run = |together: bool, min: usize| {
+            let mut doc = Document::new("Circular holes");
+            block(&mut doc, "Plate", Vec3::ZERO, [100.0, 100.0, 10.0]);
+            let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "hole", "position": [50.0 + radius, 50, 10], "direction": [0, 0, -1],
+                "diameter": "6", "depth": "10"
+            }))
+            .unwrap();
+            let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+            let chamfer: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "chamfer", "edges": [[53.0 + radius, 50, 10], [53.0 + radius, 50, 0]], "distance": "1"
+            }))
+            .unwrap();
+            let chamfer = doc.add_feature(chamfer, Some("Rims")).unwrap();
+            let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern", "features": [hole, chamfer],
+                "pattern": {"type": "circular", "origin": [50, 50, 0], "axis": [0, 0, 1],
+                            "count": count.to_string(), "angle": "360 deg"},
+                "blend_copies_together": together
+            }))
+            .unwrap();
+            doc.add_feature(pattern, Some("Holes")).unwrap();
+            super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+            super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+            super::PATTERN_COPY_BLENDS.with(|c| c.set(0));
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{count}, {together}: {:?}", model.results);
+            assert_eq!(model.state().bodies.len(), 1);
+            let body = &model.state().bodies[0].body;
+            assert!(body.topology().open_face_shells().is_empty(), "{count}, radius {radius}: open shell");
+            assert!(body.validity().is_empty(), "{count}, radius {radius}: {:?}", body.validity());
+            // Each face's name with its centre: the same name must sit on the same face.
+            let centres = crate::naming::face_centres(&model.state().bodies[0]).unwrap();
+            let mut names: Vec<(String, Vec3)> = crate::naming::face_names(&model.state().bodies[0]).iter().cloned().zip(centres).collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)).then(a.1.y.total_cmp(&b.1.y)).then(a.1.z.total_cmp(&b.1.z)));
+            (
+                body.face_count(),
+                body.volume_at(1e-3).unwrap(),
+                super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get),
+                super::FILLET_FIRST_COPIES_REDONE.with(Cell::get),
+                names,
+                super::PATTERN_COPY_BLENDS.with(Cell::get),
+            )
+        };
+        let same_faces = |a: &[(String, Vec3)], b: &[(String, Vec3)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).length() < 1e-6)
+        };
+        let sequential = run(false, usize::MAX);
+        let named_sequential = run(true, usize::MAX);
+        // A pattern saved without the field stays one by one, chamfers too.
+        let saved = run(false, super::FILLET_COPIES_TOGETHER);
+        assert!(same_faces(&saved.4, &sequential.4), "{:?} against {:?}", saved.4, sequential.4);
+        assert_eq!(saved.0, sequential.0);
+        assert!((saved.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+        assert_eq!((saved.2, saved.3, saved.5), (0, 0, count - 1));
+        let joint = run(true, super::FILLET_COPIES_TOGETHER);
+        assert!(same_faces(&joint.4, &named_sequential.4), "{:?} against {:?}", joint.4, named_sequential.4);
+        // For eight disjoint holes: cylinder radius 3, depth 10, and two
+        // 1 mm deep conical annuli per hole. Each annulus removes
+        // pi * ((4^2 + 4*3 + 3^2)/3 - 3^2) = 10*pi/3 mm^3.
+        // At seventeen copies the centres are 40*sin(pi/17) < 8 mm apart:
+        // neighbouring chamfers overlap, so that independent-hole formula
+        // does not apply. Keep that input to verify the guarded sequential
+        // fallback preserves its result and names.
+        if count == 8 || radius == 40.0 {
+            let expected = 100_000.0 - count as f64 * std::f64::consts::PI * (90.0 + 20.0 / 3.0);
+            assert!((joint.1 - expected).abs() < 0.1, "volume {}, expected {expected}", joint.1);
+        }
+        assert_eq!(sequential.2, 0);
+        // The seventeen holes at radius 20 have overlapping
+        // 4 mm mouths (40*sin(pi/17) < 8), so the batching guard must
+        // fall back. At radius 40 even seventeen mouths are separated:
+        // 80*sin(pi/17) > 8. The second call then holds count-2 copies.
+        let disjoint = count == 8 || radius == 40.0;
+        assert_eq!(joint.2, if disjoint { count - 2 } else { 0 });
+        assert_eq!(joint.3, usize::from(!disjoint));
+        // Blends asked of the kernel. The pattern has count-1 copies (the
+        // source is not one), each with both rims on the one plate, so one
+        // by one they take count-1 blends: 7 of 8 holes, 16 of 17.
+        // Apart: the first copy's blend and one joint blend of the other
+        // count-2, so 2 at either count. Overlapping: the same two (the
+        // joint one is tried and not kept), then all count-1 copies in
+        // turn, the first one again: 2 + 16 = 18 for 17 holes.
+        let one_by_one = count - 1;
+        assert_eq!(sequential.5, one_by_one);
+        assert_eq!(named_sequential.5, one_by_one);
+        assert_eq!(joint.5, if disjoint { 2 } else { 2 + one_by_one });
+        assert_eq!(joint.0, sequential.0);
+        assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+    }
+}

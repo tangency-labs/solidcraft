@@ -11421,6 +11421,125 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
 
+/// #36815 review: a pattern saved without `blend_copies_together` chamfers its copies one by
+/// one, so each face keeps the name by its place (`F4:face:<k>`) that later steps picked it by.
+/// The fixture: a 34 x 34 x 10 mm block, a pocket of radius 4 and depth 4.88 at x = 8.664 with a
+/// 0.322 mm chamfer on its rim, both 4 times around Z, then Offset Face by 0.05 on the chamfer
+/// of the copy at (0, -8.664). Saved by the 0.69.0 release, with the field taken out of the
+/// pattern before the Offset Face was added, as an older release left it.
+///
+/// Heights: a chamfer from radius 4 at z = 9.678 to radius 4.322 at z = 10 has its area's centre
+/// `0.322 (4 + 2 * 4.322) / (3 * 8.322)` above its foot, at z = 9.84108. Offset 0.05 into the
+/// pocket it is the cone `r = 4 + z - 9.678 - 0.05 √2`, from z = 9.748711 to radius 4.251289 at
+/// the top: centre z = 9.87563, and its wall's z = (5.12 + 9.748711) / 2 = 7.43436 where the
+/// others' is (5.12 + 9.678) / 2 = 7.399. The top face is the square less three holes of radius
+/// 4.322 and the one of radius 4.251289 at y = -8.664: its area's centre is at y = -0.017874.
+#[test]
+fn a_pattern_of_chamfers_saved_without_joint_blends_keeps_its_names_on_their_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-chamfer-by-place-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s.settle_recheck(true);
+    let got = run(&mut s, "model.faces", json!({"body": "Block"}));
+    let faces = got["faces"].as_array().expect("the block's faces");
+    let (a, low, high, wall, cut_wall) = (8.664, 9.84108, 9.87563, 7.399, 7.43436);
+    let expected: [(&str, [f64; 3]); 18] = [
+        ("F1:+x", [17.0, 0.0, 5.0]),
+        ("F1:-x", [-17.0, 0.0, 5.0]),
+        ("F1:+y", [0.0, 17.0, 5.0]),
+        ("F1:-y", [0.0, -17.0, 5.0]),
+        ("F1:+z", [0.0, -0.017874, 10.0]),
+        ("F1:-z", [0.0, 0.0, 0.0]),
+        // The original, at +X.
+        ("F2:bottom", [a, 0.0, 5.12]),
+        ("F2:side", [a, 0.0, wall]),
+        ("F3:blend(F1:+z|F2:side)", [a, 0.0, low]),
+        // The copies at +Y, -X and -Y.
+        ("F2:bottom@F4.1", [0.0, a, 5.12]),
+        ("F2:side@F4.1", [0.0, a, wall]),
+        ("F4:face:7", [0.0, a, low]),
+        ("F2:bottom@F4.2", [-a, 0.0, 5.12]),
+        ("F2:side@F4.2", [-a, 0.0, wall]),
+        ("F4:face:3", [-a, 0.0, low]),
+        ("F2:bottom@F4.3", [0.0, -a, 5.12]),
+        ("F2:side@F4.3", [0.0, -a, cut_wall]),
+        ("F4:face:0", [0.0, -a, high]),
+    ];
+    assert_eq!(faces.len(), expected.len(), "{got}");
+    for (name, at) in expected {
+        let face = faces.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no face `{name}`: {got}"));
+        for (k, want) in at.iter().enumerate() {
+            let c = face["centroid"][k].as_f64().expect("a centre");
+            assert!((c - want).abs() < 1e-3, "`{name}` is at {}, not {at:?}", face["centroid"]);
+        }
+    }
+}
+
+/// #36815 review: a pattern's copies of a round that nearly touch are rounded as one by one. A
+/// hexagonal boss (corners 4 from its centre, one towards +X, 6.48 high) stands 13.407 from the Z
+/// axis on a 40 x 40 x 10 block, with a 1.02 round on its six foot edges, 8 times around Z. The
+/// rounds' outer corners are 4 + 1.02 · 2/√3 = 5.1778 from each centre, and the one at 120°
+/// reaches `y = 2√3 + 1.02 = 4.4841` at `x = 13.407 - 5.1778 / 2 = 10.8181`, past the plane at
+/// 22.5° between the two bosses (`y = x tan 22.5° = 4.4810`): neighbours' rounds overlap.
+///
+/// Eight separate bosses would be `16000 + 8 (6.48 · 24√3 + 24 · 1.02² (1 - π/4) +
+/// 4√3 · 1.02³ (5/6 - π/4))`: the block, each prism, and each round's section along the six sides
+/// with its mitred corners. Where rounds overlap the body can only have less, by no more than the
+/// rounds. The exact figure there is the one-by-one blend's, built here from the same design.
+#[test]
+fn a_pattern_of_rounds_that_nearly_touch_is_the_one_by_one_body() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [13.407, 0], "radius": 4, "sides": 6, "angle": 0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 6.48, "operation": "join", "name": "Boss"}));
+    // The middle of each foot edge: 2√3 from the centre, towards 30°, 90° and so on.
+    let h = 3.0_f64.sqrt();
+    let edges: Vec<[f64; 3]> =
+        [[3.0, h], [0.0, 2.0 * h], [-3.0, h], [-3.0, -h], [0.0, -2.0 * h], [3.0, -h]].iter().map(|[x, y]| [13.407 + x, *y, 10.0]).collect();
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.02, "tangent_chain": false, "name": "Foot"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss", "Foot"], "axis": "Z", "count": 8}));
+    let mut old = s.doc.as_ref().clone();
+    let pattern = old.features.last().unwrap().id;
+    let solidcraft_doc::FeatureKind::Pattern { blend_copies_together, .. } = &mut old.feature_mut(pattern).unwrap().kind else {
+        panic!("not a pattern");
+    };
+    assert!(*blend_copies_together, "a new pattern");
+    *blend_copies_together = false;
+    let mut one_by_one = Session { doc: old.into(), ..Default::default() };
+    one_by_one.refresh();
+
+    // Volume, centre of mass, and the faces each copy has (by the eighth their centres are in).
+    let read = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let body = &measured["bodies"][0];
+        assert_eq!(body["closed"].as_bool(), Some(true), "{measured}");
+        let com: Vec<f64> = body["center_of_mass"].as_array().expect("a centre").iter().filter_map(Value::as_f64).collect();
+        let faces = run(s, "model.faces", json!({"body": "Plate"}));
+        let mut per_copy = [0usize; 8];
+        for face in faces["faces"].as_array().expect("faces") {
+            if face["name"].as_str().is_some_and(|n| n.starts_with("F1:")) {
+                continue;
+            }
+            let (x, y) = (face["centroid"][0].as_f64().expect("x"), face["centroid"][1].as_f64().expect("y"));
+            let eighth = (y.det_atan2(x) / (PI / 4.0)).round().rem_euclid(8.0) as usize;
+            per_copy[eighth % 8] += 1;
+        }
+        (body["volume_mm3"].as_f64().expect("a volume"), com, per_copy)
+    };
+    let (volume, com, per_copy) = read(&mut s);
+    let (volume_one, _, per_copy_one) = read(&mut one_by_one);
+    assert!((volume - volume_one).abs() <= 1e-7 * volume_one, "{volume} against {volume_one}");
+    assert_eq!(per_copy, per_copy_one);
+    assert!(com[0].abs() < 1e-6 && com[1].abs() < 1e-6, "eight equal copies are centred: {com:?}");
+    let r: f64 = 1.02;
+    let round = 24.0 * r * r * (1.0 - PI / 4.0) + 4.0 * h * r * r * r * (5.0 / 6.0 - PI / 4.0);
+    let apart = 16_000.0 + 8.0 * (6.48 * 24.0 * h + round);
+    assert!(volume < apart + 1e-6 && volume > apart - 8.0 * round, "{volume} against {apart}");
+}
+
 /// #31189: a triangular tool of the plate's height against its slanted wall, its side along that
 /// wall 8e-6 outside the plate's and its other side 9° off, leaving the corner the two share
 /// 8e-6 below it. The caps of the two are flush.

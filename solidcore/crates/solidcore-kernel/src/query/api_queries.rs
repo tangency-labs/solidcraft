@@ -29,6 +29,7 @@
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
+//! | [`face_tight_reach_box`] | not upstream: [`face_reach_box`] from the face's tight box |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
 //!
@@ -1009,6 +1010,20 @@ pub fn face_cylinder_band(
         axis,
         range,
     }))
+}
+
+/// [`face_reach_box`] made from the face's tight box: it costs more to make, and it does not
+/// reach past a turned circle as far as the control points do (not upstream).
+///
+/// # Errors
+///
+/// As [`face_reach_box`].
+pub fn face_tight_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
+    let mut x = face_bounding_box(k, brep, face, true)?;
+    x.expand_absolute(
+        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
+    );
+    Ok(x)
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
