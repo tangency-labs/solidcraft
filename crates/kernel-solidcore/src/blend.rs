@@ -180,8 +180,40 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
+    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b)).and_then(|b| joined(body, b));
     or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
+}
+
+/// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
+/// seam makes none. Where a seam turns by a few thousandths of a degree the two rounds lie almost
+/// on each other, and their mitre may be found for one of them only (#36217): the other runs on
+/// past it, its edges a loop of their own inside the sheet that no check of a sheet minds.
+fn joined(input: &Body, b: Body) -> Result<Body> {
+    if !b.is_surface() || open_loops(&b)? <= open_loops(input)? {
+        return Ok(b);
+    }
+    Err(KernelError::Failed(
+        "the rounds come apart where the seam turns very slightly: make the seam straight there, or its turn larger, or use a round of constant radius".into(),
+    ))
+}
+
+/// How many separate runs the open edges of `body` make, read from its topology.
+fn open_loops(body: &Body) -> Result<usize> {
+    body.require_brep("open boundary edges")?;
+    // Each run as the vertices its edges end at; a closed edge may have none.
+    let mut runs: Vec<Vec<u32>> = Vec::new();
+    for e in body.record().edges.iter().filter(|e| e.uses.len() == 1) {
+        let mut run: Vec<u32> = e.vertices.to_vec();
+        runs.retain(|other| {
+            let meets = other.iter().any(|v| run.contains(v));
+            if meets {
+                run.extend(other);
+            }
+            !meets
+        });
+        runs.push(run);
+    }
+    Ok(runs.len())
 }
 
 /// `plain` (a blend of `edges` as SMLib builds it), and where SMLib refuses the blend of a
