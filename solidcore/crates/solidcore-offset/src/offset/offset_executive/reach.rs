@@ -5222,6 +5222,8 @@ fn section_circle(at: Vec3, n: Vec3, q: &Implicit, tolerance: f64) -> Option<(Ve
 pub(super) struct SectionsApart {
     /// The way the plane moves, a unit vector.
     pub(super) up: Vec3,
+    /// How far it moves.
+    pub(super) rise: f64,
     /// The cone's circle: its centre and radius, and the radius's change per unit of height
     /// along `up`, below 0.
     pub(super) side: (Vec3, f64, f64),
@@ -5278,9 +5280,69 @@ pub(super) fn sections_apart(
     let left = straight == 0.0 && side.2 < 0.0 && side.1 > tolerance && apart > tolerance;
     Ok(left.then_some(SectionsApart {
         up,
+        rise: up.dot(new.point - old.point),
         side,
         wall: (centre, radius),
     }))
+}
+
+/// (not in the fork, solidcraft#29693) Whether the band of the cylinder `wall` (a point of its
+/// axis and its radius) along `up`, between the heights `heights` over that point, lies more than
+/// `tolerance` (less than 0: up to so far past the face) inside the material of the face on `surface` whose outward normal at `at` is
+/// `outward`. Exact for a plane, and for a cone or cylinder whose axis runs along `up`, where the
+/// two are circles about fixed centres at each height, of radii linear in it: the band's two ends
+/// decide. For another surface, whether [`beyond_surface`] proves it of the band's box; `false`
+/// where nothing is decided.
+///
+/// # Errors
+///
+/// Those of the surface's exact class.
+pub(super) fn band_within(
+    k: &Kernel,
+    surface: &Surface,
+    (at, outward): (Vec3, Vec3),
+    up: Vec3,
+    (centre, radius): (Vec3, f64),
+    heights: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let ends = heights.map(|h| centre + up * h);
+    match exact_class(k, surface, tolerance)? {
+        Some(Exact::Plane(plane)) => {
+            let out = if plane.normal.dot(outward) > 0.0 {
+                plane.normal
+            } else {
+                plane.normal * -1.0
+            };
+            // the farthest a circle square to `up` reaches along the normal
+            let reach = radius * out.cross(up).length();
+            return Ok(ends
+                .iter()
+                .all(|&p| out.dot(p - plane.point) + reach < -tolerance));
+        }
+        Some(Exact::Quadric(q)) => {
+            let sections = ends.map(|p| section_circle(p, up, &q, tolerance));
+            if let [Some(low), Some(high)] = sections {
+                let across = at - low.0;
+                let solid_inside = (across - up * across.dot(up)).dot(outward) > 0.0;
+                return Ok([(ends[0], low), (ends[1], high)]
+                    .iter()
+                    .all(|(p, (other, r, _))| {
+                        let d = (*p - *other).length();
+                        let room = if solid_inside {
+                            r - d - radius
+                        } else {
+                            d - r - radius
+                        };
+                        *r > 0.0 && room > tolerance
+                    }));
+            }
+        }
+        _ => {}
+    }
+    let grow = tolerance.max(0.0);
+    let extent = super::covered_recess::band_box(centre, up, radius, heights, grow);
+    beyond_surface(k, surface, at, outward * -1.0, &extent, grow)
 }
 
 /// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards

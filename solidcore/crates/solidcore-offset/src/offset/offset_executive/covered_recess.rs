@@ -157,7 +157,13 @@ pub(super) fn outward_normal(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(
 
 /// The box of the band of a cylinder of radius `r` about the axis through `origin` along
 /// the unit `axis`, between the heights `h0` and `h1` on it, grown by `grow`.
-fn band_box(origin: Point3, axis: Vec3, r: f64, [h0, h1]: [f64; 2], grow: f64) -> Extent3d {
+pub(super) fn band_box(
+    origin: Point3,
+    axis: Vec3,
+    r: f64,
+    [h0, h1]: [f64; 2],
+    grow: f64,
+) -> Extent3d {
     let ends = [origin + axis * h0, origin + axis * h1];
     let reach = |a: f64| r * (1.0 - a * a).max(0.0).sqrt() + grow;
     let (rx, ry, rz) = (reach(axis.x), reach(axis.y), reach(axis.z));

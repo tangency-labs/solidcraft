@@ -6855,6 +6855,88 @@ fn a_notched_cones_top_raised_past_its_tip_is_refused() {
     }
 }
 
+/// The cone with one rim notch at `angle`, up to `height`, cut by a flat: what is left has
+/// x < `at` - `lean` (z - 50), a plane that leans in over the top as it goes up.
+#[allow(clippy::disallowed_methods)] // the flat's placement, not ops geometry
+fn part_of_a_notched_cone(height: f64, angle: f64, at: f64, lean: f64) -> Body {
+    let cone = cone_with_notches(height, &[rim_notch(angle)], height, 1.0);
+    let off = make_box([0.0, -100.0, -200.0], [200.0, 200.0, 400.0]).unwrap();
+    let n = (1.0 + lean * lean).sqrt();
+    off.transform(&[
+        [1.0 / n, 0.0, lean / n, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-lean / n, 0.0, 1.0 / n, 0.0],
+        [at, 0.0, 50.0, 1.0],
+    ])
+    .unwrap();
+    crate::boolean::boolean(cone, off, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The top of a cone with a flat down its side and a notch in what is left of its rim raised past
+/// the 4 where the notch leaves the rim. Where the flat stays clear of the notch's cylinder
+/// up to the window's top, z = 54, and of the rim beside it at z = 58, the solid is the taller cone
+/// cut the same way. Where it does not, the window has no whole side to lie in (a flat at
+/// x = 2 - 0.5 (z - 50) passes x = 0, the notch's axis, at z = 54), or the rim's end has moved past
+/// the notch (at 120 degrees, a flat at x = -0.4 (z - 50) cuts the rim r 7.6 at 115 degrees, past
+/// the notch's corner at 113), or the top no longer reaches the flat (x = 5, and a rim r 4.6 at
+/// z = 68): the move is refused naming the 4, not a loop that does not close.
+#[test]
+fn a_notched_cones_top_beside_a_flat_rises_or_names_the_room() {
+    all_fixes();
+    let top = |b: &Body, angle: f64| {
+        let o = order(b);
+        // on the top, well inside either part
+        let x = if angle < 100.0 { -5.0 } else { -6.0 };
+        (through(b, &o, [x, 0.0, 50.0]), o)
+    };
+    for (angle, at, lean, d) in [
+        (120.0, 0.0, 0.0, 8.0),
+        (120.0, 0.0, 0.3, 8.0),
+        (180.0, 0.0, 0.5, 8.0),
+        (90.0, 2.0, 0.0, 8.0),
+        (90.0, 2.0, 0.1, 8.0),
+        (180.0, 5.0, 0.0, 8.0),
+        (180.0, 5.0, 0.0, 15.0),
+    ] {
+        let b = part_of_a_notched_cone(50.0, angle, at, lean);
+        let (face, o) = top(&b, angle);
+        offset_faces(&b, &o, &[face], d)
+            .unwrap_or_else(|e| panic!("{angle} {at} {lean} {d}: {e:?}"));
+        let built = part_of_a_notched_cone(50.0 + d, angle, at, lean);
+        let (got, want) = (volume(&b), volume(&built));
+        assert!(
+            rel(got, want) < 1e-9,
+            "{angle} {at} {lean} {d}: {got} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap(), built.counts().unwrap());
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+    }
+    for (angle, at, lean, d) in [
+        (90.0, 0.0, 0.0, 8.0),
+        (90.0, 2.0, 0.2, 8.0),
+        (90.0, 2.0, 0.5, 8.0),
+        (90.0, 2.0, 1.0, 8.0),
+        (120.0, 0.0, 0.4, 8.0),
+        (120.0, 0.0, 0.5, 8.0),
+        (180.0, 5.0, 0.0, 50.0 / 3.0),
+        (180.0, 5.0, 0.0, 18.0),
+        (180.0, 5.0, 0.0, 30.0),
+    ] {
+        let b = part_of_a_notched_cone(50.0, angle, at, lean);
+        let (face, o) = top(&b, angle);
+        match offset_faces(&b, &o, &[face], d) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::PastSide { largest },
+                ..
+            }) => assert!((largest - 4.0).abs() < 1e-9, "{largest}"),
+            other => panic!("{angle} {at} {lean} {d}: {other:?}"),
+        }
+    }
+}
+
 /// A cylinder r 10 with the same notch in its rim has a side that never narrows: its top moves
 /// up and the notch stays open. V = pi 100 (50 + d) less the notch's lens (10 + d) high.
 #[test]

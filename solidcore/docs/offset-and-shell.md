@@ -705,7 +705,9 @@ tolerance), then rebuilds the side, the end and the notch's wall round the close
 side and the wall meet. It is the mirror of a recess the move covers
 (`offset_executive/covered_recess.rs`). Anything else at such a corner keeps
 the refusal that names how far the face can go (`OffsetRefusal::PastSide`): circles that touch, a
-notch whose floor the side cuts through, a side or a wall on another surface.
+notch whose floor the side cuts through, a side or a wall on another surface, and another face that
+ends the rim (a flat down the side) unless it is proved clear of the hole and the raised rim still
+reaches it (`a_notched_cones_top_beside_a_flat_rises_or_names_the_room`).
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's

@@ -7,7 +7,7 @@ use std::f64::consts::{PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
-use crate::{Body, BoolOp, boolean, cylinder, measure, offset_faces, revolve};
+use crate::{Body, BoolOp, boolean, box_solid, cylinder, measure, offset_faces, revolve};
 
 /// The issue's part: a cone r 25 to 10 over 50 mm, with a notch r 1.2 whose axis is 10 mm from
 /// the cone's, cut down 10 mm from its top.
@@ -59,7 +59,8 @@ fn a_cone_top_rises_past_its_rim_notch() {
 /// The notch ends where the cone's side has drawn in to its far wall, 25 - 0.3 z = 10 - 1.2, at
 /// z = 54. A top raised just that far touches the notch in one point, and a notch only down to
 /// z = 47 is cut through its floor by the side, so it closes into no hole however far the top goes.
-/// The local move makes neither, and the refusal says how far it can go: 4 mm.
+/// The local move makes neither, and the refusal says how far it can go: 4 mm. So it does for the
+/// cone cut off at y = -5 raised 18 mm, to a top of radius 4.6 that no longer reaches the cut.
 #[test]
 fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
     for (floor, d) in [(40.0, 4.0), (40.0, 4.000_01), (47.0, 4.0), (47.0, 4.001), (47.0, 8.0)] {
@@ -69,4 +70,11 @@ fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
             "floor {floor}, {d}: {e}"
         );
     }
+    let off = box_solid(Vec3::new(-30.0, -35.0, -5.0), Vec3::new(30.0, -5.0, 55.0)).unwrap();
+    let half = boolean(&notched_cone(), &off, BoolOp::Cut).unwrap().unwrap();
+    let e = offset_faces(&half, &[Vec3::new(0.0, 0.0, 50.0)], 18.0).unwrap_err().to_string();
+    assert!(
+        e.ends_with("the face would move past the curved face beside it; keep the distance below 4 mm in magnitude"),
+        "cut off at y = -5, 18: {e}"
+    );
 }

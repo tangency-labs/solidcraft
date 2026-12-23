@@ -41,8 +41,10 @@
 //!
 //! **Where it declines** (the move is refused at the corner, as before, naming how far it
 //! can go): the circles touch in the new plane or lie apart by no more than the tolerance;
-//! the chain is not closed (the window would run into the recess's floor); S's seam ends in
-//! the recess (the local operation turns it clear and tries again); any other surface.
+//! the chain is not closed (the window would run into the recess's floor); another face that ends
+//! F's rim, a flat down the side for one, is not proved clear of the window and of the rim
+//! beside it ([`reach::band_within`]), or the new rim no longer reaches it; S's seam ends in the
+//! recess (the local operation turns it clear and tries again); any other surface.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -84,6 +86,10 @@ pub(crate) struct LeftRecess {
     arcs: Vec<EdgeId>,
     /// S's edges with W: the window's part below the old plane.
     window: Vec<EdgeId>,
+    /// The corners of F, S and W: no image.
+    corners: Vec<VertexId>,
+    /// The other faces that end F's rim beside S and that S's circle in the new plane has left.
+    parted: Vec<FaceId>,
     /// W's own seam.
     seam: EdgeId,
     /// The closed curve in which S's surface and W's meet, from W's seam round to it.
@@ -264,18 +270,27 @@ impl OffsetExecutive {
                 if found.iter().any(|r| r.wall == w) {
                     continue;
                 }
-                if let Some((recess, corners)) = self.left_recess(k, original, f, new, w)? {
-                    self.edge_bounds.cover([], corners);
-                    found.push(recess);
-                }
+                found.extend(self.left_recess(k, original, f, new, w)?);
             }
+        }
+        // a face the new rim no longer reaches is a recess left behind too, or the rim has lost
+        // an end this event does not make
+        loop {
+            let walls: Vec<FaceId> = found.iter().map(|r| r.wall).collect();
+            found.retain(|r| r.parted.iter().all(|g| walls.contains(g)));
+            if found.len() == walls.len() {
+                break;
+            }
+        }
+        for r in &found {
+            self.edge_bounds.cover([], r.corners.iter().copied());
         }
         self.left_recesses = found;
         Ok(())
     }
 
     /// The recess with wall `w` in the rim of moved face `f`, where the move onto `new` leaves
-    /// it behind, and its corners with F and S; `None` otherwise.
+    /// it behind; `None` otherwise.
     fn left_recess(
         &self,
         k: &Kernel,
@@ -283,7 +298,7 @@ impl OffsetExecutive {
         f: FaceId,
         new: &Surface,
         w: FaceId,
-    ) -> Result<Option<(LeftRecess, Vec<VertexId>)>> {
+    ) -> Result<Option<LeftRecess>> {
         let stays = |g: FaceId| !self.moved_faces.contains(&g) && !self.shell_faces().contains(&g);
         // W's edges: with F, with one side S that both F and W meet, and its own seam
         let w_edges = edges_across(original, w)?;
@@ -375,16 +390,92 @@ impl OffsetExecutive {
         let Some(curve) = window(k, &sections, from, tol)? else {
             return Ok(None);
         };
+        let Some(parted) = self.holds_window(k, original, [f, s, w], &corners, &sections)? else {
+            return Ok(None);
+        };
         let recess = LeftRecess {
             moved: f,
             side: s,
             wall: w,
             arcs,
             window: below,
+            corners,
+            parted,
             seam,
             curve,
         };
-        Ok(Some((recess, corners)))
+        Ok(Some(recess))
+    }
+
+    /// The faces that end F's rim beside S and that S's circle in the new plane has left, or only
+    /// touches; `None` where S, extended to the new plane, is not proved to hold the whole
+    /// window. That takes, of every other face that ends F's rim (a flat down the side, another
+    /// recess), that it stays and has within its material:
+    /// - the recess's cylinder, from the old plane up to the window's top (the window's part below
+    ///   the old plane is S's own edge already);
+    /// - the new rim at the angles of the recess's `corners` about S's axis, so that the pieces of
+    ///   the rim either side of the recess still run the way they did.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the normals and the surfaces' exact classes.
+    fn holds_window(
+        &self,
+        k: &Kernel,
+        original: &Brep,
+        [f, s, w]: [FaceId; 3],
+        corners: &[VertexId],
+        sections: &SectionsApart,
+    ) -> Result<Option<Vec<FaceId>>> {
+        let mut rim: Vec<VertexId> = Vec::new();
+        for (e, across) in edges_across(original, s)? {
+            if across.contains(&f) {
+                let (from, to) = edge::start_end_vertices(original, e)?;
+                rim.extend([from, to].into_iter().flatten());
+            }
+        }
+        let ((axis, radius, slope), (centre, r)) = (sections.side, sections.wall);
+        let up = sections.up;
+        let away = |p: Vec3| (p - axis) - up * (p - axis).dot(up);
+        // each a cylinder about `up` and a stretch of heights over its centre
+        let window_top = (away(centre).length() - r - radius) / slope;
+        let mut bands = vec![(sections.wall, [-sections.rise, window_top])];
+        for &v in corners {
+            let towards = away(crate::topology::vertex::point(original, v)?).unitize()?;
+            bands.push(((axis + towards * radius, 0.0), [0.0, 0.0]));
+        }
+        let tol = original.tolerance();
+        let mut parted = Vec::new();
+        for (e, across) in edges_across(original, s)? {
+            let (from, to) = edge::start_end_vertices(original, e)?;
+            if ![from, to].into_iter().flatten().any(|v| rim.contains(&v)) {
+                continue;
+            }
+            for g in across {
+                if g == f || g == w {
+                    continue;
+                }
+                let (Some(surface), Some(outward)) = (
+                    face2::surface(original, g)?,
+                    outward_normal(k, original, g)?,
+                ) else {
+                    return Ok(None);
+                };
+                if self.moved_faces.contains(&g) {
+                    return Ok(None);
+                }
+                for &(band, heights) in &bands {
+                    if !reach::band_within(k, surface, outward, up, band, heights, tol)? {
+                        return Ok(None);
+                    }
+                }
+                let circle = (axis, radius);
+                if reach::band_within(k, surface, outward, up, circle, [0.0, 0.0], -tol)? {
+                    parted.push(g);
+                }
+            }
+        }
+        Ok(Some(parted))
     }
 
     /// Rebuilds the offsets round every recess the move leaves behind (see the module notes),
@@ -678,6 +769,7 @@ mod tests {
     fn apart() -> SectionsApart {
         SectionsApart {
             up: Vec3::new(0.0, 0.0, 1.0),
+            rise: 8.0,
             side: (Vec3::new(0.0, 0.0, 58.0), 7.6, -0.3),
             wall: (Vec3::new(0.0, 10.0, 58.0), 1.2),
         }
