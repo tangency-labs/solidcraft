@@ -33386,14 +33386,8 @@ mod pinched_floor {
     /// from `(-25, -10, 0)` joined in one union to two R10 cylinders 10 high at `x = -25` and
     /// `x = 25`, then a R10 post 20 high at `x = 25` joined in a second union, every cylinder's
     /// seam at [`APP_SEAM_DEG`] about its axis as the Cylinder tool makes it, the post's turned
-    /// `turn_deg` more. Blended `how` on the two top rims, the left end arc and the post's foot
-    /// (the piece through `(15, 0, 10)` only, as a pick without its tangent chain takes it):
-    /// the volume and the face count, or the refusal.
-    fn post_after_second_union(
-        s: f64,
-        turn_deg: f64,
-        how: PostBlend,
-    ) -> Result<(f64, usize), String> {
+    /// `turn_deg` more.
+    fn bar_with_post(s: f64, turn_deg: f64) -> Body {
         use solidcore_ops::boolean::union_all;
         let turned = |c: Body, x: f64, deg: f64| {
             let (sn, cs) = deg.to_radians().sin_cos();
@@ -33424,14 +33418,29 @@ mod pinched_floor {
             APP_SEAM_DEG + turn_deg,
         );
         let bar = union_all(vec![bar, left, right]).unwrap();
-        let b = union_all(vec![bar, post]).unwrap();
-        let edges = [
-            [0.0, -10.0, 10.0],
-            [0.0, 10.0, 10.0],
-            [-35.0, 0.0, 10.0],
-            [15.0, 0.0, 10.0],
-        ]
-        .map(|p| edge_at(&b, p.map(|c| c * s)));
+        union_all(vec![bar, post]).unwrap()
+    }
+
+    /// The bar's top rims, its left end arc and the post's foot, at scale 1.
+    const RIM_MINUS_Y: [f64; 3] = [0.0, -10.0, 10.0];
+    const RIM_PLUS_Y: [f64; 3] = [0.0, 10.0, 10.0];
+    const END_ARC: [f64; 3] = [-35.0, 0.0, 10.0];
+    const POST_FOOT: [f64; 3] = [15.0, 0.0, 10.0];
+
+    /// [`bar_with_post`] blended `how` on the edges through `picks` (at scale 1; of the post's
+    /// foot only the piece through the point, as a pick without its tangent chain takes it):
+    /// the volume and the face count, or the refusal.
+    fn post_after_second_union(
+        s: f64,
+        turn_deg: f64,
+        how: PostBlend,
+        picks: &[[f64; 3]],
+    ) -> Result<(f64, usize), String> {
+        let b = bar_with_post(s, turn_deg);
+        let edges: Vec<usize> = picks
+            .iter()
+            .map(|p| edge_at(&b, p.map(|c| c * s)))
+            .collect();
         let built = match how {
             PostBlend::Chamfer(d) => {
                 blend(&b, Blend::Chamfer, &edges, &[d * s], &[], Corners::Filled).map(|_| ())
@@ -33472,9 +33481,10 @@ mod pinched_floor {
     /// (`issue_36264_post_seam_0_13_degrees_past_the_rim_at_1_50_is_still_refused`).
     fn post_seam_turns_keep_the_unturned_solid(how: PostBlend) {
         all_fixes();
+        let picks = [RIM_MINUS_Y, RIM_PLUS_Y, END_ARC, POST_FOOT];
         let mut wrong = Vec::new();
         for s in [1.0, 1.0 / 50.0] {
-            let reference = post_after_second_union(s, 0.0, how)
+            let reference = post_after_second_union(s, 0.0, how, &picks)
                 .unwrap_or_else(|e| panic!("{how:?} at scale {s}, unturned: {e}"));
             for turn in [
                 37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0,
@@ -33482,7 +33492,7 @@ mod pinched_floor {
                 if s != 1.0 && turn == 55.0 {
                     continue; // refused: the test named above
                 }
-                match post_after_second_union(s, turn, how) {
+                match post_after_second_union(s, turn, how, &picks) {
                     Ok((v, faces))
                         if (v - reference.0).abs() < 1e-6 * reference.0 && faces == reference.1 => {
                     }
@@ -33511,7 +33521,12 @@ mod pinched_floor {
             PostBlend::Round(1.0),
             PostBlend::Round(2.0),
         ] {
-            let got = post_after_second_union(1.0 / 50.0, 55.0, how);
+            let got = post_after_second_union(
+                1.0 / 50.0,
+                55.0,
+                how,
+                &[RIM_MINUS_Y, RIM_PLUS_Y, END_ARC, POST_FOOT],
+            );
             assert!(
                 got.as_ref().is_err_and(
                     |e| e.starts_with("a blend corner of this kind is not supported yet")
@@ -33544,6 +33559,110 @@ mod pinched_floor {
     #[test]
     fn issue_36264_post_seam_after_a_second_union_round_2() {
         post_seam_turns_keep_the_unturned_solid(PostBlend::Round(2.0));
+    }
+
+    /// tangency-labs/solidcraft#36264: the post's foot and only one top rim chamfered `how` give
+    /// the same solid wherever the post's seam lies: the bar's 7 faces and one more for each of
+    /// the two picked edges, the rim's bevel running on into the post's wall. With the seam on the
+    /// foot, the picked piece of the foot need not reach the cusp the rim makes with it (turned
+    /// 60 to 140 degrees beside the `y = 10` rim, 150 to 230 beside the `y = -10` one): the two
+    /// chamfers did not read as turning over there and were built together, in a corner patch
+    /// between them (11 faces, 1.74 mm³ more at chamfer 1, 10.16 mm³ at chamfer 2), or refused.
+    ///
+    /// Not here: turned 180 degrees beside the `y = 10` rim the seam lies past the foot's middle,
+    /// away from that rim's cusp, and splits the foot's bevel as it does the post's wall, so the
+    /// kernel counts one face more on the same solid.
+    fn one_rim_and_the_foot_keep_the_unturned_solid(how: PostBlend) {
+        all_fixes();
+        let mut wrong = Vec::new();
+        for (rim, turns) in [
+            (RIM_PLUS_Y, [60.0, 70.0, 80.0, 90.0, 110.0, 120.0, -90.0]),
+            (
+                RIM_MINUS_Y,
+                [150.0, 180.0, 190.0, 200.0, 210.0, 220.0, -90.0],
+            ),
+        ] {
+            let picks = [rim, POST_FOOT];
+            let reference = post_after_second_union(1.0, 0.0, how, &picks)
+                .unwrap_or_else(|e| panic!("{how:?}, rim {rim:?}, unturned: {e}"));
+            assert_eq!(reference.1, 9, "{how:?}, rim {rim:?}, unturned");
+            for turn in turns {
+                match post_after_second_union(1.0, turn, how, &picks) {
+                    Ok((v, faces))
+                        if (v - reference.0).abs() < 1e-6 * reference.0 && faces == reference.1 => {
+                    }
+                    got => wrong.push(format!(
+                        "rim {rim:?} turn {turn}: {got:?}, unturned {reference:?}"
+                    )),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{how:?}:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn issue_36264_one_rim_and_the_foot_chamfer_1() {
+        one_rim_and_the_foot_keep_the_unturned_solid(PostBlend::Chamfer(1.0));
+    }
+
+    #[test]
+    fn issue_36264_one_rim_and_the_foot_chamfer_2() {
+        one_rim_and_the_foot_keep_the_unturned_solid(PostBlend::Chamfer(2.0));
+    }
+
+    #[test]
+    fn issue_36264_one_rim_and_the_foot_chamfer_1_by_0_5() {
+        one_rim_and_the_foot_keep_the_unturned_solid(PostBlend::ChamferSides(1.0, 0.5));
+    }
+
+    /// tangency-labs/solidcraft#36264: the post's foot, its seam at 180 degrees, picked as two
+    /// halves chamfered 1 x 0.5 along different faces (one with the 1 mm along the top, the other
+    /// along the post) with the two top rims stays two pieces, each along its own face: a joined
+    /// edge runs along one. The bar is its own mirror image in `y = 0`, so which half is which
+    /// changes neither the volume nor whether it builds; joined, both halves took the first
+    /// one's side.
+    #[test]
+    fn issue_36264_foot_halves_chamfered_along_different_faces_stay_apart() {
+        all_fixes();
+        // the seam at 180 degrees, between the halves
+        let turn = 180.0 - APP_SEAM_DEG;
+        let half = |sign: f64| {
+            let (sn, cs) = 135.0_f64.to_radians().sin_cos();
+            [25.0 + 10.0 * cs, sign * 10.0 * sn, 10.0]
+        };
+        // the first distance along the top (0) or the other face (1) of each pick
+        let run = |sides: [usize; 2]| -> Result<(f64, usize), String> {
+            let b = bar_with_post(1.0, turn);
+            let picks = [RIM_MINUS_Y, RIM_PLUS_Y, half(1.0), half(-1.0)];
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            assert_ne!(edges[2], edges[3], "the seam splits the foot");
+            let along: Vec<usize> = edges
+                .iter()
+                .zip([0, 0, sides[0], sides[1]])
+                .map(|(&e, side)| {
+                    let [f, g] = edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+                    let (top, other) = if f.1 > g.1 { (f.0, g.0) } else { (g.0, f.0) };
+                    if side == 0 {
+                        top
+                    } else {
+                        other
+                    }
+                })
+                .collect();
+            chamfer_sides(&b, &edges, &along, 1.0, ChamferSecond::Distance(0.5))
+                .map_err(|e| format!("{e}"))?;
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            Ok((volume(&b), b.counts().unwrap()[0]))
+        };
+        let (one, other) = (run([0, 1]), run([1, 0]));
+        match (&one, &other) {
+            (Ok(a), Ok(b)) => assert!(
+                (a.0 - b.0).abs() < 1e-6 * a.0 && a.1 == b.1,
+                "{one:?}, mirrored {other:?}"
+            ),
+            (Err(_), Err(_)) => {}
+            _ => panic!("{one:?}, mirrored {other:?}"),
+        }
     }
 
     /// tangency-labs/solidcraft#34105: rounding all three edges meeting at a top corner of a

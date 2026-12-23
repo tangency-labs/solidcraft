@@ -80,6 +80,11 @@ fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
 /// second Combine; `op` with `params` on the two top rims, the left end arc and the post's foot,
 /// `tangent_chain: false` unless `chain`. The volume and the face count, or the refusal.
 fn post_joined_second(s: f64, turn: f64, op: &str, params: Value, chain: bool) -> Result<(f64, u64), String> {
+    post_joined_second_picked(s, turn, op, params, chain, &[[0.0, -10.0, 10.0], [0.0, 10.0, 10.0], [-35.0, 0.0, 10.0], [15.0, 0.0, 10.0]])
+}
+
+/// [`post_joined_second`] on the edges through `picks`, points at scale 1.
+fn post_joined_second_picked(s: f64, turn: f64, op: &str, params: Value, chain: bool, picks: &[[f64; 3]]) -> Result<(f64, u64), String> {
     let mut x = crate::session();
     run(
         &mut x,
@@ -95,7 +100,7 @@ fn post_joined_second(s: f64, turn: f64, op: &str, params: Value, chain: bool) -
     }
     run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["Post"]}));
     let mut p = params;
-    p["edges"] = json!([[0, -10.0 * s, 10.0 * s], [0, 10.0 * s, 10.0 * s], [-35.0 * s, 0, 10.0 * s], [15.0 * s, 0, 10.0 * s]]);
+    p["edges"] = json!(picks.iter().map(|q| q.map(|c| c * s)).collect::<Vec<_>>());
     p["body"] = json!("Part");
     if !chain {
         p["tangent_chain"] = json!(false);
@@ -135,6 +140,29 @@ fn a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam() {
     same(1.0, "solid.fillet", json!({"radius": 1}), false);
     same(1.0, "solid.fillet", json!({"radius": 2}), false);
     same(1.0 / 50.0, "solid.chamfer", json!({"distance": 0.02}), false);
+}
+
+/// #36264: a chamfer of the post's foot and only one top rim does not depend on the post's seam
+/// either: the bar's 7 faces and one for each edge at every turn. Beside the `y = 10` rim turned
+/// 60 to 80 degrees, and beside the `y = -10` one turned 200 and 220, 0.70.0 refused it; turned 90
+/// or 180 it gave a part with 11 faces, 1.7 mm³ larger at 1 mm.
+#[test]
+fn a_chamfer_of_a_post_foot_and_one_rim_ignores_the_post_seam() {
+    for params in [json!({"distance": 1}), json!({"distance": 2}), json!({"distance": 1, "distance2": 0.5})] {
+        for (y, turns) in [(10.0, [60.0, 70.0, 80.0, 90.0, 180.0]), (-10.0, [150.0, 180.0, 190.0, 200.0, 220.0])] {
+            let build =
+                |turn: f64| post_joined_second_picked(1.0, turn, "solid.chamfer", params.clone(), false, &[[0.0, y, 10.0], [15.0, 0.0, 10.0]]);
+            let unturned = build(0.0).unwrap_or_else(|e| panic!("{params}, rim y = {y}, unturned: {e}"));
+            assert_eq!(unturned.1, 9, "{params}, rim y = {y}, unturned");
+            for turn in turns {
+                let got = build(turn);
+                assert!(
+                    got.as_ref().is_ok_and(|&(v, f)| (v - unturned.0).abs() <= 1e-7 * unturned.0 && f == unturned.1),
+                    "{params}, rim y = {y}, turned {turn}: {got:?}, unturned {unturned:?}"
+                );
+            }
+        }
+    }
 }
 
 /// #36264, not fixed: turned 55 degrees the post's seam ends on its foot 0.13 degrees past the
