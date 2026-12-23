@@ -2647,7 +2647,7 @@ fn editing_a_move_keeps_its_parametric_origin() {
         let feature = s.doc.feature(result["feature"].as_u64().unwrap()).unwrap().kind.clone();
         let app = SolveApp::new(s, Services::default());
         let mut d = move_dialog(FREE);
-        for_feature(&app.session.doc, &mut d, &feature, &solidcraft_engine::doc::IDENTITY);
+        for_feature(&app.session.doc, &mut d, &feature, &solidcraft_engine::doc::IDENTITY, None);
         let p = params(&app, &d).unwrap();
         assert_eq!(p["origin"], json!(["pivot", "10 mm", "0"]));
         assert_eq!(p["angle"], "90 deg");
