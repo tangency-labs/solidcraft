@@ -1268,17 +1268,111 @@ fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
     }
 }
 
-/// #30971: a sketch spline isn't measured, and the refusal names it rather than listing "sketch
-/// curves" among what can be measured.
+/// Draws a sketch curve with `command` and gives its pick in sketch `sketch`.
+fn drawn_curve(s: &mut Session, sketch: &Value, command: &str, params: Value) -> Value {
+    let made = run(s, command, params);
+    assert!(made["curves"][0].is_string(), "{made}");
+    json!({"type": "external_sketch_curve", "sketch": sketch, "id": made["curves"][0]})
+}
+
+/// A sketch curve's length as Measure gives it, or why it gives none.
+fn curve_length(s: &mut Session, curve: &Value) -> Result<f64, String> {
+    let r = s.execute("inspect.measure", &json!({"items": [curve]})).map_err(|e| e.to_string())?;
+    r["items"][0]["length_mm"].as_f64().ok_or_else(|| r.to_string())
+}
+
+/// The length of the parabola with control points (0, 0), (10, 20) and (20, 0): the integral of
+/// √(20² + (40 − 80t)²) over t from 0 to 1, which is 10√5 + 5 asinh 2.
+fn parabola_length() -> f64 {
+    10.0 * 5f64.sqrt() + 5.0 * 2f64.det_asinh()
+}
+
+/// #30971: a sketch spline is as long as the body edges it makes when it is extruded: fit point
+/// and control point splines, open (closed by a line along y = 0) and closed.
 #[test]
-fn a_sketch_spline_is_refused_by_name() {
+fn a_sketch_spline_is_as_long_as_the_edge_it_extrudes_to() {
+    let ring = json!([[30, 0], [15, 20], [-15, 20], [-30, 0], [-15, -20], [15, -20]]);
+    for (command, params, open) in [
+        ("sketch.spline.fit_point", json!({"points": [[0, 0], [10, 12], [30, 12], [40, 0]]}), true),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [5, 20], [20, 5], [35, 20], [40, 0]]}), true),
+        ("sketch.spline.control_point_5", json!({"points": [[0, 0], [5, 20], [12, 30], [20, 5], [30, 25], [38, 20], [40, 0]]}), true),
+        ("sketch.spline.fit_point", json!({"points": ring, "periodic": true}), false),
+        ("sketch.spline.control_point", json!({"points": ring, "periodic": true}), false),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let spline = drawn_curve(&mut s, &sketch, command, params.clone());
+        if open {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let length = curve_length(&mut s, &spline);
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
+        let name = body(&s);
+        let picks: Vec<Value> = {
+            let st = s.model.state();
+            let m = st.bodies.first().unwrap().mesh();
+            let along_spline = |e: &[Vec3]| e.iter().all(|p| p.z.abs() < 1e-9) && !e.iter().all(|p| p.y.abs() < 1e-9);
+            m.edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| along_spline(e))
+                .map(|(i, e)| json!({"type": "edge", "body": name, "index": i, "point": e[e.len() / 2]}))
+                .collect()
+        };
+        assert!(!picks.is_empty(), "{command} {params}: the spline makes an edge");
+        let edges: f64 = picks.into_iter().map(|pick| measure(&mut s, vec![pick])["items"][0]["length_mm"].as_f64().unwrap()).sum();
+        assert!(length.as_ref().is_ok_and(|l| (l - edges).abs() < 1e-6), "{command} {params}: {length:?}, its edges are {edges} long");
+    }
+}
+
+/// #30971: splines and conics whose length has a closed form. A degree 2 spline on three control
+/// points and a conic of rho 0.5 are both the parabola of [`parabola_length`]; a degree 1 spline
+/// is its control polygon, here 5 + 6.
+#[test]
+fn a_sketch_spline_or_conic_measures_its_closed_form_length() {
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
-    let id = spline["created"]["curves"][0].as_str().unwrap_or_default().to_string();
-    assert!(!id.is_empty(), "{spline}");
-    let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
-    assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].clone();
+    for (command, params, want) in [
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2}), parabola_length()),
+        ("sketch.conic", json!({"start": [0, 50], "end": [20, 50], "apex": [10, 70], "rho": 0.5}), parabola_length()),
+        ("sketch.spline.control_point", json!({"points": [[50, 0], [53, 4], [53, 10]], "degree": 1}), 11.0),
+    ] {
+        let curve = drawn_curve(&mut s, &sketch, command, params);
+        let length = curve_length(&mut s, &curve);
+        assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{command}: {length:?}, want {want}");
+    }
+}
+
+/// #30971: a spline in a component that is moved and turned keeps its length.
+#[test]
+fn a_sketch_spline_in_a_moved_component_keeps_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [30, 5, 2], "axis": [1, 2, 0], "angle": "35 deg"}));
+    let placed = s.world_state().unwrap().sketch(sketch.as_u64().unwrap()).unwrap().plane.origin;
+    assert!(placed.dist(Vec3::ZERO) > 1.0, "the sketch moved with its component: {placed:?}");
+    let length = curve_length(&mut s, &spline);
+    let want = parabola_length();
+    assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{length:?}, want {want}");
+}
+
+/// #30971: Measure gives no distance between a sketch spline and another item, and the refusal
+/// names the spline, whichever is picked first.
+#[test]
+fn a_sketch_spline_with_another_item_is_refused_by_name() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
+    let circle = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [60, 0], "radius": 5}));
+    for items in [json!([spline, circle]), json!([circle, spline]), json!([spline, circle, circle])] {
+        let err = s.execute("inspect.measure", &json!({ "items": items })).unwrap_err().to_string();
+        assert!(err.contains("a sketch spline can only be measured on its own"), "{err}");
+    }
 }
 
 /// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
