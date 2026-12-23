@@ -2069,8 +2069,26 @@ fn classify_edge_faces(
             } else {
                 None
             };
-            if let Some(keep) = region_keep(operation, reverse, void(opposite, r)? != 0, slice_same)
+            if let Some(mut keep) =
+                region_keep(operation, reverse, void(opposite, r)? != 0, slice_same)
             {
+                // Not upstream (solidcraft#37439): a sector read by stepping off the edge gives
+                // way to the set's sectors that its other common edges decide clear
+                // (`clear_edges_disagree`).
+                if clear_edges_disagree(
+                    kernels,
+                    primary,
+                    other,
+                    state,
+                    operation,
+                    reverse,
+                    &collected,
+                    edgeuse,
+                    (edge_id, other_edge),
+                    keep,
+                )? {
+                    keep = !keep;
+                }
                 match (reverse, keep) {
                     (false, true) => faces.keep.extend(collected),
                     (false, false) => faces.delete.extend(collected),
@@ -2083,6 +2101,139 @@ fn classify_edge_faces(
         }
     }
     Ok(true)
+}
+
+/// The class ([`region_keep`]) that the radial sector at the common edge `edge_id` and its mate
+/// `other_edge` gives the face of `edgeuse` (of the operand `in_other` names), where the faces'
+/// binormals decide it at the edge ([`edge::find_radial_sector_at_edge`]: every candidate's
+/// faces at least 10 deg apart there). `None` where they do not, or the region has no decided
+/// side.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the sector reading.
+fn clear_sector_class(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+    in_other: bool,
+    edgeuse: crate::topology::EdgeuseId,
+    (edge_id, other_edge): (EdgeId, EdgeId),
+) -> Result<Option<bool>> {
+    let sector = if in_other {
+        ignored(edge::find_radial_sector_at_edge(
+            kernels.primary,
+            primary,
+            edge_id,
+            Some(&mut *other),
+            edgeuse,
+            OrientType::Same,
+        ))?
+    } else {
+        ignored(edge::find_radial_sector_at_edge(
+            kernels.other(),
+            other,
+            other_edge,
+            Some(&mut *primary),
+            edgeuse,
+            OrientType::Same,
+        ))?
+    };
+    let Some(radial) = sector.flatten() else {
+        return Ok(None);
+    };
+    let opposite: &Brep = if in_other { primary } else { other };
+    let Some(shell) = eu::shell(opposite, radial)? else {
+        return Ok(None);
+    };
+    let Some(region) = eu::shell_region(opposite, shell)? else {
+        return Ok(None);
+    };
+    Ok(decided_void(opposite, region)?
+        .and_then(|is_void| region_keep(operation, in_other, is_void, None)))
+}
+
+/// Not upstream (solidcraft#37439; docs/booleans.md §4.2, "A sector read off the edge"): whether
+/// the class `keep` that the sector at the common edge `at` gave the flooded faces `set` (of the
+/// operand `in_other` names, through `edgeuse`) is refuted by the set's other common edges.
+///
+/// Where a face leaves the edge within 10 deg of a face of the other operand, the sector is read
+/// by stepping off the edge until the two part ([`edge::find_radial_sector_between`]). A face
+/// that crosses the other close beside the edge is stepped over there: a leg's twisted wall
+/// that crosses a box's front face along a curve running 5e-6 above the wall's foot reads as in
+/// front of the box over the half of the foot where it leans forward, though all of the set but
+/// that sliver is in the box. The set has one class, since no common edge parts it, so any edge
+/// that decides it clear decides it better. The class is refuted when the sector at `at` was
+/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class
+/// with a point of the face that proves it ([`witness`]). Clear sectors on both sides show a set
+/// that the common edges do not part, which [`open_loop_evidence`] judges.
+///
+/// The set is read only where the sector at `at` is not clear. Union, difference and
+/// intersection of regions with a decided side.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the readings.
+#[allow(clippy::too_many_arguments)] // the reading and the set it was made for
+fn clear_edges_disagree(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+    in_other: bool,
+    set: &[FaceId],
+    edgeuse: crate::topology::EdgeuseId,
+    at: (EdgeId, EdgeId),
+    keep: bool,
+) -> Result<bool> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) || clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, at)?.is_some()
+    {
+        return Ok(false);
+    }
+    let set: HashSet<FaceId> = set.iter().copied().collect();
+    let mut refuting = Vec::new();
+    for pair in state
+        .edges
+        .iter()
+        .copied()
+        .zip(state.other_edges.iter().copied())
+    {
+        if pair == at {
+            continue;
+        }
+        let edgeuses = if in_other {
+            edge::edgeuses(other, pair.1, None, None)?
+        } else {
+            edge::edgeuses(primary, pair.0, None, None)?
+        };
+        for &edgeuse in edgeuses.iter().step_by(2) {
+            let source: &Brep = if in_other { other } else { primary };
+            if eu::is_shell_edgeuse(source, edgeuse)? {
+                continue;
+            }
+            let Some(face) = eu::face(source, edgeuse)?.filter(|f| set.contains(f)) else {
+                continue;
+            };
+            match clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, pair)? {
+                Some(class) if class == keep => return Ok(false),
+                Some(_) => refuting.push((face, edgeuse, pair)),
+                None => {}
+            }
+        }
+    }
+    for (face, edgeuse, pair) in refuting {
+        if witness(
+            kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
@@ -2237,39 +2388,16 @@ fn sector_conflict(
                 let Some(recorded) = class_of(in_other, face) else {
                     continue;
                 };
-                let sector = if in_other {
-                    ignored(edge::find_radial_sector_at_edge(
-                        kernels.primary,
-                        primary,
-                        edge_id,
-                        Some(&mut *other),
-                        edgeuse,
-                        OrientType::Same,
-                    ))?
-                } else {
-                    ignored(edge::find_radial_sector_at_edge(
-                        kernels.other(),
-                        other,
-                        other_edge,
-                        Some(&mut *primary),
-                        edgeuse,
-                        OrientType::Same,
-                    ))?
-                };
-                let Some(radial) = sector.flatten() else {
-                    continue;
-                };
-                let opposite: &Brep = if in_other { primary } else { other };
-                let Some(shell) = eu::shell(opposite, radial)? else {
-                    continue;
-                };
-                let Some(region) = eu::shell_region(opposite, shell)? else {
-                    continue;
-                };
-                let Some(is_void) = decided_void(opposite, region)? else {
-                    continue;
-                };
-                if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded)
+                let class = clear_sector_class(
+                    kernels,
+                    primary,
+                    other,
+                    operation,
+                    in_other,
+                    edgeuse,
+                    (edge_id, other_edge),
+                )?;
+                if class.is_some_and(|k| k != recorded)
                     && witness(
                         kernels,
                         primary,
