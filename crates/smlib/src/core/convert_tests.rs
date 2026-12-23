@@ -973,7 +973,7 @@ fn circles_and_ellipses_come_back_to_the_bit_from_every_read() {
     let turned = |b: &Brep, a: f64, at: f64| {
         let (s, c) = a.det_sin_cos();
         let (t, d) = (0.6 * a).det_sin_cos();
-        b.transformed(&[[c, -s, 0., at], [s * d, c * d, -t, -at], [s * t, c * t, d, 0.5 * at], [0., 0., 0., 1.]]).unwrap()
+        b.transformed(&[[c, -s, 0., 0.], [s * d, c * d, -t, 0.], [s * t, c * t, d, 0.], [at, -at, 0.5 * at, 1.]]).unwrap()
     };
     for (angle, at) in [(0.0, 0.0), (0.7, 0.0), (0.7, 1000.0), (2.1, 35.3)] {
         let mut body = Brep::make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
@@ -985,13 +985,16 @@ fn circles_and_ellipses_come_back_to_the_bit_from_every_read() {
         body = body.boolean(&boss, BooleanOp::Union).unwrap().unwrap();
         let (s, c) = 0.4_f64.det_sin_cos();
         let pin = Brep::make_cylinder([0.0, 0.0, -9.0], 1.3, 18.0).unwrap();
-        let pin = pin.transformed(&[[c, 0., s, 34.0], [0., 1., 0., 10.0], [-s, 0., c, 2.0], [0., 0., 0., 1.]]).unwrap();
+        let pin = pin.transformed(&[[c, 0., s, 0.], [0., 1., 0., 0.], [-s, 0., c, 0.], [34.0, 10.0, 2.0, 1.]]).unwrap();
         body = turned(&body.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap(), angle, at);
 
         let (want, volume) = (body.counts().unwrap(), body.volume(1e-9).unwrap());
         let mut rec = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
         let fixed = conic_bits(&rec);
         assert!(rec.edges.iter().any(|e| matches!(e.curve, b::Curve::Ellipse { .. })) && fixed.len() >= 10, "{fixed:?}");
+        // the plate is 45 mm across, so its circles are within that of where it was moved to
+        let far = |c: &Vec<u64>| [at, -at, 0.5 * at].iter().zip(c).all(|(t, v)| (f64::from_bits(*v) - t).abs() < 50.0);
+        assert!(fixed.iter().all(far), "{angle} rad: not {at} out");
         for round in 1..=4 {
             let back = Brep::from_record(&rec, true).unwrap();
             assert_eq!(back.counts().unwrap(), want, "{angle} rad, {at} out, round {round}");
@@ -1020,28 +1023,20 @@ fn a_conic_y_axis_off_its_frame_is_made_again() {
     let reversed: Vec<f64> = y.iter().map(|v| -v).collect();
     let skewed: Vec<f64> = y.iter().map(|v| v + 1e-6).collect();
     let along_x = a.reals[&EDGE_CIRCLE_REF_DIRECTION].clone();
-    for (name, other) in [
-        ("none", Vec::new()),
-        ("zero", vec![0.0; y.len()]),
-        ("NaN", vec![f64::NAN; y.len()]),
-        ("reversed", reversed),
-        ("skewed", skewed),
-        ("x", along_x),
-    ] {
+    for (name, other) in [("none", Vec::new()), ("zero", vec![0.0; y.len()]), ("reversed", reversed), ("skewed", skewed), ("x", along_x)] {
         let mut changed = a.clone();
         changed.reals.insert(EDGE_CIRCLE_Y_AXIS, other);
-        let Ok(back) = from_arrays(&changed) else {
-            assert_eq!(name, "NaN", "only an array that is not finite is refused");
-            continue;
-        };
+        let back = from_arrays(&changed).unwrap();
         assert!(rel(volume(&back, 1e-9).unwrap(), want) < 1e-12, "{name}");
         for (i, (got, was)) in to_arrays(&back).unwrap().reals[&EDGE_CIRCLE_Y_AXIS].iter().zip(&y).enumerate() {
             assert!((got - was).abs() < 1e-12, "{name}: {i}: {got} against {was}");
         }
     }
-    let mut short = a;
-    short.reals.insert(EDGE_CIRCLE_Y_AXIS, y[..y.len() - 1].to_vec());
-    assert!(from_arrays(&short).is_err());
+    for (name, refused) in [("NaN", vec![f64::NAN; y.len()]), ("short", y[..y.len() - 1].to_vec())] {
+        let mut changed = a.clone();
+        changed.reals.insert(EDGE_CIRCLE_Y_AXIS, refused);
+        assert!(from_arrays(&changed).is_err(), "{name}");
+    }
 }
 
 /// The plane map and the modeled rectangle, independently of line-end reconstruction.
