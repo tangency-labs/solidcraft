@@ -310,6 +310,14 @@ fn axis(s: &BSurface) -> Option<Axis> {
     }
 }
 
+/// Whether `s` is a surface of revolution whose meridians run from a pole to a pole (a sphere, a
+/// revolution whose profile ends on its axis at both ends).
+fn closed_at_both_poles(s: &BSurface) -> R<bool> {
+    let eval = SurfaceEval::new(s).map_err(|e| e.to_string())?;
+    let axis = axis(s).map_or_else(|| spline_axis(s, &eval), |ax| Ok(Some(ax)))?;
+    Ok(axis.is_some_and(|ax| ax.poles.iter().all(Option::is_some)))
+}
+
 /// The seam frame of a B-spline surface closed in one parameter only ([`Kind::Iso`]): its line at
 /// the start of that parameter's knots (the column at the first u knot for a surface closed
 /// around u, the row at the first v knot for one closed around v), and the points the other
@@ -1422,12 +1430,33 @@ impl Assembly<'_> {
         Ok(i)
     }
 
-    /// Leave out of each face its bounds that are slits (a loop out along edges and straight back,
-    /// of no (u, v) area) when the face has a bound that is not one, and no other face uses the
-    /// slit's edges: the slit lies inside the face and takes nothing from it, but the portable
-    /// B-rep refuses a loop of no area, and with it the face and the solid. Returns how many
-    /// bounds were left out.
-    pub(crate) fn drop_inner_slits(&mut self) -> usize {
+    /// Whether the loop `es` walks edges that branch like a tree out and back: each edge once each
+    /// way, one after another, and no way round among them. Such a loop encloses nothing.
+    pub(crate) fn walks_a_tree(&self, es: &[(u32, bool)]) -> R<bool> {
+        if !super::seam_only(es) {
+            return Ok(false);
+        }
+        let mut vertices = std::collections::HashSet::new();
+        for (use_, next) in es.iter().zip(es.iter().cycle().skip(1)) {
+            let end = self.end(*use_)?;
+            if end != self.start(*next)? {
+                return Ok(false);
+            }
+            vertices.insert(end);
+        }
+        // One connected walk: a tree has one more vertex than edges, anything with a way round
+        // in it has fewer.
+        Ok(vertices.len().saturating_mul(2) == es.len().saturating_add(2))
+    }
+
+    /// Leave out of each face its bounds that are slits when the face has a bound that is not one,
+    /// and no other face uses the slit's edges. A slit is a loop out along edges and straight
+    /// back, or out and back along edges that branch like a tree (#37222), of no (u, v) area: it
+    /// lies inside the face and takes nothing from it, but the portable B-rep refuses a loop of no
+    /// area, and with it the face and the solid. A branched one stays on a surface closed at both
+    /// poles, where a part of it can be the surface's seam ([`Assembly::mark_seam_outer`]).
+    /// Returns how many bounds were left out.
+    pub(crate) fn drop_inner_slits(&mut self) -> R<usize> {
         let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         for face in &self.faces {
             for l in &face.loops {
@@ -1438,13 +1467,21 @@ impl Assembly<'_> {
                 }
             }
         }
-        let alone = |l: &Bound| match l {
-            Bound::Edges(es) => es.len() >= 2 && slit_path(es).is_some() && es.iter().all(|(e, _)| uses.get(e).copied() == Some(2)),
-            Bound::Vertex(_) => false,
-        };
+        let mut slits = Vec::new();
+        for face in &self.faces {
+            let mut of_face = Vec::new();
+            for (i, l) in face.loops.iter().enumerate() {
+                of_face.push(match l {
+                    Bound::Edges(es) if face.outer != Some(i) && es.iter().all(|(e, _)| uses.get(e).copied() == Some(2)) => {
+                        slit_path(es).is_some() || (self.walks_a_tree(es)? && !closed_at_both_poles(&face.surface)?)
+                    }
+                    _ => false,
+                });
+            }
+            slits.push(of_face);
+        }
         let mut dropped = 0;
-        for face in &mut self.faces {
-            let slit: Vec<bool> = face.loops.iter().enumerate().map(|(i, l)| face.outer != Some(i) && alone(l)).collect();
+        for (face, slit) in self.faces.iter_mut().zip(slits) {
             let count = slit.iter().filter(|s| **s).count();
             // A face of slits alone is a whole closed surface ([`Assembly::complete_slits`]).
             if count == 0 || count == face.loops.len() {
@@ -1459,7 +1496,7 @@ impl Assembly<'_> {
             });
             dropped += count;
         }
-        dropped
+        Ok(dropped)
     }
 
     /// Complete every face bounded by a slit alone into the whole of its surface. A slit is a
