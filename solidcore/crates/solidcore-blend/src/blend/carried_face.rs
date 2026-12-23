@@ -299,7 +299,9 @@ pub fn behind_other(
     }
     outline.push(at(near + room, -room * up));
     if up < 0.0 {
+        // counter-clockwise, from the same corner as the other way round
         outline.reverse();
+        outline.rotate_left(2);
     }
     BehindOther {
         x: across,
