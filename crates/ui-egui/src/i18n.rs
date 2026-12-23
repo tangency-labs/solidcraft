@@ -228,6 +228,13 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// An airfoil error ends in the hint. The filename may itself contain the same words.
+fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.airfoil_binary_file";
+    let before = text.strip_suffix(Locale::new(&ENGLISH).text(id))?;
+    Some(format!("{before}{}", locale.text(id)))
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -513,6 +520,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = airfoil_binary_hint(self, text) {
+            return message;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -693,7 +703,8 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text)
+    if let Some(message) = airfoil_binary_hint(locale, text)
+        .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
@@ -880,6 +891,27 @@ mod tests {
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn binary_airfoil_errors_keep_the_filename_in_commands_and_previews() {
+        install();
+        let id = "diagnostic.airfoil_binary_file";
+        let english = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        assert_eq!(Locale::for_language("en").text(id), english);
+        let message = format!("wing.png: {english}");
+        for language in ["en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let _scope = scope(language);
+            let translated = Locale::for_language(language).text(id);
+            assert_ne!(translated, english, "{language}");
+            let expected = format!("wing.png: {translated}");
+            assert_eq!(super::tr_engine_error(&message), expected);
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            let repeated = format!("{english}.png: {english}");
+            let expected = format!("{english}.png: {translated}");
+            assert_eq!(super::tr_engine_error(&repeated), expected);
+            assert_eq!(super::tr_diagnostic(&repeated), expected);
+        }
     }
 
     #[test]
@@ -1842,6 +1874,89 @@ mod tests {
             let missing: Vec<&str> = english.keys().filter(|id| !messages.contains_key(*id)).map(String::as_str).collect();
             assert!(missing.is_empty(), "{} is missing {} English message(s): {}", catalog.id, missing.len(), missing.join(", "));
         }
+    }
+
+    /// The figures in a text, as digit strings: `1,048,576`, `1 048 576` and `1.048.576` all read
+    /// `1048576`, and a number below two digits is left out (it is mostly a count word).
+    fn figures(text: &str) -> BTreeSet<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut result = BTreeSet::new();
+        let mut current = String::new();
+        let mut i = 0;
+        let mut in_name = false;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '{' => in_name = true,
+                '}' => in_name = false,
+                _ if in_name => {}
+                _ if c.is_ascii_digit() => current.push(c),
+                ',' | '.' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\u{2019}' | '\'' if !current.is_empty() => {
+                    let group = &chars[(i + 1).min(chars.len())..];
+                    let digits = group.iter().take_while(|d| d.is_ascii_digit()).count();
+                    if digits != 3 {
+                        if current.len() >= 2 {
+                            result.insert(std::mem::take(&mut current));
+                        }
+                        current.clear();
+                    }
+                }
+                _ => {
+                    if current.len() >= 2 {
+                        result.insert(std::mem::take(&mut current));
+                    }
+                    current.clear();
+                }
+            }
+            i += 1;
+        }
+        if current.len() >= 2 {
+            result.insert(current);
+        }
+        result
+    }
+
+    /// A message that states a limit (a depth, a byte count, a port, a pixel count) must state the
+    /// same figures in every language. A translation written for an older limit kept saying 16 path
+    /// bounces and a 128-byte name after the app moved to 64 and 512, and an example command with
+    /// port 7878 while the default is 27878; nothing checked the numbers. These messages are read
+    /// against English, and English against the constants the app enforces.
+    #[test]
+    fn translations_of_limit_messages_state_the_figures_english_states() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let ids = [
+            "ai.prefs.control_port_note",
+            "prefs.plugin_resource_limits_note",
+            "prefs.sketch.max_points_note",
+            "render.cpu_body_missing",
+            "render.cpu_environment_bounds",
+            "render.cpu_path_help",
+            "render.cpu_progressive_limits",
+            "render.image_too_large",
+            "render.output_presentation_limits",
+            "render.studio_environment_bounds",
+            "view_gizmo.too_detailed",
+        ];
+        let path_depth = solidcraft_engine::render::job::MAX_PATH_DEPTH.to_string();
+        assert!(figures(&english["render.cpu_path_help"]).contains(&path_depth), "render.cpu_path_help must name the path depth limit {path_depth}");
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for id in ids {
+                let (Some(text), Some(original)) = (messages.get(id), english.get(id)) else { continue };
+                let stated = figures(text);
+                let missing: Vec<String> = figures(original).into_iter().filter(|number| !stated.contains(number)).collect();
+                if !missing.is_empty() {
+                    wrong.push(format!("{} {id}: does not state {}", catalog.id, missing.join(", ")));
+                }
+                // The example command carries the default port too, and a digit-set check cannot see a port typed as 7878.
+                if id == "ai.prefs.control_port_note" && !text.contains("127.0.0.1:27878") {
+                    wrong.push(format!("{} {id}: the example command does not use 127.0.0.1:27878", catalog.id));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that disagree with English on a limit:\n{}", wrong.join("\n"));
     }
 
     /// A toolbar tab or panel reaches the UI as a bare source string (`toolbar::TABS`,
