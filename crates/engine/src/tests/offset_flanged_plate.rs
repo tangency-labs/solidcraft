@@ -289,3 +289,54 @@ fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
     let [(drilled, _), (rounded, _), (edited, _)] = drilled_first;
     assert!(drilled - rounded > 0.1 && edited - rounded > 1000.0, "{drilled_first:?}");
 }
+
+/// #37278: `offset-lug-tip-0.70.0.sc`, saved by SolidCraft 0.70.0: a lug 8 thick with its sides at
+/// 30 degrees to its axis and a round tip of 4 made by joining a cylinder, one side moved in by
+/// 0.7. The tip stayed there. The design keeps that shape when it is opened, when a later feature
+/// is added and when it is saved and opened again, and it says that the move now comes out
+/// differently. Only Undo of that, which asks for the rebuild, lets the tip follow.
+///
+/// Saved: the whole lug less the strip along the side, cut slanting at the base, and less half the
+/// round's segment `d` deep. Rebuilt: as in [`a_lug_s_tip_follows_its_side_however_it_was_made`].
+#[test]
+fn a_lug_saved_with_its_tip_left_behind_keeps_its_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-lug-tip-0.70.0.sc");
+    let open = |path: &std::path::Path| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s
+    };
+    let (r, l, d, h) = (4.0_f64, 30.0, 0.7, 30.0_f64.to_radians());
+    let (n, c) = ([h.det_sin(), h.det_cos()], h.det_sin() * l + r);
+    let round = r * r * (1.0 / h.det_tan() - (std::f64::consts::FRAC_PI_2 - h));
+    let lug = |d: f64| 8.0 * ((2.0 * c - d) / n[1] * (2.0 * c - d) / (2.0 * n[0]) / 2.0 - round);
+    let strip = d * (l + r * n[0]) / n[1] - d * d * h.det_tan() / 2.0;
+    let half = (r * r * ((r - d) / r).det_acos() - (r - d) * (r * r - (r - d) * (r - d)).sqrt()) / 2.0;
+    let (saved, rebuilt) = (lug(0.0) - 8.0 * (strip + half), lug(d));
+    assert!(saved - rebuilt > 29.0);
+
+    let mut s = open(&path);
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let (volume, _) = sheet(s);
+        assert!(rel(volume, want) < 1e-6, "{when}: {volume} against {want}");
+    };
+    is(&mut s, saved, "opened");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("differently"), "{said}");
+    is(&mut s, saved, "checked");
+    run(&mut s, "edit.undo", json!({}));
+    is(&mut s, rebuilt, "rebuilt");
+
+    let mut s = open(&path);
+    s.settle_recheck(true);
+    let hole = std::f64::consts::PI * 8.0;
+    run(&mut s, "solid.cylinder", json!({"base": [-10, 0, 0], "axis": [0, 0, 1], "radius": 1, "height": 8, "operation": "cut"}));
+    is(&mut s, saved - hole, "drilled");
+    let again = std::env::temp_dir().join(format!("offset-lug-tip-{}.sc", std::process::id()));
+    run(&mut s, "file.save_as", json!({"path": again}));
+    let mut s = open(&again);
+    is(&mut s, saved - hole, "saved and opened again");
+    s.settle_recheck(true);
+    is(&mut s, saved - hole, "checked again");
+    std::fs::remove_file(&again).unwrap();
+}
