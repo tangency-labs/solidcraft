@@ -21007,6 +21007,7 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
 /// whose sides lean 15° in, with a hole of r 1.6383 down from the top at x = 50.8 that widens
 /// at 5° from z = -4.445 to -45.72. The seams of the hole's cylinder and cone lie at `seams`
 /// degrees round from +X, where the hole breaks out through the leaning side.
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
 fn drafted_block_with_a_widening_hole(seams: [f64; 2]) -> Body {
     use crate::sweep::{extrude, Curve, DraftCorner};
     let at = [
