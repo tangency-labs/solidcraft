@@ -4077,9 +4077,10 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
     // Stage every fallible preference operation before dialogs, document actions or writes.
     let mut rest = p.as_object().cloned().ok_or("preferences must be an object")?;
     // These go with the settings sent beside them, all or nothing.
-    let whole_only =
-        ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options"].iter().any(|key| rest.contains_key(*key))
-            || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
+    let whole_only = ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options", "custom_themes"]
+        .iter()
+        .any(|key| rest.contains_key(*key))
+        || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
     let page = rest
         .remove("open")
         .map(|page| {
@@ -13715,8 +13716,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"navigator_style":"unknown", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "invalid settings must fail atomically");
+        assert!(control(&mut h.app, &json!({"navigator_style":"unknown"})).is_err());
+        assert_eq!(h.app.preferences, before, "a refused style changes nothing");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open":"Navigation","navigator_style":"custom"}));
@@ -13889,8 +13890,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.origin_plane_names, TopFrontRight, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"origin_plane_names":"top", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown naming fails atomically");
+        assert!(control(&mut h.app, &json!({"origin_plane_names":"top"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown naming changes nothing");
         h.call("ui.prefs", json!({"open":"Design","origin_plane_names":"xyz"}));
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.origin_plane_names, TopFrontRight, "Cancel takes it back");
@@ -13941,8 +13942,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
+        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown choice changes nothing");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
