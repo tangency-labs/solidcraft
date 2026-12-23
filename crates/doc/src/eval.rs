@@ -5753,6 +5753,12 @@ fn unusable_import(body: &Body) -> Option<String> {
     body.smlib_refusal().map(|refusal| refusal.why.to_string())
 }
 
+/// Whether a body read again has the record it had: then it is as good as it was, and there is no
+/// need to have the kernel take it in ([`unusable_import`]), which costs more than reading it.
+fn reads_the_same(body: &Body, was: &Body) -> bool {
+    !body.is_mesh() && !was.is_mesh() && matches!((body.try_record(), was.try_record()), (Ok(now), Ok(then)) if now == then)
+}
+
 /// What an import says of its body `name`, of the file's part `part`, which stays `was` because
 /// the one read again is no use (`why`).
 fn kept_import_note(name: &str, part: &str, was: &Body, why: &str) -> kernel::ImportIssue {
@@ -38341,7 +38347,7 @@ fn eval_feature_kind(
                 // stays as it was, where that one is usable.
                 let spoiled = spoiled_import(body);
                 let body = spoiled.as_ref().unwrap_or(body);
-                let was = last.next().filter(|_| healed.is_none()).and_then(|was| {
+                let was = last.next().filter(|was| healed.is_none() && !reads_the_same(body, &was.body)).and_then(|was| {
                     let why = unusable_import(body)?;
                     unusable_import(&was.body).is_none().then(|| {
                         kept.push(kept_import_note(&name, &b.name, &was.body, &why));
