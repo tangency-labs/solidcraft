@@ -3778,7 +3778,9 @@ fn the_member_hole_sets_where_holes_sit() {
     let oak = |extra| oak_design(vec![(bar.clone(), "XY", k_lines().to_vec())], &TIMBER, extra);
     assert_eq!(bare(&oak(two("24", "7", "10", None))), 0);
     assert_eq!(bare(&oak(two("24", "7", "10", Some("30")))), 3);
-    assert_eq!(bare(&k_joint(None, (0.0, 0.0), two("70", "14", "22", Some("90")))), 3);
+    let mut wide = two("70", "14", "22", Some("90"));
+    wide["pitch"] = "100".into();
+    assert_eq!(bare(&k_joint(None, (0.0, 0.0), wide)), 3);
 }
 
 /// Built-in set `set` in `mode` with bolt `bolt`, the set's own default grade and steel, for the
