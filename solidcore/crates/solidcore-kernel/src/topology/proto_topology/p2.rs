@@ -2824,16 +2824,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Otherwise a distinct grazing crossing captured into this proto vertex via
         // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
         // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        // A point with no position (neither classification has its parameters, or the object
+        // cannot be evaluated there) measures no distance to tell two crossings apart by: the
+        // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
-            let reuse = if is_vertex(topo1) || is_vertex(topo2) {
-                matching.first().copied()
+            let new_pos = if is_vertex(topo1) || is_vertex(topo2) {
+                None
             } else {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
-                let found = find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe)?;
-                let new_pos = found.position;
+                match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
+                    Ok(found) => Some(found.position),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => None,
+                }
+            };
+            let reuse = if let Some(new_pos) = new_pos {
                 let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
                 let factor =
                     if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
@@ -2860,6 +2868,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 } else {
                     closest.map(|(_, vd)| vd)
                 }
+            } else {
+                matching.first().copied()
             };
             if let Some(vd) = reuse {
                 // Not upstream: the point may be the existing definition's across a seam
@@ -8656,6 +8666,18 @@ mod tests {
             .unwrap();
         assert!(!created_d2);
         assert_eq!(reused_d2, d2);
+
+        // A point with no parameters has no position to measure: it reuses the first match.
+        let unplaced = |e: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc
+        };
+        let (reused_unplaced, created_unplaced) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut unplaced(e0), &mut unplaced(e1))
+            .unwrap();
+        assert!(!created_unplaced);
+        assert_eq!(reused_unplaced, d1);
 
         // add_crossing arriving near d2 updates only d2 (first records the grazing sine,
         // then a steeper crossing moves d2 while leaving d1's position untouched).
