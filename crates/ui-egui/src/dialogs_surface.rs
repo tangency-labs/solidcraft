@@ -10,7 +10,9 @@ pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
+use solidcraft_engine::doc::{
+    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
+};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
@@ -103,11 +105,18 @@ crate::dialog_descriptor::dialog_descriptors! {
         // The two faces are picked, each where its surface is kept (#24974): the command takes a
         // point on each, which also says which side of the other surface stays.
         Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
-            FeatureKind::SurfaceFillet { radius, trim, extend, .. }) {
+            FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
-        } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
+            ftype: usize = 0 => SURFACE_FILLET_TYPES.iter().position(|(_, t)| t == section).unwrap_or(0),
+        } => {
+            let mut p = json!({"radius": radius, "extend": extend});
+            if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
+                p["type"] = json!(surface_fillet_type_word(*t));
+            }
+            trim_params(p, *trim)
+        };
         // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
         // sent for their type only.
         Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
@@ -489,6 +498,22 @@ fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
     }
 }
 
+/// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
+const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
+    ("Constant radius", SurfaceFilletType::Constant),
+    ("Chord length", SurfaceFilletType::Chord),
+    ("ui.fillet_type_curvature", SurfaceFilletType::Curvature),
+];
+
+/// The word `surface.fillet`'s `type` takes for `t`.
+fn surface_fillet_type_word(t: SurfaceFilletType) -> &'static str {
+    match t {
+        SurfaceFilletType::Constant => "constant",
+        SurfaceFilletType::Chord => "chord",
+        SurfaceFilletType::Curvature => "curvature",
+    }
+}
+
 /// `p` with the trim at `index`; the default (both) is left out, as the feature saves it.
 fn trim_params(mut p: Value, index: usize) -> Value {
     if let Some((_, word)) = FILLET_TRIMS.get(index).filter(|_| index > 0) {
@@ -727,8 +752,11 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
-        Surf::Fillet { radius, trim, extend } => {
-            enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
+        Surf::Fillet { radius, trim, extend, ftype } => {
+            let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
+            render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
+            let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+            enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {

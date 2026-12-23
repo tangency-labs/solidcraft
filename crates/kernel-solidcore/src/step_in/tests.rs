@@ -5112,7 +5112,7 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let area = (outer + inner) * height * angle + 2.0 * (outer - inner) * height + 2.0 * angle * (ruled_area(outer) - ruled_area(inner));
     // Each Bezier arc of a helix runs inside its circle, by r(1 − cos h − θ·sin h/4) at its middle
     // (θ = 15°, h = θ/2): 3.666e-5 mm on the outer wall, 2.444e-5 on the inner, where the file
-    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the most
+    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the widest
     // on the outer wall. Samples at sixteenths of an edge land on every third knot, where the
     // helix is on its circle, and found no gap (#17740).
     let (theta, h) = (TAU / 24.0, TAU / 48.0);
@@ -5120,12 +5120,14 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let imp = step_import(&t).unwrap();
     let note = imp.warnings.first().cloned().unwrap_or_default();
     let most: f64 = note
-        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces by more than 0.000001 mm: their tolerances are the gaps they have (up to ")
-        .and_then(|rest| rest.strip_suffix(" mm)"))
+        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces (up to ")
+        .and_then(|rest| rest.split_once(" mm, the edge from "))
+        .filter(|(_, rest)| rest.ends_with(": their tolerances cover the gaps"))
+        .map(|(gap, _)| gap)
         .and_then(|v| v.parse().ok())
         .unwrap_or(f64::NAN);
-    // The note prints three digits: its value is twice the sag, less its rounding, to 1 % over.
-    assert!((2.0 * sag * 0.999..2.0 * sag * 1.01).contains(&most), "{note:?}: twice the sag is {:e}", 2.0 * sag);
+    // The note gives the gap itself, in three digits: the sag, less its rounding, to 1 % over.
+    assert!((sag * 0.999..sag * 1.01).contains(&most), "{note:?}: the sag is {sag:e}");
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
     assert_closed_measures(&t, volume, area, &[&note], true);
 }
@@ -13825,4 +13827,45 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+/// `loose_step_part.step`: a 9 x 7.2 x 3.6 mm box with a hole of radius 1.5, two of its corners
+/// moved 0.7 mm off their edges. It reads the same whatever the design being evaluated asks for
+/// (Certify geometry off or on), and as a design saved before #35269 reads it. With the setting
+/// off it was read with an edge tolerance of 1.04 mm, over the 1 mm a body may have.
+#[test]
+fn a_loose_part_reads_the_same_with_certify_geometry_off() {
+    use crate::rigor::{Rigor, with_rigor};
+    let text = include_str!("../../tests/fixtures/loose_step_part.step");
+    let read = |rigor, closed_surface_models| {
+        forget_recent_step_imports();
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+    };
+    let want = read(Rigor::Certified, true);
+    let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };
+    for (rigor, mode) in [(Rigor::Fast, true), (Rigor::Certified, false), (Rigor::Fast, false)] {
+        let got = read(rigor, mode);
+        let [body] = got.bodies.as_slice() else { panic!("{rigor:?} {mode}: {:?}", got.warnings) };
+        assert_eq!(body.body.record(), part.body.record(), "{rigor:?} {mode}");
+        // Measured from its record alone, as a design opened from a file has it.
+        let stored = crate::decode_native_body(&crate::encode_native_body(&body.body).unwrap()).unwrap();
+        assert_eq!(measure(&stored).unwrap().faces, 5, "{rigor:?} {mode}");
+    }
+}
+
+/// The queue's workers read the parts of a design saved before #35269 too: the reader takes what
+/// they made and does not read each part a second time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parts_of_an_older_design_are_taken_from_the_queue() {
+    let text = boxes_step(3 * MAX_WINDOW, "older design");
+    let mut reading = StepReading::with_workers(&text, 2).unwrap();
+    reading.rd.closed_surface_models = false;
+    let ex = reading.rd.ex.clone();
+    parallel::with_queue(&ex, 2, 0, |queue| {
+        let queue = queue.expect("the STEP worker pool");
+        assert!(reading.rd.convert_window(false, Some(queue)));
+        let taken: Vec<u64> = reading.rd.plan.iter().take(MAX_WINDOW).map(|p| p.item).collect();
+        assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
+    });
 }
