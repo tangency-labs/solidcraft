@@ -368,7 +368,7 @@ pub fn speed_across(
             // a touch it cannot part is given as its small interval's ends: on the plane too
             let _ = bernstein_roots(&height, 0.0, 1.0, MAX_DEPTH, &mut work, &mut found);
             for x in found {
-                let u = (a + x * (b - a)).clamp(lo, hi);
+                let u = (a + x * (b - a)).max(lo).min(hi);
                 let side = if u >= hi { Side::Left } else { Side::Right };
                 let p = curve.derivs(u, side, 0)?;
                 let Some(&p) = p.first() else {

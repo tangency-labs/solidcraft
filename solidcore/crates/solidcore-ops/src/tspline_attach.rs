@@ -235,9 +235,9 @@ use solidcore::nurbs::srf_attach::loops::{
     closed_side_plan, closed_side_plan_orders, meet_at_wrap,
 };
 use solidcore::nurbs::srf_attach::strip::{
-    corner_block, exact_side, exact_side_orders, least_radius, nurbs_from_surface, share_column,
-    share_column_scaled, surface_from_nurbs, surface_from_tensor, turned_over, version_scale,
-    OrderDrop, KNOT_REACH, WEIGHT_BOUND,
+    corner_block, exact_side, exact_side_orders, nurbs_from_surface, share_column,
+    share_column_scaled, surface_from_nurbs, surface_from_tensor, version_scale, OrderDrop,
+    KNOT_REACH, WEIGHT_BOUND,
 };
 use solidcore::nurbs::srf_attach::targets::{
     curve_knots, jet_across, joints, meet_at_vertices, regrouped, side_plan, side_plan_orders,
@@ -251,6 +251,7 @@ use solidcore::nurbs::srf_tool::p3::join;
 use solidcore::query::continuity::{continuity_over_surfaces, gap_over_surface};
 use solidcore::query::edge_turn::{angle_between_deg, directions_aligned};
 use solidcore::query::rim_turn::rounded_corner;
+use solidcore::query::sheet_bend::{least_radius, turned_over};
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_nurbs::tspline::attach::{
