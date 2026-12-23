@@ -1502,12 +1502,12 @@ fn a_boss_foot_round_rolls_onto_the_round_above_it() {
 
 /// [`boss_rounded_top_then_foot`] on a boss of radius 36.09 and height 1.946 on a plate 7.218
 /// thick of radius 81.1827, no bore: a ring 35 times its tube. The same sections give, with
-/// a = 36.09 - 0.7227 and zc = 1.946 - 0.7227, the volume 157550.264.
+/// a = 36.09 - 0.7227 and zc = 1.946 - 0.7227, the volume 157533.690.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
     all_fixes();
-    let (radius, height, top, foot) = (36.09, 1.946, 0.7227, 2.07);
+    let (radius, height, top, foot) = (36.09, 1.946, 0.7227, 1.9);
     let plate = make_cylinder([0.0; 3], 81.1827, 7.218).unwrap();
     let boss = make_cylinder([0.0, 0.0, 7.218], radius, height).unwrap();
     let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
@@ -1531,7 +1531,7 @@ fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
         - radius * radius * zc
         - g(a, 1.0, top, zt - zc);
     let want = pi * (81.1827 * 81.1827 * 7.218 + radius * radius * height - off + added);
-    assert!((want - 157_550.264).abs() < 1e-3, "{want}");
+    assert!((want - 157_533.690).abs() < 1e-3, "{want}");
     let got = volume(&part);
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
