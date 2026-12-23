@@ -431,6 +431,32 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+/// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
+/// mesh cannot close it either, so the refusal does not send the user to that option: it is
+/// refused unchanged, and the repair on is refused too.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
+    let mut doc = Document::default();
+    let positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0.];
+    let triangles = vec![0, 1, 2, 0, 2, 3];
+    let mesh = MeshData {
+        name: "Sheet".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-sheet.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
+        assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
+    }
+    assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
+}
+
 /// The `repair` field the Convert Mesh feature is saved with, if any.
 fn saved_repair(s: &Session) -> Option<serde_json::Value> {
     let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
@@ -480,6 +506,37 @@ fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
     check(&mut cold);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// T-3005: an open mesh refused with Repair mesh first off names that option, by either method,
+/// since it is what closes the mesh and drops repeated facets; the refusal itself is kept. With the option on
+/// the same mesh converts, so the hint points at a step that works.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        let hint =
+            "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+        let why = refused.strip_suffix(hint).unwrap_or_else(|| panic!("{method}: the hint ends the refusal: {refused}"));
+        assert!(why.contains("edge"), "the refusal's own reason is kept, {method}: {refused}");
+    }
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
+/// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
+/// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_for_its_tolerance_does_not_name_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method, "tolerance": 0})).unwrap_err().to_string();
+        assert!(refused.contains("tolerance"), "refused for the tolerance, {method}: {refused}");
+        assert!(!refused.contains("Repair mesh first"), "no hint for a tolerance refusal, {method}: {refused}");
+    }
 }
 
 /// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
@@ -613,6 +670,41 @@ fn convert_without_body_or_selection_is_refused() {
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
 }
 
+/// #34127: Convert Mesh on a body that is not a mesh names it and what it is, and changes
+/// nothing: a body it has already converted (which keeps the mesh body's name), a solid, a
+/// surface, and a full turn of a closed profile, which closes and is still a surface. Reduce Mesh
+/// names it the same way.
+#[test]
+fn convert_of_a_body_that_is_not_a_mesh_names_it_and_what_it_is() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+    // A full turn of a closed profile: its shells close, and it is still a surface body.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [210, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring sketch", "axis": "Z", "body_name": "Ring"}));
+    assert!(s.model.state().body("Ring").is_some_and(|b| b.is_closed_sheet()), "the full turn is a closed surface body");
+    let before = s.doc.to_json();
+    for (command, body, says) in [
+        ("mesh.convert", "Mesh", "`Mesh` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Block", "`Block` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Sheet", "`Sheet` is already a surface body: there is nothing to convert"),
+        ("mesh.convert", "Ring", "`Ring` is already a surface body: there is nothing to convert"),
+        ("mesh.reduce", "Block", "`Block` is a solid body, not a mesh body"),
+        ("mesh.reduce", "Ring", "`Ring` is a surface body, not a mesh body"),
+    ] {
+        let params = if command == "mesh.reduce" { json!({"body": body, "percentage": 50}) } else { json!({"body": body}) };
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(says), "{command} {body}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {body}");
+    }
+}
+
 #[test]
 fn an_explicit_body_wins_over_the_selection() {
     let mut s = imported_box();
@@ -695,7 +787,7 @@ fn stl_export_is_closed_where_faces_meet() {
     for name in ["BoxFillet", "CylHole"] {
         let body = &state.bodies.iter().find(|b| b.name == name).unwrap().body;
         let expected = solidcraft_kernel::measure(body).unwrap().volume;
-        for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        for format in [solidcraft_io::Format::STL_BINARY, solidcraft_io::Format::STL_ASCII] {
             let bytes = solidcraft_io::export(&state, &[name.to_string()], format, name).unwrap();
             let tris = solidcraft_io::read_stl(&bytes).unwrap();
             let key = |p: [f32; 3]| p.map(f32::to_bits);
@@ -711,7 +803,7 @@ fn stl_export_is_closed_where_faces_meet() {
             let p = |v: [f32; 3]| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
             let v: f64 = tris.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum();
             assert!((v - expected).abs() <= expected * 1e-3, "{name} {format:?}: STL volume {v}, body {expected}");
-            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::ThreeMf, name).unwrap();
+            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::THREE_MF, name).unwrap();
             let (objs, _) = solidcraft_io::read_3mf(&mf).unwrap();
             assert_eq!(tris.len(), objs.iter().map(|o| o.triangles.len()).sum::<usize>(), "{name} {format:?}: STL and 3MF triangles");
         }
@@ -1646,6 +1738,51 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
+/// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
+#[test]
+fn open_points_a_material_library_at_its_obj() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.MTL");
+    std::fs::write(&mtl, b"# material library\nnewmtl Body1\nKd 0.8 0.2 0.2\n").unwrap();
+    let open = || {
+        let error = Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string();
+        assert!(error.contains("material library") && error.contains("OBJ model"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let obj = dir.join("plane.obj");
+    std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open();
+    assert!(error.contains("Open plane.obj beside it instead"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -1665,6 +1802,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
@@ -1772,6 +1927,122 @@ fn automatic_cut_names_convert_mesh_when_the_only_solid_is_hidden() {
     assert!(error.contains("Mesh is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }
 
+/// #33717: a cut that names no body cuts sheet metal and leaves the mesh body beside it alone,
+/// shown or hidden. The sheet is 20 x 20 x 2.5 mm (1000 mm³) from x = 20; a cut over x 5..30,
+/// y 5..15 meets the mesh and takes 10 x 10 x 2.5 = 250 mm³ of the sheet, and a 4 mm hole takes
+/// π 2² x 2.5 = 10π. A cut that names the mesh too is still refused.
+#[test]
+fn automatic_cut_of_sheet_metal_keeps_the_mesh_beside_it() {
+    for hidden in [false, true] {
+        for hole in [false, true] {
+            let mut s = imported_box();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            assert!(rel(body_volume(&mut s, "Plate"), 1000.0) < 1e-6);
+            cut_sketch(&mut s, [5.0, 5.0], [30.0, 15.0]);
+            if hidden {
+                run(&mut s, "browser.visibility", json!({"items": ["Mesh"], "visible": false}));
+            }
+            let before = s.doc.to_json();
+            let mut cut = json!({"sketch": "Cut", "distance": "-25 mm", "operation": "cut", "targets": ["Plate", "Mesh"]});
+            let error = s.execute("solid.extrude", &cut).unwrap_err().to_string();
+            assert!(error.contains("Mesh is a mesh body") && error.contains("Convert Mesh"), "{error}");
+            assert_eq!(s.doc.to_json(), before);
+            let left = if hole {
+                run(&mut s, "solid.hole", json!({"diameter": 4, "depth": 10, "position": [30, 10, 2.5], "direction": [0, 0, -1]}));
+                1000.0 - 10.0 * PI
+            } else {
+                cut["targets"] = json!([]);
+                cut["all_bodies_touched"] = json!(true);
+                run(&mut s, "solid.extrude", cut);
+                750.0
+            };
+            assert!(rel(body_volume(&mut s, "Plate"), left) < 1e-6, "hidden {hidden}, hole {hole}: {}", body_volume(&mut s, "Plate"));
+            assert!(rel(body_volume(&mut s, "Mesh"), 6000.0) < 1e-6);
+        }
+    }
+}
+
+/// #33717: an imported mesh is a component of its own. With that component active, a cut that
+/// names no body cuts the solid of the root, which it meets, and leaves the mesh alone, shown or
+/// hidden: 10 x 10 x 5 = 500 mm³ of the 4000 mm³ block for the sketched cut, 20 x 20 x 3 = 1200
+/// for the cut from its top face, π 2² x 10 = 40π for the hole through it. With no solid in the
+/// design the cut is refused, naming Convert Mesh.
+#[test]
+fn automatic_cut_from_the_components_own_mesh_cuts_the_solid_beside_it() {
+    let cuts = [
+        ("solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut", "all_bodies_touched": true}), 3500.0),
+        ("solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}), 3500.0),
+        ("solid.extrude", json!({"face": [30, 10, 10], "face_body": "Block", "distance": -3, "operation": "cut"}), 2800.0),
+        ("solid.extrude", json!({"faces": [[30, 10, 10]], "face_body": "Block", "distance": -3, "operation": "auto"}), 2800.0),
+        ("solid.hole", json!({"diameter": 4, "depth": 15, "position": [30, 10, 10], "direction": [0, 0, -1]}), 4000.0 - 40.0 * PI),
+    ];
+    for hidden in [false, true] {
+        for (command, params, left) in &cuts {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+            let (mesh, component) = insert_box_mesh(&mut s, "active");
+            run(&mut s, "component.activate", json!({"component": component}));
+            cut_sketch(&mut s, [5.0, 5.0], [30.0, 15.0]);
+            if hidden {
+                run(&mut s, "browser.visibility", json!({"items": [mesh], "visible": false}));
+            }
+            run(&mut s, command, params.clone());
+            let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&mut s, &mut reopened] {
+                let volume = body_volume(s, "Block");
+                assert!(rel(volume, *left) < 1e-6, "hidden {hidden}, {params}: {volume}");
+                assert!(rel(body_volume(s, &mesh), 6000.0) < 1e-6);
+                assert!(s.model.state().body(&mesh).unwrap().body.is_mesh());
+            }
+        }
+    }
+    let mut s = Session::default();
+    let (_, component) = insert_box_mesh(&mut s, "alone");
+    run(&mut s, "component.activate", json!({"component": component}));
+    cut_sketch(&mut s, [2.0, 2.0], [8.0, 8.0]);
+    let error = s.execute("solid.extrude", &json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"})).unwrap_err().to_string();
+    assert!(error.contains("is a mesh body, and a cut needs a solid: use Convert Mesh"), "{error}");
+}
+
+/// #33717: with another body hidden, a hole keeps the shown bodies as its participants: the solid,
+/// not the mesh body shown beside it. Through the 10 mm block it takes π 2² x 10 = 40π.
+#[test]
+fn a_hole_with_a_hidden_solid_skips_the_visible_mesh() {
+    let mut s = mesh_beside_block([5.0, 5.0], [30.0, 15.0]);
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 10, "operation": "new", "body_name": "Hidden"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": false}));
+    run(&mut s, "solid.hole", json!({"diameter": 4, "depth": 15, "position": [30, 10, 10]}));
+    assert_eq!(s.doc.features.last().unwrap().participants, ["Block"]);
+    assert!(rel(body_volume(&mut s, "Block"), 4000.0 - 40.0 * PI) < 1e-6);
+    assert!(rel(body_volume(&mut s, "Mesh"), 6000.0) < 1e-6);
+}
+
+/// A cut that names no body and meets only a mesh leaves it alone when there is a solid elsewhere:
+/// its warning says why nothing was removed. One clear of the mesh says nothing of it.
+#[test]
+fn automatic_cut_that_meets_only_the_mesh_says_it_needs_a_solid() {
+    for (p0, p1, meets) in [([2.0, 2.0], [8.0, 8.0], true), ([60.0, 2.0], [68.0, 8.0], false)] {
+        let mut s = mesh_beside_block(p0, p1);
+        let reply = run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material"), "{reply}");
+        assert_eq!(warning.contains("Mesh is a mesh body, and a cut needs a solid: use Convert Mesh"), meets, "{reply}");
+    }
+    // A cut made in an empty component takes every body, so the mesh of another component counts.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    let (mesh, _) = insert_box_mesh(&mut s, "elsewhere");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Empty"}));
+    cut_sketch(&mut s, [2.0, 2.0], [8.0, 8.0]);
+    let reply = run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&format!("comes near a mesh, which it leaves alone: {mesh} is a mesh body")), "{reply}");
+}
+
 /// A cut that names a mesh body is refused with the way out: Convert Mesh (#615).
 #[test]
 fn cut_naming_a_mesh_is_refused_naming_convert_mesh() {
@@ -1877,4 +2148,23 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let mut s = imported_box();
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
+/// rather than blame the picked point. A pick that misses a solid's faces still says so.
+#[test]
+fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Block"}));
+    let before = s.doc.to_json();
+    let mut refusal = |params: Value| s.execute("solid.transform_face", &params).unwrap_err().to_string();
+    for params in [json!({"body": "Mesh", "face": [5, 10, 30], "translate": [0, 0, 5]}), json!({"face": [5, 10, 30], "translate": [0, 0, 5]})] {
+        let error = refusal(params);
+        assert!(error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"), "{error}");
+    }
+    let error = refusal(json!({"body": "Block", "face": [5, 10, 30], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a face of `Block`"), "{error}");
+    let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a body face"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }

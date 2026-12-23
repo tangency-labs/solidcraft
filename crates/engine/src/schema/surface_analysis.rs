@@ -177,6 +177,12 @@ pub struct ThicknessParams {
     /// length unit, or an expression; 0 or more and less than 1e6 mm). Default 0.
     #[serde(default)]
     pub edge_margin: Option<LengthExpr>,
+    /// List the thin places: at most this many per body (1 to 256), one for each face that has
+    /// points thinner than `min`, the thinnest first, in `thin_places`. Default: none listed
+    /// (only the thinnest place and the counts).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 256))]
+    pub places: Option<u64>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -274,6 +280,22 @@ pub struct ThicknessPlace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center: Option<[f64; 3]>,
 }
+/// The thinnest point of one face that has points thinner than `min`.
+#[derive(Serialize, JsonSchema)]
+pub struct ThinPlace {
+    /// The face's name, as `body_topology` gives it (it starts with the feature that made the
+    /// face). Absent when the body names no such face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_name: Option<String>,
+    /// The body face the point is on.
+    pub face: usize,
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// How many points measured on this face are thinner than `min`.
+    pub points: usize,
+}
 /// An extreme thickness place across all measured bodies.
 #[derive(Serialize, JsonSchema)]
 pub struct BodyPlace {
@@ -311,11 +333,16 @@ pub struct BodyThickness {
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
     pub thickest: Option<ThicknessPlace>,
-    /// How many of the points measured are thinner than `min`.
-    pub below_min: usize,
-    /// How many of the points measured are thicker than `max`, when there is one.
+    /// How many of the points measured are thinner than `min`, or `null` when none were measured.
+    pub below_min: Option<usize>,
+    /// With `places`: where they are, one entry for each face that has such points, thinnest
+    /// first (cut at `places`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thin_places: Vec<ThinPlace>,
+    /// How many of the points measured are thicker than `max`, when there is one, or `null` when
+    /// `max` is set and none were measured.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub above_max: Option<usize>,
+    pub above_max: Option<Option<usize>>,
 }
 /// What `inspect.thickness` returns.
 #[derive(Serialize, JsonSchema)]

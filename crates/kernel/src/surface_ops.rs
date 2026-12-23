@@ -5,7 +5,7 @@
 //!
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
 //! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
-//! [`extend_surface`], [`blend_between`].
+//! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
 
 use std::sync::Arc;
@@ -114,6 +114,27 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
     crate::held_kernel::reran("supported cap", || adapter::patch_edges_on_face(body, at, support, face, tolerance))
 }
 
+/// A body's faces as a surface body: a closed solid becomes a closed surface, the same faces,
+/// edges and vertices with nothing inside ([`adapter::as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn as_surface(body: &Body) -> Result<Body> {
+    if let Some(made) = held_one(body, "as surface", || Ok(()), |k, h| k.as_surface(h)) {
+        return made;
+    }
+    crate::held_kernel::reran("as surface", || adapter::as_surface(body))
+}
+
+/// [`as_surface`] undone: the closed shells of a surface body round material again, its open ones
+/// as they were ([`adapter::fill_closed_shells`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn fill_closed_shells(body: &Body) -> Result<Body> {
+    crate::held_kernel::reran("fill closed shells", || adapter::fill_closed_shells(body))
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
 ///
 /// # Errors
@@ -183,6 +204,16 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// Sew for the explicit Sew command at its requested gap limit.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
 ///
 /// # Errors
@@ -206,6 +237,31 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<Body> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface(body, at, opts)
+}
+
+/// [`extend_surface`] up to a body whose faces it stops on grow to meet it where it would miss
+/// them ([`adapter::extend_surface_growing_target`]), with the target grown, when it was. Of the
+/// offset family as [`extend_surface`] is: the crate root's re-export of the adapter's function
+/// marked no family, so a saved Surface Extend that grew its target named no offset number.
+///
+/// # Errors
+/// The kernel's refusal, as [`extend_surface`]'s.
+pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Option<Body>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_growing_target(body, at, opts)
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension
+/// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
+/// where it could not be met all along the edge; a tangent extension that follows the surface,
+/// bending, where it could not run off flat; one that could not be checked for running back
+/// through the face it extends).
+///
+/// # Errors
+/// Those of [`extend_surface`].
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_noted(body, at, opts)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
@@ -383,6 +439,47 @@ mod tests {
         assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
         for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+}
+
+#[cfg(test)]
+mod requested_tolerance_tests {
+    use super::*;
+
+    /// A lid lifted by `gap` leaves four pairs of rim edges unless the requested
+    /// tolerance spans that gap: closed topology is [6, 12, 8], open is [6, 16, 12].
+    #[test]
+    fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
+        for gap in [1e-5, 2e-5, 5e-5] {
+            let cube = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            let points = [
+                Vec3::new(0.5, 0.5, 0.0),
+                Vec3::new(0.5, 0.5, 1.0),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(0.5, 1.0, 0.5),
+                Vec3::new(0.0, 0.5, 0.5),
+                Vec3::new(1.0, 0.5, 0.5),
+            ];
+            let faces: Vec<Body> = points
+                .iter()
+                .enumerate()
+                .map(|(i, point)| {
+                    let face = copy_faces(&cube, &[*point]).unwrap();
+                    if i == 1 { crate::transform(&face, Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap() } else { face }
+                })
+                .collect();
+            let refs: Vec<&Body> = faces.iter().collect();
+            for tolerance in [1e-4, 1e-6, 1e-9] {
+                let sewn = stitch_at_requested_tolerance(&refs, tolerance).unwrap();
+                let joins = gap < tolerance;
+                assert_eq!(!sewn.is_surface(), joins, "gap {gap}, tolerance {tolerance}");
+                assert_eq!(
+                    [sewn.face_count(), sewn.edge_count(), sewn.vertex_count()],
+                    if joins { [6, 12, 8] } else { [6, 16, 12] },
+                    "gap {gap}, tolerance {tolerance}"
+                );
+            }
         }
     }
 }
