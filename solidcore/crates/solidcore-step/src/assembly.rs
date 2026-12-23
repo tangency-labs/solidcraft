@@ -65,7 +65,8 @@ pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 /// EDGE_TOLERANCE and VERTEX_TOLERANCE). Geometry that
 /// would need more is refused, with how far off it lies.
 pub(crate) const MAX_TOLERANCE: f64 = 1.0;
-/// A vertex's tolerance over its largest gap from its curves and surfaces.
+/// A vertex's tolerance over its largest gap from its curves and surfaces, up to [`MAX_TOLERANCE`]
+/// ([`vertex_cover`]).
 pub(crate) const VERTEX_GAP_MARGIN: f64 = 1.5;
 /// A record tolerance over the largest vertex gap SMLib's check passes: the kernel takes half a
 /// record tolerance as its zone (`convert.rs`) and holds a vertex's gaps to half its zone
@@ -76,8 +77,10 @@ pub(crate) const CHECKED_GAP_FACTOR: f64 = 4.0;
 /// the `stated` one ([`Assembly::stated`]): [`VERTEX_GAP_MARGIN`] of the gap, and as much as
 /// SMLib's check asks of it ([`CHECKED_GAP_FACTOR`]) up to what the file states. A gap the stated
 /// tolerance covers stays covered when the solid is read finer; one it does not stays a gap.
+/// The margin stops at [`MAX_TOLERANCE`]: a gap below that is covered by a tolerance a vertex may
+/// have, with less room over it.
 pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
-    (VERTEX_GAP_MARGIN * gap).max((CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * gap).min(stated))
+    (VERTEX_GAP_MARGIN * gap).min(MAX_TOLERANCE.max(gap)).max((CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * gap).min(stated))
 }
 
 /// The most a vertex's tolerance is given over the body's: the kernel grows a vertex to cover a
@@ -196,6 +199,10 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
 /// tolerance.
 pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+/// The gap, in body tolerances, from which the record check refuses an edge off its face: the
+/// check takes no edge tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep`
+/// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
+pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -463,8 +470,9 @@ pub struct Assembly<'t> {
     /// Sides of spline surfaces that collapsed to within the tolerance of a point, made exact
     /// poles ([`crate::topology::poles_within`]).
     pub(crate) poles_made_exact: usize,
-    /// Edges whose tolerance was raised to the gap their curve has to a face's surface.
-    pub(crate) raised_edges: HashSet<u32>,
+    /// Edges whose tolerance was raised to cover the gap their curve has to a face's surface,
+    /// each with its largest gap (mm).
+    pub(crate) raised_edges: BTreeMap<u32, f64>,
     /// Line edges whose LINE is held by points so far from the edge that a move would round the
     /// line into the edge's tolerance, held from the edge's own start instead ([`anchored_line`]).
     pub(crate) anchored_edges: HashSet<u32>,
@@ -506,7 +514,7 @@ impl<'t> Assembly<'t> {
             splines_closed: 0,
             points_unfolded: 0,
             poles_made_exact: 0,
-            raised_edges: HashSet::new(),
+            raised_edges: BTreeMap::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
             cone_simplification: true,
@@ -912,10 +920,10 @@ impl<'t> Assembly<'t> {
         self.vertices.get(v as usize).map(|v| v.point).ok_or_else(|| "vertex reference".to_string())
     }
 
-    /// A vertex `gap` mm from where its edge's curve puts it: refused if far off, else its
-    /// tolerance covers the gap.
+    /// A vertex `gap` mm from where its edge's curve puts it: refused if no tolerance a vertex may
+    /// have ([`MAX_TOLERANCE`]) covers the gap, else its tolerance does.
     pub(crate) fn raise_vertex(&mut self, v: u32, gap: f64, edge: u64) -> R<()> {
-        if !(VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+        if !(gap <= MAX_TOLERANCE) {
             return Err(format!("edge #{edge}: a vertex lies {gap} mm off its curve"));
         }
         if let Some(x) = self.vertices.get_mut(v as usize) {
@@ -1083,6 +1091,9 @@ impl<'t> Assembly<'t> {
         let Some(x) = self.edges.get_mut(e as usize) else { return Err("edge reference".into()) };
         // A real gap must be covered even when it is smaller than the file's uncertainty.
         x.pcurve_tolerance = x.pcurve_tolerance.max(margin * gap);
+        if let Some(largest) = self.raised_edges.get_mut(&e) {
+            *largest = largest.max(gap);
+        }
         if margin * gap <= x.tolerance {
             return Ok(());
         }
@@ -1091,7 +1102,7 @@ impl<'t> Assembly<'t> {
         }
         x.tolerance = margin * gap;
         let (tolerance, ends) = (x.tolerance, x.vertices);
-        self.raised_edges.insert(e);
+        self.raised_edges.entry(e).or_insert(gap);
         // A vertex's tolerance covers every edge that meets it, as in any tolerant record.
         for v in ends {
             if let Some(vx) = self.vertices.get_mut(v as usize) {
@@ -1099,6 +1110,34 @@ impl<'t> Assembly<'t> {
             }
         }
         Ok(())
+    }
+
+    /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
+    /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
+    /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
+    /// to be put right, and the note says so.
+    fn raised_edges_note(&self) -> Option<String> {
+        // The first edge of the largest gap.
+        let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;
+        let at = |v: u32| self.vertices.get(v as usize).map(|v| v.point.map(|x| format!("{x:.3}")).join(", "));
+        let place = self.edges.get(worst as usize).and_then(|e| {
+            let [a, b] = e.vertices;
+            Some(format!(", the edge from ({}) to ({})", at(a)?, at(b)?))
+        });
+        let mut note = format!(
+            "{} edges lie off their faces' surfaces (up to {most:.3e} mm{}): their tolerances cover the gaps",
+            self.raised_edges.len(),
+            place.unwrap_or_default()
+        );
+        let limit = REFUSED_GAP_RATIO * self.tol;
+        let past = self.raised_edges.values().filter(|&&gap| gap >= limit).count();
+        if past > 0 {
+            note += &format!(
+                "; {past} of them by {limit:.2e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
+                self.tol
+            );
+        }
+        Some(note)
     }
 
     /// The edges and vertices of `bound` hold `deviation` (mm): how far, as their producer states
@@ -1223,7 +1262,7 @@ impl<'t> Assembly<'t> {
                 // 39-tee-pipe's intersection edge, its trim on the cylinder's form proved 2.87e-5
                 // mm off when fitted to 2e-5, the pcurve the export wrote within 5.8e-6 of it).
                 let made_slack = !producers && gap <= PROVED_GAP_FACTOR * self.pcurve_tolerance();
-                let noted = self.raised_edges.contains(&e) || (!made_slack && EDGE_GAP_MARGIN * gap > tolerance);
+                let noted = self.raised_edges.contains_key(&e) || (!made_slack && EDGE_GAP_MARGIN * gap > tolerance);
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);
@@ -1527,14 +1566,7 @@ impl<'t> Assembly<'t> {
                 self.sides_in_vertices
             ));
         }
-        if !self.raised_edges.is_empty() {
-            let most = self.raised_edges.iter().filter_map(|&e| self.edges.get(e as usize)).map(|e| e.tolerance).fold(0.0, f64::max);
-            notes.push(format!(
-                "{} edges lie off their faces' surfaces by more than {} mm: their tolerances are the gaps they have (up to {most:.3e} mm)",
-                self.raised_edges.len(),
-                self.tol
-            ));
-        }
+        notes.extend(self.raised_edges_note());
         if self.loops_joined > 0 {
             notes.push(format!(
                 "{} loops that touch another loop of their face at one vertex (a hole that touches its face's edge) made one loop with it",
@@ -1719,7 +1751,7 @@ impl<'t> Assembly<'t> {
                 {
                     let p = v3(x.point);
                     let gap = surface.project(p, None, f64::INFINITY).and_then(|q| surface.point(q)).map_or(f64::INFINITY, |s| s.dist(p));
-                    if !(VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+                    if !(gap <= MAX_TOLERANCE) {
                         return Err(format!("face #{}: a vertex loop's vertex lies {gap} mm off its surface", face.origin));
                     }
                     x.tolerance = x.tolerance.max(vertex_cover(gap, self.stated));
@@ -1926,7 +1958,14 @@ impl<'t> Assembly<'t> {
             // leave a reader to find that its round faces were not tidied along their seams.
             notes.push(format!("the seams of faces on closed surfaces were not completed, the body keeps its imported trims ({why})"));
         }
-        if let Some((completed, from)) = completion {
+        if let Some((mut completed, from)) = completion {
+            // The completion raises a vertex to several times its gap, past what a record may
+            // carry. The most it may carry covers every gap up to [`MAX_TOLERANCE`]; the record
+            // check below names a larger one.
+            let raised = completed.vertices.iter_mut().map(|v| &mut v.tolerance).chain(completed.edges.iter_mut().map(|e| &mut e.tolerance));
+            for tolerance in raised {
+                *tolerance = tolerance.min(MAX_TOLERANCE);
+            }
             face_origin = from
                 .iter()
                 .map(|&i| face_origin.get(i).copied().ok_or_else(|| pcurve::PeriodicSeamError::InputFaceLost(i).to_string()))
@@ -3254,8 +3293,8 @@ fn side_reach(surface: &SurfaceEval, start: [f64; 2], d: usize, [a, b]: [f64; 2]
     }
     [1.01, 1.1, 1.25, 1.5]
         .into_iter()
-        .map(|m| m * far)
-        .filter(|r| *r > 0.0 && *r <= 2.5 * tolerance)
+        .map(|m| (m * far).min(MAX_TOLERANCE.max(far)))
+        .filter(|r| *r > 0.0 && *r <= MAX_TOLERANCE && *r <= 2.5 * tolerance)
         .find(|r| surface.pole_within(start, *r).ok().and_then(|p| p.get(d).copied()).unwrap_or(false))
 }
 
