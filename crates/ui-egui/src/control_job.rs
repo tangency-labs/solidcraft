@@ -314,8 +314,8 @@ fn compute_validation(
     input: Option<Arc<FormInput>>,
 ) -> Value {
     let result = solidcraft_engine::schema::run_read_query_checked(level, params, FORM_VALIDATION, || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read(FORM_VALIDATION, params)?;
         let input = input.ok_or_else(|| solidcraft_engine::EngineError::Other("create a Form first".into()))?;
         Ok(json!(input.check(&args)?))
     });

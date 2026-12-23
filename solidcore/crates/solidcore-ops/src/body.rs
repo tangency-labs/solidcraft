@@ -1607,8 +1607,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
-/// `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1616,9 +1616,43 @@ impl std::fmt::Debug for FinishJudge {
 fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
     let copy = Body::from_kernel(brep_copy(k, b)?);
     let stop = k.cancel.clone();
+    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
+/// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
+/// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
+/// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
+/// the blend's. `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
+pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
+    let verdict = judged_apart(
+        body,
+        judge,
+        crate::cancel::current(),
+        crate::session::current_fixes(),
+        crate::session::certifies(),
+    );
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(verdict)
+}
+
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
+/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+fn judged_apart(
+    copy: Body,
+    judge: FinishJudge,
+    stop: Option<solidcore::kernel::CancelToken>,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+) -> Option<bool> {
     let fuel = crate::fuel::current();
-    let (fixes, certify) = (k.fixes, k.certify_geometry);
-    let verdict = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
         std::thread::Builder::new()
@@ -1639,9 +1673,7 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
             .join()
             .ok()
             .flatten()
-    });
-    k.check_cancelled("blend finish judge")?;
-    Ok(verdict)
+    })
 }
 
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
