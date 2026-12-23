@@ -3395,7 +3395,7 @@
     "ui.timeline_2d_group_selection": "Raggruppa selezione ({count} lavorazioni)",
     "ui.timeline_2d_group_tip_active": "Attivo",
     "ui.timeline_2d_group_tip_features": "Lavorazioni in questo gruppo:",
-    "ui.timeline_2d_group_tip_hint": "Doppio clic per aprire o chiudere. Clic destro per le opzioni del gruppo.",
+    "ui.timeline_2d_group_tip_hint": "Clic per aprire o chiudere. Clic destro per le opzioni del gruppo.",
     "ui.timeline_2d_group_tip_inactive": "Riportato indietro (inattivo)",
     "ui.timeline_2d_group_tip_no_steps": "Nessun passo",
     "ui.timeline_2d_group_tip_step": "Passo {step}",

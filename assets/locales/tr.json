@@ -9280,7 +9280,7 @@
   "ui.timeline_2d_group_selection": "Seçimi Grupla ({count} Özellik)",
   "ui.timeline_2d_group_tip_active": "Etkin",
   "ui.timeline_2d_group_tip_features": "Bu gruptaki özellikler:",
-  "ui.timeline_2d_group_tip_hint": "Açmak veya kapatmak için çift tıklayın. Grup seçenekleri için sağ tıklayın.",
+  "ui.timeline_2d_group_tip_hint": "Açmak veya kapatmak için tıklayın. Grup seçenekleri için sağ tıklayın.",
   "ui.timeline_2d_group_tip_inactive": "Geri alınmış (etkin değil)",
   "ui.timeline_2d_group_tip_no_steps": "Adım yok",
   "ui.timeline_2d_group_tip_step": "Adım {step}",

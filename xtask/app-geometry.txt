@@ -2478,7 +2478,6 @@ crates/ui-egui/src/stand_up.rs:flat_areas components=6,cross=1,dot=1,triangles=2
 crates/ui-egui/src/test_boat.rs:parse cross=1,normalized=2
 crates/ui-egui/src/test_boat.rs:project dot=2,normalized=1,triangles=3
 crates/ui-egui/src/timeline_2d/canvas.rs:paint_pinned_left components=1
-crates/ui-egui/src/timeline_2d/canvas.rs:paint_two_tier_header components=1
 crates/ui-egui/src/timeline_scope.rs:step_button components=1
 crates/ui-egui/src/tool_cursor.rs:badge_rect components=3
 crates/ui-egui/src/tool_form/accessory.rs:show components=1

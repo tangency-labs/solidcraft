@@ -9280,7 +9280,7 @@
   "ui.timeline_2d_group_selection": "Grouper la sélection ({count} fonctions)",
   "ui.timeline_2d_group_tip_active": "Actif",
   "ui.timeline_2d_group_tip_features": "Fonctions de ce groupe :",
-  "ui.timeline_2d_group_tip_hint": "Double-cliquez pour ouvrir ou fermer. Faites un clic droit pour afficher les options du groupe.",
+  "ui.timeline_2d_group_tip_hint": "Cliquez pour ouvrir ou fermer. Faites un clic droit pour afficher les options du groupe.",
   "ui.timeline_2d_group_tip_inactive": "Reculé (inactif)",
   "ui.timeline_2d_group_tip_no_steps": "Aucune étape",
   "ui.timeline_2d_group_tip_step": "Étape {step}",

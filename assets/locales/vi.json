@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "Nhóm lựa chọn ({count} tính năng)",
   "ui.timeline_2d_group_tip_active": "Đang hoạt động",
   "ui.timeline_2d_group_tip_features": "Các tính năng trong nhóm này:",
-  "ui.timeline_2d_group_tip_hint": "Nhấp đúp để mở hoặc đóng. Nhấp chuột phải để xem tùy chọn nhóm.",
+  "ui.timeline_2d_group_tip_hint": "Nhấp để mở hoặc đóng. Nhấp chuột phải để xem tùy chọn nhóm.",
   "ui.timeline_2d_group_tip_inactive": "Đã quay lui (không hoạt động)",
   "ui.timeline_2d_group_tip_no_steps": "Không có bước nào",
   "ui.timeline_2d_group_tip_step": "Bước {step}",

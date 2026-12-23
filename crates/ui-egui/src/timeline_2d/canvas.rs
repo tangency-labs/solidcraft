@@ -25,7 +25,6 @@ pub const CHIP_HEIGHT: f32 = 32.0;
 pub const SCROLLBAR_RESERVE_HEIGHT: f32 = 10.0;
 pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const DOCK_TOTAL_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 4.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
-pub const VIRTUAL_GROUP_HEIGHT: f32 = DOCK_TOTAL_HEIGHT;
 
 /// Discovers component IDs and names for the 2D timeline tracks.
 pub fn discover_component_tracks(app: &SolveApp) -> (Vec<u64>, BTreeMap<u64, String>) {
@@ -192,7 +191,6 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     }
     if app.session.doc.features.is_empty() {
         state.selected_features.clear();
-        state.folded_groups.clear();
         state.separately_suppressed_features.clear();
     }
 
@@ -202,7 +200,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     let marker_slot = app.session.doc.marker.unwrap_or(total_features);
 
     // 3. Build visual columns (respecting folded groups)
-    let visual_columns = build_visual_columns(&app.session.doc, &state.folded_groups);
+    let visual_columns = build_visual_columns(&app.session.doc, &super::groups::folded(app));
+    let open_groups = super::groups::open_spans(&visual_columns, &app.session.doc.timeline_groups);
     let num_columns = visual_columns.len();
 
     // The selected feature's corridor, checked move by move beside the window (one feature only:
@@ -408,6 +407,17 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             ui.ctx().request_repaint();
         }
 
+        // The open groups' trays, behind the grid; their tops are in the header (step 9b).
+        let trays_bottom = total_rect.top() + HEADER_TOTAL_HEIGHT + num_tracks.max(1) as f32 * ROW_HEIGHT - 1.0 - state.scroll_y + state.overscroll_y;
+        super::groups::paint_trays(
+            &grid_painter,
+            &open_groups,
+            grid_origin_x - state.scroll_x,
+            total_rect.top() + HEADER_BANNER_HEIGHT + HEADER_T1_HEIGHT + 1.0,
+            trays_bottom,
+            accent,
+        );
+
         // Subtle background wash on the active component track row
         if let Some(idx) = active_track_idx {
             let ry = total_rect.top() + HEADER_TOTAL_HEIGHT + idx as f32 * ROW_HEIGHT - state.scroll_y + state.overscroll_y;
@@ -528,17 +538,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
         }
 
         match col {
-            VisualColumn::Features { features, open_group, .. } => {
-                // If open group, draw subtle corridor tint in Tier 2
-                if let Some(_grp_id) = open_group {
-                    let banner_rect = Rect::from_min_size(
-                        pos2(col_x, total_rect.top() + HEADER_BANNER_HEIGHT + HEADER_T1_HEIGHT),
-                        vec2(COL_WIDTH, HEADER_T2_HEIGHT),
-                    );
-                    let tint = t.accent.gamma_multiply(0.06);
-                    painter.rect_filled(banner_rect, 0.0, tint);
-                }
-
+            VisualColumn::Features { features, .. } => {
                 let is_active = col_idx < marker_visual_col;
 
                 // Collect all chips to paint for this column: (fid, track_idx)
@@ -728,9 +728,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                         let ordered_selected: Vec<u64> =
                                             dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
                                         // As the 1D timeline groups: folded, with its name to type.
-                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
-                                            state.folded_groups.insert(gid);
-                                        }
+                                        crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top());
                                     }
                                     "rename" => {
                                         let f_name = app.session.doc.feature(fid).map(|f| f.name.clone()).unwrap_or_default();
@@ -781,7 +779,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 }
             }
             VisualColumn::FoldedGroup { .. } => {
-                // Handled in Step 9b after header background so the integrated header cap is visible on Tier 2
+                // Handled in Step 9b after header background as the chip starts in Tier 2
             }
         }
     }
@@ -802,114 +800,38 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             total_features,
             accent,
             &t,
-            &mut state,
         );
     }
 
-    // 9b. Paint Folded Group Virtual Chips (starts on Tier 2 of Header, spans component tracks)
-    for (col_idx, col) in visual_columns.iter().enumerate() {
-        if !m_is_open {
-            break;
+    // 9b. Paint the groups over Tier 2 of the header: the open ones' trays and headers, and the
+    // folded ones' upright chips, which reach down through the component tracks.
+    if m_is_open {
+        let left = grid_origin_x - state.scroll_x;
+        let top = total_rect.top() + HEADER_BANNER_HEIGHT + HEADER_T1_HEIGHT + 1.0;
+        let header_bottom = total_rect.top() + HEADER_TOTAL_HEIGHT;
+        let tracks_bottom = header_bottom + num_tracks.max(1) as f32 * ROW_HEIGHT - state.scroll_y + state.overscroll_y;
+        let view = egui::Rangef::new(grid_origin_x, grid_right);
+        let groups_painter = painter.with_clip_rect(Rect::from_x_y_ranges(view, total_rect.y_range()));
+        let tier_2 = groups_painter.with_clip_rect(Rect::from_x_y_ranges(view, top..=header_bottom));
+        super::groups::paint_trays(&tier_2, &open_groups, left, top, tracks_bottom - 1.0, accent);
+        for span in &open_groups {
+            if let Some(rect) = super::groups::header_rect(span, left, top, header_bottom - 1.0, view) {
+                let features: Vec<u64> = visual_columns[span.first..=span.last].iter().flat_map(|col| col.feature_ids()).copied().collect();
+                super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, span.id, true, &features, &component_names, accent);
+            }
         }
-        let col_x = grid_origin_x + col_idx as f32 * COL_WIDTH - state.scroll_x;
-        if col_x + COL_WIDTH < grid_origin_x || col_x > grid_right {
-            continue;
-        }
-
-        if let VisualColumn::FoldedGroup { group_id, features } = col {
-            let card_top = total_rect.top() + HEADER_BANNER_HEIGHT + HEADER_T1_HEIGHT + 2.0;
-            let card_bottom = ((total_rect.top() + HEADER_TOTAL_HEIGHT + component_ids.len().max(1) as f32 * ROW_HEIGHT - 6.0 - state.scroll_y
-                + state.overscroll_y)
-                .min(total_rect.bottom() - 6.0))
-            .max(card_top + HEADER_T2_HEIGHT + 24.0);
-            let card_height = card_bottom - card_top;
-            let card_rect = Rect::from_min_size(pos2(col_x + (COL_WIDTH - CHIP_WIDTH) / 2.0, card_top), vec2(CHIP_WIDTH, card_height));
-
-            let is_active = col_idx < marker_visual_col;
-            let is_group_selected = features.iter().any(|id| state.is_selected(*id));
-
-            let grp_name = app
-                .session
-                .doc
-                .timeline_groups
-                .iter()
-                .find(|g| g.id == *group_id)
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| format!("Group {group_id}"));
-
-            let header_cap_rect = Rect::from_min_size(card_rect.left_top(), vec2(card_rect.width(), HEADER_T2_HEIGHT - 2.0));
-            crate::scenario::publish_handle(&format!("group_card:{}", grp_name), header_cap_rect.center());
-
-            let resp = ui.interact(card_rect, ui.scope_id().with(("grp_card", *group_id)), Sense::click_and_drag());
-            if resp.hovered() {
-                state.hovered_group = Some(*group_id);
-                if let Some(pos) = pointer_pos
-                    && header_cap_rect.contains(pos)
-                {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
+        for (col_idx, col) in visual_columns.iter().enumerate() {
+            let col_x = left + col_idx as f32 * COL_WIDTH;
+            if let VisualColumn::FoldedGroup { group_id, features } = col
+                && col_x + COL_WIDTH >= grid_origin_x
+                && col_x <= grid_right
+            {
+                // Its foot stays in view, and a short panel leaves room for the icon, the count and the arrow.
+                let bottom = (tracks_bottom - 1.0).min(total_rect.bottom() - 6.0).max(top + 52.0);
+                let rect =
+                    Rect::from_min_max(pos2(col_x + (COL_WIDTH - CHIP_WIDTH) / 2.0, top), pos2(col_x + (COL_WIDTH + CHIP_WIDTH) / 2.0, bottom));
+                super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, *group_id, false, features, &component_names, accent);
             }
-
-            if resp.clicked() {
-                if let Some(pos) = pointer_pos
-                    && header_cap_rect.contains(pos)
-                {
-                    state.set_group_folded(*group_id, false);
-                } else {
-                    // Like a plain chip click, the group's features replace any picked joints too.
-                    app.tree.picked_joints.clear();
-                    state.selected_joints.clear();
-                    state.selected_features.clear();
-                    for &fid in features {
-                        state.selected_features.insert(fid);
-                    }
-                }
-            }
-            if resp.double_clicked() {
-                state.toggle_group_fold(*group_id);
-            }
-
-            // Rich hover tooltip
-            let mut tooltip_feats = Vec::new();
-            for &fid in features {
-                if let Some(f) = app.session.doc.feature(fid) {
-                    let step = dep_graph.id_to_index.get(&fid).copied().unwrap_or(0) + 1;
-                    let comp_name = component_names.get(&f.component).map(|s| s.as_str()).unwrap_or("Component");
-                    tooltip_feats.push((step, f.name.as_str(), comp_name));
-                }
-            }
-            let tip = Timeline2DState::format_group_tooltip(&grp_name, &tooltip_feats, is_active);
-            let resp = resp.on_hover_text(tip);
-
-            // Group Context Menu
-            let gid = *group_id;
-            let g_name = grp_name.clone();
-            let items = vec![
-                crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
-                crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
-                crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
-            ];
-            if let Some(picked) = Menu::context_items(&resp, &items) {
-                match picked.id.as_str() {
-                    "fold" => {
-                        state.set_group_folded(gid, false);
-                    }
-                    "rename" => {
-                        app.dialog = Some(crate::dialogs::Dialog::rename_group(gid, &g_name));
-                    }
-                    "ungroup" => {
-                        let _ = app.run_heavy("timeline.ungroup", serde_json::json!({ "group": gid }));
-                    }
-                    "delete" => {
-                        let contents = crate::timeline_left::folder_features(app, &[gid]);
-                        crate::timeline::delete_folders(app, vec![gid], contents);
-                    }
-                    _ => {}
-                }
-            }
-
-            paint_virtual_group_chip(&painter, card_rect, &grp_name, features.len(), is_active, is_group_selected, &t);
         }
     }
 
@@ -1322,7 +1244,6 @@ fn paint_two_tier_header(
     total_features: usize,
     accent: solidcraft_theme::TabAccent,
     t: &Tokens,
-    state: &mut Timeline2DState,
 ) {
     let header_rect = Rect::from_min_max(pos2(grid_origin_x, total_rect.top()), pos2(grid_right, total_rect.top() + HEADER_TOTAL_HEIGHT));
     let header_rounding = egui::CornerRadius { nw: 0, ne: t.radius_lg, sw: 0, se: 0 };
@@ -1465,117 +1386,6 @@ fn paint_two_tier_header(
                 );
             }
         }
-    }
-
-    // Tier 2: Open group banners spanning contiguous member columns
-    let mut i = 0;
-    while i < columns.len() {
-        if let VisualColumn::Features { open_group: Some(grp_id), .. } = columns[i] {
-            let start_col = i;
-            let is_active = start_col < marker_visual_col;
-            while i + 1 < columns.len() {
-                if let VisualColumn::Features { open_group: Some(next_gid), .. } = columns[i + 1]
-                    && next_gid == grp_id
-                {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            let end_col = i;
-            let start_x = grid_origin_x + start_col as f32 * COL_WIDTH - scroll_x;
-            let end_x = grid_origin_x + (end_col + 1) as f32 * COL_WIDTH - scroll_x;
-
-            if end_x > grid_origin_x && start_x < grid_right {
-                let banner_rect = Rect::from_min_max(
-                    pos2(start_x.max(grid_origin_x) + 3.0, t2_top + 2.0),
-                    pos2(end_x.min(grid_right) - 3.0, total_rect.top() + HEADER_TOTAL_HEIGHT - 2.0),
-                );
-                let resp = ui.interact(banner_rect, ui.scope_id().with(("grp_close_pill", grp_id)), Sense::click());
-                if resp.clicked() {
-                    state.set_group_folded(grp_id, true);
-                }
-                let grp_name =
-                    app.session.doc.timeline_groups.iter().find(|g| g.id == grp_id).map(|g| g.name.clone()).unwrap_or_else(|| "Group".to_string());
-                crate::scenario::publish_handle(&format!("group_pill:{}", grp_name), banner_rect.center());
-
-                let pill_color = if is_active { t.accent.gamma_multiply(0.2) } else { t.text_dim.gamma_multiply(0.2) };
-                let stroke_color = if is_active { t.accent.gamma_multiply(0.45) } else { t.border };
-                let text_color = if is_active { t.accent } else { t.text_dim };
-
-                let member_count = end_col - start_col + 1;
-                let max_title_width = (banner_rect.width() - 22.0).max(0.0);
-                let font = FontId::proportional(t.font_small);
-                let (displayed_title, is_truncated) = fit_group_banner_title(p, &grp_name, member_count, max_title_width, font.clone(), text_color);
-
-                let tooltip = if is_truncated { format!("{grp_name} ({member_count})\nClick to fold") } else { format!("Click to fold {grp_name}") };
-                let resp = resp.on_hover_text(tooltip);
-
-                let gid = grp_id;
-                let g_name = grp_name.clone();
-                let items = vec![
-                    crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
-                    crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                    crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
-                    crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
-                ];
-                if let Some(picked) = Menu::context_items(&resp, &items) {
-                    match picked.id.as_str() {
-                        "fold" => {
-                            state.set_group_folded(gid, true);
-                        }
-                        "rename" => {
-                            app.dialog = Some(crate::dialogs::Dialog::rename_group(gid, &g_name));
-                        }
-                        "ungroup" => {
-                            let _ = app.run_heavy("timeline.ungroup", serde_json::json!({ "group": gid }));
-                        }
-                        "delete" => {
-                            let contents = crate::timeline_left::folder_features(app, &[gid]);
-                            crate::timeline::delete_folders(app, vec![gid], contents);
-                        }
-                        _ => {}
-                    }
-                }
-
-                p.rect_filled(banner_rect, 4.0, pill_color);
-                p.rect_stroke(banner_rect, 4.0, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
-
-                let p_banner = p.with_clip_rect(banner_rect);
-
-                // Folder icon
-                let icon_rect = Rect::from_center_size(pos2(banner_rect.left() + 10.0, banner_rect.center().y), vec2(11.0, 11.0));
-                if is_active {
-                    crate::icons::paint_icon(&p_banner, icon_rect, "folder", 1.0);
-                } else {
-                    crate::icons::paint_greyscale(&p_banner, icon_rect, "folder", None, 1.0);
-                }
-
-                if !displayed_title.is_empty() {
-                    let galley = p_banner.layout_no_wrap(displayed_title, font.clone(), text_color);
-                    let title_w = galley.size().x;
-                    let title_pos = pos2(
-                        banner_rect.left() + 18.0,
-                        banner_rect.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(&p_banner, &galley),
-                    );
-                    p_banner.galley(title_pos, galley, text_color);
-
-                    let available_right = banner_rect.width() - (title_w + 24.0);
-                    let right_pos = pos2(banner_rect.right() - 6.0, banner_rect.center().y);
-                    if available_right > 36.0 {
-                        crate::ui_kit::paint_anchored(
-                            &p_banner,
-                            right_pos,
-                            egui::Align2::RIGHT_CENTER,
-                            "Close",
-                            FontId::proportional(t.font_micro),
-                            text_color,
-                        );
-                    }
-                }
-            }
-        }
-        i += 1;
     }
 }
 
@@ -1851,125 +1661,6 @@ fn paint_action_chip(
     }
 }
 
-/// Helper: calculates the fitted/truncated group banner title and whether it was truncated.
-pub fn fit_group_banner_title(
-    p: &egui::Painter,
-    grp_name: &str,
-    member_count: usize,
-    max_title_width: f32,
-    font: FontId,
-    text_color: egui::Color32,
-) -> (String, bool) {
-    let full_title = format!("{grp_name} ({member_count})");
-    let full_w = p.layout_no_wrap(full_title.clone(), font.clone(), text_color).size().x;
-
-    if full_w <= max_title_width {
-        (full_title, false)
-    } else {
-        let count_suffix = format!(" ({member_count})");
-        let suffix_with_ellipsis = format!("…{count_suffix}");
-        let suffix_w = p.layout_no_wrap(suffix_with_ellipsis.clone(), font.clone(), text_color).size().x;
-
-        if suffix_w <= max_title_width {
-            let mut best = suffix_with_ellipsis;
-            let chars: Vec<char> = grp_name.chars().collect();
-            for len in (1..chars.len()).rev() {
-                let prefix: String = chars[..len].iter().collect();
-                let candidate = format!("{prefix}…{count_suffix}");
-                if p.layout_no_wrap(candidate.clone(), font.clone(), text_color).size().x <= max_title_width {
-                    best = candidate;
-                    break;
-                }
-            }
-            (best, true)
-        } else {
-            let mut best = String::new();
-            let chars: Vec<char> = grp_name.chars().collect();
-            for len in (1..chars.len()).rev() {
-                let prefix: String = chars[..len].iter().collect();
-                let candidate = format!("{prefix}…");
-                if p.layout_no_wrap(candidate.clone(), font.clone(), text_color).size().x <= max_title_width {
-                    best = candidate;
-                    break;
-                }
-            }
-            (best, true)
-        }
-    }
-}
-
-/// Helper: paints the virtual group chip spanning component tracks.
-fn paint_virtual_group_chip(p: &egui::Painter, rect: Rect, group_name: &str, count: usize, is_active: bool, is_selected: bool, t: &Tokens) {
-    let border_color = if is_selected { if is_active { t.text } else { t.text_dim } } else { if is_active { t.accent } else { t.border } };
-
-    let bg_color = if is_active { t.timeline_item } else { t.panel };
-
-    p.rect_filled(rect, 5.0, bg_color);
-    p.rect_stroke(rect, 5.0, Stroke::new(if is_selected { 1.5 } else { 1.0 }, border_color), StrokeKind::Inside);
-
-    // Integrated header cap (folder icon + expansion chevron indicator)
-    let header_cap_rect = Rect::from_min_size(rect.left_top(), vec2(rect.width(), HEADER_T2_HEIGHT - 2.0));
-    let cap_bg = if is_active { t.accent.gamma_multiply(0.25) } else { t.text_dim.gamma_multiply(0.2) };
-    let cap_stroke = if is_active { t.accent.gamma_multiply(0.5) } else { t.border };
-    let cap_rounding = egui::CornerRadius { nw: 4, ne: 4, sw: 2, se: 2 };
-    p.rect_filled(header_cap_rect, cap_rounding, cap_bg);
-    p.rect_stroke(header_cap_rect, cap_rounding, Stroke::new(1.0, cap_stroke), StrokeKind::Inside);
-
-    // Folder icon
-    let folder_rect = Rect::from_center_size(pos2(header_cap_rect.left() + 11.0, header_cap_rect.center().y), vec2(13.0, 13.0));
-    if is_active {
-        crate::icons::paint_icon(p, folder_rect, "folder", 1.0);
-    } else {
-        crate::icons::paint_greyscale(p, folder_rect, "folder", None, 1.0);
-    }
-
-    // Expansion chevron indicator
-    let chev_c = pos2(header_cap_rect.right() - 8.0, header_cap_rect.center().y);
-    let chev_col = if is_active { t.accent } else { t.text_dim };
-    let s_chev = Stroke::new(1.2, chev_col);
-    p.line_segment([pos2(chev_c.x - 2.0, chev_c.y - 3.0), pos2(chev_c.x + 1.5, chev_c.y)], s_chev);
-    p.line_segment([pos2(chev_c.x + 1.5, chev_c.y), pos2(chev_c.x - 2.0, chev_c.y + 3.0)], s_chev);
-
-    // Count badge
-    let badge_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + HEADER_T2_HEIGHT + 14.0), vec2(18.0, 14.0));
-    p.rect_filled(badge_rect, 3.0, if is_active { t.accent.gamma_multiply(0.2) } else { t.text_dim.gamma_multiply(0.15) });
-    crate::ui_kit::paint_anchored(
-        p,
-        badge_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        count.to_string(),
-        FontId::monospace(t.font_badge),
-        if is_active { t.accent } else { t.text },
-    );
-
-    // Vertical 90-degree rotated title text
-    let title_pos = pos2(rect.center().x, rect.top() + HEADER_T2_HEIGHT + 30.0);
-    let title_color = if is_active { t.text } else { t.text_dim };
-    let max_v_len = (rect.bottom() - (rect.top() + HEADER_T2_HEIGHT + 36.0)).max(0.0);
-    let font = FontId::proportional(t.font_small);
-    let full_w = p.layout_no_wrap(group_name.to_string(), font.clone(), title_color).size().x;
-    let displayed_name = if full_w <= max_v_len {
-        group_name.to_string()
-    } else {
-        let mut best = String::new();
-        let chars: Vec<char> = group_name.chars().collect();
-        for len in (1..chars.len()).rev() {
-            let candidate = format!("{}…", chars[..len].iter().collect::<String>());
-            if p.layout_no_wrap(candidate.clone(), font.clone(), title_color).size().x <= max_v_len {
-                best = candidate;
-                break;
-            }
-        }
-        best
-    };
-    if !displayed_name.is_empty() {
-        let p_chip = p.with_clip_rect(rect);
-        let mut shape = egui::epaint::TextShape::new(title_pos, p_chip.layout_no_wrap(displayed_name, font, title_color), title_color);
-        shape.angle = std::f32::consts::FRAC_PI_2;
-        p_chip.add(shape);
-    }
-}
-
 /// Helper: maps a feature ID to its visual column index on the 2D timeline grid.
 fn feature_to_visual_col(columns: &[VisualColumn], fid: u64) -> Option<usize> {
     for (idx, col) in columns.iter().enumerate() {
@@ -2169,7 +1860,7 @@ fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, tar
     let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
     if is_adjacent && sel_count >= 2 {
         let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-        items.push(Item::action("group", &label, "folder"));
+        items.push(Item::action("group", &label, "feature_group"));
     }
     if sel_count <= 1 {
         items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));

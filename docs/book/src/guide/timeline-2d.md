@@ -130,7 +130,7 @@ The header has two rows:
      not roll back. In the Assembly & Joints track, a click on a joint step moves the assembly
      marker. It does not roll back the design or change the joints.
 2. **Group row**:
-   - Shows a bracket and a name for each feature group.
+   - Shows a header for each open feature group.
    - Shows the **movable corridor** (`[ ... ]`) while a feature is selected: the steps the feature
      can move to.
 
@@ -176,20 +176,24 @@ You can put features in named groups:
      takes it out.
 2. **Make a group**: Right-click a selection of neighbouring features and choose **Group
    Selection**.
-3. **Fold and open**:
-   - An open group shows a bracket with its name over its steps in the group row. When the name is
-     too long for the bracket, it ends in an ellipsis (`...`). Hover over it to see the full name
-     and the number of features.
-   - Click the group's bracket once to fold the group into a single **group card**. Don't
-     double-click it: the second click lands on the folded card and opens the group again.
-   - A group card has a header, the number of features in it (for example `4`), an arrow to open
-     it, and a background that spans all the rows its features are in.
-4. **Group menu**: Right-click a group card for **Open/Close Group**, **Rename Group**, **Delete Group
-   but expand content** (the features stay in the timeline) and **Delete Group and content**.
+3. **Fold and open**: Click a group to fold it, and click it again to open it. Every timeline
+   shares this: a group you fold here is folded in the 1D strip too, and SolidCraft remembers it for
+   the design's file. A group you never folded or opened shows open here and folded in the 1D strip.
+   - An open group shows its icon, its name, the number of features in it and an arrow in a blue
+     header over its steps. A blue tray goes from the header down through all the rows, around the
+     group's columns. A group inside another group has its own header and tray.
+   - A folded group is a single upright chip through all the rows. It is grey, and blue while one of
+     its features is selected.
+   - A name that is too long ends in an ellipsis (`...`). Hover over the group to see the full name
+     and its features.
+   - A group with a feature that failed shows the error or warning mark, also while it is folded.
+4. **Group menu**: Right-click a group for **Open/Close Group**, **Rename Group**, **Select
+   Features**, **Delete Group but expand content** (the features stay in the timeline) and **Delete
+   Group and content**.
 
 ![Open Feature Groups with Tier 2 banners spanning member columns](../generated/timeline-2d-group.png)
 
-![Folded Virtual Group Cards spanning tracks with integrated header caps and member count badges](../generated/timeline-2d-dock-closeup.png)
+![Folded groups as upright chips across the rows](../generated/timeline-2d-dock-closeup.png)
 
 ## Suppressing features
 
@@ -221,4 +225,4 @@ The blue rollback marker divides the timeline:
 - Steps to the right of the marker are inactive. Their chips are grey, at full opacity and with the
   same brightness, so the icons and labels stay readable and look different from active steps.
 
-![Timeline dock with folded virtual group cards, combine connector, and inactive steps](../generated/timeline-2d-dock-closeup.png)
+![2D Timeline with folded groups, combine connector, and inactive steps](../generated/timeline-2d-dock-closeup.png)

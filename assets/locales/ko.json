@@ -9240,7 +9240,7 @@
   "ui.timeline_2d_group_selection": "선택 항목 그룹화 ({count}개 피처)",
   "ui.timeline_2d_group_tip_active": "활성",
   "ui.timeline_2d_group_tip_features": "이 그룹의 피처:",
-  "ui.timeline_2d_group_tip_hint": "두 번 클릭하여 열거나 닫습니다. 마우스 오른쪽 버튼을 클릭하면 그룹 옵션이 표시됩니다.",
+  "ui.timeline_2d_group_tip_hint": "클릭하여 열거나 닫습니다. 마우스 오른쪽 버튼을 클릭하면 그룹 옵션이 표시됩니다.",
   "ui.timeline_2d_group_tip_inactive": "롤백됨(비활성)",
   "ui.timeline_2d_group_tip_no_steps": "단계 없음",
   "ui.timeline_2d_group_tip_step": "단계 {step}",

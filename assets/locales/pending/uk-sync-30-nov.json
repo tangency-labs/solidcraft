@@ -1798,7 +1798,7 @@
         "ui.timeline_2d_group_selection": "Групувати вибране ({count} елементів)",
         "ui.timeline_2d_group_tip_active": "Активно",
         "ui.timeline_2d_group_tip_features": "Елементи цієї групи:",
-        "ui.timeline_2d_group_tip_hint": "Подвійне клацання відкриває або закриває. Клацання правою кнопкою відкриває параметри групи.",
+        "ui.timeline_2d_group_tip_hint": "Клацання відкриває або закриває. Клацання правою кнопкою відкриває параметри групи.",
         "ui.timeline_2d_group_tip_inactive": "Відкочено (неактивно)",
         "ui.timeline_2d_group_tip_no_steps": "Немає кроків",
         "ui.timeline_2d_group_tip_step": "Крок {step}",

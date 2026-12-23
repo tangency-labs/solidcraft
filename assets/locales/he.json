@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "קבץ בחירה ({count} פיצ'רים)",
   "ui.timeline_2d_group_tip_active": "פעילה",
   "ui.timeline_2d_group_tip_features": "פיצ'רים בקבוצה זו:",
-  "ui.timeline_2d_group_tip_hint": "לחיצה כפולה לפתיחה או לסגירה. לחיצה ימנית לאפשרויות הקבוצה.",
+  "ui.timeline_2d_group_tip_hint": "לחיצה לפתיחה או לסגירה. לחיצה ימנית לאפשרויות הקבוצה.",
   "ui.timeline_2d_group_tip_inactive": "הוחזרה לאחור (לא פעילה)",
   "ui.timeline_2d_group_tip_no_steps": "אין שלבים",
   "ui.timeline_2d_group_tip_step": "שלב {step}",

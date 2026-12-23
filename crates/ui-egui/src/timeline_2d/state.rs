@@ -30,8 +30,6 @@ pub struct Timeline2DState {
     pub scroll_y: f32,
     /// Elastic vertical overscroll displacement for rubberband spring physics.
     pub overscroll_y: f32,
-    /// IDs of timeline groups that are currently collapsed/folded.
-    pub folded_groups: BTreeSet<ObjectId>,
     /// Set of selected feature IDs.
     pub selected_features: BTreeSet<u64>,
     /// Anchor feature ID for Shift+Click range selections.
@@ -40,8 +38,6 @@ pub struct Timeline2DState {
     pub drag: Option<DragTarget>,
     /// Last hovered feature ID.
     pub hovered_feature: Option<u64>,
-    /// Last hovered group ID.
-    pub hovered_group: Option<ObjectId>,
     /// Horizontal scroll offset in pixels for assembly / post-modeling section.
     pub assembly_scroll_x: f32,
     /// Width ratio for the modeling section when split view is active (0.0 to 1.0, default 0.65).
@@ -67,12 +63,10 @@ impl Default for Timeline2DState {
             scroll_x: 0.0,
             scroll_y: 0.0,
             overscroll_y: 0.0,
-            folded_groups: BTreeSet::new(),
             selected_features: BTreeSet::new(),
             selection_anchor: None,
             drag: None,
             hovered_feature: None,
-            hovered_group: None,
             assembly_scroll_x: 0.0,
             modeling_split_ratio: 0.65,
             is_modeling_collapsed: false,
@@ -134,29 +128,6 @@ impl Timeline2DState {
     /// Stores state into the egui Context temp storage.
     pub fn store(&self, ctx: &egui::Context) {
         self.store_scoped(ctx, None);
-    }
-
-    /// Checks if a group is folded (closed).
-    pub fn is_group_folded(&self, group_id: ObjectId) -> bool {
-        self.folded_groups.contains(&group_id)
-    }
-
-    /// Toggles the folded state of a group.
-    pub fn toggle_group_fold(&mut self, group_id: ObjectId) {
-        if self.folded_groups.contains(&group_id) {
-            self.folded_groups.remove(&group_id);
-        } else {
-            self.folded_groups.insert(group_id);
-        }
-    }
-
-    /// Sets the folded state of a group.
-    pub fn set_group_folded(&mut self, group_id: ObjectId, folded: bool) {
-        if folded {
-            self.folded_groups.insert(group_id);
-        } else {
-            self.folded_groups.remove(&group_id);
-        }
     }
 
     /// Returns true if `id` is currently selected.

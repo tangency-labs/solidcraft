@@ -32,6 +32,19 @@ pub fn history_tray(left: f32, right: f32, chip_top: f32, depth: usize, accent: 
     egui::Shape::Rect(egui::epaint::RectShape::new(rect, f32::from(t.radius_sm) + inset, fill, edge, egui::StrokeKind::Inside))
 }
 
+/// How much of an even tray's tint shows in the 2D Timeline, whose grid stays readable through it.
+const TRAY_WASH: f32 = 0.3;
+
+/// The tray behind an open group in the 2D Timeline: [`history_tray`]'s colours around `rect`,
+/// from the group's header down through the component rows.
+pub fn history_tray_2d(rect: Rect, depth: usize, accent: TabAccent) -> egui::Shape {
+    let t = Tokens::get();
+    let rect = rect.shrink2(vec2(depth as f32, 0.0));
+    let fill = if depth.is_multiple_of(2) { accent.soft.gamma_multiply(TRAY_WASH) } else { t.timeline };
+    let edge = Stroke::new(1.0, accent.color.gamma_multiply(TRAY_EDGE));
+    egui::Shape::Rect(egui::epaint::RectShape::new(rect, t.radius_sm, fill, edge, egui::StrokeKind::Inside))
+}
+
 /// The arrow between two steps of the History bar's path, from `at` (its left middle). Returns
 /// where it ends. Tokens: form_dim.
 pub fn history_crumb_arrow(p: &Painter, at: Pos2) -> f32 {
@@ -106,15 +119,7 @@ impl HistoryGroupChip<'_> {
             p.multiply_opacity(DIM_OPACITY);
         }
         let on_arrow = Self::on_arrow(rect, pointer);
-        let (fill, edge) = if self.error {
-            (t.form_error_fill, t.form_error)
-        } else if self.open || self.selected {
-            (self.accent.soft, self.accent.color)
-        } else if self.hovered || (pointer.is_some() && !on_arrow) {
-            (t.hover, t.border)
-        } else {
-            (t.timeline_item, t.border)
-        };
+        let (fill, edge) = self.colours(pointer.is_some() && !on_arrow);
         p.rect(rect, t.radius_sm, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         let square = Rect::from_min_size(rect.min, vec2(CHIP_SIDE, CHIP_SIDE));
         icons::paint_icon(&p, square.shrink(t.space_4), self.icon, f32::from(t.icon.a()) / 255.0);
@@ -130,6 +135,26 @@ impl HistoryGroupChip<'_> {
         let well = Self::well(rect);
         let rule = well.left() - t.space_3;
         p.line_segment([pos2(rule, rect.top() + t.space_6), pos2(rule, rect.bottom() - t.space_6)], Stroke::new(1.0, edge));
+        self.paint_arrow(&p, well, on_arrow);
+        self.paint_mark(&p, square.right_top());
+    }
+
+    /// The chip's fill and edge: an error first, then the accent while it is open or selected.
+    fn colours(&self, lit: bool) -> (egui::Color32, egui::Color32) {
+        let t = Tokens::get();
+        if self.error {
+            (t.form_error_fill, t.form_error)
+        } else if self.open || self.selected {
+            (self.accent.soft, self.accent.color)
+        } else if self.hovered || lit {
+            (t.hover, t.border)
+        } else {
+            (t.timeline_item, t.border)
+        }
+    }
+
+    fn paint_arrow(&self, p: &Painter, well: Rect, on_arrow: bool) {
+        let t = Tokens::get();
         let ink = match (self.open, on_arrow) {
             (true, true) => {
                 p.rect_filled(well, t.radius_sm, self.accent.color);
@@ -142,11 +167,125 @@ impl HistoryGroupChip<'_> {
             (true, false) => t.form_ink,
             (false, false) => t.form_dim,
         };
-        crate::disclosure(&p, well.center(), self.open, ink);
+        crate::disclosure(p, well.center(), self.open, ink);
+    }
+
+    /// The error or warning mark, its right top corner at `at`.
+    fn paint_mark(&self, p: &Painter, at: Pos2) {
         if self.error || self.warning {
-            let side = t.space_10;
-            let at = square.right_top() - vec2(side, 0.0);
-            icons::paint_icon(&p, Rect::from_min_size(at, vec2(side, side)), if self.error { "error" } else { "warning" }, 1.0);
+            let side = Tokens::get().space_10;
+            let rect = Rect::from_min_size(at - vec2(side, 0.0), vec2(side, side));
+            icons::paint_icon(p, rect, if self.error { "error" } else { "warning" }, 1.0);
         }
+    }
+
+    /// The name on one line at most `width` long, ending in an ellipsis where it is cut.
+    fn name_within(&self, p: &Painter, width: f32) -> std::sync::Arc<egui::Galley> {
+        let t = Tokens::get();
+        let mut job = egui::text::LayoutJob::simple_singleline(self.name.to_owned(), egui::FontId::proportional(t.font_small), t.text);
+        job.wrap = egui::text::TextWrapping { max_width: width.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
+        p.layout_job(job)
+    }
+
+    /// The chip as a header over an open group's columns in the 2D Timeline: [`Self::paint`]'s
+    /// parts in the lower `rect`, with the arrow at its right end.
+    pub fn paint_header(&self, painter: &Painter, rect: Rect, pointer: Option<Pos2>) {
+        let t = Tokens::get();
+        let mut p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        if self.dim {
+            p.multiply_opacity(DIM_OPACITY);
+        }
+        let (fill, edge) = self.colours(pointer.is_some());
+        p.rect(rect, t.radius_sm, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let square = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
+        icons::paint_icon(&p, square.shrink(t.space_2), self.icon, f32::from(t.icon.a()) / 255.0);
+        let well = Rect::from_min_max(pos2(rect.right() - rect.height(), rect.top()), rect.max);
+        let rule = well.left() - 1.0;
+        let count = self.count_text(&p);
+        let left = square.right() + t.space_3;
+        // A header scrolled nearly out of view keeps its icon and arrow only.
+        let room = rule - t.space_4 - left - count.size().x;
+        if room > 0.0 {
+            let name = self.name_within(&p, room - t.space_4);
+            let line = rect.with_min_x(left);
+            let after = rect.with_min_x(left + name.size().x + t.space_4);
+            p.galley(egui::Align2::LEFT_CENTER.align_size_within_rect(name.size(), line).min, name, t.text);
+            p.galley(egui::Align2::LEFT_CENTER.align_size_within_rect(count.size(), after).min, count, t.text);
+        }
+        p.line_segment([pos2(rule, rect.top() + t.space_4), pos2(rule, rect.bottom() - t.space_4)], Stroke::new(1.0, edge));
+        self.paint_arrow(&p, well.shrink(t.space_2), pointer.is_some_and(|q| q.x >= rule));
+        self.paint_mark(&p, square.right_top());
+    }
+
+    /// The chip stood upright in one column of the 2D Timeline: the icon at the top, the name
+    /// turned to read downwards in the middle, and the count and the arrow past a rule at the foot.
+    pub fn paint_upright(&self, painter: &Painter, rect: Rect, pointer: Option<Pos2>) {
+        let t = Tokens::get();
+        let mut p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        if self.dim {
+            p.multiply_opacity(DIM_OPACITY);
+        }
+        let foot = rect.bottom() - GROUP_ARROW_WELL - t.space_2;
+        let on_arrow = pointer.is_some_and(|q| q.y >= foot);
+        let (fill, edge) = self.colours(pointer.is_some() && !on_arrow);
+        p.rect(rect, t.radius_sm, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let square = Rect::from_center_size(pos2(rect.center().x, rect.top() + CHIP_SIDE / 2.0), vec2(CHIP_SIDE, CHIP_SIDE));
+        icons::paint_icon(&p, square.shrink(t.space_4), self.icon, f32::from(t.icon.a()) / 255.0);
+        let middle = Rect::from_min_max(pos2(rect.left(), square.bottom() - t.space_2), pos2(rect.right(), foot - t.space_2));
+        if let Some(name) = self.upright_name(&p, middle) {
+            p.add(name);
+        }
+        p.line_segment([pos2(rect.left() + t.space_6, foot), pos2(rect.right() - t.space_6, foot)], Stroke::new(1.0, edge));
+        let well = Rect::from_min_max(pos2(rect.right() - GROUP_ARROW_WELL, foot + 1.0), rect.max).shrink(t.space_2);
+        let count = self.count_text(&p);
+        let beside = well.with_min_x(rect.left()).with_max_x(well.left());
+        p.galley(egui::Align2::CENTER_CENTER.align_size_within_rect(count.size(), beside).min, count, t.text);
+        self.paint_arrow(&p, well, on_arrow);
+        self.paint_mark(&p, square.right_top());
+    }
+
+    /// The name turned a quarter to the right, centred both ways in `area`.
+    fn upright_name(&self, p: &Painter, area: Rect) -> Option<egui::epaint::TextShape> {
+        let t = Tokens::get();
+        if self.name.is_empty() || area.height() < t.font_small {
+            return None;
+        }
+        let name = self.name_within(p, area.height());
+        // The text turns about its left top corner, which then is the right top one.
+        let at = area.center() + vec2(name.size().y, -name.size().x) / 2.0;
+        Some(egui::epaint::TextShape::new(at, name, t.text).with_angle(std::f32::consts::FRAC_PI_2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 2D Timeline's folded group: its name is centred in the card, short or cut to fit.
+    #[test]
+    fn an_upright_name_is_centred_in_its_card() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for name in ["Cap", "A long group name that does not fit in the card"] {
+                let chip = HistoryGroupChip {
+                    icon: "feature_group",
+                    name,
+                    count: 2,
+                    open: false,
+                    selected: false,
+                    hovered: false,
+                    dim: false,
+                    error: false,
+                    warning: false,
+                    accent: TabAccent::current(ui.ctx()),
+                };
+                let area = Rect::from_min_size(pos2(100.0, 40.0), vec2(38.0, 90.0));
+                let shape = chip.upright_name(ui.painter(), area).expect("a name");
+                assert_eq!(shape.galley.elided, name.len() > 10, "{name}");
+                let drawn = Rect::from_two_pos(shape.pos, shape.pos + vec2(-shape.galley.size().y, shape.galley.size().x));
+                assert!((drawn.center() - area.center()).length() < 1.0, "{name}: {drawn:?} in {area:?}");
+                assert!(area.expand(0.5).contains_rect(drawn), "{name}: {drawn:?} in {area:?}");
+            }
+        });
     }
 }

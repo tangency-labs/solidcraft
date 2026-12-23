@@ -2754,7 +2754,7 @@
     "ui.timeline_2d_group_selection": "Gruppera urval ({count} funktioner)",
     "ui.timeline_2d_group_tip_active": "Aktiv",
     "ui.timeline_2d_group_tip_features": "Funktioner i den här gruppen:",
-    "ui.timeline_2d_group_tip_hint": "Dubbelklicka för att öppna eller stänga. Högerklicka för gruppalternativ.",
+    "ui.timeline_2d_group_tip_hint": "Klicka för att öppna eller stänga. Högerklicka för gruppalternativ.",
     "ui.timeline_2d_group_tip_inactive": "Tillbakarullad (inaktiv)",
     "ui.timeline_2d_group_tip_no_steps": "Inga steg",
     "ui.timeline_2d_group_tip_step": "Steg {step}",

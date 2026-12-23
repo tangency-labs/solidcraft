@@ -7862,7 +7862,7 @@
   "ui.timeline_2d_group_selection": "Ryhmitä valinta ({count} piirrettä)",
   "ui.timeline_2d_group_tip_active": "Aktiivinen",
   "ui.timeline_2d_group_tip_features": "Tämän ryhmän piirteet:",
-  "ui.timeline_2d_group_tip_hint": "Avaa tai sulje kaksoisnapsauttamalla. Ryhmän asetukset hiiren oikealla painikkeella.",
+  "ui.timeline_2d_group_tip_hint": "Avaa tai sulje napsauttamalla. Ryhmän asetukset hiiren oikealla painikkeella.",
   "ui.timeline_2d_group_tip_inactive": "Palautettu (ei aktiivinen)",
   "ui.timeline_2d_group_tip_no_steps": "Ei vaiheita",
   "ui.timeline_2d_group_tip_step": "Vaihe {step}",

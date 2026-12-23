@@ -7,6 +7,7 @@ pub mod assembly;
 pub mod canvas;
 mod corridor_check;
 pub mod deps;
+mod groups;
 pub mod state;
 
 use crate::SolveApp;
@@ -907,57 +908,64 @@ mod tests {
         assert_eq!(h.app.preferences.timeline_2d_unsuppress_mode, Timeline2dUnsuppressMode::RestoreState);
     }
 
-    /// Verifies text truncation, ellipsis formatting, and tooltip generation for timeline group headers.
-    #[test]
-    fn test_group_header_truncation_and_tooltip() {
+    /// Two boxes in a group named `name`, with the 2D Timeline showing.
+    fn two_grouped_boxes(name: &str) -> (Harness, solidcraft_engine::doc::ids::ObjectId, [u64; 2]) {
         let mut h = Harness::new();
         h.app.preferences.timeline_2d = true;
         h.call("ui.resize", json!({"width": 1400, "height": 900}));
-        h.frames(1);
-
-        let ctx = h.ctx.clone();
-        let painter =
-            egui::Painter::new(ctx.clone(), egui::LayerId::background(), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0)));
-
-        let font = egui::FontId::proportional(10.0);
-        let color = egui::Color32::WHITE;
-
-        // 1. Long name in narrow width (48.0 pt for 2 columns): should be truncated with ellipsis
-        let long_name = "Foundation Structures";
-        let (fitted, is_cut) = canvas::fit_group_banner_title(&painter, long_name, 2, 48.0, font.clone(), color);
-        assert!(is_cut, "Long name in 48pt width should be cut");
-        assert!(fitted.contains('…'), "Fitted title should contain ellipsis");
-        assert!(fitted.ends_with("(2)"), "Fitted title should preserve member count suffix");
-        let measured_w = painter.layout_no_wrap(fitted.clone(), font.clone(), color).size().x;
-        assert!(measured_w <= 48.0, "Measured width {} must fit within 48.0", measured_w);
-
-        // 2. Wide width (300.0 pt): should NOT be cut
-        let (wide_fitted, wide_is_cut) = canvas::fit_group_banner_title(&painter, long_name, 2, 300.0, font.clone(), color);
-        assert!(!wide_is_cut, "Long name in 300pt width should not be cut");
-        assert_eq!(wide_fitted, "Foundation Structures (2)");
-
-        // 3. Extremely narrow width (10.0 pt): should not crash or exceed width
-        let (tiny_fitted, tiny_is_cut) = canvas::fit_group_banner_title(&painter, long_name, 2, 10.0, font.clone(), color);
-        assert!(tiny_is_cut);
-        let tiny_w = painter.layout_no_wrap(tiny_fitted, font.clone(), color).size().x;
-        assert!(tiny_w <= 10.0);
-
-        // 4. Create features and group in a design to exercise rendering with truncation
         h.app.run("solid.box", json!({"length": 20.0, "width": 20.0, "height": 10.0})).unwrap();
         h.app.run("solid.box", json!({"length": 15.0, "width": 15.0, "height": 10.0, "corner": [30, 0, 0]})).unwrap();
-        let box1_id = h.app.session.doc.features[0].id;
-        let box2_id = h.app.session.doc.features[1].id;
-
-        let res = h.app.run_heavy(
-            "timeline.group",
-            json!({
-                "features": [box1_id, box2_id],
-                "name": "Very Long Custom Group Name That Exceeds Two Columns",
-            }),
-        );
-        assert!(res.is_ok());
-
+        let ids = [h.app.session.doc.features[0].id, h.app.session.doc.features[1].id];
+        let made = h.app.run_heavy("timeline.group", json!({"features": ids, "name": name})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
         h.frames(3);
+        (h, solidcraft_engine::doc::ids::ObjectId::from_json(&made["group"]).unwrap(), ids)
+    }
+
+    /// A click anywhere on a group folds or opens it, in the 1D timeline too, and a double click
+    /// does so once although its second click lands on the group's other form.
+    #[test]
+    fn a_click_folds_and_opens_a_group_in_every_timeline() {
+        use crate::scenario::handle_at;
+        let (mut h, group, _) = two_grouped_boxes("Pair");
+        let shown = || (handle_at("group_pill:Pair").is_some(), handle_at("group_card:Pair").is_some());
+        assert_eq!(shown(), (true, false), "a group nobody folded shows open");
+
+        h.step(&json!({"click": {"handle": "group_pill:Pair"}})).unwrap();
+        h.frames(30);
+        assert_eq!(shown(), (false, true), "a click on the header folds it");
+        assert!(!crate::timeline_folders::is_open(&h.app, group, true), "and in the 1D timeline");
+
+        // The middle of the chip, where a click once selected the features.
+        h.step(&json!({"click": {"handle": "group_card:Pair"}})).unwrap();
+        h.frames(30);
+        assert_eq!(shown(), (true, false), "a click on the chip opens it");
+        assert!(crate::timeline::selected_feature_ids(&h.app).is_empty());
+
+        crate::timeline_folders::set_open(&mut h.app, group, false);
+        h.frames(2);
+        assert_eq!(shown(), (false, true), "folded in the 1D timeline, it folds here");
+
+        // Over the first of its two columns, where the folded chip then is.
+        crate::timeline_folders::set_open(&mut h.app, group, true);
+        h.frames(30);
+        let header = handle_at("group_pill:Pair").unwrap();
+        for _ in 0..2 {
+            h.step(&json!({"click": [header.x - canvas::COL_WIDTH / 2.0, header.y]})).unwrap();
+        }
+        h.frames(30);
+        assert_eq!(shown(), (false, true), "a double click folds it and leaves it folded");
+    }
+
+    /// A name longer than its columns is cut, in the header and in the chip.
+    #[test]
+    fn a_long_group_name_paints_in_the_header_and_the_chip() {
+        let (mut h, group, _) = two_grouped_boxes("Very Long Custom Group Name That Exceeds Two Columns");
+        for (open, handle) in [(true, "group_pill"), (false, "group_card")] {
+            crate::timeline_folders::set_open(&mut h.app, group, open);
+            h.frames(3);
+            assert!(crate::scenario::handle_at(&format!("{handle}:Very Long Custom Group Name That Exceeds Two Columns")).is_some());
+        }
     }
 
     /// Verifies active component highlighting in header labels and clicking to switch the active component.
@@ -1339,19 +1347,18 @@ mod tests {
         let (f1, f2) = (h.app.session.doc.features[0].id, h.app.session.doc.features[1].id);
         h.app.run_heavy("timeline.group", json!({"features": [f1, f2], "name": "Pair"})).unwrap();
         h.frames(3);
-        let mut state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
         let gid = h.app.session.doc.timeline_groups[0].id;
-        state.set_group_folded(gid, true);
-        state.store_scoped(&h.ctx, Some(h.app.session.uid));
+        crate::timeline_folders::set_open(&mut h.app, gid, false);
         h.app.tree.picked_joints = vec![j1];
         h.frames(3);
-        let header = crate::scenario::handle_at("group_card:Pair").unwrap();
         h.frames(30);
-        h.step(&json!({"click": [header.x, header.y + 30.0]})).unwrap();
+        h.step(&json!({"click": {"handle": "group_card:Pair"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Select Features"})).unwrap();
         h.frames(2);
         let state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
-        assert_eq!(state.selected_features, [f1, f2].into_iter().collect(), "a group body click selects its features");
-        assert!(h.app.tree.picked_joints.is_empty(), "a group body click drops the joints picked before");
+        assert_eq!(state.selected_features, [f1, f2].into_iter().collect(), "Select Features in a group's menu selects its features");
+        assert!(h.app.tree.picked_joints.is_empty(), "and drops the joints picked before");
         assert!(state.selected_joints.is_empty());
     }
 

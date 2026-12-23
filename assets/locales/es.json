@@ -9277,7 +9277,7 @@
   "ui.timeline_2d_group_selection": "Agrupar selección ({count} operaciones)",
   "ui.timeline_2d_group_tip_active": "Activa",
   "ui.timeline_2d_group_tip_features": "Operaciones de este grupo:",
-  "ui.timeline_2d_group_tip_hint": "Haz doble clic para abrir o cerrar. Haz clic con el botón derecho para las opciones del grupo.",
+  "ui.timeline_2d_group_tip_hint": "Haz clic para abrir o cerrar. Haz clic con el botón derecho para las opciones del grupo.",
   "ui.timeline_2d_group_tip_inactive": "Revertida (inactiva)",
   "ui.timeline_2d_group_tip_no_steps": "Sin pasos",
   "ui.timeline_2d_group_tip_step": "Paso {step}",

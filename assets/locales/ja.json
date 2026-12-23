@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "選択をグループ化 ({count}件のフィーチャー)",
   "ui.timeline_2d_group_tip_active": "有効",
   "ui.timeline_2d_group_tip_features": "このグループのフィーチャー:",
-  "ui.timeline_2d_group_tip_hint": "ダブルクリックで開閉します。右クリックでグループのオプションを表示します。",
+  "ui.timeline_2d_group_tip_hint": "クリックで開閉します。右クリックでグループのオプションを表示します。",
   "ui.timeline_2d_group_tip_inactive": "ロールバック済み（無効）",
   "ui.timeline_2d_group_tip_no_steps": "ステップなし",
   "ui.timeline_2d_group_tip_step": "ステップ {step}",

@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "Group Selection ({count} Features)",
   "ui.timeline_2d_group_tip_active": "Active",
   "ui.timeline_2d_group_tip_features": "Features in this group:",
-  "ui.timeline_2d_group_tip_hint": "Double-click to open or close. Right-click for group options.",
+  "ui.timeline_2d_group_tip_hint": "Click to open or close. Right-click for group options.",
   "ui.timeline_2d_group_tip_inactive": "Rolled back (inactive)",
   "ui.timeline_2d_group_tip_no_steps": "No steps",
   "ui.timeline_2d_group_tip_step": "Step {step}",

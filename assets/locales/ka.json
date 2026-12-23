@@ -8187,7 +8187,7 @@
   "ui.timeline_2d_group_selection": "მონიშნულის დაჯგუფება (ოპერაცია: {count})",
   "ui.timeline_2d_group_tip_active": "აქტიური",
   "ui.timeline_2d_group_tip_features": "ამ ჯგუფის ოპერაციები:",
-  "ui.timeline_2d_group_tip_hint": "გასახსნელად ან დასახურად ორჯერ დაწკაპეთ. ჯგუფის პარამეტრებისთვის დაწკაპეთ მარჯვენა ღილაკით.",
+  "ui.timeline_2d_group_tip_hint": "გასახსნელად ან დასახურად დაწკაპეთ. ჯგუფის პარამეტრებისთვის დაწკაპეთ მარჯვენა ღილაკით.",
   "ui.timeline_2d_group_tip_inactive": "უკან გადაწეული (არააქტიური)",
   "ui.timeline_2d_group_tip_no_steps": "ნაბიჯები არ არის",
   "ui.timeline_2d_group_tip_step": "ნაბიჯი {step}",
