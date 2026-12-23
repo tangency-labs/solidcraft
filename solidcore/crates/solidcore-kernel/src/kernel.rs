@@ -149,6 +149,11 @@ pub enum ContactReading {
     /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
     /// result is refused.
     Exact,
+    /// As [`ContactReading::Measured`], and an edge is copied onto a coincident face whose
+    /// surface is of another kind (a bore's rim onto a flat side) only where it lies within the
+    /// tolerance of it, not ten times that (`boolean::topology_intersector::p3`,
+    /// tangency-labs/solidcraft#38099).
+    Close,
 }
 
 /// How an intersection draws the last span of a crossing curve into a node, a point where the two
@@ -183,6 +188,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const COPIED_OFF: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -245,13 +251,20 @@ impl ContactReadings {
         self.given.load(Ordering::Relaxed) & Self::EXACT != 0
     }
 
-    /// The readings that would have read some contact otherwise than it was measured: none where
-    /// no contact was in doubt.
+    /// Notes that an edge was copied onto a face of another kind farther off it than the
+    /// tolerance, which [`ContactReading::Close`] does not do.
+    pub(crate) fn note_copied_off(&self) {
+        self.given.fetch_or(Self::COPIED_OFF, Ordering::Relaxed);
+    }
+
+    /// The readings that would have read some contact otherwise than it was measured, or not
+    /// have copied some edge: none where nothing was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
         let given = self.given.load(Ordering::Relaxed);
         [
             (Self::TOUCHING, ContactReading::Coincident),
             (Self::COINCIDENT, ContactReading::Touching),
+            (Self::COPIED_OFF, ContactReading::Close),
         ]
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)

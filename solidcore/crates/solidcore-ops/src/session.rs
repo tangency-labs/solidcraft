@@ -241,7 +241,9 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
+/// way; and where an edge was copied onto a face of another kind farther off it than the
+/// tolerance, without such copies ([`ContactReading::Close`], tangency-labs/solidcraft#38099).
+/// A coil's wall that only touches a cylinder is first given the exact helix they meet along
 /// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
 /// the operation runs again as if that had not been given, and what it answers then is settled as
 /// above. The first answer that stands is returned, and the first of all (not the exact helix's)
