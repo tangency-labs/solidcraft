@@ -187,6 +187,31 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+/// #37106: Chain passes over a construction line that ends where the picked construction spline ends
+/// and also crosses it. Picked too, the line is part of the chain as before. A construction line
+/// that only goes on from the spline's end is still taken along.
+#[test]
+fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
+    // The sources the offset records, on both sides, or its refusal.
+    let offset = |line: Value, pick_line: bool| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": line, "construction": true, "ids": ["helper"]}));
+        let points = json!([[0, 40], [-6, 40], [0, 68], [6, 68], [0, 96]]);
+        let made = run(&mut s, "sketch.spline.control_point", json!({"points": points, "construction": true, "connect": false}));
+        let mut picks = vec![made["curve"].as_str().unwrap().to_string()];
+        picks.extend(pick_line.then(|| "helper".to_string()));
+        s.execute("sketch.offset", &json!({"curves": picks, "distance": 1, "symmetric": true})).map(|_| {
+            let sk = sketch(&s);
+            let chained = sk.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id.clone());
+            let sources: Vec<String> = sk.freeform_offsets.iter().map(|o| o.source.clone()).chain(chained).collect();
+            (sources.len(), sources.iter().filter(|id| *id == "helper").count())
+        })
+    };
+    assert_eq!(offset(json!([[0, 0], [0, 96]]), false).unwrap(), (2, 0), "the spline alone, once on each side");
+    assert!(offset(json!([[0, 0], [0, 96]]), true).is_err(), "picked, the line is not left out");
+    assert_eq!(offset(json!([[0, 96], [-20, 130]]), false).unwrap(), (4, 2), "a line that goes on from the end is taken along");
+}
+
 /// #29333: `construction: true` makes every offset curve construction, on both sides and in every
 /// instance, so the offsets add no profile. The curves stay construction when the distance
 /// changes and the offset is rebuilt. Without it, the offset curves are normal geometry.
