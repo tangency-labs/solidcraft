@@ -1400,7 +1400,7 @@ fn set_drawn(view: View, drawn: Vec<Drawn>) {
 fn set_drawn_in(view: View, tile: Option<u64>, drawn: Vec<Drawn>) {
     DRAWN_IN.with(|d| {
         let mut d = d.borrow_mut();
-        d.retain(|(r, t, _)| r.0 != view.0 || *t != tile);
+        forget_drawn_in(&mut d, view, tile);
         // A handful of views at most; one no longer shown drops out first.
         if d.len() >= 8 {
             d.remove(0);
@@ -1408,6 +1408,10 @@ fn set_drawn_in(view: View, tile: Option<u64>, drawn: Vec<Drawn>) {
         d.push((view, tile, drawn.clone()));
     });
     DRAWN.with(|d| *d.borrow_mut() = drawn);
+}
+
+fn forget_drawn_in(drawn: &mut Vec<(View, Option<u64>, Vec<Drawn>)>, view: View, tile: Option<u64>) {
+    drawn.retain(|(r, t, _)| r.0 != view.0 || *t != tile);
 }
 
 /// The dimension whose value text is under a screen position (its id).
@@ -2568,6 +2572,9 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    if crate::sketch_view::elsewhere(app) {
+        return DRAWN_IN.with(|d| forget_drawn_in(&mut d.borrow_mut(), (ui.ctx().viewport_id(), proj.rect), app.viewport.tile));
+    }
     DRAFT_TEXT.with(|d| d.set(None));
     DRAFT_OBSTACLE.with(|d| d.set(None));
     HOVER_TIP.with(|t| *t.borrow_mut() = None);

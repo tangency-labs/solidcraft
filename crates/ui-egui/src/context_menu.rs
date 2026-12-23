@@ -763,7 +763,7 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
         None => act("ui.repeat", "Repeat", "redo").key(&key).on(false),
     };
     let delete = act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app));
-    if app.session.active_sketch.is_some() {
+    if crate::sketch_view::tool_sketch(app).is_some() {
         return vec![
             repeat,
             delete,
@@ -1468,7 +1468,8 @@ fn profile_menu_sketch(app: &SolveApp, sel: &[Sel]) -> Option<u64> {
 }
 
 fn viewport_items(app: &SolveApp) -> Vec<Item> {
-    if crate::drawing_workspace::active(app) {
+    let sketching = crate::sketch_view::tool_sketch(app).is_some();
+    if crate::drawing_workspace::active(app) && !sketching {
         return drawing_items(app);
     }
     // After Select All the menu is the bodies' menu: the scope is named once, as the menu opens.
@@ -1490,7 +1491,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if app.menu.over_geometry {
         v.push(act("ui.selectOther", "Select Other…", "select").key("Hold click"));
         // A note anchored at the exact point under the right-click (#1631).
-        if let Some(at) = app.menu.note_at.filter(|_| app.session.active_sketch.is_none()) {
+        if let Some(at) = app.menu.note_at.filter(|_| !sketching) {
             v.push(act("ui.addNoteHere", "Add Note Here", "drawing_note").with(json!({ "anchor": at })));
         }
         v.push(Item::sep());
@@ -1503,7 +1504,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app));
-    if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
+    if (sketching || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
         let direct = sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
         if direct {
             v.push(act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")));
@@ -1517,7 +1518,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
-    if app.session.active_sketch.is_some() {
+    if sketching {
         // A dimension, circle or arc being placed: the one row that is about it, at the top of
         // the sketch's usual menu (#26649, #26227).
         if let Some(diameter) = crate::tools::placing_radial_switch(app) {
@@ -2798,9 +2799,9 @@ fn alignment_items(selection: &[Sel]) -> Vec<Item> {
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
-    let Some(sid) = app.session.active_sketch else { return Vec::new() };
-    let st = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = st.sketch(sid) else { return Vec::new() };
+    let Some(in_hand) = crate::sketch_view::tool_sketch(app) else { return Vec::new() };
+    let Some(ss) = in_hand.solved(&app.session) else { return Vec::new() };
+    let sid = in_hand.id();
     if app.session.selection.iter().any(|sel| matches!(sel, Sel::SketchMidpoint { .. })) {
         // A midpoint with a point or curve can also be made coincident with it (#10311).
         let coincident = crate::selection::coincident_operands(&app.session.selection)
@@ -3745,7 +3746,9 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     if browser_took_the_click(app) {
         return;
     }
-    if crate::drawing_workspace::active(app) {
+    // With a sketch open on the sheet the menu is the sketch's, as it is over the model.
+    let sketch = crate::sketch_view::tool_sketch(app);
+    if crate::drawing_workspace::active(app) && sketch.is_none() {
         let under = crate::drawing_sheet_page::hovered(app);
         // Over a view on the sheet, the model line under the cursor (Hide in This View, #22107).
         let over_view = match &under {
@@ -3765,21 +3768,21 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         return open_for(app, at, Target::ViewGizmo);
     }
     // A note's callout lies over the model: the menu is the note's, and the note is selected.
-    if app.session.active_sketch.is_none()
+    if sketch.is_none()
         && let Some(id) = crate::model_notes::callout_at(app, at)
     {
         crate::model_notes::select(app, Some(id));
         return open_for(app, at, Target::Note { id });
     }
     // So does a frame's or datum's box.
-    if app.session.active_sketch.is_none()
+    if sketch.is_none()
         && app.dialog.is_none()
         && let Some(id) = crate::model_annotations::drawn_at(at)
     {
         return open_for(app, at, Target::Annotation { id });
     }
     // And an annotation plane's dimension text: its menu deletes it (#29110).
-    if app.session.active_sketch.is_none()
+    if sketch.is_none()
         && app.dialog.is_none()
         && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
     {
@@ -3793,7 +3796,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         match &app.viewport.hover {
             Some(
                 crate::viewport::Hit::Face { point, .. } | crate::viewport::Hit::Edge { point, .. } | crate::viewport::Hit::Vertex { point, .. },
-            ) if app.session.active_sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
+            ) if sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
             _ => None,
         };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
@@ -3816,13 +3819,13 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     crate::select_other::close(app);
     if let Some(sel) = crate::viewport::sketch_constraint_at(app, at, app.viewport.hover.as_ref()) {
         select_under(app, at, before, sel);
-    } else if let Some(sketch) = app.session.active_sketch
+    } else if let Some(sketch) = sketch.map(crate::sketch_view::InHand::id)
         && let Some(group) = crate::viewport::sketch_group_glyph_at(app, at, app.viewport.hover.as_ref())
     {
         // A group's glyph opens the group's menu, as its Browser row does.
         return open_for(app, at, Target::SketchGroup { sketch, group });
     } else if let Some(sel) = under {
-        let takes = if app.session.active_sketch.is_none() {
+        let takes = if sketch.is_none() {
             !matches!(sel, Sel::Plane { .. } | Sel::Axis { .. })
         } else {
             matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })

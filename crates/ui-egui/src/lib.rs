@@ -2913,11 +2913,11 @@ impl SolveApp {
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
-                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                    if crate::sketch_view::canvas_sketch(self).is_some() {
                         let current = !viewport::active_view(self).hide_grid;
                         let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
                         if on != current
-                            && let Err(error) = self.run("sketch.options", json!({"sketch": sketch, "grid": on}))
+                            && let Err(error) = self.run("sketch.options", json!({"grid": on}))
                         {
                             self.set_status(error, true);
                         } else {
@@ -3792,10 +3792,9 @@ impl SolveApp {
             if id == "sketch.toggle_diameter" && dimensions.is_empty() {
                 if let [solidcraft_engine::Sel::SketchCurve { id: curve_id, sketch }] = self.session.selection.as_slice()
                     && sketch.is_none_or(|s| Some(s) == self.session.active_sketch)
-                    && let Some(sid) = self.session.active_sketch
+                    && let Some(ss) = crate::sketch_view::tool_solved(self)
                 {
-                    let state = crate::open_meshing::session_world(&self.session);
-                    if let Some(cid) = state.sketch(sid).and_then(|ss| crate::dim_view::single_radial_dimension(&ss.sketch, curve_id)) {
+                    if let Some(cid) = crate::dim_view::single_radial_dimension(&ss.sketch, curve_id) {
                         dimensions.push(cid);
                     }
                 } else if crate::dim_view::toggle_radial_placement(self) {
@@ -4083,7 +4082,7 @@ impl SolveApp {
         let moving_placements = id == "solid.move"
             && !self.session.selection.is_empty()
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
-        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
+        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && crate::sketch_view::tool_sketch(self).is_some()) {
             self.tree.capture_prompt = Some(id.to_string());
             return;
         }
@@ -4539,8 +4538,8 @@ impl SolveApp {
                 }
                 && s.is_none_or(|sid| Some(sid) == active)
                 && {
-                    let state = crate::open_meshing::session_world(&self.session);
-                    let sketch = active.and_then(|sid| state.sketch(sid)).map(|ss| &ss.sketch);
+                    let own = crate::sketch_view::tool_solved(self);
+                    let sketch = own.as_ref().map(|ss| &ss.sketch);
                     sketch.is_none_or(|sk| sk.wire_index(curve).is_none()) && tools::curve_compatible_with_constraint(id, sketch, curve)
                 }
                 && let Some(axis) = tools::axis_operand(self, axis)
@@ -4554,12 +4553,9 @@ impl SolveApp {
                 return;
             }
             if tools::is_constraint_pick_tool(&t)
-                && let Some(sid) = self.session.active_sketch
+                && let Some(ss) = crate::sketch_view::tool_solved(self)
             {
-                let state = crate::open_meshing::session_world(&self.session);
-                if let Some(ss) = state.sketch(sid) {
-                    t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
-                }
+                t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
             }
             if id == "sketch.dimension" {
                 if tools::seed_dimension_preselection(self, &mut t) {
@@ -5366,7 +5362,7 @@ impl SolveApp {
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
         // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        if crate::sketch_view::canvas_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {
@@ -5378,7 +5374,7 @@ impl SolveApp {
     /// Whether the grid is shown in the painted or active view: the open sketch's Sketch Grid
     /// option while editing a sketch in that view, or the viewport's Grid switch otherwise (#28838).
     pub fn grid_shown(&self) -> bool {
-        if crate::sketch_view::active_sketch(self).is_some() { !viewport::active_view(self).hide_grid } else { self.ui.show_grid }
+        if crate::sketch_view::canvas_sketch(self).is_some() { !viewport::active_view(self).hide_grid } else { self.ui.show_grid }
     }
 
     /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame

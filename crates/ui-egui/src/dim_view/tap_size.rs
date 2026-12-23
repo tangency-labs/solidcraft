@@ -2,10 +2,10 @@
 use super::*;
 use solidcraft_engine::sketch::{CurveKind, Sketch};
 
-fn selected(app: &SolveApp) -> Option<(u64, String)> {
-    let sketch = app.session.active_sketch?;
+fn selected(app: &SolveApp) -> Option<(InHand, String)> {
+    let sketch = tool_sketch(app)?;
     let [Sel::SketchCurve { id, sketch: owner }] = app.session.selection.as_slice() else { return None };
-    owner.is_none_or(|owner| owner == sketch).then(|| (sketch, id.clone()))
+    owner.is_none_or(|owner| InHand::Model(owner) == sketch).then(|| (sketch, id.clone()))
 }
 
 fn direct_input(app: &SolveApp, ctx: &egui::Context) -> bool {
@@ -106,9 +106,9 @@ fn open(app: &mut SolveApp, size: Size, at: Vec2, screen: Pos2) -> bool {
             true,
         );
     }
-    let Some(sketch) = app.session.active_sketch else { return false };
+    let Some(sketch) = tool_sketch(app) else { return false };
     // A quick edit never adds a reference dimension when the size is already fixed.
-    match draft_of_kind(app, InHand::Model(sketch), &[size.entity], Some(at), DimensionOrientation::Aligned, false, None, Some(size.dimension_type)) {
+    match draft_of_kind(app, sketch, &[size.entity], Some(at), DimensionOrientation::Aligned, false, None, Some(size.dimension_type)) {
         Ok((param, expr, draft)) if !draft.driven => {
             open_draft(param, expr, draft);
             true
@@ -121,7 +121,7 @@ fn open(app: &mut SolveApp, size: Size, at: Vec2, screen: Pos2) -> bool {
 }
 
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
-    if app.viewport.tap_size.is_none() {
+    if app.viewport.tap_size.is_none() || crate::sketch_view::elsewhere(app) {
         return;
     }
     let mouse_used = app
@@ -140,8 +140,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         return;
     }
     let Some((sketch, entity)) = app.viewport.tap_size.as_ref() else { return };
-    let state = crate::open_meshing::shown_world(app);
-    let Some(solved) = state.sketch(*sketch) else { return };
+    let state = sketch.shown_world(app);
+    let Some(solved) = state.sketch(sketch.id()) else { return };
     let Some(size) = size(&solved.sketch, entity) else { return };
     let Some(anchor) = proj.to_screen(solved.plane.to_world(size.anchor)) else { return };
     if !proj.rect.contains(anchor) {

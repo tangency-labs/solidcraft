@@ -552,7 +552,7 @@ pub struct ViewportState {
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
-    pub(crate) tap_size: Option<(u64, String)>,
+    pub(crate) tap_size: Option<(crate::sketch_view::InHand, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -8477,8 +8477,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
 
 /// The active sketch's display options (defaults when not sketching).
 pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
-    let st = crate::open_meshing::shown_world(app);
-    crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).map(|ss| ss.sketch.view.clone()).unwrap_or_default()
+    let st = crate::sketch_view::canvas_world(app);
+    crate::sketch_view::canvas_sketch(app).and_then(|s| st.sketch(s)).map(|ss| ss.sketch.view.clone()).unwrap_or_default()
 }
 
 /// The section cut shown now, the half-spaces it hides (a slice is two,
@@ -9406,8 +9406,8 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
 /// The item as a hit: what lights up when it is hovered. `None` for bodies, features and
 /// components, which light up whole instead, and for constraints.
 pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
-    let st = app.session.world_state().ok()?;
-    let active = crate::sketch_view::active_sketch(app);
+    let st = if crate::sketch_view::on_sheet(app) { crate::sketch_view::canvas_world(app) } else { app.session.world_state().ok()? };
+    let active = crate::sketch_view::canvas_sketch(app);
     let point = |sketch: u64, id: &str| {
         let sk = &st.sketch(sketch)?.sketch;
         sk.resolve_point(id).and_then(|i| sk.point(i))
@@ -12926,11 +12926,11 @@ impl ViewportState {
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
-    let sketch = app.session.active_sketch;
-    let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
+    let sketch = crate::sketch_view::InHand::of(&app.session);
+    let held_tool = if sketch.is_some() && crate::sketch_view::in_hand(app).is_none() { app.tool.take() } else { None };
     show_view(app, ui);
     if let Some(tool) = held_tool
-        && app.session.active_sketch == sketch
+        && crate::sketch_view::InHand::of(&app.session) == sketch
         && app.tool.is_none()
     {
         app.tool = Some(tool);

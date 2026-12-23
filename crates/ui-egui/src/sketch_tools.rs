@@ -3229,6 +3229,9 @@ fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintK
 
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(hand) = tool_sketch(app) else {
+        if crate::sketch_view::elsewhere(app) {
+            return;
+        }
         crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;

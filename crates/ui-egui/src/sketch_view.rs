@@ -95,6 +95,12 @@ pub(crate) fn on_sheet(app: &SolveApp) -> bool {
     matches!(in_hand(app), Some(InHand::Sheet { .. }))
 }
 
+/// Whether a sheet's sketch is open in another view than the one being painted. Its value box, its
+/// glyphs and its tracking are kept once for the whole window: this view neither draws nor clears them.
+pub(crate) fn elsewhere(app: &SolveApp) -> bool {
+    matches!(InHand::of(&app.session), Some(InHand::Sheet { .. })) && !on_sheet(app)
+}
+
 /// [`tool_sketch`], solved.
 pub(crate) fn tool_solved(app: &SolveApp) -> Option<Arc<SolvedSketch>> {
     tool_sketch(app)?.solved(&app.session)

@@ -181,6 +181,7 @@ fn clicks(app: &mut SolveApp, tools: &tool_input::ToolInput<'_>, p: Pos2, clicke
         } else if !crate::sketch_text_handles::over(app, proj, p) {
             select_at(app, proj, p, clicked.candidate, (add, toggle), double);
         }
+        crate::dim_view::tap_size::note_selection(app, ui.ctx());
     }
     if double && app.tool.is_none() {
         double_click(app, p, add);
@@ -254,6 +255,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &P
         crate::dim_view::clear_consumed_outside_press(viewport);
     }
     crate::select_other::show_area_chips(app, ui.ctx());
+    crate::dim_view::tap_size::show(app, ui, proj);
     crate::dim_view::show(app, ui, painter, proj);
     crate::sketch_text_handles::show(app, ui, painter, proj, pointer);
     let escaped = app.esc_handled || ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -336,8 +338,8 @@ fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     for sel in &lit {
-        if let Sel::SketchCurve { id: curve, sketch } = sel
-            && sketch.is_none_or(|owner| owner == id)
+        // One that names its sketch is the model's, whatever its number.
+        if let Sel::SketchCurve { id: curve, sketch: None } = sel
             && let Some(index) = ss.sketch.curve_index(curve)
         {
             paint_sketch_curve(app, painter, proj, ss, index, Stroke::new(3.5, t.sel_edge));

@@ -37,7 +37,7 @@ impl Drop for Held {
 pub(crate) fn applies(app: &SolveApp, tool: Option<&crate::tools::Tool>) -> bool {
     let cmd = tool.map(|t| t.cmd).or_else(|| HELD.with(std::cell::Cell::get));
     app.preferences.sketch_picks_inside_only
-        && crate::sketch_view::active_sketch(app).is_some()
+        && crate::sketch_view::canvas_sketch(app).is_some()
         && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::SketchModify(_)))
         && cmd.is_none_or(|cmd| cmd.starts_with("sketch.") && !MODEL_TOOLS.contains(&cmd))
 }
@@ -45,7 +45,7 @@ pub(crate) fn applies(app: &SolveApp, tool: Option<&crate::tools::Tool>) -> bool
 /// Whether `hit` belongs to the sketch edited in this view: its own curves, points and profiles
 /// (projected ones included), or an origin axis that is its own x or y axis.
 pub(crate) fn inside(app: &SolveApp, hit: &Hit) -> bool {
-    let active = crate::sketch_view::active_sketch(app);
+    let active = crate::sketch_view::canvas_sketch(app);
     match hit {
         Hit::SketchPoint { sketch, .. }
         | Hit::SketchPoint3d { sketch, .. }

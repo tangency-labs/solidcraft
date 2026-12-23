@@ -726,6 +726,9 @@ impl Tracking {
 /// a point, sketch points (ends, corners, free points) are references too, unless the Sketch
 /// preferences turn that off; idle hovering only wakes centres and midpoints (#9105).
 pub(crate) fn track_and_show(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj, cursor: Option<egui::Pos2>) {
+    if crate::sketch_view::elsewhere(app) {
+        return;
+    }
     crate::scenario::publish_count("sketch_tracking_guides", 0.0);
     let document = std::sync::Arc::downgrade(&app.session.doc);
     let active = crate::sketch_view::tool_sketch(app);
