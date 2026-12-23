@@ -82,6 +82,9 @@
 //! - **Extrusion origin zero (WR-511, #1508).** Test 8 point-solves the origin with
 //!   `SM_EFF_ZERO * (1 + origin.max_dimension())`, where upstream uses an unscaled
 //!   `SM_EFF_ZERO`; that solve only.
+//! - **Extrusion rounding.** Tests 5 and 9 allow the same zero at their own points, where
+//!   upstream's limits do not know the coordinates: test 5 as an angle of the generator
+//!   (`arc_angle_rounding`), test 9 as the distance it is.
 //! - `SmSTEPSurface` has no override and runs the base check.
 //! - **Contained checks.** Curve-bounded basis checks carry an explicit nesting
 //!   counter bounded by `MAX_GEOMETRY_NESTING` (32; fixtures reach at most 3).
@@ -2441,6 +2444,27 @@ fn no_tangent_along(k: &Kernel, gen: &Curve, extrusion_vec: Vec3, tol: f64) -> R
     }
 }
 
+/// The angle (degrees) by which the STEP angle `step_deg` of a circle or ellipse may come
+/// back changed from its NURB parameter; `0` for every other generator, whose conversion goes
+/// through no point. Not upstream.
+///
+/// The way back reads the angle from the NURB's point, whose coordinates are rounded at their
+/// own size, however small the arc is. An error `e` of the point turns the angle by up to
+/// `e / r` radians, `r` the smaller radius (`d theta = (x dy - y dx) / r^2`). `e` is the
+/// coordinate-aware zero `SM_EFF_ZERO (1 + |p|)`, within which the conversion itself takes two
+/// points for one ([`crate::curve::ellipse::PolarConversion::convert_to_nurbs_parameter`]).
+fn arc_angle_rounding(gen: Option<&Curve>, step_deg: f64) -> f64 {
+    let Some(CurveKind::Ellipse(arc)) = gen.map(Curve::kind) else {
+        return 0.0;
+    };
+    let radius = min2(arc.radius_x.abs(), arc.radius_y.abs());
+    if radius > 0.0 {
+        EFF_ZERO * (1.0 + arc.step_point(step_deg).max_dimension()) / radius * 180.0 / PI
+    } else {
+        0.0
+    }
+}
+
 /// `SmSurfOfExtrusion::AssertValid`.
 #[allow(clippy::too_many_lines)]
 fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
@@ -2524,10 +2548,11 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
                 let nurb_uv = s.convert_uv_from_step_to_nurbs(k, step_uv)?;
                 let test_step_uv = s.convert_uv_from_nurbs_to_step(k, nurb_uv)?;
 
-                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, tol_u);
+                let turn_tol = tol_u + arc_angle_rounding(extrusion_of(s)?.gen_curve(), step_uv.x);
+                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, turn_tol);
                 let good_v = is_zero_to_tol(step_uv.y - test_step_uv.y, tol_v);
                 if !good_u || !good_v {
-                    rtn &= r.report(CLASS, 5, 0, good_u, tol_u, step_uv.x - test_step_uv.x)?;
+                    rtn &= r.report(CLASS, 5, 0, good_u, turn_tol, step_uv.x - test_step_uv.x)?;
                     rtn &= r.report(CLASS, 5, 0, good_v, tol_v, step_uv.y - test_step_uv.y)?;
                 }
 
@@ -2601,7 +2626,18 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
         let dist = plane_point_distance(planar.point, planar.normal, curve_point)
             .map_err(|_| invalid("plane distance not computed (uninitialised upstream)"))?;
         let (parallel, off) = parallel_angle(angle_or_zero(planar.normal, curve_vec));
-        rtn &= r.report(CLASS, 9, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream: the coordinate-aware zero of test 8. A moved surface's point and the
+        // plane found again from its moved generator are each rounded at their coordinates.
+        let plane_tol =
+            EFF_ZERO * (1.0 + max2(curve_point.max_dimension(), planar.point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            9,
+            0,
+            is_zero_to_tol(dist, plane_tol),
+            plane_tol,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 10, 0, parallel, EFF_ZERO_RAD, off)?;
     }
 
@@ -3150,6 +3186,7 @@ mod tests {
     }
 
     use crate::curve::curve::Curve;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
@@ -4634,6 +4671,79 @@ mod tests {
         let s = extrusion(Vec3::new(0.0, 0.0, 1.0), (0.0, 2.0), None);
         assert_clean(&s);
         assert_clean(&with_nurb(s));
+    }
+
+    /// A quarter circle of radius `r` about `center`, from 20 degrees past an axis that lies
+    /// along none of the coordinates', swept 2 along its normal.
+    fn corner_round(center: Point3, r: f64) -> Surface {
+        let k = Kernel::default();
+        let x = Vec3::new(0.36, 0.48, 0.8);
+        let y = Vec3::new(-0.8, 0.6, 0.0);
+        let turn = Extent1d::from_min_max(20.0, 110.0);
+        let opts = EllipseOptions::default();
+        let arc = Curve::from(Ellipse::new_circle(&k, center, x, y, turn, r, &opts).unwrap());
+        let origin = arc.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(20.0, 0.0, 110.0, 2.0);
+        with_nurb(Surface::from(
+            SurfOfExtrusion::new(&k, arc, origin, x.cross(y), d, false).unwrap(),
+        ))
+    }
+
+    /// The failed tests of the surface of extrusion itself.
+    fn extrusion_failures(s: &Surface) -> BTreeSet<u64> {
+        let (_, failed) = failures(s, 2);
+        let own = failed.iter().filter(|f| f.0 == SURF_OF_EXTRUSION_TYPE);
+        own.map(|f| f.1).collect()
+    }
+
+    /// A true corner round is valid wherever it stands, as built and after rigid moves: its
+    /// angle comes back from a point (test 5) and its plane is found again from moved points
+    /// (test 9), both rounded at the size of the coordinates and not of the round.
+    #[test]
+    fn a_corner_round_is_valid_however_far_from_the_origin() {
+        let k = Kernel::default();
+        for d in [0.0, 1e2, 1e3, 1e4, 1e5] {
+            for r in [0.01, 0.1, 1.0, 10.0] {
+                let mut s = corner_round(Vec3::new(d, -d, d), r);
+                assert_clean(&s);
+                for (x, y) in [
+                    (Vec3::new(0.6, 0.8, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+                    (Vec3::new(0.0, 0.28, 0.96), Vec3::new(1.0, 0.0, 0.0)),
+                    (Vec3::new(0.48, 0.6, 0.64), Vec3::new(-0.8, 0.6, 0.0)),
+                ] {
+                    let turn = Axis2Placement::new(Vec3::new(d / 3.0, d / 7.0, -d / 9.0), x, y);
+                    s.transform(&k, &turn, None).unwrap();
+                    assert_eq!(
+                        extrusion_failures(&s),
+                        BTreeSet::new(),
+                        "at {d}, radius {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What tests 5 and 9 allow is the coordinates' zero, as a length on the surface: 1e-9 at
+    /// 1000. Ten times that is refused: a domain that runs past its arc by tests 5, 7 and 25, a
+    /// plane point off the arc's plane by test 9 alone. A tenth of it, off the plane, is not.
+    #[test]
+    fn a_corner_round_wrong_by_more_than_its_coordinates_round_is_refused() {
+        let wrong = |change: &dyn Fn(&mut SurfOfExtrusion)| {
+            let mut s = corner_round(Vec3::new(1e3, -1e3, 1e3), 0.02);
+            let SurfaceKind::SurfOfExtrusion(e) = s.kind_mut() else {
+                unreachable!("built as an extrusion")
+            };
+            change(e);
+            extrusion_failures(&s)
+        };
+        let past = 1e-8 / 0.02 * 180.0 / PI;
+        let domain =
+            wrong(&|e| e.anal_uv_domain = Extent2d::from_bounds(20.0, 0.0, 110.0 + past, 2.0));
+        assert_eq!(domain, BTreeSet::from([5, 7, 25]));
+        let off =
+            |by: f64| wrong(&move |e| e.set_curve_point(e.curve_point() + e.curve_vec() * by));
+        assert_eq!(off(1e-8), BTreeSet::from([9]));
+        assert_eq!(off(1e-10), BTreeSet::new());
     }
 
     #[test]
