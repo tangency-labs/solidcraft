@@ -854,8 +854,8 @@ pub fn plan_past_overlapping_strips(
         return Ok(None);
     };
     let on_end = brep_zone_tol_3d(k, b, SmallTopoType::default());
-    let mut ends = Vec::new();
-    for &e in edges {
+    let mut found = Vec::new();
+    for (&e, &size) in edges.iter().zip(each) {
         let tolerance = plans.first().map_or(0.0, |p| p.tolerance);
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
@@ -870,8 +870,17 @@ pub fn plan_past_overlapping_strips(
         ) else {
             return Ok(None);
         };
-        ends.push([start, end]);
+        found.push(PickOnLine {
+            origin: w.start,
+            along: w.along,
+            size,
+            ends: [start, end],
+        });
     }
+    let tolerance = plans.first().map_or(0.0, |p| p.tolerance);
+    let ends: Vec<[PickEnd; 2]> = (0..found.len())
+        .filter_map(|i| past_holes(&found, i, tolerance))
+        .collect();
     // one round of the corner past a strip carries both its picks
     if let ([p], &[a, c]) = (plans.as_mut_slice(), ends.as_slice()) {
         p.pick_ends = [Some(a), Some(c)];
@@ -1629,6 +1638,42 @@ fn end_planes(
     Ok(Some([(w.start, n0), (w.end, n1)]))
 }
 
+/// A pick of [`plan_past_overlapping_strips`]: its line, its blend's size, and what it starts and
+/// ends on.
+struct PickOnLine {
+    origin: Point3,
+    along: Vec3,
+    size: f64,
+    ends: [PickEnd; 2],
+}
+
+/// What the pick `i` of `picks` ends on at its start and its end, where it goes on across a round
+/// hole into a pick of its line and size on the hole's other side taken with that one, and so on:
+/// the two are one edge the hole was drilled through, and a blend wider than the hole passes beside
+/// it from one to the other.
+fn past_holes(picks: &[PickOnLine], i: usize, tolerance: f64) -> Option<[PickEnd; 2]> {
+    let own = picks.get(i)?;
+    let across = |end: PickEnd| {
+        picks.iter().find_map(|q| {
+            if (q.size - own.size).abs() > tolerance
+                || q.along.cross(own.along).length() > ONE_PRISM_ANGLE
+                || line_distance(own.origin, own.along, q.origin, q.along) > tolerance
+            {
+                return None;
+            }
+            let [start, last] = q.ends;
+            if end.is_across(&start, tolerance) {
+                Some(last)
+            } else {
+                end.is_across(&last, tolerance).then_some(start)
+            }
+        })
+    };
+    // each step goes on to another pick
+    let last = |end: PickEnd| picks.iter().fold(end, |on, _| across(on).unwrap_or(on));
+    Some(own.ends.map(last))
+}
+
 /// What a strip's pick ends on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PickEnd {
@@ -1650,6 +1695,34 @@ enum PickEnd {
 }
 
 impl PickEnd {
+    /// Whether `other` is an edge's end on the other side of the round hole this one is at.
+    fn is_across(&self, other: &Self, tolerance: f64) -> bool {
+        let (
+            Self::Hole {
+                at,
+                out,
+                origin,
+                axis,
+                radius,
+            },
+            Self::Hole {
+                at: p,
+                out: o,
+                origin: q,
+                axis: a,
+                radius: r,
+            },
+        ) = (*self, *other)
+        else {
+            return false;
+        };
+        (r - radius).abs() <= tolerance
+            && a.cross(axis).length() <= ONE_PRISM_ANGLE
+            && line_distance(origin, axis, q, a) <= tolerance
+            && o.dot(out) < 0.0
+            && (p - at).dot(out) > 0.0
+    }
+
     /// Out of the part, away from the edge.
     fn out(&self) -> Vec3 {
         match *self {

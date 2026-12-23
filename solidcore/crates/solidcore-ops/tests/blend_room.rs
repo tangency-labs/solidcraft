@@ -3630,6 +3630,39 @@ fn a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall() {
     }
 }
 
+/// Both edges of a strip chamfered, every piece of them picked, with a side hole through one edge
+/// that is narrower than the chamfer (tangency-labs/solidcraft#36568, found in review): the flat
+/// goes on beside the hole from one piece to the other, so the part is the strip chamfered whole
+/// and then drilled, as a plain edge with such a hole is. 0.70.0 built it with this volume.
+#[test]
+fn a_strip_s_edges_picked_on_both_sides_of_a_narrow_hole_are_chamfered_past_it() {
+    all_fixes();
+    // the strip's plane goes through (6.96, -4.9) and (-5.8, 5.88)
+    let slope = (5.88 + 4.9) / (6.96 + 5.8);
+    let (a, c) = (6.96 - 4.9 / slope, 6.96 * slope - 4.9);
+    let ring = [(a, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, c)];
+    let drilled = |b: Body| {
+        let hole = make_cylinder([0.0; 3], 0.52, 6.72).unwrap();
+        let hole = placed(hole, [1.3, -1.0, 10.06], [0.0, 1.0, 0.0]);
+        with_tool(b, hole, BooleanOp::Subtract)
+    };
+    let chamfered = |b: Body, picks: &[[f64; 3]]| {
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![0.802; edges.len()];
+        blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+        b
+    };
+    let middle = [0.0, c, 10.0];
+    let part = drilled(prism(&ring, 20.0));
+    let part = chamfered(part, &[[a, 0.0, 18.0], middle, [a, 0.0, 1.0]]);
+    let whole = drilled(chamfered(prism(&ring, 20.0), &[[a, 0.0, 10.0], middle]));
+    let (got, want) = (part.volume(1e-12).unwrap(), whole.volume(1e-12).unwrap());
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+    assert!((got - 7974.929356).abs() < 1e-5, "{got}");
+}
+
 /// A 20 cube with the corner cut (`a`, 0) to (0, `b`) off its upright edge at the origin, drilled
 /// along Y with radius `r` at (`x`, `z`) through both edges of that strip.
 fn strip_drilled_across([a, b]: [f64; 2], [r, x, z]: [f64; 3], drilled: bool) -> Body {

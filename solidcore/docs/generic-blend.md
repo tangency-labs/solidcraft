@@ -759,7 +759,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   plain notched edge's blend ends at the notch.
   A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
-  of the edge that was not picked, it stops at the edge's end and that part stays sharp. Chamfers that take
+  of the edge that was not picked, it stops at the edge's end and that part stays sharp; where
+  that part is picked too, the two are one edge and the blend goes on past the hole (`past_holes`). Chamfers that take
   all that a boss on an end face stands on are refused (`Error::ChamferUnderBoss`, ops
   `stands_on_what_is_taken`); a boss with part of its foot left stays whole.
   Chamfers come here after any refusal of the executives but one of the picks, also where their
@@ -779,6 +780,7 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall`,
   `a_strip_s_edges_picked_above_a_side_hole_are_rounded_to_its_wall_and_not_below_it`,
   `a_strip_s_chamfer_wider_than_the_side_hole_it_ends_at_stops_at_the_edge_s_end`,
+  `a_strip_s_edges_picked_on_both_sides_of_a_narrow_hole_are_chamfered_past_it`,
   `a_strip_s_chamfers_under_a_whole_boss_are_refused_and_say_so`,
   `both_edges_of_an_uneven_strip_are_rounded_and_with_a_boss_on_it_refused`,
   `a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp`,
