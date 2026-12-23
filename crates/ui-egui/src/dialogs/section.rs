@@ -412,6 +412,7 @@ pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     let one_axis = items.iter().filter(|x| matches!(reference(s, x), Some(Reference::Axis(_)))).count() == 1
         && !items.iter().any(|x| matches!(reference(s, x), Some(Reference::Support(_))));
+    let reference_pivot = one_axis || items.len() > 1;
     if one_axis && let Kind::Section { placement, .. } = &mut d.kind {
         let mut normal = usize::from(placement.normal);
         render(host, [Field::choice("section_axis", "Axis", &mut normal, &["section.refs_through", "section.refs_normal"])]);
@@ -437,7 +438,10 @@ pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     // A parameter may have changed without a keystroke in either coordinate field.
     // Resolve the pivot in the old frame before an angle edit turns the plane.
     refresh_pivot(s, d);
-    let pivot = section_shown(app, d).map(|(p, _)| p).or_else(|| super::section_pivot(d));
+    // On a single support the view centre only locates the rings. Until the user
+    // sets a pivot, typed angles leave Distance (including its expression) alone.
+    let explicit = super::section_pivot(d);
+    let pivot = if explicit.is_some() || reference_pivot { section_shown(app, d).map(|(p, _)| p).or(explicit) } else { None };
     let Kind::Section { offset, rx, ry, .. } = &mut d.kind else { return false };
     let before = (rx.clone(), ry.clone());
     let enter = render(
