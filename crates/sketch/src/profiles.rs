@@ -128,6 +128,8 @@ struct Edge {
     coverage: Option<Piece>,
     /// A piece of a line, arc or circle (not one sampled from a free-form curve).
     analytic: bool,
+    /// Other curves cut the shape it is a piece of: it does not reach from end to end of it.
+    cut: bool,
     /// Index of the sketch curve the piece is part of.
     curve: usize,
 }
@@ -160,8 +162,11 @@ fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
     // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
-    // curve bound a region, however thin.
+    // curve bound a region, however thin. Two sampled pieces do where a crossing cut one: that
+    // is their two curves crossing next to a sample point, with nothing between them. Kept both,
+    // they turn one way at one end and the other way at the other (#38165).
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) if a.tag.is_some() && b.tag.is_some() && a.curve != b.curve => a.cut || b.cut,
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
@@ -2674,6 +2679,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                             tag,
                             coverage: coverage(piece),
                             analytic,
+                            cut: !ts.is_empty(),
                             curve: *ci,
                         });
                     }
@@ -2717,7 +2723,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     let last = !full && piece + 2 == bounds.len();
                     let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
                     let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                    edges.push(Edge { seg, u, v, id: id.clone(), tag: None, coverage: coverage(piece), analytic, curve: *ci });
+                    edges.push(Edge { seg, u, v, id: id.clone(), tag: None, coverage: coverage(piece), analytic, cut: !ts.is_empty(), curve: *ci });
                 }
             }
         }
