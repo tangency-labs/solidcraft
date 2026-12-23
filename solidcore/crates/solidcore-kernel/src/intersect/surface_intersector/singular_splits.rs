@@ -58,7 +58,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::EFF_ZERO;
+use crate::math::{min2, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
@@ -892,7 +892,8 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// singular point and is not split. Not the fork's either (solidcraft#36413): a trace that came
 /// in on one branch and left on the other cuts the corner between them, so its sine stays above
 /// `1e-6`; where it passes a singular point no further off than a trace may ([`within_trace`])
-/// it is split at its nearest point to it. The fork split at the sine's minimum, which is where
+/// and two branches cross there ([`branches_part`]) it is split at its nearest point to it.
+/// The fork split at the sine's minimum, which is where
 /// this approximation of the curve passes closest to the singular point: two branches
 /// crossing there, each split at its own minimum, ended 1.5e-5 to 4.5e-5 apart, more
 /// than the tolerance, and the boolean found no vertex where they meet. The leading part
@@ -1034,12 +1035,18 @@ pub(crate) fn split_curves_at_singular_points(
             // as near as a trace of either branch may, and is split where it comes closest
             let split = if s_star < 1.0e-6 {
                 t_star
+            } else if min2(rise_before, rise_after) < 10.0 * s_star {
+                // no dip: beside a curve along which the surfaces touch the sine stays level
+                continue;
             } else {
                 let Some((t, distance)) = nearest_on(k, c3, node.p, tol_3d)? else {
                     continue;
                 };
                 let sine = singular_sine(k, srf1, srf2, uv1, uv2, t)?;
-                if sine < 0.0 || !within_trace(distance, sine, 2.0 * tol_3d, reach) {
+                if sine < 0.0
+                    || !within_trace(distance, sine, 2.0 * tol_3d, reach)
+                    || !branches_part(k, &tracer, &node)?
+                {
                     continue;
                 }
                 t
@@ -1371,6 +1378,17 @@ pub(crate) fn end_curves_at_singular_points(
         }
     }
     Ok(())
+}
+
+/// The least sine between the two branches through a branch point ([`branches_part`]).
+const BRANCHES_PART: f64 = 0.01;
+
+/// Whether two branches cross at the singular point `node`. Where the surfaces only touch along a
+/// curve every point of it solves as a node too, and the two lines of [`branch_lines`] are that
+/// curve's one tangent, apart by the square root of the relative error of the curvatures.
+fn branches_part(k: &Kernel, tracer: &TangentTracer<'_>, node: &TcPt) -> Result<bool> {
+    let lines = branch_lines(k, tracer, &node.x)?;
+    Ok(lines.is_some_and(|[a, b]| a.cross(b).length() > BRANCHES_PART))
 }
 
 /// The interior points of a curve at which [`drop_repeated_curves`] compares it with another.
@@ -2969,26 +2987,24 @@ mod tests {
         out
     }
 
-    /// solidcraft#36413: the saddle z = x y meets the plane z = 0 along both axes, which cross at
-    /// the origin, where the surfaces touch. A trace that came in along the x axis and left along
-    /// the y axis, cutting the corner 1e-4 from the origin, lies within `(1e-4)^2 / 4` of the
-    /// saddle, yet its sine never falls below about 7e-5 (the sine at `(x, y)` is
-    /// `sqrt(x^2 + y^2)` to first order). It is split in two there, both ending at the origin.
-    #[test]
-    fn a_trace_that_turns_at_a_branch_point_is_split_there() {
+    /// The 3D curves that the trace of `plane` and `other` through `points` is split into.
+    fn split_between(
+        plane: &Surface,
+        other: &Surface,
+        tol: f64,
+        points: &[(f64, f64)],
+    ) -> Vec<Curve> {
         let k = Kernel::default();
-        let [plane, saddle] = over_the_plane([1.0, -1.0, -1.0, 1.0]);
-        let e = 1e-4;
-        let [c3, uv1, uv2] = trace(&[(-1.0, 0.0), (-e, 0.0), (0.0, e), (0.0, 1.0)]);
+        let [c3, uv1, uv2] = trace(points);
         let domain = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
         let (mut c3, mut uv1, mut uv2) = (vec![c3], vec![uv1], vec![uv2]);
         let mut types = vec![TsectCurveType::Crossing];
         let mut deviations = vec![1e-8];
         split_curves_at_singular_points(
             &k,
-            &plane,
-            &saddle,
-            1e-6,
+            plane,
+            other,
+            tol,
             [domain; 2],
             2.0,
             &mut c3,
@@ -2998,6 +3014,21 @@ mod tests {
             &mut deviations,
         )
         .unwrap();
+        c3
+    }
+
+    /// solidcraft#36413: the saddle z = x y meets the plane z = 0 along both axes, which cross at
+    /// the origin, where the surfaces touch. A trace that came in along the x axis and left along
+    /// the y axis, cutting the corner 1e-4 from the origin, lies within `(1e-4)^2 / 4` of the
+    /// saddle, yet its sine never falls below about 7e-5 (the sine at `(x, y)` is
+    /// `sqrt(x^2 + y^2)` to first order). It is split in two there, both ending at the origin.
+    #[test]
+    fn a_trace_that_turns_at_a_branch_point_is_split_there() {
+        let k = Kernel::default();
+        let e = 1e-4;
+        let [plane, saddle] = over_the_plane([1.0, -1.0, -1.0, 1.0]);
+        let points = [(-1.0, 0.0), (-e, 0.0), (0.0, e), (0.0, 1.0)];
+        let c3 = split_between(&plane, &saddle, 1e-6, &points);
         assert_eq!(c3.len(), 2);
         let at = |c: &Curve, last: bool| {
             let ivl = c.natural_interval();
@@ -3008,6 +3039,29 @@ mod tests {
         assert!(at(&c3[0], true).distance(Vec3::ZERO) < 1e-9);
         assert!(at(&c3[1], false).distance(Vec3::ZERO) < 1e-9);
         assert!(at(&c3[1], true).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-12);
+    }
+
+    /// solidcraft#36413: z = y^2 - e^2 crosses the plane z = 0 along y = e at the sine 2 e, and
+    /// comes within e^2 of touching it all along the x axis, e beside. A trace of that crossing,
+    /// its sine dipping by a tenth at its middle, passes no branch point and stays whole.
+    #[test]
+    fn a_trace_beside_a_curve_of_contact_is_not_split() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        let [plane, _] = over_the_plane([0.0; 4]);
+        let e = 2e-3;
+        // y^2 over [-1, 1] has the Bezier ordinates 1, -1, 1
+        let row = |x: f64| -> Vec<CPoint> {
+            [(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)]
+                .map(|(y, z)| CPoint::new(x, y, z - e * e, NOW))
+                .to_vec()
+        };
+        let knots_v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = vec![row(-1.0), row(1.0)];
+        let net = Patch::new(net, 1, 2, vec![0.0, 0.0, 1.0, 1.0], knots_v).unwrap();
+        let trough = Surface::from(BSplineSurface::from_gw_nurb(&net));
+        let points = [(-1.0, e), (0.0, 0.9 * e), (1.0, e)];
+        assert_eq!(split_between(&plane, &trough, 5e-5, &points).len(), 1);
     }
 
     /// solidcraft#36413: the planes z = 0 and z = x cross along the y axis at 45 degrees. Of four
