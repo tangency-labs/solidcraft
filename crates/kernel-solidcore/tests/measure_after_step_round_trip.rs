@@ -83,6 +83,7 @@ fn pieces_touch_answers_each_pair_as_touches_within() {
         assert_eq!(pieces[a].touches_within(&pieces[b], tol).unwrap(), answer);
     }
     assert_eq!(pieces_touch(&pieces, &[[0, 3]]).unwrap(), vec![None], "there is no fourth piece");
+    assert_eq!(pieces_touch(&pieces, &[[0, 0], [3, 3]]).unwrap(), vec![Some(true), None], "a piece touches itself");
 }
 
 /// The wall alone of a cylinder of `radius` and length 4 on the z axis, as a sheet's record.

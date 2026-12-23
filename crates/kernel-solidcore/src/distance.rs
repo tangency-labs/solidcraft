@@ -728,8 +728,8 @@ impl Body {
 
 /// Whether the pieces of each of `pairs` (positions in `pieces`) touch, as
 /// [`Body::touches_within`] the larger of the two pieces' tolerances answers. However many pairs
-/// name a piece, the kernel copies it once, for the first that needs a solve ([`MeasuredFaces`]).
-/// `None` also for a pair that names no piece.
+/// name a piece, the kernel copies it once, for the first that needs a solve ([`MeasuredFaces`]);
+/// only a piece paired with itself is copied again. `None` also for a pair that names no piece.
 ///
 /// # Errors
 /// Returns an error when an exact closest-face solve fails.
@@ -777,6 +777,11 @@ fn pairs_within(bodies: &[&Body], pairs: &[([usize; 2], f64)]) -> Result<Vec<Opt
     }
     let mut out = Vec::with_capacity(pairs.len());
     for &(pair, tol) in pairs {
+        // A body measured against itself needs a second copy, as its two operands are both changed.
+        if let Some(body) = bodies.get(pair[0]).filter(|_| pair[0] == pair[1]) {
+            out.push(pairs_within(&[body, body], &[([0, 1], tol)])?.pop().flatten());
+            continue;
+        }
         let (true, Ok([Some(a), Some(b)])) = (tol.is_finite() && tol >= 0.0, near.get_disjoint_mut(pair)) else {
             out.push(None);
             continue;
