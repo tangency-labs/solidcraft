@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              expressions follow the parameters they name; clear?: true turns the analysis off. \
              Measured on the exact faces within a bounded amount of work (in the desktop app, beside the window; Esc stops \
              it). → method, for each body measured/unmeasured/near_edge counts, thinnest and thickest ({thickness, point, \
-             face, center? in ball mode}), below_min/above_max counts, overall thinnest and thickest places, and left_out",
+             face, center? in ball mode}), below_min/above_max counts (null when none were measured), overall thinnest and thickest places, and left_out",
         ),
     CommandSpec::new("inspect.analysis", "View Analysis", crate::checked!("inspect.analysis", analysis))
         .icon("zebra")
@@ -374,8 +374,10 @@ fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.curvature_map";
-    let radius = match num(p, "radius") {
+    // A number of 1e9 or more is no `num`: it is out of range, not left out.
+    let radius = match num(p, "radius").or_else(|| p.get("radius").and_then(Value::as_f64)) {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
+        Some(r) if r.is_finite() && r > 0.0 => return Err(bad(cmd, "`radius` must be between 1e-6 and 1e9 (more than 1e-6, less than 1e9)")),
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
             // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
@@ -648,8 +650,8 @@ fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
 }
 
 /// What one body's [`crate::ThicknessMap`] says: how many points were measured, the thinnest and
-/// thickest of them, how many are thinner than `min` (and thicker than `max`), and why the
-/// points not measured were not.
+/// thickest of them, how many are thinner than `min` (and thicker than `max`, each `None` when no
+/// points were measured), and why the points not measured were not.
 fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: usize, names: &[String]) -> contract::BodyThickness {
     let place = |i: usize| {
         let at = m.mesh.positions.get(i).copied().unwrap_or_default();
@@ -663,6 +665,7 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: u
     let measured: Vec<(usize, f64)> = m.thickness.iter().copied().enumerate().filter(|(_, t)| t.is_finite()).collect();
     let thinnest = measured.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
     let thickest = measured.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
+    let has_measured = !measured.is_empty();
     contract::BodyThickness {
         body: m.body.clone(),
         measured: measured.len(),
@@ -672,9 +675,9 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: u
         not_measured: m.not_measured(),
         thinnest,
         thickest,
-        below_min: measured.iter().filter(|(_, t)| *t < min).count(),
+        below_min: has_measured.then(|| measured.iter().filter(|(_, t)| *t < min).count()),
         thin_places: thin_places(m, &measured, min, places, names),
-        above_max: max.map(|max| measured.iter().filter(|(_, t)| *t > max).count()),
+        above_max: max.map(|max| has_measured.then(|| measured.iter().filter(|(_, t)| *t > max).count())),
     }
 }
 
@@ -1837,6 +1840,21 @@ mod tests {
                 assert!(e.contains(message), "{id} {key} {huge}: {e}");
             }
         }
+    }
+
+    #[test]
+    fn a_curvature_map_radius_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        for radius in [0.0, -5.0, 1e-7, 1e9, 1e12] {
+            let e = s.execute("inspect.curvature_map", &json!({"radius": radius})).unwrap_err().to_string();
+            if radius <= 0.0 {
+                assert!(e.contains("`radius` must be positive"), "{radius}: {e}");
+            } else {
+                assert!(e.contains("`radius` must be between 1e-6 and 1e9"), "{radius}: {e}");
+            }
+        }
+        assert!(s.execute("inspect.curvature_map", &json!({"radius": 1e-6 * 2.0})).is_ok(), "a radius inside the limits is still taken");
     }
 
     #[test]
@@ -3176,7 +3194,69 @@ mod tests {
         s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "body_name": "Wall"})).unwrap();
         let body = thickness_of(&mut s, json!({}));
         assert_eq!(body["body"], "Wall");
-        assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
+        assert!(
+            body["skipped"].is_string()
+                && body["measured"].as_u64() == Some(0)
+                && body["thinnest"].is_null()
+                && body["below_min"].is_null()
+                && body.get("above_max").is_none(),
+            "{body}"
+        );
+    }
+
+    /// When no points are measured, `below_min` (and `above_max` when `max` is set) serialize as
+    /// `null` rather than `0`, and `not_measured` does not claim measured points were spread over
+    /// every face. When at least one point is measured, counts stay numbers (including `0`).
+    #[test]
+    fn zero_measured_thickness_reports_null_counts_and_accurate_summary() {
+        let make_map = |thickness: Vec<f64>, over_budget: usize| {
+            let n = thickness.len();
+            let mesh = std::sync::Arc::new(solidcraft_geom::Mesh { positions: vec![cad_values::Vec3::ZERO; n], ..solidcraft_geom::Mesh::default() });
+            crate::ThicknessMap {
+                body: "Body1".to_string(),
+                source_mesh: std::sync::Arc::downgrade(&mesh),
+                mesh,
+                thickness,
+                face: vec![0; n],
+                values: std::sync::Arc::new(vec![f32::NAN; n]),
+                method: crate::ThicknessMethod::Ray,
+                edge_margin: 0.0,
+                centers: vec![None; n],
+                near_edge: 0,
+                unsettled: 0,
+                skipped: None,
+                over_budget,
+                spent: [0; 3],
+                stopped: false,
+                request: 0,
+            }
+        };
+
+        let none_measured = make_map(vec![f64::NAN; 3], 3);
+        let without_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, None, 3, &[])).unwrap();
+        assert_eq!(without_max["measured"], json!(0));
+        assert!(without_max["below_min"].is_null(), "{without_max}");
+        assert!(without_max.get("above_max").is_none(), "{without_max}");
+        let why = without_max["not_measured"].as_str().expect("over_budget explains why none were measured");
+        assert!(why.contains("no points were measured"), "{why}");
+        assert!(!why.contains("spread over every face"), "{why}");
+        assert!(!why.contains("coloured from its own"), "{why}");
+
+        let with_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, Some(5.0), 3, &[])).unwrap();
+        assert!(with_max["below_min"].is_null(), "{with_max}");
+        assert!(with_max.get("above_max").is_some_and(Value::is_null), "{with_max}");
+
+        let some_measured = make_map(vec![3.0, f64::NAN], 1);
+        let measured_no_max = serde_json::to_value(super::body_thickness(&some_measured, 2.0, None, 3, &[])).unwrap();
+        assert_eq!(measured_no_max["measured"], json!(1));
+        assert_eq!(measured_no_max["below_min"], json!(0));
+        assert!(measured_no_max.get("above_max").is_none(), "{measured_no_max}");
+        let measured_why = measured_no_max["not_measured"].as_str().expect("over_budget explains partial measurement");
+        assert!(measured_why.contains("spread over every face"), "{measured_why}");
+
+        let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0), 3, &[])).unwrap();
+        assert_eq!(measured_with_max["below_min"], json!(1));
+        assert_eq!(measured_with_max["above_max"], json!(0));
     }
 
     /// Rolling ball on a 4 mm plate: away from sharp outer edges every point reads 4 mm (equal to
