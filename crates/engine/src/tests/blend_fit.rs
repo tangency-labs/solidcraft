@@ -1512,113 +1512,19 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
 }
 
-/// A 40 x 70 x 25 plate with a chamfered back corner, a bevel along its back edge and three
-/// rounds, whose top edges then make one smooth chain (#20018).
-struct ChainPlate {
-    /// The chamfered corner's setbacks, along x and along y.
-    corner: [f64; 2],
-    /// The bevel's setbacks, along the top and down the back wall.
-    bevel: [f64; 2],
-    /// The radii of the round between the top and the bevel, of the one between the side wall
-    /// and the chamfer's face, and of the one between that face and the back wall.
-    rounds: [f64; 3],
-}
+/// The volume a round along the top chain of [`stand_in`]'s plate takes off, by its radius: what
+/// the round removes as its radius grows from nothing, integrated along the path of the rolling
+/// ball's centre. Growing the radius by dr sinks the round's point at the angle a from the
+/// bisector of its two faces by (cos a / cos h - 1) dr, 2h the angle between the faces' normals,
+/// and the path is the plate's outline moved in by the radius at the height of its top moved
+/// down by it. The integral is worked out in solidcore's case
+/// `20018-round-past-a-short-edge-of-its-tangent-chain` and computed by `chain_round_volume` in
+/// solidcore-ops' `tests/tangent_rollover.rs`.
+const CHAIN_ROUND_REMOVES: [(f64, f64); 4] = [(1.0, 17.446_114_520), (1.199, 25.074_343_053), (1.6, 44.628_853_357), (2.0, 69.698_360_575)];
 
-const STAND_IN: ChainPlate = ChainPlate { corner: [7.0, 11.0], bevel: [8.0, 3.0], rounds: [20.0, 25.0, 6.0] };
-
-/// The volume a round of radius `radius` takes off the convex chain of `plate`, from exact
-/// geometry alone.
-///
-/// Growing the radius by dr moves the ball's centre by c' in its normal plane, and its contacts
-/// stay on the two faces (outward unit normals n1, n2, an angle 2h apart), so c'.n1 = c'.n2 = -1
-/// and c' = -m / cos h, m the unit bisector. The round's point c + r n, at the angle a from m,
-/// moves in by cos a / cos h - 1. The round's area element is r (1 - r k.n) da ds, ds along the
-/// centre's path and k that path's curvature vector, so over a in [-h, h]
-///
-///   dV/dr = integral of [2 r (tan h - h) - r^2 (k.m) (h / cos h - sin h)] ds.
-///
-/// The centre's path is the outline moved in by r (side wall, its round, chamfer face, the
-/// other round, back wall), at the height of the top moved down by r (flat, round, bevel).
-/// Both integrals are Gauss's, the path's between its breaks, where it is smooth.
-fn chain_round_volume(plate: &ChainPlate, radius: f64) -> f64 {
-    const PANELS: u32 = 16;
-    // the integral of `f` over [a, b]: each panel by Gauss's three points, all inside the panel
-    fn integral(a: f64, b: f64, f: &dyn Fn(f64) -> f64) -> f64 {
-        let half = (b - a) / f64::from(2 * PANELS);
-        let reach = half * 0.6_f64.sqrt();
-        (0..PANELS)
-            .map(|i| {
-                let middle = a + half * f64::from(2 * i + 1);
-                half * (5.0 * f(middle - reach) + 8.0 * f(middle) + 5.0 * f(middle + reach)) / 9.0
-            })
-            .sum()
-    }
-    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
-    let [corner_x, corner_y] = plate.corner;
-    let [bevel_in, bevel_down] = plate.bevel;
-    let [top, side, back] = plate.rounds;
-    // the chamfer face's normal from the side wall's, and the bevel's from the top's
-    let chamfer = corner_x.det_atan2(corner_y);
-    let bevel = bevel_down.det_atan2(bevel_in);
-    // where the top's round leaves the top, the side's the side wall, the back's the back wall
-    let top_end = 70.0 - bevel_in - top * (bevel / 2.0).det_tan();
-    let side_end = 70.0 - corner_y - side * (chamfer / 2.0).det_tan();
-    let back_end = 40.0 - corner_x - back * ((PI / 2.0 - chamfer) / 2.0).det_tan();
-    let rate = |r: f64| {
-        // the integrand at the outline's point `p`, `d` and `dd` its derivatives, `angle` its normal's
-        let at = |p: [f64; 2], d: [f64; 2], dd: [f64; 2], angle: f64| {
-            let q = p[1] - top_end;
-            let reach = top - r;
-            let (slope, bend, n2) = if q <= 0.0 {
-                (0.0, 0.0, [0.0, 0.0, 1.0])
-            } else if q < reach * bevel.det_sin() {
-                let z = (reach * reach - q * q).sqrt();
-                (-q / z, -reach * reach / (z * z * z), [0.0, q / reach, z / reach])
-            } else {
-                (-bevel.det_tan(), 0.0, [0.0, bevel.det_sin(), bevel.det_cos()])
-            };
-            let first = [d[0], d[1], slope * d[1]];
-            let second = [dd[0], dd[1], bend * d[1] * d[1] + slope * dd[1]];
-            let speed = dot(first, first).sqrt();
-            let along = dot(second, first) / (speed * speed);
-            let n1 = [angle.det_cos(), angle.det_sin(), 0.0];
-            let half = dot(n1, n2).det_acos() / 2.0;
-            let k_m: f64 = (0..3).map(|i| (second[i] - along * first[i]) * (n1[i] + n2[i])).sum::<f64>() / (speed * speed * 2.0 * half.det_cos());
-            speed * (2.0 * r * (half.det_tan() - half) - r * r * k_m * (half / half.det_cos() - half.det_sin()))
-        };
-        let breaks = [top_end, top_end + (top - r) * bevel.det_sin()];
-        // a straight run from `from` at the normal's `angle`, `length` long
-        let line = |from: [f64; 2], angle: f64, length: f64| {
-            let d = [-angle.det_sin(), angle.det_cos()];
-            let mut cuts = vec![0.0, length];
-            cuts.extend(breaks.iter().map(|y| (y - from[1]) / d[1]).filter(|u| *u > 0.0 && *u < length));
-            cuts.sort_by(f64::total_cmp);
-            let f = |u: f64| at([from[0] + u * d[0], from[1] + u * d[1]], d, [0.0; 2], angle);
-            cuts.windows(2).map(|w| integral(w[0], w[1], &f)).sum::<f64>()
-        };
-        // a round of the outline about `centre`, its normal turning from `a` to `b`
-        let arc = |centre: [f64; 2], reach: f64, a: f64, b: f64| {
-            let mut cuts = vec![a, b];
-            cuts.extend(breaks.iter().map(|y| (y - centre[1]) / reach).filter(|s| s.abs() < 1.0).map(|s| s.det_asin()).filter(|u| *u > a && *u < b));
-            cuts.sort_by(f64::total_cmp);
-            let f = |u: f64| {
-                let (c, s) = (reach * u.det_cos(), reach * u.det_sin());
-                at([centre[0] + c, centre[1] + s], [-s, c], [-c, -s], u)
-            };
-            cuts.windows(2).map(|w| integral(w[0], w[1], &f)).sum::<f64>()
-        };
-        let on = |centre: [f64; 2], reach: f64| [centre[0] + reach * chamfer.det_cos(), centre[1] + reach * chamfer.det_sin()];
-        let (side_centre, back_centre) = ([40.0 - side, side_end], [back_end, 70.0 - back]);
-        let (from, to) = (on(side_centre, side - r), on(back_centre, back - r));
-        line([40.0 - r, 0.0], 0.0, side_end)
-            + arc(side_centre, side - r, 0.0, chamfer)
-            + line(from, chamfer, (to[0] - from[0]).det_hypot(to[1] - from[1]))
-            + arc(back_centre, back - r, chamfer, PI / 2.0)
-            + line([back_end, 70.0 - r], PI / 2.0, back_end)
-    };
-    integral(0.0, radius, &rate)
+/// [`CHAIN_ROUND_REMOVES`] at `radius`.
+fn chain_round_removes(radius: f64) -> f64 {
+    CHAIN_ROUND_REMOVES.iter().find(|(r, _)| *r == radius).expect("a radius worked out").1
 }
 
 /// #20018: a plate with a 7 x 11 mm chamfered corner, an 8 x 3 mm bevel along its back, a 20 mm
@@ -1638,14 +1544,14 @@ fn a_round_past_a_short_edge_of_its_chain_is_built() {
     // below and above the 1.199 mm where the refusal began
     for radius in [1.0, 2.0] {
         let mut rounded = stand_in(Some(json!({"radius": radius})));
-        assert_one_sound_body(&rounded, "Plate");
-        let (removed, expected) = (sharp - volume(&mut rounded), chain_round_volume(&STAND_IN, radius));
+        assert_one_sound_chain_round(&rounded, "Plate");
+        let (removed, expected) = (sharp - volume(&mut rounded), chain_round_removes(radius));
         assert!((removed - expected).abs() < 1e-6, "{radius}: {removed} != {expected}");
     }
 }
 
-/// The plate of [`STAND_IN`], then, with `round`, the round along its top chain with those
-/// parameters.
+/// The 40 x 70 x 25 plate of [`a_round_past_a_short_edge_of_its_chain_is_built`], then, with
+/// `round`, the round along its top chain with those parameters.
 fn stand_in(round: Option<serde_json::Value>) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -1665,20 +1571,23 @@ fn stand_in(round: Option<serde_json::Value>) -> Session {
     s
 }
 
-fn assert_one_sound_body(s: &Session, name: &str) {
+/// One closed valid body of 18 faces: the plate's 11 (top, bottom, four walls, the chamfer's face,
+/// the bevel and three rounds) and one for each of the 7 edges of its top chain.
+fn assert_one_sound_chain_round(s: &Session, name: &str) {
     let state = s.model.state();
     let body = &state.body(name).unwrap().body;
     assert_eq!(body.shell_count(), 1, "{name}");
     assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+    assert_eq!(body.face_count(), 18, "{name}");
 }
 
-/// A round of 4.25 on a plate as [`STAND_IN`]'s that also touches its own face at the joint,
+/// A round of 4.25 on a plate as [`stand_in`]'s that also touches its own face at the joint,
 /// but has to roll onto the next face all the same: kept on its own face it is refused as larger
 /// than the faces beside its edges, so it is then built with that side rolled over (#20018).
-/// The volume it takes off is the same integral as the stand-in's.
+/// It takes off 322.256695 mm3, the integral of [`CHAIN_ROUND_REMOVES`] for this plate's sizes,
+/// computed in solidcore-ops' `a_chain_round_that_has_to_roll_over_at_a_joint_builds`.
 #[test]
 fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
-    let plate = ChainPlate { corner: [7.01, 11.68], bevel: [9.36, 2.93], rounds: [16.08, 8.22, 6.05] };
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 58.32], [32.99, 70], [0, 70]], "closed": true}));
@@ -1690,20 +1599,20 @@ fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
     }
     let sharp = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 10, 25]], "radius": 4.25}));
-    assert_one_sound_body(&s, "P");
-    let (removed, expected) = (sharp - volume(&mut s), chain_round_volume(&plate, 4.25));
+    assert_one_sound_chain_round(&s, "P");
+    let (removed, expected) = (sharp - volume(&mut s), 322.256_694_821);
     assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
 }
 
-/// `chain-round-reduce-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`STAND_IN`]
+/// `chain-round-reduce-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
 /// with a round of 1.6 along its top chain, `fit: reduce`, which 0.69.0 refused above 1.199 and
 /// saved at that. The whole 1.6 builds now. Opened, the plate is shown as saved, the rebuild says
 /// it came out differently and keeps it, and Undo shows it rebuilt, nothing reduced (#20018).
 #[test]
 fn a_reduced_chain_round_saved_by_0_69_0_says_it_came_out_differently() {
     let sharp = volume(&mut stand_in(None));
-    let saved = sharp - chain_round_volume(&STAND_IN, 1.199);
-    let want = sharp - chain_round_volume(&STAND_IN, 1.6);
+    let saved = sharp - chain_round_removes(1.199);
+    let want = sharp - chain_round_removes(1.6);
     let mut fresh = stand_in(Some(json!({"radius": 1.6, "fit": "reduce", "name": "F"})));
     assert!((volume(&mut fresh) - want).abs() < 1e-6, "{} vs {want}", volume(&mut fresh));
 
