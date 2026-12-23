@@ -21921,21 +21921,27 @@ fn a_sheet_with_a_hole_clear_of_the_band_blends_and_keeps_it() {
     }
 }
 
-/// solidcraft#37539: the band (2 wide) reaching a sheet's hole is refused, naming the hole, not
-/// built without it: a hole its rail crosses (x 1 to 3) and one wholly inside it (0.7 to 1.7).
+/// solidcraft#37539: a band 2 wide reaching a sheet's hole is refused, not built without the
+/// hole: one its rail crosses (x 1 to 3) and one wholly inside it (0.7 to 1.7). The refusal names
+/// the size that fits, just short of the hole's near edge, and at that size the hole stays: the
+/// flat, the wall and the blend.
 #[test]
-fn a_sheet_with_a_hole_in_the_band_is_refused_naming_the_hole() {
+fn a_sheet_with_a_hole_in_the_band_is_refused_naming_the_size_short_of_it() {
     for kind in [Blend::Round, Blend::Chamfer] {
         for (x, r) in [(2.0, 1.0), (1.2, 0.5)] {
+            let how = format!("{kind:?}, hole at {x}");
             let b = holed_l_sheet(x, r, false);
             let e = edge_at(&b, [0.0, 5.0, 10.0]);
-            let error = blend(&b, kind, &[e], &[2.0], &[], Corners::Filled)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("a hole in a surface reaches into the blend's band"),
-                "{kind:?}, hole at {x}: {error}"
-            );
+            let error = blend(&b, kind, &[e], &[2.0], &[], Corners::Filled).unwrap_err();
+            let Error::TooLarge { size, .. } = error else {
+                panic!("{how}: {error}");
+            };
+            let near = x - r;
+            assert!(size < near && size > 0.99 * near, "{how}: {size}");
+            blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|error| panic!("{how}, at {size}: {error}"));
+            assert_eq!(tube_faces(&b), 3, "{how}");
+            tube_level2_clean(&b);
         }
     }
 }
@@ -21980,7 +21986,10 @@ fn a_hole_between_two_bands_on_a_sheet_is_kept() {
 /// strip onto the arc: its centre is (5, 50 - q), q = sqrt(45^2 - 2^2), its foot on the arc
 /// asin(2 / 45) round from the strip. Without holes: the wall keeps 10 (q - 40), the arc
 /// 500 (0.35 - asin(2 / 45)), and the round, from the wall's foot (-1, 0) to the arc's
-/// (2, -q) / 45, is 50 acos(-2 / 45). A hole in the arc at x = 15 is clear and stays; one of
+/// (2, -q) / 45, is 50 acos(-2 / 45). Each of the two end walls (y = 0 and 10) loses what is
+/// below the round: the polygon through the corner, the strip's end, the round's foot on the
+/// arc, its centre and its foot on the wall, with the arc's segment below its chord and without
+/// the round's sector. A hole in the arc at x = 15 is clear and stays; one of
 /// radius 0.5 in the strip as well goes with the strip, and is refused.
 #[test]
 fn a_hole_in_a_strip_the_round_rolls_off_is_refused_beside_one_that_stays() {
@@ -22020,7 +22029,9 @@ fn a_hole_in_a_strip_the_round_rolls_off_is_refused_beside_one_that_stays() {
             let drill = make_cylinder([x, 5.0, -1.0], r, 12.0).unwrap();
             block = boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
         }
-        faces_as_sheet(&block, &[[0.0, 5.0, 5.0], [1.5, 0.2, 0.0], [xa, 0.2, za]])
+        let ends = [[5.0, 0.0, 8.0], [5.0, 10.0, 8.0]];
+        let walls = [[0.0, 5.0, 5.0], [1.5, 0.2, 0.0], [xa, 0.2, za]];
+        faces_as_sheet(&block, &[&walls[..], &ends[..]].concat())
     };
     let round = |b: &Body| {
         let e = edge_at(b, [0.0, 5.0, 0.0]);
@@ -22030,17 +22041,31 @@ fn a_hole_in_a_strip_the_round_rolls_off_is_refused_beside_one_that_stays() {
     let plain = sheet(&[]);
     let whole = plain.area(1e-8).unwrap();
     round(&plain).unwrap_or_else(|error| panic!("no hole: {error}"));
-    assert_eq!(tube_faces(&plain), 3, "no hole");
+    assert_eq!(tube_faces(&plain), 5, "no hole");
     let q = 2021f64.sqrt();
     let foot = det::asin(2.0 / 45.0);
-    let want = 10.0 * (q - 40.0) + 500.0 * (0.35 - foot) + 50.0 * det::acos(-2.0 / 45.0);
+    let turn = det::acos(-2.0 / 45.0);
+    let (xf, zf) = on_arc(foot);
+    let corner = [
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (xf, zf),
+        (5.0, 50.0 - q),
+        (0.0, 50.0 - q),
+    ];
+    let twice: f64 = (0..5)
+        .map(|i| (corner[i], corner[(i + 1) % 5]))
+        .map(|((x0, z0), (x1, z1))| x0 * z1 - x1 * z0)
+        .sum();
+    let end = 0.5 * twice + 1250.0 * (foot - det::sin(foot)) - 12.5 * turn;
+    let want = whole - 10.0 * (50.0 - q) - 30.0 - 500.0 * foot - 2.0 * end + 50.0 * turn;
     let area = plain.area(1e-8).unwrap();
     assert!(rel(area, want) < 1e-6, "no hole: {area} vs {want}");
 
     let far = sheet(&[(15.0, 1.0)]);
     let lost = whole - far.area(1e-8).unwrap();
     round(&far).unwrap_or_else(|error| panic!("hole in the arc: {error}"));
-    assert_eq!(tube_faces(&far), 3, "hole in the arc");
+    assert_eq!(tube_faces(&far), 5, "hole in the arc");
     let area = far.area(1e-8).unwrap();
     assert!(rel(area, want - lost) < 1e-6, "hole in the arc: {area}");
 
