@@ -6341,7 +6341,18 @@ mod tests {
     #[test]
     fn a_value_a_motion_link_reads_takes_its_column_by_differences() {
         let (mut asm, _, _) = spatial_loop([JointKind::Revolute; 6]);
-        asm.links.push(MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: 2.0, offset: 0.1, coupling: None, lift: Vec::new(), carried_cam: false });
+        asm.links.push(MotionLink {
+            a: 1,
+            ia: 0,
+            b: 2,
+            ib: 0,
+            ratio: 2.0,
+            offset: 0.1,
+            coupling: None,
+            lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
+        });
         let vars = vec![(1, 0), (3, 0), (4, 0), (6, 0)];
         assert_eq!(sloped_values(&asm, &vars), vec![false, true, true, true]);
         let x: Vec<f64> = vars.iter().map(|(id, i)| asm.joints[*id as usize - 1].values[*i]).collect();
