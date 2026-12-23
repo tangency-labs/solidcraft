@@ -4770,7 +4770,7 @@ fn a_fillet_refusal_names_the_lines_at_the_corner_and_the_hidden_one() {
     for (cmd, p) in [
         ("sketch.fillet", json!({"points": ["l1.start"], "radius": 2})),
         ("sketch.fillet", json!({"points": ["l1.end", "l1.start"], "radius": 2})),
-        ("sketch.chamfer", json!({"point": "l1.start", "distance": 2})),
+        ("sketch.chamfer.equal_distance", json!({"point": "l1.start", "distance": 2})),
     ] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(e.contains("exactly two lines"), "{cmd} {p}: {e}");
