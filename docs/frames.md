@@ -253,6 +253,7 @@ A corner sharper than 5 degrees inside is refused: "Corner at (x, y, z) is too s
 
 **Corner Overrides** (`corners`) give single corners their own type, member order, weld gap and
 Coped (`coped` on the entry; empty: the frame's), so one butt can be coped and the next left plain.
+Where three or more members end, the corner's Coped goes for the ones fitted against its first two as well.
 Each is saved by the ids of the members that meet there, in order (a line's id, or a pair's
 `pair1`, `pair2`…; a point where three or more end takes an override only under Auto), not by the
 point, so it survives a dimension change while the members still meet. The first member runs
@@ -532,7 +533,7 @@ are its UI) sets, changes or removes one override of a Frame Member in place, as
   corner, crossing or overlap of the frame ("a corner override is not at a corner of the frame"). A
   piece of a crossing (`L>X`) is refused, as in `frame.member`: name its line.
 - `kind`: `auto` (the default), `none`, `mitre` or `butt`. `flip` and `gap` as above. `coped`: a butt
-  here copes the butting tube (default: the frame's `coped`).
+  here copes the butting tube, and every further member fitted there (default: the frame's `coped`).
 - `remove: true` takes away the override of these members (in any order), and the corner goes back
   to the frame's own rules; `kind`, `flip`, `gap` or `coped` with it is refused. It also removes an override
   whose members no longer meet after a sketch edit.
