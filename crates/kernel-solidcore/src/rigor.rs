@@ -118,10 +118,11 @@ impl crate::Body {
 
     /// The faces (indices in the body's face order, sorted) its record holds as a net fitted to a
     /// surface the kernel did not keep, each with how far the net may be from it (its fit's
-    /// tolerance and its knot removal's), checked at samples, not proved: an offset face whose
-    /// offset has no certified sheet it can keep (a crease inside its base, #32919), or that was
-    /// not asked to keep it ([`crate::OffsetRecord::Net`]). Every other face of an offset keeps
-    /// its offset as its definition. Empty for a body no offset made so.
+    /// tolerance and its knot removal's), checked at samples, not proved (proved only where the fit
+    /// failed and the certified net was written in its place): an offset face whose offset has no
+    /// certified sheet it can keep (a crease inside its base, #32919), or that was not asked to
+    /// keep it ([`crate::OffsetRecord::Net`]). Every other face of an offset keeps its offset as
+    /// its definition. Empty for a body no offset made so.
     #[must_use]
     pub fn fitted_faces(&self) -> Vec<(usize, f64)> {
         self.placing.fitted.clone()

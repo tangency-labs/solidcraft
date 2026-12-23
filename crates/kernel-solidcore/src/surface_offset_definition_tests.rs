@@ -505,7 +505,7 @@ fn faces_offset_apart_after_a_refused_stitch_keep_their_definition() {
     use crate::history::FaceOrigin;
     let block = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 4.0)).unwrap();
     let planes = crate::copy_faces(&block, &[Vec3::new(50.0, 30.0, 4.0), Vec3::new(50.0, 30.0, 0.0)]).unwrap();
-    let far = crate::transform_matrix(&dome(), [[1., 0., 0., 200.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
+    let far = crate::transform_matrix(&dome(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [200., 0., 0., 1.]]).unwrap();
     let base = crate::surfaces::stitch(&[&planes, &far], 0.01).unwrap();
     assert_eq!((base.face_count(), base.shell_count()), (3, 3));
     let domed = (0..3).find(|&f| face_debug(&base, f).unwrap().net.is_some_and(|n| n.points == [4, 4])).expect("the dome");
