@@ -497,6 +497,10 @@ fn lay_out(
 /// the corner, not the corner's from the point they solve to: where they are tangent, a corner can lie on them all
 /// and still be far along the tangent band from that point. Each of the edge's faces keeps three edges or more, and
 /// no other face has both corners (it would touch itself there).
+///
+/// Fitted surfaces miss that point by their own error, which the corners can be closer together than. So where the
+/// edge's two faces touch and it runs out to over ten times its ends' distance and back over itself (no edge of a shape
+/// does), the surfaces need only hold a corner to the tolerance, as they hold every other corner.
 fn join_corners(
     chains: &mut Vec<Vec<usize>>,
     sides: &mut Vec<(usize, usize)>,
@@ -543,8 +547,11 @@ fn join_corners(
         if on.len() != faces.len() {
             continue;
         }
+        // out and back between two faces that touch there (the sine of the angle between their normals)
+        let touching = surfaces[fa].zip(surfaces[fb]).is_some_and(|(a, b)| norm(cross(a.normal(pos[va]), b.normal(pos[va]))) <= 0.01);
+        let doubled = touching && along > 10.0 * gap && twice_area < tol * along;
         // how far the surfaces are from a corner, where they all hold it
-        let near = (0.01 * gap).max(1e-3 * tol);
+        let near = if doubled { tol } else { (0.01 * gap).max(1e-3 * tol) };
         let off = |v: usize| snap(pos[v], &on, near, f64::INFINITY).map(|(_, off)| off).filter(|&off| off <= near);
         let (keep, other) = match (off(va), off(vb)) {
             (Some(a), Some(b)) if b < a => (vb, va),
