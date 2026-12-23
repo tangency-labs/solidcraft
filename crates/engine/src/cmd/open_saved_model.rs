@@ -125,7 +125,11 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         // The inside points first: they are on one face only, where a rim point is on two.
         let mut points = inside_points(fine, i, &edges, tol);
         if points.is_empty() {
-            return Err(format!("no point found inside face {i}"));
+            // the points spread over a thin or bent face (an L, say) can all miss it
+            let Ok(p) = fine.point_inside_face(i) else {
+                return Err(format!("no point found inside face {i}"));
+            };
+            points.push([p.x, p.y, p.z]);
         }
         let inside = points.len();
         points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
