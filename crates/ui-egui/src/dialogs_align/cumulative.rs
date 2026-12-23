@@ -275,8 +275,13 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         return false;
     }
     let mut enabled = d.align_matches.is_some();
-    let locked = d.align_matches.as_ref().is_some_and(|s| !s.kept.is_empty());
-    render(host, [Field::toggle("cumulative_snap", tr!("align.cumulative"), &mut enabled).enabled(!locked).with_help(tr!("align.tip"))]);
+    if let Some(draft) = d.align_matches.as_deref().filter(|s| !s.kept.is_empty()) {
+        // Once locked, use the toggle's space to show what the next pick must preserve.
+        let list = draft.kept.iter().enumerate().map(|(i, m)| format!("{} {}", i + 1, label(m.pair.0))).collect::<Vec<_>>().join(" · ");
+        render(host, [Field::value("retained", tr!("align.kept"), &list).with_help(&list)]);
+    } else {
+        render(host, [Field::toggle("cumulative_snap", tr!("align.cumulative"), &mut enabled).with_help(tr!("align.tip"))]);
+    }
     if enabled != d.align_matches.is_some() {
         d.align_matches = enabled.then(Box::<Draft>::default);
         let datum = crate::selection::AXES | crate::selection::CONSTRUCTION_POINTS;
@@ -297,7 +302,6 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     let has_from = d.inputs.get(1).is_some_and(|i| !i.items.is_empty());
     let has_to = d.inputs.get(2).is_some_and(|i| !i.items.is_empty());
     let full = has_from && has_to;
-    let done = draft.kept.last().is_some_and(|m| m.pose.turns == 0 && m.pose.slides == 0);
     if full && !stale {
         let oriented = sels(d, 1).first().and_then(|s| reference(app, d, s)).is_some_and(|r| !matches!(r, Reference::Point(_)));
         if let Some(draft) = d.align_matches.as_deref_mut() {
@@ -317,10 +321,6 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     let Some(draft) = d.align_matches.as_deref() else { return false };
     let candidate = (!stale && full).then(|| draft.candidate(app, d));
-    if kept {
-        let list = draft.kept.iter().enumerate().map(|(i, m)| format!("{} {}", i + 1, label(m.pair.0))).collect::<Vec<_>>().join(" · ");
-        render(host, [Field::value("retained", tr!("align.kept"), &list).with_help(&list)]);
-    }
     let next = match candidate {
         Some(Ok(next)) => Some(next),
         Some(Err(message)) => {
@@ -342,7 +342,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         render(host, [Field::hint("pair_hint", tr!("align.pick_pair"))]);
     }
     let (mut add, mut undo, mut clear) = (false, false, false);
-    if !done && !stale {
+    if !kept || next.is_some() {
         render(host, [Field::action("keep_match", tr!("align.keep"), next.is_some(), &mut add)]);
     }
     if kept {
