@@ -1508,6 +1508,16 @@ pub(super) fn flush_curve_in(
                 &t.uv_domain,
             )?
         {
+            // PROBE #38286, not for merge.
+            #[allow(clippy::print_stderr)]
+            {
+                let surface: String = format!("{:?}", t.surface).chars().take(400).collect();
+                eprintln!("PROBE38286 surface {surface}");
+                eprintln!("PROBE38286 domain {:?}", t.uv_domain);
+                for (i, p) in polygon.iter().enumerate() {
+                    eprintln!("PROBE38286 pole {i} {:?} {:?}", p.x, p.y);
+                }
+            }
             return Err(SolidError::intersect_uv_polygon_not_in_domain(
                 "intersect::surface_tracer::flush_curve",
             ));

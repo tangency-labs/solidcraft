@@ -83,3 +83,22 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
+
+/// PROBE #38286, not for merge: a G2 fillet beside a plain hole. The release before the
+/// regression gives 16338.9627 mm³. The kernel prints the refused curve.
+#[test]
+fn probe_38286() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-8.95013603768891, 22], [-10, 10], [-30, 10]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, -20, -5], "axis": [0, 0, 1], "radius": 2.657649590442057, "height": 47, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15.72719781723696, -10.574786306446178, -5], "axis": [0, 0, 1], "radius": 0.4410502256943252, "height": 17.505735867791564, "operation": "cut"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature"}));
+    let v = volume(&mut s);
+    assert!((v - 16_338.962_7).abs() < 1e-3, "{v}");
+}
