@@ -6425,6 +6425,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.face_names = new.face_names;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
+        slot.sheet_by_order = new.sheet_by_order;
         slot.param_names = param_names;
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;

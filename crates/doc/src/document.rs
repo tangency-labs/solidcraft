@@ -7082,6 +7082,11 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// A sheet feature that names no body, saved when it took its sheet by the sheets' order
+    /// (`format/pending/sheet-found-by-its-pick.rs`): it still does, until the design opens, names
+    /// the body and drops this mark (see `Document::with_sheet_bodies`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_by_order: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10204,6 +10209,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            sheet_by_order: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

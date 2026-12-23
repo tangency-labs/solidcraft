@@ -828,6 +828,27 @@ impl SurfaceSheet {
     /// free along the line where its lap leaves its material (see
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
+        match self.edge_near(p)? {
+            Some((_, None)) => err("that edge is the bend line of a flange; pick a free edge of the sheet"),
+            near => Ok(near.and_then(|(_, edge)| edge)),
+        }
+    }
+
+    /// How far off the point `p` the edge lies that a feature on an edge of the sheet reads there
+    /// (see [`SurfaceSheet::free_edge_at`]): a free one, one a cut left inside a panel (see
+    /// [`SurfaceSheet::take_cuts_into_panel_at`]), or a bend's, which the feature refuses. `None`
+    /// where the sheet has no edge near enough.
+    pub fn edge_off(&self, p: Vec3) -> Option<f64> {
+        let mut sheet = std::borrow::Cow::Borrowed(self);
+        if !self.sheet.cuts.is_empty() {
+            sheet.to_mut().take_cuts_into_panel_at(p);
+        }
+        sheet.edge_near(p).ok().flatten().map(|(off, _)| off)
+    }
+
+    /// The edge [`SurfaceSheet::free_edge_at`] reads at the point `p` and how far off it lies:
+    /// `None` for the edge where a bend's is nearer than any free one.
+    fn edge_near(&self, p: Vec3) -> Result<Option<(f64, Option<FreeEdge>)>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -874,9 +895,9 @@ impl SurfaceSheet {
             }
         }
         if bent <= reach && best.as_ref().is_none_or(|(x, _)| bent < *x) {
-            return err("that edge is the bend line of a flange; pick a free edge of the sheet");
+            return Ok(Some((bent, None)));
         }
-        Ok(best.map(|(_, e)| e))
+        Ok(best.map(|(off, e)| (off, Some(e))))
     }
 
     /// Whether the edge of the sheet's outline nearest the point `p` (the body's coordinates),

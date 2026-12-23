@@ -654,7 +654,8 @@ pub struct FlangeParams {
     /// contour flange. Default: none.
     #[serde(default)]
     pub bend_allowance: Option<LengthExpr>,
-    /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
+    /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point. Needed
+    /// where two are as near.
     #[serde(default)]
     pub body: Option<String>,
     /// Edge: the shape of the relief cut where these flanges meet at a corner, in place of the
@@ -808,7 +809,8 @@ pub struct PerforateParams {
     /// 0.01 mm. Default `annotate`: the flat pattern, its DXF and the measured mass only.
     #[serde(default)]
     pub cut: Option<PerforationCutParam>,
-    /// The sheet metal body. Default: the newest sheet.
+    /// The sheet metal body. Default: the one sheet the outline lies on, else the only sheet there
+    /// is. Needed where more than one fits.
     #[serde(default)]
     pub body: Option<String>,
     /// The field's outline: a sketch, by id or name, on a face of the sheet (or on the flat sheet
@@ -928,7 +930,8 @@ pub struct HemParams {
     /// Hem to the other side. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the sheet with an edge nearest the first point.
+    /// The sheet metal body. Default: the sheet with an edge nearest the first point. Needed where
+    /// two are as near.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -982,7 +985,8 @@ pub struct FoldParams {
     /// Fold the other way. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the sheet with an edge nearest the line's middle.
+    /// The sheet metal body. Default: the one sheet with a flat face the line lies on. Needed where
+    /// it lies on two.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1035,7 +1039,8 @@ pub struct JogParams {
     /// Step the other way. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the sheet with an edge nearest the line's middle.
+    /// The sheet metal body. Default: the one sheet with a flat face the line lies on. Needed where
+    /// it lies on two.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1047,8 +1052,8 @@ pub struct JogParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnfoldParams {
-    /// The sheet metal body. Default: the last folded sheet (unfold) or the last unfolded one
-    /// (refold).
+    /// The sheet metal body. Default: the one sheet with a flat panel at `fixed`, else the only one
+    /// that isn't flat yet (unfold), or that is (refold). Needed where more than one fits.
     #[serde(default)]
     pub body: Option<String>,
     /// Unfold: a point on the flat panel that stays where it is, so the flat lies in its plane.

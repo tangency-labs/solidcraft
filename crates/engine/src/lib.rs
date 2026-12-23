@@ -2808,8 +2808,9 @@ impl Session {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
-        // Settling fold sides evaluates: not for a picture of the saved model.
-        if doc.with_fold_sides(&model).is_some() {
+        // Settling fold sides, or naming a feature's sheet, evaluates: not for a picture of the
+        // saved model.
+        if doc.with_fold_sides(&model).is_some() || doc.with_sheet_bodies(&model).is_some_and(|(_, names)| names) {
             return None;
         }
         let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
@@ -2847,24 +2848,30 @@ impl Session {
             .filter(|model| model.heals() == solidcraft_kernel::heals_tolerance_defects())
     }
 
-    /// `doc` with each fold that keeps no side of its line that stays (a design saved before
-    /// folds kept one) given the side it folds now, and `model` evaluated on it: from then on that
-    /// side stays, wherever the fold's line moves. As they are where every fold keeps its side.
-    fn with_fold_sides(doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
-        match doc.with_fold_sides(&model) {
-            Some(settled) => {
-                let doc = Arc::new(settled);
+    /// `doc` with what an older design left its sheet metal features to decide settled, and `model`
+    /// evaluated on it: each feature that took its sheet by the sheets' order names the body it
+    /// took where its pick would not find it ([`Document::with_sheet_bodies`]), and each fold that
+    /// keeps no side of its line that stays is given the side it folds now, which stays from then
+    /// on, wherever the fold's line moves. As they are where there is neither.
+    fn with_sheet_choices(mut doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
+        if let Some((settled, names)) = doc.with_sheet_bodies(&model) {
+            doc = Arc::new(settled);
+            if names {
                 model.evaluate_shared(&doc);
-                (doc, model)
             }
-            None => (doc, model),
         }
+        if let Some(settled) = doc.with_fold_sides(&model) {
+            doc = Arc::new(settled);
+            model.evaluate_shared(&doc);
+        }
+        (doc, model)
     }
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
-    /// folds kept which side stays has each fold's side settled first ([`Self::with_fold_sides`]).
+    /// folds kept which side stays, or before a feature found its sheet by its pick, has those
+    /// settled first ([`Self::with_sheet_choices`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_fold_sides(doc, model);
+        let (doc, model) = Self::with_sheet_choices(doc, model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;

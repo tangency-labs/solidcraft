@@ -63,6 +63,9 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.fold`: `line` (sketch + curve) or `points` (`[[x,y,z],[x,y,z]]`), `angle?`, `radius?`,
   `position?` (`centerline`|`start`|`end`|`mould`), `fixed?`, `flip?`, `body?`.
 
+Without `body`, a feature goes on the one sheet its pick lies on, or lies nearest to. Where two
+fit, it is refused and names them: give `body`.
+
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.

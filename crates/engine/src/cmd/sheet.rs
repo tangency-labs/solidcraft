@@ -191,13 +191,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("unfold")
         .contract(&UNFOLD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body? (default: the last sheet body) — all bends; fixed?: [x,y,z] on the flat panel that stays where it is (default: the largest flat panel, or the one an earlier unfold of the sheet fixed)", feature_common_doc!())),
+        .params(concat!("body? (default: the only one that isn't flat yet, or the one `fixed` is on) — all bends; fixed?: [x,y,z] on the flat panel that stays where it is (default: the largest flat panel, or the one an earlier unfold of the sheet fixed)", feature_common_doc!())),
     CommandSpec::new("sheet.refold", "Refold", crate::checked!("sheet.refold", refold)).begins_edit()
         .at("SHEET METAL", "MODIFY")
         .icon("refold")
         .contract(&UNFOLD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body? (default: the last unfolded sheet)", feature_common_doc!())),
+        .params(concat!("body? (default: the only unfolded sheet)", feature_common_doc!())),
     CommandSpec::new("sheet.convert", "Convert to Sheet Metal", crate::checked!("sheet.convert", convert)).begins_edit()
         .at("SHEET METAL", "CREATE")
         .icon("convert_sheet")

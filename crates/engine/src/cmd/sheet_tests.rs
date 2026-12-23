@@ -9,6 +9,9 @@ use solidcraft_io::DxfShape;
 use super::Vec3;
 use crate::Session;
 
+#[path = "sheet_found_tests.rs"]
+mod found;
+
 fn dxf_has_layer(text: &str, name: &str) -> bool {
     solidcraft_io::read_dxf_file(text).unwrap().layers().iter().any(|layer| layer.name() == name)
 }

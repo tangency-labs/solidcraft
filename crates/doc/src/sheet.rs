@@ -1054,18 +1054,12 @@ pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
     sheet_edge_names_in(st, pts, |_| true)
 }
 
-/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
-/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
-/// (hidden or inactive sibling/parent components) never match.
+/// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
+/// `body` named, else the sheet the first of them is found on (see [`crate::eval::edge_sheet`]).
+/// Empty where that is none, or not one.
 pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
-    if let Some(name) = body {
-        return sheet_edge_names_in(st, pts, |s| &s.body == name);
-    }
-    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
-    if exact.iter().any(|n| !n.is_empty()) {
-        return exact;
-    }
-    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
 fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
