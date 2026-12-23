@@ -1070,9 +1070,9 @@ keyword_param!(
     /// `solid.fillet`'s `type`.
     FilletTypeParam,
     "fillet type",
-    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance"],
-    "constant, chord, two_distance, variable, spline or curvature",
-    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
+    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance", "full_round"],
+    "constant, chord, two_distance, full_round, variable, spline or curvature",
+    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), full_round (three planes, automatic radius), variable (`radius` at the end nearest `start`, `radius2` at the other), two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `fit`.
