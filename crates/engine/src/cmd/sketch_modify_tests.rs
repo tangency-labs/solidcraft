@@ -7251,6 +7251,18 @@ fn fillet_releases_an_offsets_corners_keeping_its_distance() {
     assert!(sketch(&s).offsets.is_empty());
 }
 
+/// #35305: Trim of a spline's offset is refused, and the refusal names the command that lets it
+/// through, Break Offset Association.
+#[test]
+fn trim_refusal_on_an_offset_output_names_break_offset_association() {
+    let mut s = new_sketch();
+    let spline =
+        ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [6, 12], [14, 8], [20, 0]], "connect": false}))["curves"])[0].clone();
+    let output = ids(&run(&mut s, "sketch.offset", json!({"curves": [spline], "distance": "1 mm", "side": [10, 30]}))["curves"])[0].clone();
+    let e = s.execute("sketch.trim", &json!({"curve": output, "at": [10, 12]})).unwrap_err().to_string();
+    assert!(e.contains("break the offset association") && e.contains("sketch.offset.break"), "{e}");
+}
+
 /// #2874, #8903: an offset this PR does not release keeps its association, so Fillet and
 /// Chamfer still refuse a corner on its output, before anything changes. A circle's offset is
 /// one: a fillet between it and a line ending on it is refused, and the sketch stays as it was.

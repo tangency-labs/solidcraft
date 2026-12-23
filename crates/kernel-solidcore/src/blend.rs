@@ -180,8 +180,40 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
+    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b)).and_then(|b| joined(body, b));
     or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
+}
+
+/// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
+/// seam makes none. Where a seam turns by a few thousandths of a degree the two rounds lie almost
+/// on each other, and their mitre may be found for one of them only (#36217): the other runs on
+/// past it, its edges a loop of their own inside the sheet that no check of a sheet minds.
+fn joined(input: &Body, b: Body) -> Result<Body> {
+    if !b.is_surface() || open_loops(&b)? <= open_loops(input)? {
+        return Ok(b);
+    }
+    Err(KernelError::Failed(
+        "the rounds come apart where the seam turns very slightly: make the seam straight there, or its turn larger, or use a round of constant radius".into(),
+    ))
+}
+
+/// How many separate runs the open edges of `body` make, read from its topology.
+fn open_loops(body: &Body) -> Result<usize> {
+    body.require_brep("open boundary edges")?;
+    // Each run as the vertices its edges end at; a closed edge may have none.
+    let mut runs: Vec<Vec<u32>> = Vec::new();
+    for e in body.record().edges.iter().filter(|e| e.uses.len() == 1) {
+        let mut run: Vec<u32> = e.vertices.to_vec();
+        runs.retain(|other| {
+            let meets = other.iter().any(|v| run.contains(v));
+            if meets {
+                run.extend(other);
+            }
+            !meets
+        });
+        runs.push(run);
+    }
+    Ok(runs.len())
 }
 
 /// `plain` (a blend of `edges` as SMLib builds it), and where SMLib refuses the blend of a
@@ -230,18 +262,33 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
 
 /// Whether the blend of a solid `input` gave `b` with no positive enclosed volume: two rounds
 /// that each overflow both their faces and meet past them can come back turned inside out, with
-/// no error and no crossed face (#33882). The volume is [`crate::measure_mass`]'s, which the body
-/// keeps, so a later measure reuses it. That measure refuses a volume that is not positive; its
-/// signed volume then decides. A sheet's blend, and a body whose volume cannot be measured at
-/// all, are left to the other checks.
+/// no error and no crossed face (#33882). Nearly every blend clearly encloses volume, which a
+/// rough volume shows at a third of a measure's time or less; only where it doesn't is the body
+/// measured. That volume is [`crate::measure_mass`]'s, which the body keeps, so a later measure
+/// reuses it. That measure refuses a volume that is not positive; its signed volume then decides.
+/// A sheet's blend, and a body whose volume cannot be measured at all, are left to the other checks.
 fn inside_out(input: &Body, b: &Body) -> bool {
     if input.is_mesh() || input.is_surface() {
+        return false;
+    }
+    if clearly_encloses_volume(b) {
         return false;
     }
     match crate::measure_mass(b) {
         Ok(m) => m.volume <= 0.0,
         Err(_) => b.ops_body().and_then(|form| form.0.volume(solidcraft_smlib::MEASURE_ACCURACY).ok()).is_some_and(|v| v <= 0.0),
     }
+}
+
+/// Whether solidcore's cheap test ([`solidcraft_smlib::Brep::clearly_encloses_volume`]) already
+/// shows that `b` encloses a positive volume. It runs on the form [`crate::measure_mass`] measures
+/// and leaves on it what a measure leaves: the next feature is built from that form, so its result
+/// is the same after either. `false` for a body another kernel holds: that kernel measures it.
+pub(crate) fn clearly_encloses_volume(b: &Body) -> bool {
+    if b.own().is_none() && b.held_body().is_some() {
+        return false;
+    }
+    b.smlib().is_ok_and(|form| form.clearly_encloses_volume().unwrap_or(false))
 }
 
 pub use solidcraft_kernel_api::FilletOverflow;
@@ -333,6 +380,29 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     };
     op.end(&out);
     out
+}
+
+/// Two equal rounds on the edges of a step that use up its riser and meet along one edge
+/// ([`solidcore_ops::BlendOptions::paired_riser`]). The pair places a round elsewhere than the
+/// rounds made one at a time do, so it is for a caller that wants exactly this radius and that
+/// [`fillet_removing`] has refused, with `refused`: one that would take a smaller radius searches
+/// for it instead.
+///
+/// # Errors
+/// `refused`, with the code it had, where the picks are no such step; or that the work was stopped.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    or_refused(refused, || {
+        // Not traced: a problem report's kernel case is the fillet that was refused, the last call
+        // of the trace that failed, and a replay of the case has no setting for the pair.
+        let made = solidcraft_smlib::trace::scoped(None, || {
+            let _pair = solidcraft_smlib::paired_riser_scope();
+            crate::blend_smlib::fillet_removing(body, edges, radius, turn)
+        });
+        Ok(made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))).ok())
+    })
 }
 
 /// A caller's last try at a refused blend (the blend cut off by an open run of walls square to
@@ -3780,7 +3850,8 @@ mod tests {
             E::DraftCutsThrough { at, depth: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
             E::CornerUnsupported { why: Some("four edges".into()), at: Some(at) },
-            E::FaceClosesToPoint { at: Some(at) },
+            E::FaceClosesToPoint { at: Some(at), walls_gap: None },
+            E::FaceClosesToPoint { at: Some(at), walls_gap: Some(0.15) },
             E::TurnRefused { room: false, why: "a curved side edge".into(), at: Some(at) },
             E::CornerRefused { corner: 2 },
             E::NoEffect,

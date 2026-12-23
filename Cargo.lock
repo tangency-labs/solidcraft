@@ -7645,6 +7645,7 @@ dependencies = [
  "image",
  "log",
  "muda",
+ "schemars",
  "serde",
  "serde_json",
  "solidcraft-color",
@@ -7653,6 +7654,7 @@ dependencies = [
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",
+ "solidcraft-ui-kit-macros",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
@@ -7661,6 +7663,15 @@ dependencies = [
  "syn 2.0.119",
  "tiny-skia",
  "web-time",
+]
+
+[[package]]
+name = "solidcraft-ui-kit-macros"
+version = "0.70.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
