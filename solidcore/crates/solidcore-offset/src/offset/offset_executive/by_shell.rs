@@ -232,9 +232,8 @@ fn solids_apart(k: &mut Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Vec<
 /// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
 /// empty. A body of several solids, one of them with a cavity, is shelled so solid by solid
 /// ([`solids_apart`]). `None` for a wall outward, a sheet's shell, a body without cavities or
-/// with cavities
-/// this does not take ([`cavities`]), and an open face that is a cavity's wall: those shell as
-/// before. With it, the walls the outer solid's shell left thicker than asked.
+/// with cavities this does not take ([`cavities`]), and an open face that is a cavity's wall:
+/// those shell as before. With it, the walls the solids' own shells left thicker than asked.
 ///
 /// # Errors
 ///
@@ -255,17 +254,19 @@ pub fn shell_by_shell(
             return Ok(None);
         };
         let mut made: Option<Brep> = None;
+        let mut thicker = Vec::new();
         for (solid, open) in solids {
-            let shelled = match shell_by_shell(k, &solid, options, &open)? {
+            let (shelled, walls) = match shell_by_shell(k, &solid, options, &open)? {
                 Some(shelled) => shelled,
-                None => shell_brep(k, &solid, options, &open)?,
+                None => shell_brep_with_walls(k, &solid, options, &open)?,
             };
+            thicker.extend(walls);
             made = Some(match made {
                 Some(made) => boolean(k, made, shelled, BooleanOperation::Union)?.result,
                 None => shelled,
             });
         }
-        return Ok(made);
+        return Ok(made.map(|made| (made, thicker)));
     }
     let voids = cavities(b)?;
     if voids.is_empty() {
