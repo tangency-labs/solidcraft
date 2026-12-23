@@ -1245,7 +1245,16 @@ impl Surface {
         } else {
             None
         };
-        if let Some(window) = turn_window {
+        // Not upstream (#14423): a sweep that runs past [0, 360], as a face merged from parts of
+        // one turn has it (-110 to 108), covers within its own turn too: clipped to [0, 360], the
+        // covered part, and with it the merged face, lost its share below 0.
+        let outside = || {
+            let (own, big) = (self.step_uv_domain().u_interval(), big_domain.u_interval());
+            let past =
+                own.min() < big.min() - EFF_ZERO_SQRT || own.max() > big.max() + EFF_ZERO_SQRT;
+            past.then(|| own_turn(self)).flatten()
+        };
+        if let Some(window) = turn_window.or_else(outside) {
             big_domain = Extent2d::from_bounds(
                 window.min(),
                 big_domain.min().y,
@@ -2516,11 +2525,15 @@ pub(crate) fn sweeps_in_closed_form(surface: &Surface) -> bool {
 /// could not be covered; the cover stays within one turn. `None` for every other kind. Asked
 /// only under `Caches::cover_across_sweeps`.
 fn sweep_turn_window(surface: &Surface) -> Option<Extent1d> {
-    if !sweeps_in_closed_form(surface) {
-        return None;
-    }
+    own_turn(surface).filter(|_| surface.step_uv_domain().u_interval().length() < 360.0)
+}
+
+/// The angles within one turn of all of `surface`'s own sweep, its own sweep where that is a
+/// whole turn; `None` for a kind that does not sweep in closed form ([`sweeps_in_closed_form`]).
+fn own_turn(surface: &Surface) -> Option<Extent1d> {
     let own = surface.step_uv_domain().u_interval();
-    (own.length() < 360.0).then(|| Extent1d::from_min_max(own.max() - 360.0, own.min() + 360.0))
+    sweeps_in_closed_form(surface)
+        .then(|| Extent1d::from_min_max(own.max() - 360.0, own.min() + 360.0))
 }
 
 /// Not upstream (tangency-labs/solidcraft#14418): the domain `CoverCoincidentSurface` keeps the
@@ -3182,6 +3195,48 @@ mod tests {
         );
         let own = this.step_uv_domain().v_interval();
         assert_eq!((own.min(), own.max()), (-90.0, 90.0));
+        Ok(())
+    }
+
+    /// A cone's or cylinder's sweep of -110 to 108 degrees, as a face merged from parts of one
+    /// turn has it, or of a whole turn from -252, covers its own surface's face over `other`
+    /// without `Caches::cover_across_sweeps` (solidcraft#14423): the covered u is `other` widened
+    /// by 2 % of its length each way, cut at the seam of the whole turn. Clipped to
+    /// `GetMaxAnalyticDomain`'s `[0, 360]`, as before, the part below 0 was lost (0 to 22 for
+    /// `[-80, 20]`) or the cover was an error. A sweep within `[0, 360]` covers as it did.
+    #[test]
+    fn a_sweep_past_0_covers_its_own_face_below_0() -> Result<()> {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        for top in [0.5, 1.0] {
+            let swept = |(from, to): (f64, f64)| {
+                let (x, y) = (Vec3::X, Vec3::Y);
+                let origin = Point3::new(0.0, 0.0, 0.0);
+                Surface::from(Cone::new_bounded(
+                    origin, x, y, 1.0, top, from, to, 0.5, false, false, false,
+                ))
+            };
+            for (own, other, want) in [
+                ((-110.0, 108.0), (-80.0, 20.0), (-82.0, 22.0)),
+                ((-110.0, 108.0), (-100.0, -50.0), (-101.0, -49.0)),
+                ((-252.0, 108.0), (-200.0, -100.0), (-202.0, -98.0)),
+                ((20.0, 200.0), (50.0, 150.0), (48.0, 152.0)),
+            ] {
+                let mut this = swept(own);
+                let covered =
+                    this.cover_coincident_surface_deferring_trims(&k, &swept(other), 1.0e-6, None)?;
+                assert!(covered.success, "{own:?} over {other:?}: {covered:?}");
+                let u = covered
+                    .covered_step_domain
+                    .map_or_else(Extent1d::new, |d| d.u_interval());
+                assert!(
+                    (u.min() - want.0).abs() < 1.0e-6 && (u.max() - want.1).abs() < 1.0e-6,
+                    "{own:?} over {other:?}: covered u {u:?}"
+                );
+                let kept = this.step_uv_domain().u_interval();
+                assert_eq!((kept.min(), kept.max()), own);
+            }
+        }
         Ok(())
     }
 
