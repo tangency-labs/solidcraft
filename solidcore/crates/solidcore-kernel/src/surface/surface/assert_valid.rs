@@ -155,7 +155,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::ControlPointNet;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use crate::nurbs::knots::Side;
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, UNIT};
 use crate::surface::cone::Cone;
 use crate::surface::plane::Plane;
@@ -1092,6 +1092,14 @@ pub fn has_knot_multiplicity_greater_than_degree(b: &BSplineSurface) -> Result<b
 
 /// The Euclidean control point `Pw[i][j]` of `net` (`v_count` points per row).
 fn net_point(points: &[Point3], v_count: usize, i: i64, j: i64) -> Result<Point3> {
+    points
+        .get(net_index(v_count, i, j)?)
+        .copied()
+        .ok_or_else(|| invalid("control point index past the net"))
+}
+
+/// The index of control point `(i, j)` in a net stored row by row, `v_count` per row.
+fn net_index(v_count: usize, i: i64, j: i64) -> Result<usize> {
     let (Ok(i), Ok(j)) = (usize::try_from(i), usize::try_from(j)) else {
         return Err(invalid("control point index before the net"));
     };
@@ -1100,8 +1108,6 @@ fn net_point(points: &[Point3], v_count: usize, i: i64, j: i64) -> Result<Point3
     }
     i.checked_mul(v_count)
         .and_then(|x| x.checked_add(j))
-        .and_then(|x| points.get(x))
-        .copied()
         .ok_or_else(|| invalid("control point index past the net"))
 }
 
@@ -1332,13 +1338,40 @@ pub fn has_internal_pole(_k: &Kernel, _s: &Surface, b: &BSplineSurface, tol: f64
 /// these rows away from the origin. A run of `degree` collapsed rows across a simple
 /// knot collapses the iso line there, and is still degenerate.
 ///
+/// Not upstream: with weights, collapsed support lines alone do not make the iso line a
+/// point. At a knot `t*` across the lines, the iso line is the rational B-spline curve
+/// with control points `C_k = sum_l N_l w_(k,l) P_(k,l) / sum_l N_l w_(k,l)` and weights
+/// `sum_l N_l w_(k,l)`, `l` over the support's lines, `N_l` their basis values at `t*`,
+/// `P_(k,l)` and `w_(k,l)` the `k`-th point of line `l` and its weight. With positive
+/// weights the curve is a point exactly when its control points coincide, so the
+/// support makes the iso line a point when the box of the `C_k` has no side longer
+/// than the tolerance. The test is conservative: the box of the control points bounds
+/// the curve's coordinate spans, not its arc length, and a point needs the whole box
+/// within the tolerance. The combination is taken on the offsets `P_(k,l) - P_ref` from
+/// a point of the support (its first line's first point), so that its rounding, and the
+/// verdict, do not depend on where the surface sits; and the box must be within the
+/// tolerance with a margin for that rounding, `(5 + 8 degree) EPSILON M`, `M` the largest
+/// coordinate of the support's points (derived where it is computed), so that a point
+/// verdict is certified: where the margin alone reaches the tolerance (`M` past about
+/// `1e8` for a cubic at the check's `1e-6`) the surface is not called degenerate. The
+/// margin is on this box only: the box test of each collapsed line stays as upstream's.
+/// Without weights (all 1) the `C_k` of collapsed lines always
+/// coincide; with them, lines collapsed onto different points give a curve between
+/// them wherever the weights' ratio changes along it, and the surface is regular there.
+///
+/// Not upstream: every interior row and every interior column is read. Upstream's loops
+/// run `while (... && bDegen)`, the flag carried from one line to the next and from the
+/// rows to the columns, so its scan stops at the first line that is not collapsed: it
+/// reads row 1 only (column 1 only when there is no interior row), and a pinch further
+/// on, or across the columns, is never seen (#34157).
+///
 /// # Errors
 ///
 /// Those of the control net query.
 pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<bool> {
-    if b.gw_nurb().is_none() {
+    let Some(nurb) = b.gw_nurb() else {
         return Ok(false);
-    }
+    };
 
     let tolerance = if tol > 0.0 { tol } else { ZONE_TOL_3D };
 
@@ -1366,28 +1399,106 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
     };
     let row = |ii: i64| collapsed(i_m, &|jj| (ii, jj));
     let column = |jj: i64| collapsed(i_n, &|ii| (ii, jj));
+
+    // the weight of control point `(i, j)`: 1 in a non-rational net, and for a
+    // non-rational point of a rational one (whose weight the net holds as 0)
+    let weight = |i: i64, j: i64| -> Result<f64> {
+        if net.weights.is_empty() {
+            return Ok(1.0);
+        }
+        let w = *net
+            .weights
+            .get(net_index(net.v_count, i, j)?)
+            .ok_or_else(|| invalid("control point index past the net"))?;
+        Ok(if w == 0.0 { 1.0 } else { w })
+    };
+    // whether the iso line supported by the collapsed lines from `lo` on, with basis
+    // values `n` at its knot, is one point: the box of its control points `C_k` (point
+    // `k` in `0..=last` of line `l` at `at(l, k)`) has no side longer than the tolerance;
+    // weights that are not positive leave the collapsed lines to decide, as without them;
+    // the `C_k` are taken as offsets from the first point of line `lo`, so that their
+    // rounding does not grow with the distance from the origin
+    let one_point = |lo: i64,
+                     n: &[f64],
+                     degree: i64,
+                     last: i64,
+                     at: &dyn Fn(i64, i64) -> (i64, i64)|
+     -> Result<bool> {
+        let (i, j) = at(lo, 0);
+        let reference = pt(i, j)?;
+        let mut largest = 0.0_f64; // the support's largest coordinate, `M`
+        let mut iso = Extent3d::new();
+        for k in 0..=last {
+            let (mut x, mut y, mut z, mut total) = (0.0, 0.0, 0.0, 0.0);
+            for (l, &n_l) in (lo..).zip(n) {
+                let (i, j) = at(l, k);
+                let p = pt(i, j)?;
+                largest = largest.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+                let nw = n_l * weight(i, j)?;
+                x += nw * (p.x - reference.x);
+                y += nw * (p.y - reference.y);
+                z += nw * (p.z - reference.z);
+                total += nw;
+            }
+            if total.is_nan() || total <= 0.0 {
+                return Ok(true);
+            }
+            iso.add_point(Point3::new(x / total, y / total, z / total));
+            if iso.size().max_dimension() > tolerance {
+                return Ok(false);
+            }
+        }
+        // the rounding of the C_k, in units of u = EPSILON / 2 times M (every
+        // coordinate within M, every offset within 2M, and the convex combination
+        // C_k too): each Euclidean point carries u (its division by the weight), so an
+        // offset 2u, plus u of its own 2M: 4; the products and the sums of the L lines
+        // (L <= degree) 2u(L + 1) on the numerator and as much again through the
+        // denominator and the division: 4L + 4; the basis values' relative error
+        // (degree levels of a product, a quotient and a sum each, 3 degree u) moves a
+        // convex combination of offsets at most 4M apart by 12 degree; the box's
+        // difference of two values within 2M, 2. Together at most 10 + 16 degree,
+        // that is (5 + 8 degree) EPSILON M. A box within the tolerance only after
+        // that margin is a certified point; where the margin alone reaches the
+        // tolerance no collapse can be certified.
+        let factor = u16::try_from(degree).map_or(f64::INFINITY, |d| 5.0 + 8.0 * f64::from(d));
+        let margin = factor * f64::EPSILON * largest;
+        Ok(iso.size().max_dimension() + margin <= tolerance)
+    };
+    let rows_point = |lo: i64, n: &[f64]| one_point(lo, n, degree_u, i_m, &|l, k| (l, k));
+    let columns_point = |lo: i64, n: &[f64]| one_point(lo, n, degree_v, i_n, &|l, k| (k, l));
     let (_, mults_u) = b.knots(SurfParamType::U, None)?;
     let (_, mults_v) = b.knots(SurfParamType::V, None)?;
-    // (as upstream, `degen` carries from one line to the next and from the rows to
-    // the columns: the scan stops at the first line that is not collapsed)
-    let mut degen = true;
-
-    let mut ii = 1;
-    while ii < i_n && degen {
-        degen = row(ii)?;
-        if degen && iso_line_collapses(ii, i_n, degree_u, &mults_u, &row)? {
+    // every interior row, then every interior column (upstream stops at the first line
+    // that is not collapsed, so it reads row 1 only)
+    for ii in 1..i_n {
+        if row(ii)?
+            && iso_line_collapses(
+                ii,
+                i_n,
+                degree_u,
+                nurb.u_knots(),
+                &mults_u,
+                &row,
+                &rows_point,
+            )?
+        {
             return Ok(true);
         }
-        ii += 1;
     }
-
-    let mut jj = 1;
-    while jj < i_m && degen {
-        degen = column(jj)?;
-        if degen && iso_line_collapses(jj, i_m, degree_v, &mults_v, &column)? {
+    for jj in 1..i_m {
+        if column(jj)?
+            && iso_line_collapses(
+                jj,
+                i_m,
+                degree_v,
+                nurb.v_knots(),
+                &mults_v,
+                &column,
+                &columns_point,
+            )?
+        {
             return Ok(true);
         }
-        jj += 1;
     }
 
     Ok(false)
@@ -1395,17 +1506,21 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
 
 /// Whether the collapsed control line `at` (of `0..=last`, `line(l)` telling whether line
 /// `l` is collapsed) makes an iso line of the surface a point: an interior knot of
-/// multiplicity `m` whose first index is `k` (of the knot vector with multiplicities
-/// `mults`, degree `degree`) has the lines `k + m - 1 - degree ..= k - 1` as the support of
-/// its iso line (the lines whose basis functions are not zero there; past `m = degree`,
+/// multiplicity `m` whose first index is `k` (of the knot vector `knots`, `mults` the
+/// multiplicities of its values, degree `degree`) has the lines `k + m - 1 - degree ..= k - 1`
+/// as the support of its iso line (the lines whose basis functions are not zero there; past `m = degree`,
 /// line `k - 1` on one side and line `k + m - 1 - degree` on the other), and that iso line
-/// is a point when every line of a support holding `at` is collapsed.
+/// is a point when every line of a support holding `at` is collapsed and, for a support of
+/// more than one line, `one_point(lo, n)` says the iso line is one point (`n` the basis
+/// values of lines `lo..=hi` at the knot).
 fn iso_line_collapses(
     at: i64,
     last: i64,
     degree: i64,
+    knots: &[f64],
     mults: &[usize],
     line: &dyn Fn(i64) -> Result<bool>,
+    one_point: &dyn Fn(i64, &[f64]) -> Result<bool>,
 ) -> Result<bool> {
     let mut c = 0;
     for (i, &m) in mults.iter().enumerate() {
@@ -1429,12 +1544,34 @@ fn iso_line_collapses(
             for l in lo..=hi {
                 all &= line(l)?;
             }
-            if all {
+            if all && (lo == hi || one_point(lo, &support_basis(knots, degree, k, lo, hi)?)?) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// The basis values of degree `degree` of lines `lo..=hi` at knot index `k` of `knots`
+/// (the support of the iso line there, more than one line, so the knot's multiplicity is
+/// below the degree and its basis continuous).
+fn support_basis(knots: &[f64], degree: i64, k: i64, lo: i64, hi: i64) -> Result<Vec<f64>> {
+    let u = *usize::try_from(k)
+        .ok()
+        .and_then(|k| knots.get(k))
+        .ok_or_else(|| invalid("knot index past the knots"))?;
+    let p = usize::try_from(degree).map_err(|_| invalid("negative degree"))?;
+    let basis = KnotVector::from_slice(knots)?.basis_eval(p, u, Side::Left)?;
+    let first = count(basis.span)? - degree;
+    Ok((lo..=hi)
+        .map(|l| {
+            usize::try_from(l - first)
+                .ok()
+                .and_then(|i| basis.values.get(i))
+                .copied()
+                .unwrap_or(0.0)
+        })
+        .collect())
 }
 
 /// `SmPointGrid(sPoints, lRowSize, dTol3d, bClosedCol, bClosedRow, ...)` followed by
@@ -3258,6 +3395,191 @@ mod tests {
         let ring = |rho: f64, h: f64| [[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
         let waist = quadratic_rows(&[ring(20.0, 0.0), ring(0.0, 20.0), ring(20.0, 40.0)]);
         assert!(!has_degenerate_control_point_row(&waist, tol).unwrap());
+    }
+
+    /// The B-spline surface of degrees `p`, `q` over the knots `ku`, `kv` with the
+    /// control rows `rows` (row `i` = u, each across v).
+    fn net_surface(
+        p: usize,
+        q: usize,
+        ku: &[f64],
+        kv: &[f64],
+        rows: &[Vec<[f64; 3]>],
+    ) -> BSplineSurface {
+        let net = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| CPoint::new(c[0], c[1], c[2], NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, p, q, ku.to_vec(), kv.to_vec()).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// #34157: every interior row and column is read, not only the first row. The
+    /// scan stopped at the first row that was not collapsed, so a pinch further on, or
+    /// across the columns, was never seen.
+    #[test]
+    fn a_degenerate_row_past_the_first_or_a_column_is_found() {
+        let tol = 1e-6;
+        let ring = |rho: f64, h: f64| vec![[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let ku = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let k3 = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // the surface pinches to a point at its double knot, through row 2; row 1 is
+        // a ring
+        let pinched_row = net_surface(
+            2,
+            2,
+            &ku,
+            &k3,
+            &[
+                ring(1.0, 0.0),
+                ring(1.0, 1.0),
+                ring(0.0, 2.0),
+                ring(1.0, 3.0),
+                ring(1.0, 4.0),
+            ],
+        );
+        assert!(has_degenerate_control_point_row(&pinched_row, tol).unwrap());
+
+        // the same pinch across v: column 2 collapsed onto (2, 0, 0), each row dipping
+        // to it, so no interior row is collapsed
+        let width = [1.0, 1.0, 0.0, 1.0, 1.0];
+        let rows: Vec<Vec<[f64; 3]>> = (0..3)
+            .map(|i| {
+                (0..5)
+                    .map(|j| [j as f64, f64::from(i) * width[j], 0.0])
+                    .collect()
+            })
+            .collect();
+        let pinched_column = net_surface(2, 2, &k3, &ku, &rows);
+        assert!(has_degenerate_control_point_row(&pinched_column, tol).unwrap());
+
+        // a plain grid with the same knots has no degenerate row or column
+        let rows: Vec<Vec<[f64; 3]>> = (0..5)
+            .map(|i| (0..5).map(|j| [f64::from(j), f64::from(i), 0.0]).collect())
+            .collect();
+        let grid = net_surface(2, 2, &ku, &ku, &rows);
+        assert!(!has_degenerate_control_point_row(&grid, tol).unwrap());
+    }
+
+    /// A rational net of lines across the knots `knots` (degree `degree`), each line 3
+    /// points along a single quadratic span: line `l` is `lines[l] = (x, collapsed, w)`,
+    /// its points (x, 0, 0) when `collapsed`, else (x, k, 0) for point `k`, with the
+    /// weights `w`, the whole net moved by `offset`. `transpose` makes the lines rows
+    /// instead of columns.
+    fn rational_lines(
+        degree: usize,
+        knots: &[f64],
+        lines: &[(f64, bool, [f64; 3])],
+        offset: [f64; 3],
+        transpose: bool,
+    ) -> BSplineSurface {
+        let k3 = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let point = |k: usize, l: usize| {
+            let (x, collapsed, w) = lines[l];
+            let y = if collapsed { 0.0 } else { k as f64 };
+            let p = [x + offset[0], y + offset[1], offset[2]];
+            CPoint::new(p[0] * w[k], p[1] * w[k], p[2] * w[k], w[k])
+        };
+        let (rows, cols) = if transpose {
+            (lines.len(), 3)
+        } else {
+            (3, lines.len())
+        };
+        let net = (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| if transpose { point(c, r) } else { point(r, c) })
+                    .collect()
+            })
+            .collect();
+        let nurb = if transpose {
+            NlSurface::new(net, degree, 2, knots.to_vec(), k3.to_vec())
+        } else {
+            NlSurface::new(net, 2, degree, k3.to_vec(), knots.to_vec())
+        };
+        BSplineSurface::from_nurb(nurb.unwrap(), false)
+    }
+
+    /// Collapsed support lines make the iso line a point only when its control points
+    /// `C_k = sum_l N_l w_(k,l) P_l / sum_l N_l w_(k,l)` coincide. A quadratic with a
+    /// simple knot at 1/2 (basis values 1/2, 1/2 there), its lines 1 and 2 collapsed onto
+    /// (1, 0, 0) and (2, 0, 0), line 2's weights `w`: `x_k = (1 + 2 w_k) / (1 + w_k)`.
+    /// Weights 1, 2, 3 give 1.5, 5/3, 1.75, a segment, and the surface is regular there;
+    /// weights 2, 2, 2 give 5/3 throughout, a point; lines collapsed onto one point make a
+    /// point whatever their weights. A cubic with a simple knot at 1/2 (basis values `a`,
+    /// `b`, `a`), its lines 1, 2, 3 collapsed onto x = 0, 1, 2 with weights `1 + k`, 1,
+    /// `1 + k`: `x_k = (b + 2 a (1 + k)) / (2 a (1 + k) + b) = 1`, a point, though the
+    /// points differ and the weight profiles are not proportional (`a = 1/4`, `b = 1/2`).
+    /// Line 3 moved to `2 + d` spreads the `x_k` by `d / 8`: 4 tol is not a point,
+    /// tol / 4 is. Moved by (1e6, -1e6, 1e6) (every coordinate an integer, so exact; far
+    /// inside `limits::MAX_COORDINATE_MAGNITUDE`, 1e150), the verdicts stay: the cubic's
+    /// rounding margin there is 29 EPSILON 1e6, about 6.4e-9, under a hundredth of tol.
+    /// Moved by (1e9, -1e9, 1e9) the margin is about 6.4e-6, past tol: the collapse can no
+    /// longer be certified, and the surface is not called degenerate.
+    #[test]
+    fn collapsed_lines_with_unlike_weights_are_not_a_degenerate_row() {
+        let tol = 1e-6;
+        let quadratic = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let cubic = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let one = [1.0; 3];
+        let rising = [1.0, 2.0, 3.0];
+        // (as columns, as rows)
+        let far = [1e6, -1e6, 1e6];
+        let moved =
+            |degree: usize, knots: &[f64], lines: &[(f64, bool, [f64; 3])], offset: [f64; 3]| {
+                [false, true].map(|transpose| {
+                    let s = rational_lines(degree, knots, lines, offset, transpose);
+                    has_degenerate_control_point_row(&s, tol).unwrap()
+                })
+            };
+        let verdicts = |degree: usize, knots: &[f64], lines: &[(f64, bool, [f64; 3])]| {
+            moved(degree, knots, lines, [0.0; 3])
+        };
+        let two_lines = |x2: f64, w2: [f64; 3]| {
+            [
+                (0.0, false, one),
+                (1.0, true, one),
+                (x2, true, w2),
+                (3.0, false, one),
+            ]
+        };
+        let two = |x2: f64, w2: [f64; 3]| verdicts(2, &quadratic, &two_lines(x2, w2));
+        assert_eq!(two(2.0, rising), [false, false], "a segment");
+        assert_eq!(two(2.0, [2.0; 3]), [true, true], "proportional weights");
+        assert_eq!(two(1.0, rising), [true, true], "one point");
+        let three_lines = |x3: f64| {
+            [
+                (-1.0, false, one),
+                (0.0, true, rising),
+                (1.0, true, one),
+                (x3, true, rising),
+                (3.0, false, one),
+            ]
+        };
+        let three = |x3: f64| verdicts(3, &cubic, &three_lines(x3));
+        assert_eq!(three(2.0), [true, true], "three lines, balanced weights");
+        assert_eq!(three(2.0 + 32.0 * tol), [false, false], "spread 4 tol");
+        assert_eq!(three(2.0 + 2.0 * tol), [true, true], "spread tol / 4");
+        assert_eq!(
+            moved(3, &cubic, &three_lines(2.0), far),
+            [true, true],
+            "three lines, far from the origin"
+        );
+        assert_eq!(
+            moved(3, &cubic, &three_lines(2.0), [1e9, -1e9, 1e9]),
+            [false, false],
+            "three lines, too far from the origin to certify"
+        );
+        assert_eq!(
+            moved(2, &quadratic, &two_lines(2.0, rising), far),
+            [false, false],
+            "a segment, far from the origin"
+        );
     }
 
     use crate::curve::curve::Curve;

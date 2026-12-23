@@ -4765,6 +4765,58 @@ fn a_box_and_a_cylinder_touching_at_a_rim_point_intersect_to_nothing() {
     }
 }
 
+/// #36299: the join of a pocketed part and a fill plugging half of its arch-shaped pocket
+/// (the run-on of `round_ring_step(RingPocket::Arch, 1.0)` in `tests/blend.rs`, the first of
+/// its two unions). The point is a corner of both operands and inside the join, 1.72 mm from
+/// its nearest face. The +x ray from it, and from it moved along x, runs through a vertex of
+/// the join 4.6 mm away, where two tangent pocket-wall cylinders meet the floor cone, and
+/// stays in the material past it to the r 12 cylinder at x 6.6. The vertex's vote said
+/// outside. The +y ray from the point leaves through that r 12 cylinder at y 11.78 and meets
+/// nothing after it, so a point beyond it on that ray is outside.
+#[test]
+fn a_point_inside_a_joined_pocket_fill_is_not_outside() {
+    all_fixes();
+    let body = traced_operands("issue_36299_run_on_arch_union");
+    let (filled, fill, joined) = (body("filled"), body("fill"), body("joined"));
+    let p = [-2.3, 10.020204102886728, -12.78078257057836];
+    assert_eq!(filled.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert_eq!(fill.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert_eq!(joined.classify_point(p).unwrap(), PointClass::Inside);
+    for d in [1e-3, 0.05, 0.3, 1.0] {
+        for s in [-1.0, 1.0] {
+            let q = [p[0] + s * d, p[1], p[2]];
+            assert_eq!(
+                joined.classify_point(q).unwrap(),
+                PointClass::Inside,
+                "{q:?}"
+            );
+        }
+    }
+    assert_eq!(
+        joined.classify_point([p[0], 12.5, p[2]]).unwrap(),
+        PointClass::Outside
+    );
+}
+
+/// #36299: the +x ray from the point above meets the join first at the vertex 4.6 mm away
+/// (2.3, 10.0202, -12.7808), whose edges and faces vote for different regions. The
+/// classification refuses that ray and fires its next one (above); a ray fire, which answers
+/// what the ray meets and not where its start lies, still names the vertex.
+#[test]
+fn a_ray_through_a_vertex_whose_votes_split_still_names_the_vertex() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let joined = traced_operands("issue_36299_run_on_arch_union")("joined");
+    let (_, order) = joined.to_record().unwrap();
+    let p = [-2.3, 10.020204102886728, -12.78078257057836];
+    let hit = joined
+        .fire_ray(&order, p, [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hit.entity, RayEntity::Vertex(_)), "{hit:?}");
+    assert!((hit.distance - 4.6).abs() < 1e-9, "{hit:?}");
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();
@@ -16625,6 +16677,76 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// #35225: a hole drilled through an open, hollowed block (`0.6k x 0.4k x 0.25k`, wall
+/// `0.03k`) so that its cylindrical side (`r = 0.05k`) bites `2e-5` (and `2.01e-5`,
+/// `2.05e-5`) into the inner wall `x = 0.03k` builds a valid 13-face solid matching the
+/// closed-form volume across sizes `k = 1, 2, 5, 10, 100` and when turned about the origin.
+///
+/// The prism-shell route (`extrude_region`) gives the inner floor face a planar surface
+/// whose UV domain extends past its trim loop `x = 0.03k` (and a turned block's UV box
+/// extends past its diagonal wall edge even when tight). The floor-cylinder intersection
+/// circle therefore continues past the two crossings into the `Unknown` outside-face arc,
+/// where `Curve::crossing_reach`'s symmetric tangent-cone window returned `None` and fell
+/// back to the `0.01` capture distance—collapsing the two floor crossings (`2.83e-3`..
+/// `8.94e-3 < 0.01` apart for `k = 1..10`) into one vertex while the top kept two, refusing
+/// the cut or dropping the bite.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operands and closed-form volume check
+fn a_hole_biting_2e5_into_a_shelled_blocks_wall_cuts_cleanly_at_every_size_and_angle() {
+    all_fixes();
+    let expected_vol = |k: f64, bite: f64| -> f64 {
+        let r = 0.05 * k;
+        let v_hollow = (0.6 * k) * (0.4 * k) * (0.25 * k) - (0.54 * k) * (0.34 * k) * (0.22 * k);
+        let v_floor_hole = PI * r * r * (0.03 * k);
+        let d = r - bite;
+        let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+        v_hollow - v_floor_hole - seg_area * (0.22 * k)
+    };
+    let check_case = |label: &str, k: f64, bite: f64, angle_deg: f64| {
+        let r = 0.05 * k;
+        let block = make_box([0.0, 0.0, 0.0], [0.6 * k, 0.4 * k, 0.25 * k]).unwrap();
+        let (rec, ord) = block.to_record().unwrap();
+        let top = flat_record_face(&rec, 2, 0.25 * k);
+        solidcore_ops::shell(&block, &ord, &[top], -0.03 * k).unwrap();
+        let hole =
+            solidcore_ops::make_cylinder([0.03 * k + r - bite, 0.2 * k, 0.0], r, 0.25 * k).unwrap();
+        let target = round_tripped(&block);
+        let tool = round_tripped(&hole);
+        if angle_deg != 0.0 {
+            let (sn, cs) = det::sin_cos(angle_deg.to_radians());
+            let rot = [
+                [cs, -sn, 0.0, 0.0],
+                [sn, cs, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            target.transform(&rot).unwrap();
+            tool.transform(&rot).unwrap();
+        }
+        let cut = boolean(target, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: boolean refused: {e:?}"))
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(cut.counts().unwrap()[0], 13, "{label}: expected 13 faces");
+        let want = expected_vol(k, bite);
+        let got = volume(&cut);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{label}: volume {got} vs closed form {want}"
+        );
+    };
+
+    for k in [1.0, 2.0, 5.0, 10.0, 100.0] {
+        check_case(&format!("k={k} bite=2e-5"), k, 2.0e-5, 0.0);
+    }
+    for bite in [2.01e-5, 2.05e-5] {
+        check_case(&format!("k=1 bite={bite:e}"), 1.0, bite, 0.0);
+    }
+    check_case("k=1 bite=2e-5 turned 35 deg", 1.0, 2.0e-5, 35.0);
+}
+
 /// #33627: union of two externally tangent pins (`r = 0.07`, `h = 0.3`, `z in [-0.14, 0.16]` at
 /// `(1.5, -0.07)` and `(1.5, 0.07)`), a near-tangent box `q = (1.570005, -0.12, -0.14) + [0.1,
 /// 0.1, 0.3]` (first unioned with `p1`), and the block `[-2, 2]^2 x [0, 1]` must be valid and
@@ -17055,4 +17177,51 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
             vol - want
         );
     }
+}
+
+/// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
+/// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
+/// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
+/// `solidcore/tests/issue_1036_coincident_skin_sides.rs`, and
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall` once the curve coincidence trim
+/// finds its crossing). `typed()` fell through to its wildcard for topology reasons, so ops gave
+/// only `Status(1001)`, displayed as the bare "solidcore failed (status 1001)". The refusal now
+/// names the cause. It stays a generic kernel failure standing for 1001, so every caller that
+/// tries another construction after a bare status (a blend run on past its ends, a face closing
+/// to a point, a draft with its blends taken off, a law's corner) still does, and its words
+/// still start with the status the application reads.
+#[test]
+fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
+    use solidcore::error::{topology::TopologyFailure, Failure, Reason};
+    let between = Failure::new(
+        "topology::edge",
+        Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+    )
+    .into_error();
+    let kernel = Failure::new(
+        "topology::brep::p6",
+        Reason::Topology(TopologyFailure::NoSectorForNewEdgeuse),
+    )
+    .caused_by(between)
+    .into_error();
+    let refused = solidcore_ops::error::status(kernel);
+    let words = refused.to_string();
+    assert!(
+        words.starts_with("solidcore failed (status 1001): ") && words.contains("no radial sector"),
+        "the refusal names its cause: {words}"
+    );
+    assert_eq!(refused.name(), "NoSectorForNewEdgeuse", "{refused:?}");
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(refused.remedy(), None, "{refused:?}");
+
+    // another topology reason still passes on as the bare status
+    let other = solidcore_ops::error::status(
+        Failure::new(
+            "topology::edge",
+            Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+        )
+        .into_error(),
+    );
+    assert_eq!(other.name(), "Status", "{other:?}");
+    assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
