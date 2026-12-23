@@ -2922,7 +2922,7 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
 /// warning (one that only repeats why such a design was not read is left out). Several are
 /// counted on the status line and each is listed in Messages. All but a single unread design
 /// stay until dismissed.
-fn say_update_problems(app: &mut SolveApp, result: &Value) {
+pub(crate) fn say_update_problems(app: &mut SolveApp, result: &Value) {
     let mut lines = Vec::new();
     let mut repeats = Vec::new();
     for failure in result["failed"].as_array().into_iter().flatten() {
