@@ -3729,8 +3729,8 @@ fn a_box_turned_a_very_little() {
 }
 
 /// The box with its upright edges rounded to 1, drawn and extruded: its round walls are written
-/// as extrusions, which the parts of a sweep are refused for at every angle. Its section's arcs
-/// end on the circle through its rounds' farthest points, `√293 + 1` from the axis.
+/// as extrusions. Turned a hundredth of a degree or less, what its faces sweep does not join. Its
+/// section's arcs end on the circle through its rounds' farthest points, `√293 + 1` from the axis.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_drawn_rounded_box_turned() {
