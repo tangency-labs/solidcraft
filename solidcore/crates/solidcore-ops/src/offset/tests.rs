@@ -21373,15 +21373,26 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
 #[test]
 #[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
 fn a_flat_face_moved_takes_the_round_beside_it_along() {
+    // the part, a point of the rounded edge, one of the moved face, its normal, the volume by
+    // the round's radius and the move, and the faces
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        &'a dyn Fn(f64, f64) -> f64,
+        usize,
+    );
     all_fixes();
     let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     let block = || make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
     let boss = || {
-        let pin = crate::make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
+        let pin = make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
         op(block(), pin, crate::BooleanOp::Union)
     };
     let bore = || {
-        let drill = crate::make_cylinder([0.0, 0.0, -6.0], 4.0, 8.0).unwrap();
+        let drill = make_cylinder([0.0, 0.0, -6.0], 4.0, 8.0).unwrap();
         op(block(), drill, crate::BooleanOp::Subtract)
     };
     let step = || {
@@ -21395,22 +21406,11 @@ fn a_flat_face_moved_takes_the_round_beside_it_along() {
         corner(r) * 2.0 * PI * (at + side * off)
     };
     let up = [0.0, 0.0, 1.0];
-    type Case<'a> = (
-        &'a str,
-        &'a dyn Fn() -> Body,
-        [f64; 3],
-        [f64; 3],
-        [f64; 3],
-        &'a dyn Fn(f64, f64) -> f64,
-        usize,
-    );
-    // the part, a point of the rounded edge, one of the moved face, its normal, the volume by
-    // the round's radius and the move, and the faces
     let cases: [Case<'_>; 7] = [
         (
             "a boss's foot",
             &boss,
-            [3.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
             [10.0, 0.0, 0.0],
             up,
             &|r, d| 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + ring(r, 3.0, 1.0),
@@ -21419,7 +21419,7 @@ fn a_flat_face_moved_takes_the_round_beside_it_along() {
         (
             "a boss's rim",
             &boss,
-            [3.0, 0.0, 6.0],
+            [0.0, 3.0, 6.0],
             [0.0, 0.0, 6.0],
             up,
             &|r, d| 9000.0 + 9.0 * PI * (6.0 + d) - ring(r, 3.0, -1.0),
@@ -21428,7 +21428,7 @@ fn a_flat_face_moved_takes_the_round_beside_it_along() {
         (
             "a bore's floor",
             &bore,
-            [4.0, 0.0, -6.0],
+            [0.0, 4.0, -6.0],
             [0.0, 0.0, -6.0],
             up,
             &|r, d| 9000.0 - 16.0 * PI * (6.0 - d) + ring(r, 4.0, -1.0),
@@ -21437,7 +21437,7 @@ fn a_flat_face_moved_takes_the_round_beside_it_along() {
         (
             "a bore's mouth",
             &bore,
-            [4.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0],
             [10.0, 0.0, 0.0],
             up,
             &|r, d| 900.0 * (10.0 + d) - 16.0 * PI * (6.0 + d) - ring(r, 4.0, 1.0),
