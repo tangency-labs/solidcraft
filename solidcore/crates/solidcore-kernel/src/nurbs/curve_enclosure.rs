@@ -373,6 +373,78 @@ pub fn curve_derivs_over_centred(
     derivs_over(cn, s, ld, piece, CurveShift::Middle)
 }
 
+/// Enclose the curve on a closed subinterval by its restricted Bernstein controls.
+/// Each knot piece is converted from its homogeneous Taylor polynomial to Bernstein
+/// form using interval arithmetic. Positive restricted weights make its Euclidean
+/// curve a convex combination of those controls. Refuse nonpositive weights or a
+/// span outside the knots; no sampling is used.
+pub fn curve_control_box(cn: &NurbsCurve, s: Ivl) -> Option<V3<Ivl>> {
+    if cn.p > solidcore_nurbs::MAX_SPLINE_DEGREE
+        || cn.n <= cn.p
+        || cn.n.checked_mul(4) != Some(cn.pw.len())
+        || cn.n.checked_add(cn.p)?.checked_add(1)? != cn.u.len()
+        || cn.u.iter().chain(&cn.pw).any(|x| !x.is_finite())
+        || cn.u.windows(2).any(|pair| matches!(pair, [a, b] if a > b))
+        || !s.lo.is_finite()
+        || !s.hi.is_finite()
+    {
+        return None;
+    }
+    if cn
+        .pw
+        .chunks_exact(4)
+        .any(|c| c.get(3).is_none_or(|w| !w.is_finite() || *w <= 0.0))
+    {
+        return None;
+    }
+    let cuts = crate::geom::nurbs_enclosure::knot_cuts(&cn.u, cn.p, cn.n, s.lo, s.hi, 0).ok()?;
+    let mut out = None;
+    for (a, b, k) in cuts {
+        let basis = ders_basis_flat(&cn.u, k, cn.p, Ivl::from(a), cn.p);
+        let mut derivatives = Vec::new();
+        for d in 0..=cn.p {
+            let mut h = [IZ; 4];
+            for i in 0..=cn.p {
+                let control = k.checked_add(i)?.checked_sub(cn.p)?.checked_mul(4)?;
+                let coefficient = basis.at(d as isize, i as isize);
+                for (axis, value) in h.iter_mut().enumerate() {
+                    *value =
+                        *value + coefficient * Ivl::from(*cn.pw.get(control.checked_add(axis)?)?);
+                }
+            }
+            derivatives.push(h);
+        }
+        for j in 0..=cn.p {
+            let mut h = [IZ; 4];
+            let mut factor = Ivl::from(1.0);
+            for (d, derivative) in derivatives.iter().take(j + 1).enumerate() {
+                if d > 0 {
+                    factor = factor * (Ivl::from(b) - Ivl::from(a)) * Ivl::from((j + 1 - d) as f64)
+                        / Ivl::from((cn.p + 1 - d) as f64)
+                        / Ivl::from(d as f64);
+                }
+                for (value, term) in h.iter_mut().zip(derivative) {
+                    *value = *value + factor * *term;
+                }
+            }
+            let [x, y, z, w] = h;
+            if w.lo <= 0.0 || !w.lo.is_finite() || !w.hi.is_finite() {
+                return None;
+            }
+            let point = V3 {
+                x: x / w,
+                y: y / w,
+                z: z / w,
+            };
+            out = Some(match out {
+                None => point,
+                Some(previous) => v_hull(previous, point),
+            });
+        }
+    }
+    out
+}
+
 /// The point the rational quotient of [`derivs_over`] is taken about.
 #[derive(Clone, Copy)]
 enum CurveShift {
