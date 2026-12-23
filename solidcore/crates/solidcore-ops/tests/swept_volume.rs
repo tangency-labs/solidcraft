@@ -17,8 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_framed,
-    swept_volume_moved, Motion, Moves, PathPiece,
+    screw_cut, swept_parts, swept_volume, swept_volume_along, swept_volume_along_curve,
+    swept_volume_direct, swept_volume_framed, swept_volume_moved, Motion, Moves, PathPiece,
 };
 use solidcore_ops::{
     affine, blend, make_box, make_cylinder, make_sphere, make_torus, Blend, Body, Corners, Error,
@@ -840,6 +840,71 @@ fn bar_turn_removes() -> f64 {
         volume += r * 2.0 * w * ring * w_max / f64::from(nw);
     }
     TAU * volume
+}
+
+/// The bar 4.5 <= x <= 12, -8 <= y <= 8, -0.45 <= z <= 0.45 turned a half turn about the z axis
+/// and lowered 0.5, then screwed about the z axis rising 1 a turn, for 1.9, 2.0, 2.1 and 2.5 turns.
+///
+/// Once the screw has carried the bar round about once, every further turn adds the same volume.
+/// Write ζ = z - θ/2π for the height along the screw. At radius ρ the bar spans the angles
+/// |θ| <= W(ρ)/2 (from x >= 4.5 or |y| <= 8; past ρ = 12, two arcs whose shadows overlap as one),
+/// so its shadow along ζ is 0.9 + W/2π long, capped at the pitch 1. It reaches the cap past
+/// `ρ_c = 4.5/cos(0.1π)`. A turn adds `2π ∫ ρ min(1, 0.9 + W/2π) dρ`:
+/// `π (ρ_max² - ρ_c²) + 2π · 0.45 (ρ_c² - 4.5²) + 2 [ρ²/2 acos(4.5/ρ) - 2.25 √(ρ² - 4.5²)]`
+/// from 4.5 to `ρ_c`, with `ρ_max² = 12² + 8² = 208`: 589.6161219862865. So the volume grows by that
+/// per turn.
+///
+/// At 1.9 and 2.0 turns the sweep was refused ("no radial sector of the edge takes the new edge
+/// use"). Its union of the bar with the front faces' prisms cuts an extruded helix (a prism wall,
+/// the generator two turns of a helix of radius 12 swept 0.9 down) with the plane y = -8 of
+/// another. The plane runs along the sweep, so the cut is the rulings through the generator's
+/// crossings of the plane. Each ruling was rebuilt from its crossing point by meeting the line
+/// through it along the sweep with the generator, taking the first meeting: for the crossing
+/// on the second turn, that was the first turn's, a whole turn below. The ruling missed the
+/// plane's face, a 0.016 long piece of the cut was lost, and the loop left open misclassified
+/// the faces beside it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_bar_screwed_two_turns_grows_by_its_shadow_each_turn() {
+    let swept = |turns: f64| {
+        let bar = make_box([4.5, -8.0, -0.45], [7.5, 16.0, 0.9]).unwrap();
+        bar.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -PI).unwrap())
+            .unwrap();
+        bar.transform(&affine::translation([0.0, 0.0, -0.5]).unwrap())
+            .unwrap();
+        let motion = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: TAU * turns,
+            rise: turns,
+        };
+        swept_volume(&bar, &motion)
+            .unwrap_or_else(|e| panic!("{turns} turns refused: {e}"))
+            .volume(1e-10)
+            .unwrap()
+    };
+    let a = 4.5;
+    let rho_c = a / det::cos(0.1 * PI);
+    let f = |r: f64| r * r / 2.0 * det::acos(a / r) - a / 2.0 * det::sqrt(r * r - a * a);
+    let per_turn = PI * (208.0 - rho_c * rho_c)
+        + TAU * 0.45 * (rho_c * rho_c - a * a)
+        + 2.0 * (f(rho_c) - f(a));
+    assert!(
+        (per_turn - 589.616_121_986_286_5).abs() < 1e-9,
+        "the derivation gives {per_turn}"
+    );
+    let (v19, v20, v21, v25) = (swept(1.9), swept(2.0), swept(2.1), swept(2.5));
+    for (what, grown, turns) in [
+        ("1.9 to 2.0", v20 - v19, 0.1),
+        ("2.0 to 2.1", v21 - v20, 0.1),
+        ("2.0 to 2.5", v25 - v20, 0.5),
+    ] {
+        let want = turns * per_turn;
+        assert!(
+            (grown - want).abs() <= 1e-7 * v25,
+            "{what}: grown {grown}, want {want}"
+        );
+    }
 }
 
 /// A ball of radius 3 carried a quarter turn round an arc of radius 12 (the swing of
@@ -2893,6 +2958,11 @@ fn a_standing_ring_moved_a_little_is_whole() {
         (3.0, 1.0, vec![0.1, 0.2, 0.3, 0.5, 1.0, 2.5]),
         (2.0, 0.419, vec![0.4]),
         (3.0, 1.128, vec![0.6]),
+        // moves of about 1% of the ring: straight down, the union of what the halves sweep loses
+        // one of them and is refused
+        (3.0, 0.898, vec![0.032]),
+        (2.0, 0.865, vec![0.0276]),
+        (3.0, 1.172, vec![0.0359]),
     ] {
         for (name, ring) in [("revolved", revolved(big, r)), ("turned", turned(big, r))] {
             for &l in &lengths {
@@ -2913,9 +2983,48 @@ fn a_standing_ring_moved_a_little_is_whole() {
             }
         }
     }
-    println!("rings built {built} of 48");
+    println!("rings built {built} of 66");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 20, "{built} of 48 built");
+    assert!(built >= 63, "{built} of 66 built");
+}
+
+/// A slide that only another way round builds: `swept_volume_direct` refuses it, so a search that
+/// asks for many slides goes on to `swept_parts` at once, and builds what joins directly the same.
+#[test]
+fn a_slide_that_does_not_join_directly_is_refused_directly() {
+    all_fixes();
+    let circle = Curve::Arc {
+        center: [0.0, 3.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: TAU,
+    };
+    let ring = revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let little = Motion::Slide {
+        by: [0.0, 0.3, 0.0],
+    };
+    // 66.4156: see `a_standing_ring_moved_a_little_is_whole`
+    let v = swept_volume(&ring, &little).unwrap().volume(1e-10).unwrap();
+    assert!((v - 66.415_574_118).abs() < 1e-6 * v, "{v}");
+    let refused = swept_volume_direct(&ring, &little);
+    assert!(
+        matches!(&refused, Err(Error::Unsupported(why)) if why.contains("could not be joined")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(swept_parts(&ring, &little).unwrap().len() > 1);
+    // 4RrL + πr²L + π(2R²r + πRr² + 4r³/3), longer than the ring is wide
+    let far = Motion::Slide {
+        by: [0.0, 9.0, 0.0],
+    };
+    let whole = 108.0 + 9.0 * PI + PI * (18.0 + 3.0 * PI + 4.0 / 3.0);
+    let v = swept_volume_direct(&ring, &far)
+        .unwrap()
+        .volume(1e-10)
+        .unwrap();
+    assert!((v - whole).abs() < 1e-6 * whole, "{v}");
 }
 
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
