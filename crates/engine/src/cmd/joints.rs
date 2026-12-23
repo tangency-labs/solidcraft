@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          b's z against a's as two faces meet - two plane or axis datums mate aligned, each part keeping its side of the datum, and flip mates them; \
          true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
-         offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints the default \
+         offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints a fixed turn about the joint's axis that `values` start from and don't include, and the default \
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
          out dof and fixed). An expression for offset, angle or a value is \
          kept with the joint and worked out again whenever the design changes, so the joint follows the parameters it names; a joint whose \
@@ -213,7 +213,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
          joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -244,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}], ms, limit?: whole number of 0 or more (list only the largest this many overlaps in interferences, largest volume first; 0 lists none; count stays the number of all of them, and total_volume_mm3, what they all share, and omitted, how many the list leaves out, are added; without limit nothing changes), and note?: string (when the call makes no pair of solid bodies, such as one body in `bodies` and no `against`: nothing was checked, count: 0 is not \"clear\")",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]); thread_from_drill?: bool (default false, and the reply is then as without it: true reads a threaded part of the library in a plain hole of another body, on its axis, whose diameter is from the thread's minor diameter to its tap drill (0.1 mm over) as seated in a tapped hole drawn as a drilled one, no thread being declared on it: the pair leaves interferences and count and is listed in assumed_thread_engagements: [{a: the screw, b: the body with the hole, assumed_thread, hole_diameter_mm, engagement_length_mm, volume_mm3, assumption}], a guess to check; it needs no thread declared on that axis, and a volume no more than the thread's ring over the length the bore and thread overlap; a hole smaller than the minor diameter, or more volume than the ring (a sunk head, a short hole), stays in interferences) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}], ms, limit?: whole number of 0 or more (list only the largest this many overlaps in interferences, largest volume first; 0 lists none; count stays the number of all of them, and total_volume_mm3, what they all share, and omitted, how many the list leaves out, are added; without limit nothing changes), and note?: string (when the call makes no pair of solid bodies, such as one body in `bodies` and no `against`: nothing was checked, count: 0 is not \"clear\")",
     ),
 ];
 
@@ -2995,6 +2995,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     // No angle given: B keeps its turn about the joint's axis where a half turn would otherwise
@@ -3068,6 +3069,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     add_joint(s, j, p, cmd)
@@ -3205,6 +3207,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
             });
         }
@@ -5212,6 +5215,11 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
+    // A motion study keeps no key on a joint the design no longer has: listed, it would show the
+    // joint's number for its name and read its angles as millimetres.
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| !ids_set.contains(&key.joint));
+    }
     for group in &mut doc.timeline_groups {
         group.joints.retain(|id| !ids_set.contains(id));
     }
@@ -5262,6 +5270,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
+    s.visibility.hidden_joints.retain(|hidden| *hidden != id);
     let sol = resolve(s);
     reply(cmd, DeleteJointResult { deleted: JointDeleted::Joint { solved: solve_report(&sol, p), deleted: id }, param_warnings: Vec::new() })
 }
@@ -5314,6 +5323,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 flip: j.flip,
                 offset: j.offset,
                 offset_xy: j.offset_xy,
+                angle: expr::round_reported(j.angle.to_degrees()),
                 offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
                 visible: s.joint_visible(j.id),

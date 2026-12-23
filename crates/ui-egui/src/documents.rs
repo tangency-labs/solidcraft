@@ -50,6 +50,8 @@ pub struct DocSlot {
     pre_edit_component: Option<crate::PreEditComponent>,
     view: DocView,
     reveals: crate::browser::PendingReveals,
+    /// What is picked in its browser, kept while another design is shown (#6990).
+    picks: crate::browser::BrowserPicks,
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
@@ -255,6 +257,7 @@ impl DocSlot {
             pre_edit_component: None,
             view: DocView::default(),
             reveals: Default::default(),
+            picks: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
             link_scope: None,
@@ -703,6 +706,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    let picks = crate::browser::take_picks(app);
     let mut shared_follow_held = Vec::new();
     let follow_targeted = !presenting
         && !shared_chat
@@ -833,6 +837,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
         view: take_view(app),
         reveals,
+        picks,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
         link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
@@ -851,12 +856,13 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         app.chat_jobs.held.push_front(req);
     }
     crate::browser::restore_reveals(app, slot.reveals);
+    // The picks are this design's own: what was picked in the other one is named by numbers every
+    // design reuses, so Copy and Delete must never act on it here (#6990).
+    crate::browser::restore_picks(app, slot.picks);
     // Only the displayed design owns the process-wide crash replay journal.
     app.session.crash_journal = out.session.crash_journal;
     out.session.crash_journal = false;
     put_view(app, slot.view);
-    // Components picked in the browser are the outgoing design's: Copy must not copy them here.
-    app.tree.picked_components.clear();
     // Preferences the session holds go with the user, not the tab (#680).
     app.session.auto_project = out.session.auto_project;
     app.session.project_construction = out.session.project_construction;
@@ -2274,6 +2280,11 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
             None
         }
         "tab.view.beside" => {
+            // A view that is in no window is missing, whatever else is asked of it. One in another
+            // window is not missing: it is refused below as it always was, for this strip's layout.
+            if v.get("id").and_then(Value::as_u64).is_some_and(|id| app.docs.views.get(id).is_none() && app.docs.views.window_of(id).is_none()) {
+                return Err("no_such_view".into());
+            }
             let id = if let Some(placement) = v.get("placement") {
                 let placement = serde_json::from_value::<solidcraft_engine::schema::tab_views::TabViewPlacement>(placement.clone())
                     .map_err(|error| error.to_string())?;
@@ -2485,7 +2496,6 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.panel_fixture"
             | "ui.icon_audit"
             | "document.import"
-            | "document.saved"
     ) {
         return true;
     }
@@ -3196,12 +3206,12 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
 /// `revision` is the one `document.revision` names this state by, and `document_id` the id it
 /// gives for this design.
-pub fn export(app: &mut SolveApp) -> Result<Value, String> {
-    let revision = app.session.design_revision();
-    let design = app.session.design();
+pub fn export(session: &mut Session) -> Result<Value, String> {
+    let revision = session.design_revision();
+    let design = session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let id = &app.session.document_id;
-    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -3233,14 +3243,14 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// The host saved the design at `revision` (`document.saved`): it counts as saved from there.
 /// Refused when the design has changed since.
-pub fn saved(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+pub fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
     let revision = p.get("revision").and_then(Value::as_u64).ok_or("missing `revision`")?;
-    let now = app.session.design_revision();
+    let now = session.design_revision();
     if revision != now {
         return Err(format!("the design changed since revision {revision} (now {now})"));
     }
-    app.session.mark_saved();
-    Ok(json!({"revision": revision, "dirty": app.session.is_dirty()}))
+    session.mark_saved();
+    Ok(json!({"revision": revision, "dirty": session.is_dirty()}))
 }
 
 /// A new, empty design in its own tab. One that is already empty keeps its tab and still
@@ -5658,6 +5668,47 @@ mod tests {
         assert_eq!(app.docs.views.active().id, middle);
     }
 
+    /// A refusal names what is wrong: the main window cannot be renamed and has no options of its own, no
+    /// pop-out is open to take options, and a view that does not exist cannot be shown beside.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn window_and_beside_refusals_say_what_is_missing() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let main = app.docs.views.active().id;
+        let shown = |app: &mut SolveApp| app.run("tab.view.list", json!({})).unwrap()["views"].clone();
+        let before = shown(&mut app);
+        let refused = [
+            app.run("tab.view.beside", json!({"id":999})).unwrap_err(),
+            app.run("tab.view.beside", json!({"id":999,"placement":{"kind":"empty","index":0}})).unwrap_err(),
+            app.run("tab.window.rename", json!({"window":0,"name":"Main"})).unwrap_err(),
+            app.run("tab.window.options", json!({"window":0})).unwrap_err(),
+            app.run("tab.window.set_options", json!({"window":0,"keep_on_top":true})).unwrap_err(),
+            app.run("tab.window.options", json!({})).unwrap_err(),
+            app.run("tab.window.options", json!({"window":900})).unwrap_err(),
+        ];
+        assert_eq!(
+            refused,
+            [
+                "no_such_view",
+                "no_such_view",
+                "cannot_rename_main_window",
+                "main_window_has_no_options",
+                "main_window_has_no_options",
+                "no_pop_out_window",
+                "window_not_found"
+            ]
+        );
+        assert_eq!(shown(&mut app), before, "a refusal opens nothing");
+
+        let extra = view_duplicate(&mut app, main).unwrap();
+        let window = app.run("tab.view.move_to_window", json!({"view":extra})).unwrap()["window"].clone();
+        assert_eq!(app.run("tab.window.rename", json!({"window":window,"name":"Main"})).unwrap()["name"], "Main", "a pop-out takes the name");
+        assert_eq!(app.run("tab.window.options", json!({"window":window})).unwrap()["window"], window);
+        // A view that is in a pop-out exists: asking to show it beside is not "no such view".
+        let beside = app.run("tab.view.beside", json!({"id":extra}));
+        assert!(beside.as_ref().err().is_none_or(|e| e != "no_such_view"), "{beside:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn layouts_and_commands_target_the_requested_design_window() {
@@ -7216,6 +7267,47 @@ mod tests {
         h.drop_files(egui::pos2(700.0, 400.0), dropped(&[&tetra]));
         h.settle();
         assert_eq!(h.app.docs.count(), 4, "{:?}", tab_names(&h.app));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Creo file with a version number (`plate.prt.3`) is a CAD file wherever it comes from:
+    /// dropped on the tab bar it opens in a tab of its own, dropped on the 3D view it goes into the
+    /// design shown, and it opens again from the recent files.
+    #[test]
+    fn a_versioned_creo_file_opens_when_dropped_and_from_the_recent_files() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-creo-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("plate.prt.3");
+        std::fs::write(&part, include_bytes!("../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt")).unwrap();
+
+        let mut h = crate::scenario::Harness::new();
+        // A Creo file has import options, asked for first unless the preference is off.
+        h.app.preferences.ask_import_options = false;
+        h.app.home.open = false;
+        h.app.custom_titlebar = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 720}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(3);
+        h.drop_files(egui::pos2(700.0, 400.0), dropped(&[&part]));
+        h.settle();
+        assert_eq!(h.app.docs.count(), 1, "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 2, "beside the box: {:?}", h.app.status);
+
+        h.frames(3);
+        let [x, y] = h.at(&json!({"handle": "tab:new"})).unwrap();
+        h.drop_files(egui::pos2(x as f32 - 14.0, y as f32), dropped(&[&part]));
+        h.settle();
+        assert_eq!(tab_names(&h.app), ["Untitled", "plate"], "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.ask_import_options = false;
+        let path = part.to_string_lossy().to_string();
+        h.app.home.add_recent(&path);
+        crate::home::open_recent(&mut h.app, &path);
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "plate", "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9631,6 +9723,53 @@ mod tests {
         a.run("sketch.finish", json!({})).unwrap();
         assert!(a.session.active_sheet_sketch.is_none());
         a.run("solid.sphere", json!({"diameter":4})).unwrap();
+    }
+
+    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links,
+    /// timeline folders, and the timeline's Shift-click start) is named by numbers every design
+    /// reuses. Each design keeps its own: the design switched to never sees the other one's, so
+    /// Delete there acts on nothing of it, and switching back brings them back. A design shown
+    /// only to draw its view window (`select_tab`) leaves them as they were. Only the parts were
+    /// dropped before, also by that drawing.
+    #[test]
+    fn a_tab_switch_drops_the_browser_picks_of_the_other_design() {
+        use solidcraft_engine::doc::ids::ObjectId;
+        let mut a = app();
+        a.run("component.create", json!({"name": "Bracket A"})).unwrap();
+        a.run("solid.box", json!({"length": 30, "width": 20, "height": 10})).unwrap();
+        new_design(&mut a);
+        a.run("component.create", json!({"name": "Bracket B"})).unwrap();
+        a.run("solid.box", json!({"length": 20, "width": 20, "height": 40})).unwrap();
+        let second = a.docs.current_tab();
+        switch(&mut a, 0);
+        let first = a.docs.current_tab();
+        a.tree.picked_components = vec![1];
+        a.tree.picked_canvases = vec![ObjectId::numbered(3)];
+        a.tree.picked_joints = vec![4];
+        a.tree.picked_links = vec![0];
+        a.tree.picked_timeline_groups = vec![ObjectId::numbered(5)];
+        a.tree.timeline_anchor = Some("f6".into());
+        let picks = |a: &SolveApp| {
+            let t = &a.tree;
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?}",
+                t.picked_components, t.picked_canvases, t.picked_joints, t.picked_links, t.picked_timeline_groups, t.timeline_anchor
+            )
+        };
+        let picked = picks(&a);
+        let none = "[] [] [] [] [] None";
+        // Shown only to draw its view window, the other design brings none of its own and
+        // leaves this one's.
+        assert!(select_tab(&mut a, second));
+        assert_eq!(picks(&a), none, "the other design drawn sees this one's picks");
+        assert!(select_tab(&mut a, first));
+        assert_eq!(picks(&a), picked, "drawing the other design dropped this one's picks");
+        switch(&mut a, 1);
+        assert_eq!(picks(&a), none, "picks carried over to the other design");
+        crate::delete::delete_selection(&mut a);
+        assert!(a.menu.confirm.is_none(), "Delete in tab 2 asks about: {:?}", a.menu.confirm.as_ref().map(|c| (&c.params, &c.report)));
+        switch(&mut a, 0);
+        assert_eq!(picks(&a), picked, "switching back brings this design's picks back");
     }
 
     /// K10 (#3890): without "Keep dialogs and tools open when switching designs", a tab switch
