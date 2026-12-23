@@ -226,12 +226,41 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
 mod tests {
     use super::*;
 
+    /// What a refused round says about itself: the error with every cause it still carries,
+    /// each face's surface and area, and the faces on each side of each picked edge.
+    fn refusal_report(part: &Body, picks: &[Vec3], e: &crate::KernelError) -> String {
+        let causes: Vec<String> = std::iter::successors(std::error::Error::source(e), |c| c.source()).map(|c| format!("{c:?}")).collect();
+        let mut out = format!("round refused: {e:?}\ncauses: {causes:?}");
+        for face in 0..part.face_count() {
+            let (kind, held, area) = (crate::face_surface_kind(part, face), crate::face_debug(part, face), part.face_area(face));
+            out.push_str(&format!("\nface {face}: {kind:?}, area {area:?}, {held:?}"));
+        }
+        let edges = part.edge_faces_and_points();
+        // the square of the distance from `p` to the segment from `a` to `b`
+        let off = |p: Vec3, a: Vec3, b: Vec3| {
+            let (u, v) = (b - a, p - a);
+            let t = ((u.x * v.x + u.y * v.y + u.z * v.z) / (u.x * u.x + u.y * u.y + u.z * u.z)).clamp(0.0, 1.0);
+            let d = v - u * t;
+            d.x * d.x + d.y * d.y + d.z * d.z
+        };
+        for &pick in picks {
+            let nearest = edges
+                .iter()
+                .enumerate()
+                .map(|(i, (faces, points))| (points.windows(2).map(|s| off(pick, s[0], s[1])).fold(f64::INFINITY, f64::min), i, faces))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            out.push_str(&format!("\npick {pick}: (distance squared, edge, faces) {nearest:?}"));
+        }
+        out
+    }
+
     /// #37305: a hub of radius 60 through a bar whose crown is the radius 90 cylinder about the
     /// X axis at z = -60, milled flat at z = 27. The bar extruded from its section (lines and two
     /// crown arcs) is the same solid as a box cut to that cylinder, so the rounds where the hub
     /// rises through it give the same volume. The flat meets the crown where each arc stops, and
     /// the rounds on the two run on past that edge: the arc continues as its circle.
     #[test]
+    #[allow(clippy::disallowed_methods)] // the picks and the profile are plain test arithmetic
     fn rounds_build_where_an_extruded_crown_arc_meets_a_flat() {
         use solidcraft_kernel_api::modelling::BoolOp;
         use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -269,7 +298,10 @@ mod tests {
         let hub = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, hub_radius, 50.0).unwrap();
         let rounded = |bar: &Body| {
             let part = crate::boolean(&hub, bar, BoolOp::Union).unwrap().unwrap();
-            let filleted = crate::fillet(&part, &edges, 3.0).unwrap();
+            let filleted = match crate::fillet(&part, &edges, 3.0) {
+                Ok(body) => body,
+                Err(e) => panic!("{}", refusal_report(&part, &edges, &e)),
+            };
             (crate::measure::measure(&part).unwrap().volume, crate::measure::measure(&filleted).unwrap().volume)
         };
         let (sharp, got) = rounded(&extruded);
