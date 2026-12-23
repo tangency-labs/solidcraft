@@ -12530,3 +12530,75 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
+
+/// #31417: an 80 x 40 mm outline with a spline top and a 4 mm slot, offset outwards with a driving
+/// distance. The slot closes at 2 mm, where the offset has 11 curves instead of 14.
+fn slot_outline_offset(distance: f64) -> (Session, Vec<String>, String) {
+    let mut s = new_sketch();
+    let spline = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 40], [20, 44], [40, 46], [60, 44], [80, 40]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[80, 40], [80, 0], [42, 0], [42, 10], [38, 10], [38, 0], [0, 0], [0, 40]], "infer": false}));
+    let out = run(&mut s, "sketch.offset", json!({"curves": [spline[0]], "distance": distance, "side": [40, 60], "chain": true}));
+    let param = out["param"].as_str().unwrap().to_string();
+    (s, ids(&out["curves"]), param)
+}
+
+fn offset_outputs(s: &Session) -> Vec<String> {
+    sketch(s).freeform_chain_offsets[0].outputs.clone()
+}
+
+#[test]
+fn a_parameter_rebuilds_a_chain_offset_with_other_curves_and_the_ring_still_extrudes() {
+    let change = |s: &mut Session, param: &str, d: f64| {
+        assert_eq!(run(s, "parameters.change", json!({"name": param, "expression": d}))["errors"], json!([]), "{d}");
+    };
+    let extrude = |s: &mut Session| {
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 10, "profiles": [{"point": [-0.5, 20]}]}));
+    };
+    // What a new offset at each distance extrudes to.
+    let fresh = |d: f64| {
+        let (mut s, curves, _) = slot_outline_offset(d);
+        extrude(&mut s);
+        (curves.len(), body_volumes(&mut s))
+    };
+    let (few, few_volume) = fresh(3.0);
+    let (many, many_volume) = fresh(1.0);
+    assert_eq!((few, many), (11, 14));
+
+    let (mut s, first, param) = slot_outline_offset(1.0);
+    extrude(&mut s);
+    let sketch_of = |s: &Session| s.model.state().sketch(1).unwrap().sketch.clone();
+    let before = s.doc.to_json();
+    for (d, count, volume) in [(3.0, 11, &few_volume), (1.0, 14, &many_volume)] {
+        change(&mut s, &param, d);
+        let solved = sketch_of(&s);
+        assert_eq!(solved.freeform_chain_offsets[0].outputs.len(), count, "at {d}");
+        let now = body_volumes(&mut s);
+        assert!(now.len() == 1 && (now[0] - volume[0]).abs() < 0.01, "at {d}: {now:?} for {volume:?}");
+        // The stored sketch takes the new curves, so what is drawn next gets ids of its own.
+        let stored = s.doc.sketch(1).unwrap();
+        assert_eq!(
+            stored.curves.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            solved.curves.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            "at {d}"
+        );
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(sketch_of(&reopened).freeform_chain_offsets, sketch_of(&s).freeform_chain_offsets);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "undo brings the curves back");
+    assert!(first.iter().all(|id| sketch_of(&s).curve_index(id).is_some()));
+}
+
+#[test]
+fn a_line_drawn_after_an_offset_lost_curves_gets_an_unused_id() {
+    let (mut s, first, param) = slot_outline_offset(1.0);
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 3}))["errors"], json!([]));
+    let now = offset_outputs(&s);
+    assert_eq!(now.len(), 11);
+    let taken: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[100, 0], [120, 5]], "connect": false, "infer": false}))["curves"]);
+    assert!(!taken.contains(&line[0]) && !first.contains(&line[0]), "{line:?}");
+    assert_eq!(offset_outputs(&s), now);
+}

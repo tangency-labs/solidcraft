@@ -562,7 +562,10 @@ impl Sketch {
             return None;
         }
         candidate.constraints.clone_from(&self.constraints);
+        let was: std::collections::BTreeMap<&str, Vec2> = self.points.iter().zip(&before).map(|(p, at)| (p.id.as_str(), *at)).collect();
         candidate.refresh_offsets().ok()?;
+        // A rebuilt offset may have other points (#31417): each keeps its place by id.
+        let before: Vec<Vec2> = candidate.points.iter().map(|p| was.get(p.id.as_str()).copied().unwrap_or(p.pos)).collect();
         // Keep the freshly rebuilt offset exact while its attached geometry catches up.
         // Refresh may retire output curves or refine a dependent spline: resolve holds again.
         let hold = crate::Hold {
@@ -648,7 +651,7 @@ impl Sketch {
         }
         candidate.refresh_analytic_offsets()?;
         candidate.refresh_freeform_offsets()?;
-        candidate.refresh_freeform_chain_offsets()?;
+        candidate.refresh_freeform_chain_offsets_from(&self.freeform_chain_offsets)?;
         // After the analytic lines are put back on their exact parallels: a fitted neighbour
         // can still miss one by more than a profile joins, and the next rebuild would undo a
         // move made anywhere else.

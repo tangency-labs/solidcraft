@@ -2465,3 +2465,263 @@ fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_
     assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
     assert!(!sk.link(&link).unwrap().lost);
 }
+
+/// A 40 × 30 rectangle's edges, anticlockwise from the one on y = 0; those `turned` marks run
+/// the other way, as an old design can hold them.
+fn plate_edges(turned: [bool; 4]) -> Vec<LinkGeom> {
+    let p = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 30.0), Vec2::new(0.0, 30.0)];
+    [(p[0], p[1]), (p[1], p[2]), (p[2], p[3]), (p[3], p[0])]
+        .into_iter()
+        .zip(turned)
+        .map(|((a, b), turn)| if turn { LinkGeom::Line(b, a) } else { LinkGeom::Line(a, b) })
+        .collect()
+}
+
+/// `geom` and a hole's circle, which the next reading of the face no longer has.
+fn with_hole(mut geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
+    geom.push(LinkGeom::Circle(Vec2::new(20.0, 15.0), 4.0));
+    geom
+}
+
+/// Line `id` has its ends at `want`, whichever way it runs.
+fn assert_line_at(sk: &Sketch, id: &str, want: [Vec2; 2]) {
+    let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is not a line") };
+    let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+    let at = |p: Vec2, q: Vec2| p.dist(want[0]) < 1e-6 && q.dist(want[1]) < 1e-6;
+    assert!(at(a, b) || at(b, a), "{id} runs from {a:?} to {b:?}, not between {want:?}");
+}
+
+/// An offset of the link's first line, 2 mm towards -y: its source and output ids.
+fn offset_below(sk: &mut Sketch, link: &str, forward: bool) -> (String, String) {
+    let source = sk.curves[sk.link_curves(link)[0]].id.clone();
+    let out = sk.add_line(Vec2::new(0.0, -1.0), Vec2::new(1.0, -1.0), None, None, None).unwrap();
+    let output = sk.curves[out].id.clone();
+    sk.offsets.push(crate::offset::OffsetChain {
+        sources: vec![(source.clone(), forward)],
+        outputs: vec![output.clone()],
+        distance: -2.0,
+        closed: false,
+        free_ends: false,
+        topology: None,
+    });
+    sk.refresh_offsets().unwrap();
+    (source, output)
+}
+
+/// The outward 2 mm offset of the plate's edges on y = 0 and x = 40, an open chain of two:
+/// its sources and output ids. `turned` is how those two edges are saved.
+fn offset_corner(sk: &mut Sketch, link: &str, turned: [bool; 2]) -> (Vec<(String, bool)>, Vec<String>) {
+    let sources: Vec<(String, bool)> = sk.link_curves(link).into_iter().zip(turned).map(|(c, turn)| (sk.curves[c].id.clone(), !turn)).collect();
+    let outputs: Vec<String> = [-10.0, -12.0]
+        .into_iter()
+        .map(|y| {
+            let out = sk.add_line(Vec2::new(0.0, y), Vec2::new(1.0, y), None, None, None).unwrap();
+            sk.curves[out].id.clone()
+        })
+        .collect();
+    sk.offsets.push(crate::offset::OffsetChain {
+        sources: sources.clone(),
+        outputs: outputs.clone(),
+        distance: -2.0,
+        closed: false,
+        free_ends: false,
+        topology: None,
+    });
+    sk.refresh_offsets().unwrap();
+    (sources, outputs)
+}
+
+/// #36301: lines without edge names, matched by their place and read the other way round, keep
+/// the offset of a chain on the side it was drawn, through this rebuild and the next one. With
+/// both saved the other way the chain otherwise comes out as two 2 mm stubs, with no error.
+#[test]
+fn unnamed_lines_read_the_other_way_keep_a_chains_offset_on_its_side() {
+    let corner = [Vec2::new(0.0, -2.0), Vec2::new(42.0, -2.0), Vec2::new(42.0, 30.0)];
+    for (turned, held) in [([true, false], false), ([true, false], true), ([true, true], false), ([true, true], true)] {
+        let old = with_hole(plate_edges([turned[0], turned[1], false, false]));
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &old).unwrap();
+        let (sources, outputs) = offset_corner(&mut sk, &link, turned);
+        if held {
+            let (a, b) = (sk.curve_index(&sources[0].0).unwrap(), sk.curve_index(&outputs[0]).unwrap());
+            sk.add_constraint(ConstraintKind::Parallel { a, b }, None).unwrap();
+        }
+        let check = |sk: &Sketch| {
+            assert_line_at(sk, &outputs[0], [corner[0], corner[1]]);
+            assert_line_at(sk, &outputs[1], [corner[1], corner[2]]);
+        };
+        check(&sk);
+
+        for fresh in [plate_edges([false; 4]), with_hole(plate_edges([false; 4]))] {
+            assert!(sk.update_link(&link, &fresh).unwrap(), "{turned:?}, held {held}: the hole comes or goes");
+            sk.refresh_offsets().unwrap();
+            assert!(sk.offsets[0].sources.iter().all(|s| s.1), "{turned:?}, held {held}");
+            check(&sk);
+        }
+    }
+}
+
+#[test]
+fn a_piece_of_an_unnamed_line_read_the_other_way_keeps_a_chains_offset_on_its_side() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &plate_edges([true, false, false, false])).unwrap();
+    let (_, outputs) = offset_corner(&mut sk, &link, [true, false]);
+    // The corner at (0, 0) is chamfered away: what is left of the edge starts at x = 8.
+    let p = [Vec2::new(8.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 30.0), Vec2::new(0.0, 30.0), Vec2::new(0.0, 8.0)];
+    let fresh: Vec<LinkGeom> = (0..5).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 5])).collect();
+    assert!(sk.update_link(&link, &fresh).unwrap());
+    sk.refresh_offsets().unwrap();
+    assert!(sk.offsets[0].sources.iter().all(|s| s.1));
+    assert_line_at(&sk, &outputs[0], [Vec2::new(8.0, -2.0), Vec2::new(42.0, -2.0)]);
+    assert_line_at(&sk, &outputs[1], [Vec2::new(42.0, -2.0), Vec2::new(42.0, 30.0)]);
+}
+
+#[test]
+fn a_closed_offset_follows_unnamed_lines_read_the_other_way() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &with_hole(plate_edges([true, false, false, false]))).unwrap();
+    let sources: Vec<(String, bool)> =
+        sk.link_curves(&link)[..4].iter().zip([false, true, true, true]).map(|(c, f)| (sk.curves[*c].id.clone(), f)).collect();
+    let outputs: Vec<String> = (0..4)
+        .map(|i| {
+            let y = -10.0 - f64::from(i);
+            let out = sk.add_line(Vec2::new(0.0, y), Vec2::new(1.0, y), None, None, None).unwrap();
+            sk.curves[out].id.clone()
+        })
+        .collect();
+    sk.offsets.push(crate::offset::OffsetChain { sources, outputs: outputs.clone(), distance: -2.0, closed: true, free_ends: false, topology: None });
+    let p = [Vec2::new(-2.0, -2.0), Vec2::new(42.0, -2.0), Vec2::new(42.0, 32.0), Vec2::new(-2.0, 32.0)];
+    let check = |sk: &Sketch| {
+        for (i, id) in outputs.iter().enumerate() {
+            assert_line_at(sk, id, [p[i], p[(i + 1) % 4]]);
+        }
+    };
+    sk.refresh_offsets().unwrap();
+    check(&sk);
+
+    assert!(sk.update_link(&link, &plate_edges([false; 4])).unwrap());
+    sk.refresh_offsets().unwrap();
+    assert!(sk.offsets[0].sources.iter().all(|s| s.1));
+    check(&sk);
+}
+
+/// The inward offset of a plate with 5 mm rounds, with and without the record of its corners,
+/// all four of its lines saved the other way round.
+#[test]
+fn a_rounded_offset_follows_unnamed_lines_read_the_other_way() {
+    let v = Vec2::new;
+    // Anticlockwise from the edge on y = 0: each line, then the round after it.
+    let lines = [(v(5.0, 0.0), v(35.0, 0.0)), (v(40.0, 5.0), v(40.0, 25.0)), (v(35.0, 30.0), v(5.0, 30.0)), (v(0.0, 25.0), v(0.0, 5.0))];
+    let centres = [v(35.0, 5.0), v(35.0, 25.0), v(5.0, 25.0), v(5.0, 5.0)];
+    let geom = |turned: bool| -> Vec<LinkGeom> {
+        (0..4)
+            .flat_map(|i| {
+                let (a, b) = lines[i];
+                let line = if turned { LinkGeom::Line(b, a) } else { LinkGeom::Line(a, b) };
+                [line, LinkGeom::Arc { c: centres[i], a: b, b: lines[(i + 1) % 4].0 }]
+            })
+            .collect()
+    };
+    let inset = [(v(5.0, 2.0), v(35.0, 2.0)), (v(38.0, 5.0), v(38.0, 25.0)), (v(35.0, 28.0), v(5.0, 28.0)), (v(2.0, 25.0), v(2.0, 5.0))];
+    for recorded in [true, false] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &with_hole(geom(true))).unwrap();
+        let sources: Vec<(String, bool)> =
+            sk.link_curves(&link)[..8].iter().enumerate().map(|(i, c)| (sk.curves[*c].id.clone(), i % 2 == 1)).collect();
+        let outputs = sk.add_convex_offset(sources, 2.0).unwrap().curves;
+        if !recorded {
+            sk.offsets[0].topology = None;
+        }
+
+        assert!(sk.update_link(&link, &geom(false)).unwrap());
+        sk.refresh_offsets().unwrap();
+        assert!(sk.offsets[0].sources.iter().all(|s| s.1), "recorded {recorded}");
+        for (i, id) in outputs.iter().step_by(2).enumerate() {
+            assert_line_at(&sk, id, [inset[i].0, inset[i].1]);
+        }
+        for (i, id) in outputs.iter().skip(1).step_by(2).enumerate() {
+            let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("an arc") };
+            assert!(sk.points[c].pos.dist(centres[i]) < 1e-9);
+            assert!(sk.points[a].pos.dist(inset[i].1) < 1e-9 && sk.points[b].pos.dist(inset[(i + 1) % 4].0) < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn a_trimmed_chain_offset_follows_an_unnamed_line_read_the_other_way() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &with_hole(plate_edges([true, false, false, false]))).unwrap();
+    let curves = sk.link_curves(&link);
+    let order = [(curves[0], false), (curves[1], true)];
+    let made = sk.offset_freeform_chain(&order, -2.0).unwrap();
+    sk.record_freeform_chain_offset(&order, &made, -2.0).unwrap();
+    let outputs = sk.freeform_chain_offsets[0].outputs.clone();
+    // The two copies; a round about the corner joins them.
+    let v = Vec2::new;
+    let copies = [(v(0.0, -2.0), v(40.0, -2.0)), (v(42.0, 0.0), v(42.0, 30.0))];
+    let check = |sk: &Sketch| {
+        let lines: Vec<(Vec2, Vec2)> = outputs
+            .iter()
+            .filter_map(|id| match sk.curve_link_geom(sk.curve_index(id).unwrap()) {
+                Some(LinkGeom::Line(a, b)) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (p, q) in copies {
+            let there = |&(a, b): &(Vec2, Vec2)| (a.dist(p) < 1e-6 && b.dist(q) < 1e-6) || (a.dist(q) < 1e-6 && b.dist(p) < 1e-6);
+            assert!(lines.iter().any(there), "no copy from {p:?} to {q:?}: {lines:?}");
+        }
+    };
+    check(&sk);
+
+    assert!(sk.update_link(&link, &plate_edges([false; 4])).unwrap());
+    sk.refresh_offsets().unwrap();
+    assert!(sk.freeform_chain_offsets[0].sources.iter().all(|s| s.1));
+    check(&sk);
+}
+
+/// An offset of one line saved the other way opens on the other side, and some were put back by
+/// negating the distance, which keeps the saved line and direction. Turning the direction now
+/// would move those, so a lone source matched by its place keeps it.
+#[test]
+fn a_lone_offset_put_back_by_its_distance_rebuilds_unchanged() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &with_hole(plate_edges([true, false, false, false]))).unwrap();
+    let (source, output) = offset_below(&mut sk, &link, false);
+    // As saved after the correction: on the other side of the saved line, right once it is read.
+    sk.offsets[0].distance = 2.0;
+    sk.refresh_offsets().unwrap();
+    assert_line_at(&sk, &output, [Vec2::new(0.0, 2.0), Vec2::new(40.0, 2.0)]);
+
+    for fresh in [plate_edges([false; 4]), with_hole(plate_edges([false; 4]))] {
+        assert!(sk.update_link(&link, &fresh).unwrap());
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk.offsets[0].sources, vec![(source.clone(), false)]);
+        assert_line_at(&sk, &output, [Vec2::new(0.0, -2.0), Vec2::new(40.0, -2.0)]);
+    }
+}
+
+/// Guards for the direction of a lone offset: a line read the same way keeps it, and a line
+/// matched by its edge's name is turned once.
+#[test]
+fn a_rebuild_turns_an_offsets_direction_once_and_only_for_a_turned_line() {
+    let names = |n: usize| -> Vec<String> { (0..n).map(|i| format!("edge-{i}")).collect() };
+    let below = [Vec2::new(0.0, -2.0), Vec2::new(40.0, -2.0)];
+    for (named, turned) in [(false, false), (true, false), (true, true)] {
+        let old = with_hole(plate_edges([turned, false, false, false]));
+        let fresh = plate_edges([false; 4]);
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &old).unwrap();
+        if named {
+            sk.set_link_curve_edges(&link, &old, &names(5));
+        }
+        let (source, output) = offset_below(&mut sk, &link, !turned);
+        let rebuilt =
+            if named { sk.update_link_named_detail(&link, &fresh, &names(4)).unwrap().rebuilt } else { sk.update_link(&link, &fresh).unwrap() };
+        assert!(rebuilt);
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk.offsets[0].sources, vec![(source, true)], "named {named}, turned {turned}");
+        assert_line_at(&sk, &output, below);
+    }
+}

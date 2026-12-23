@@ -609,7 +609,8 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if !solved {
             continue;
         }
-        if stored.points.len() == trial.points.len() {
+        // Not where a rebuilt offset holds other points: those are stored by evaluation.
+        if stored.points.len() == trial.points.len() && stored.points.iter().zip(&trial.points).all(|(p, q)| p.id == q.id) {
             // Only the points move: the stored dimensions keep their own values, and the order of
             // the points of one this edit drives to zero, which keeps their sides (#15766).
             keep_sides_at_zero(&mut trial, &reference);

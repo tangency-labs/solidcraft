@@ -191,8 +191,10 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
 /// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. })
-        || profile_selection_indices(ss, selection).is_ok()
+    if !matches!(
+        selection,
+        ProfileSel::Curves { .. } | ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }
+    ) || profile_selection_indices(ss, selection).is_ok()
     {
         return Vec::new();
     }
@@ -467,6 +469,9 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
+    if let Some((index, now)) = reshaped_offset_loop(ss, &stored) {
+        return Some((vec![index], shared_curves_note(ss, curves, now)));
+    }
     if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
     }
@@ -511,9 +516,52 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if chosen.next().is_some() {
         return None;
     }
-    let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
-    let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
-    let new: Vec<String> = solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
+    Some((vec![index], shared_curves_note(ss, curves, solidcraft_sketch::distinct_curves(&profile.outer_curves))))
+}
+
+/// Whether the loop `now` is the loop `stored` after the chain offset it runs along was rebuilt
+/// with other curves (#31417): it keeps some of those curves, all its curves are outputs of that
+/// one offset, and every stored curve it lacks is gone from the sketch.
+fn follows_reshaped_offset(ss: &SolvedSketch, stored: &BTreeSet<&str>, now: &BTreeSet<&str>) -> bool {
+    let Some(first) = now.intersection(stored).next() else { return false };
+    let Some(record) = ss.sketch.freeform_chain_offsets.iter().find(|record| record.outputs.iter().any(|id| id == first)) else {
+        return false;
+    };
+    let outputs: BTreeSet<&str> = record.outputs.iter().map(String::as_str).collect();
+    now.is_subset(&outputs) && stored.difference(now).all(|id| ss.sketch.curve_index(id).is_none())
+}
+
+fn id_set(ids: &[String]) -> BTreeSet<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+/// The one profile whose outer loop is `stored` after its offset was rebuilt with other curves
+/// ([`follows_reshaped_offset`]), and that loop's curves now. `None` when none or several qualify.
+fn reshaped_offset_loop(ss: &SolvedSketch, stored: &BTreeSet<&str>) -> Option<(usize, Vec<String>)> {
+    let mut hits = ss.profiles.iter().enumerate().filter(|(_, profile)| follows_reshaped_offset(ss, stored, &id_set(&profile.outer_curves)));
+    let (index, profile) = hits.next()?;
+    hits.next().is_none().then(|| (index, solidcraft_sketch::distinct_curves(&profile.outer_curves)))
+}
+
+/// Whether the whole boundary `now` is `stored` where each loop is as saved or follows its rebuilt
+/// offset ([`follows_reshaped_offset`]): an offset inwards is a hole of the wall it leaves.
+fn follows_whole_boundary(ss: &SolvedSketch, stored: &WholeProfileBoundary, now: &WholeProfileBoundary) -> bool {
+    let follows = |a: &[String], b: &[String]| a == b || follows_reshaped_offset(ss, &id_set(a), &id_set(b));
+    if stored.holes.len() != now.holes.len() || !follows(&stored.outer, &now.outer) {
+        return false;
+    }
+    let mut taken = BTreeSet::new();
+    stored.holes.iter().all(|hole| {
+        let mut hits = now.holes.iter().enumerate().filter(|(_, other)| follows(hole, other));
+        matches!((hits.next(), hits.next()), (Some((index, _)), None) if taken.insert(index))
+    })
+}
+
+/// The note for a pick of the curves `stored` that is taken as the profile of the curves `now`,
+/// which shares some of them.
+fn shared_curves_note(ss: &SolvedSketch, stored: &[String], now: Vec<String>) -> String {
+    let (kept, gone): (Vec<String>, Vec<String>) = stored.iter().cloned().partition(|id| now.contains(id));
+    let new: Vec<String> = now.into_iter().filter(|id| !stored.contains(id)).collect();
     let mut changes = Vec::new();
     if !gone.is_empty() {
         changes.push(format!("{} no longer on it", quoted(&gone)));
@@ -521,14 +569,50 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if !new.is_empty() {
         changes.push(format!("{} new", quoted(&new)));
     }
-    let note = format!(
-        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
+    format!(
+        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {} of its {} curves",
         ss.name,
-        quoted(curves),
+        quoted(stored),
         changes.join(", "),
-        curves.len()
-    );
-    Some((vec![index], note))
+        kept.len(),
+        stored.len()
+    )
+}
+
+/// [`whole_profile_indices`] for evaluating a feature: a boundary that ran along a chain offset
+/// rebuilt with other curves follows it ([`follows_whole_boundary`]).
+fn whole_profile_indices_lenient(ss: &SolvedSketch, profiles: &[WholeProfileBoundary], notes: &mut Vec<String>) -> Result<Vec<usize>> {
+    let error = match whole_profile_indices(ss, profiles) {
+        Ok(indices) => return Ok(indices),
+        Err(error) => error,
+    };
+    if ss.sketch.freeform_chain_offsets.is_empty() {
+        return Err(error);
+    }
+    validate_whole(profiles)?;
+    let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
+    let curves = |boundary: &WholeProfileBoundary| {
+        let all: Vec<String> = std::iter::once(&boundary.outer).chain(&boundary.holes).flatten().cloned().collect();
+        solidcraft_sketch::distinct_curves(&all)
+    };
+    let mut found = Vec::with_capacity(profiles.len());
+    for identity in profiles {
+        let exact = current.iter().filter(|now| now.as_ref() == Some(identity)).count() == 1;
+        let mut hits = current
+            .iter()
+            .enumerate()
+            .filter_map(|(index, now)| Some((index, now.as_ref()?)))
+            .filter(|(_, now)| if exact { *now == identity } else { follows_whole_boundary(ss, identity, now) });
+        let (Some((index, now)), None) = (hits.next(), hits.next()) else { return Err(error) };
+        if found.contains(&index) {
+            return Err(error);
+        }
+        if !exact {
+            notes.push(shared_curves_note(ss, &curves(identity), curves(now)));
+        }
+        found.push(index);
+    }
+    Ok(found)
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -776,7 +860,10 @@ fn selection_indices_in(
             }
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
-        ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
+        ProfileSel::WholeBoundaries { profiles } => match notes.as_deref_mut() {
+            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes)?,
+            None => whole_profile_indices(ss, profiles)?,
+        },
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
@@ -2210,5 +2297,117 @@ mod tests {
         let changed = model.state();
         assert!(profile_selection_indices(changed.sketch(feature).unwrap(), &selection).is_err());
         assert!(model.results.last().unwrap().error.is_some());
+    }
+
+    /// The 80 x 40 mm slot outline of #31417 offset outwards by 1 mm and driven by its dimension,
+    /// as a solved sketch at `d`.
+    fn slot_offset_at(sketch: &mut Sketch, d: f64) -> SolvedSketch {
+        sketch.constraints[0].kind.set_value(d);
+        sketch.refresh_offsets().unwrap();
+        let mut sketch = sketch.clone();
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// The outline of #31417 with its 4 mm slot ending at height `tip` (below 0: a tab instead),
+    /// and its offset by 1 mm, outwards or inwards.
+    fn slot_offset(tip: f64, inwards: bool) -> Sketch {
+        let mut sk = Sketch::new();
+        let add = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let top: Vec<usize> = [(0.0, 40.0), (20.0, 44.0), (40.0, 46.0), (60.0, 44.0), (80.0, 40.0)].iter().map(|p| add(&mut sk, p.0, p.1)).collect();
+        let kind =
+            solidcraft_sketch::CurveKind::Spline { pts: top.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let mut order = vec![(sk.add_curve(kind, None).unwrap(), true)];
+        let mut at = top[4];
+        for p in [(80.0, 0.0), (42.0, 0.0), (42.0, tip), (38.0, tip), (38.0, 0.0), (0.0, 0.0)] {
+            let next = add(&mut sk, p.0, p.1);
+            order.push((sk.add_line_pts(at, next, None).unwrap(), true));
+            at = next;
+        }
+        order.push((sk.add_line_pts(at, top[0], None).unwrap(), true));
+        let distance = if inwards { -1.0 } else { 1.0 };
+        let curves = sk.offset_freeform_chain(&order, distance).unwrap();
+        sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+        let output = sk.curves[curves[0]].id.clone();
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::OffsetDistance { output, value: 1.0, reverse: inwards }, None).unwrap();
+        sk
+    }
+
+    /// #31417: the ring between an outline and its offset is still picked after the offset is
+    /// rebuilt with other curves, saved as whole boundaries or as the outer loop's curves.
+    #[test]
+    fn a_ring_pick_follows_a_chain_offset_rebuilt_with_other_curves() {
+        let mut sketch = slot_offset(10.0, false);
+        let at_one = slot_offset_at(&mut sketch, 1.0);
+        let ring = at_one.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+        let whole = capture_profile_selection(&at_one, &[ring]).unwrap();
+        let outer = solidcraft_sketch::distinct_curves(&at_one.profiles[ring].outer_curves);
+        let curves = ProfileSel::Curves { loops: vec![outer], sides: Vec::new() };
+        for d in [3.0, 1.0] {
+            let now = slot_offset_at(&mut sketch, d);
+            let ring = now.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+            for selection in [&whole, &curves] {
+                let (found, _) = profile_selection_indices_lenient(&now, selection).unwrap();
+                assert_eq!(found, vec![ring], "at {d}: {selection:?}");
+            }
+        }
+        // At 3 mm three curves of the pick are gone, and the pick says what it did.
+        let now = slot_offset_at(&mut sketch, 3.0);
+        for selection in [&whole, &curves] {
+            let notes = profile_fallback_notes(&now, selection);
+            assert_eq!(notes.len(), 1, "{selection:?}");
+            assert_eq!(crate::profile_fallback_parts(&notes[0]).map(|note| note.kind), Some(crate::ProfileFallbackKind::SharedCurves));
+            // A command's own check stays exact.
+            assert!(profile_selection_indices(&now, selection).is_err());
+        }
+        // A curve of the pick that is still drawn but off the ring is not this case.
+        let mut wrong = solidcraft_sketch::distinct_curves(&now.profiles.iter().find(|p| !p.hole_curves.is_empty()).unwrap().outer_curves);
+        wrong.push(now.sketch.freeform_chain_offsets[0].sources[0].0.clone());
+        assert!(profile_selection_indices_lenient(&now, &ProfileSel::Curves { loops: vec![wrong], sides: Vec::new() }).is_err());
+    }
+
+    /// #31417: the stored offset keeps the distance it was last solved at, so that a later change of
+    /// its outline alone is not taken for a change of the distance.
+    #[test]
+    fn a_stored_chain_offset_refuses_other_curves_when_only_its_outline_changes() {
+        let mut sketch = slot_offset(10.0, false);
+        sketch.constraints[0].param = Some("D".into());
+        let mut document = crate::Document::new("Offset");
+        document.set_param("D", "1", Some("mm"), None).unwrap();
+        let feature =
+            document.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        document.set_param("D", "1.9", None, None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&document);
+        assert_eq!(model.adopt_solved_sketches(&mut document), 1);
+        let mut stored = document.sketch(feature).unwrap().clone();
+        assert_eq!(stored.driving_values().values().copied().collect::<Vec<_>>(), [1.9]);
+        // The slot narrows from 4 to 3.6 mm, which closes it at 1.9 mm.
+        for (from, to) in [(42.0, 41.8), (38.0, 38.2)] {
+            for p in stored.points.iter_mut().filter(|p| p.pos.x == from && !p.fixed) {
+                p.pos.x = to;
+            }
+        }
+        let before = stored.clone();
+        let error = stored.refresh_offsets().unwrap_err().to_string();
+        assert!(error.contains("the offset's shape changed at this distance"), "{error}");
+        assert_eq!(stored, before);
+    }
+
+    /// #31417: an offset inwards is the hole of the wall it leaves, and the wall stays picked when
+    /// the offset loses the curves of a tab too narrow for the new distance.
+    #[test]
+    fn a_wall_pick_follows_a_hole_whose_chain_offset_is_rebuilt_with_other_curves() {
+        let mut sketch = slot_offset(-10.0, true);
+        let at_one = slot_offset_at(&mut sketch, 1.0);
+        let wall = |ss: &SolvedSketch| ss.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+        let whole = capture_profile_selection(&at_one, &[wall(&at_one)]).unwrap();
+        assert!(matches!(whole, ProfileSel::WholeBoundaries { .. }), "{whole:?}");
+        for d in [3.0, 1.0] {
+            let now = slot_offset_at(&mut sketch, d);
+            let (found, notes) = profile_selection_indices_lenient(&now, &whole).unwrap();
+            assert_eq!((found, notes.len()), (vec![wall(&now)], 1), "at {d}: {notes:?}");
+        }
     }
 }

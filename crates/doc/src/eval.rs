@@ -6476,6 +6476,9 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     if !stored.adopt_texts(solved) {
         return false;
     }
+    if !stored.freeform_chain_offsets.is_empty() && !same_entities(stored, solved) {
+        return adopt_reshaped_offsets(stored, solved);
+    }
     if stored.points.len() != solved.points.len()
         || stored.curves.len() != solved.curves.len()
         || stored.constraints.len() != solved.constraints.len()
@@ -6504,6 +6507,46 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         }
         solidcraft_sketch::keep_point_order(&mut c.kind, &d.kind);
     }
+    // The distance a chain offset's curves are at now: one that has other curves at another
+    // distance is rebuilt only for a change of it (#31417).
+    for offset in &mut stored.freeform_chain_offsets {
+        if let Some(now) = solved.freeform_chain_offsets.iter().find(|now| now.outputs == offset.outputs) {
+            offset.distance = now.distance;
+        }
+    }
+    true
+}
+
+/// Whether `a` and `b` hold the same points and curves, by id and in order.
+fn same_entities(a: &solidcraft_sketch::Sketch, b: &solidcraft_sketch::Sketch) -> bool {
+    a.points.len() == b.points.len()
+        && a.curves.len() == b.curves.len()
+        && a.points.iter().zip(&b.points).all(|(p, q)| p.id == q.id)
+        && a.curves.iter().zip(&b.curves).all(|(c, d)| c.id == d.id)
+}
+
+/// [`adopt_solution`] where a chain offset was rebuilt with other curves or points (#31417): the
+/// stored sketch's own offsets are rebuilt for the solved values, and the result is stored only
+/// if it holds what the solution does. Left unstored, the next curve drawn could take an id the
+/// rebuilt offset uses.
+fn adopt_reshaped_offsets(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
+    let mut updated = stored.clone();
+    let values = solved.driving_values();
+    for c in &mut updated.constraints {
+        if let Some(v) = values.get(&c.id) {
+            c.kind.set_value(*v);
+        }
+    }
+    let places: BTreeMap<&str, _> = solved.points.iter().map(|p| (p.id.as_str(), p.pos)).collect();
+    for p in updated.points.iter_mut() {
+        if let Some(pos) = places.get(p.id.as_str()) {
+            p.pos = *pos;
+        }
+    }
+    if updated.refresh_offsets().is_err() || !same_entities(&updated, solved) || !adopt_solution(&mut updated, solved) {
+        return false;
+    }
+    *stored = updated;
     true
 }
 

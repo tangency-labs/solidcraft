@@ -794,13 +794,20 @@ impl Sketch {
     /// Rebuild every trimmed chain offset at the distance that drives it: the curves it made
     /// keep their ids, so a profile that uses them still finds them (#12294).
     pub(crate) fn refresh_freeform_chain_offsets(&mut self) -> Result<()> {
+        self.refresh_freeform_chain_offsets_from(&[])
+    }
+
+    /// [`Self::refresh_freeform_chain_offsets`] after a change of distances: `previous` holds the
+    /// records as their curves were made, for an offset whose curves change with its distance.
+    pub(crate) fn refresh_freeform_chain_offsets_from(&mut self, previous: &[FreeformChainOffset]) -> Result<()> {
         if self.freeform_chain_offsets.is_empty() {
             return Ok(());
         }
         self.validate_freeform_chain_offsets()?;
         let mut candidate = self.clone();
         for record in candidate.freeform_chain_offsets.clone() {
-            candidate.rebuild_freeform_chain_offset(&record)?;
+            let made_at = previous.iter().find(|p| p.outputs == record.outputs).map(|p| p.distance);
+            candidate.rebuild_freeform_chain_offset(&record, made_at)?;
         }
         *self = candidate;
         Ok(())
