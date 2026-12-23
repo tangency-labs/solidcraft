@@ -7,10 +7,13 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
     adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
 };
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::{Brep, SolidError};
 use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
 
 use crate::error::{status, Error, Result};
+
+pub use solidcore_convert::brep::net_side_edges;
 
 /// Each face's definition, in the body's face order, where its surface carries one a record keeps:
 /// a procedural blend's, or a round of an exact class's whose net has no analytic label of its own
@@ -28,6 +31,27 @@ pub fn definitions(k: &Kernel, b: &Brep) -> Result<Vec<Option<BlendDefinition>>>
                 .map(solidcore_convert::blend::record_blend),
             None => None,
         });
+    }
+    Ok(out)
+}
+
+/// The faces of `b` (indices in its face order) on an implicit offset surface, which a record
+/// writes as their certified nets: those whose free edges [`net_side_edges`] writes as their
+/// nets' sides.
+///
+/// # Errors
+///
+/// The kernel's, as the operation's ([`Error`]).
+pub fn offset_faces(b: &Brep) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for (i, &f) in b.face_list().iter().enumerate() {
+        let surface = b.face(f).map_err(status)?.surface.as_ref();
+        if matches!(
+            surface.map(|s| s.kind()),
+            Some(SurfaceKind::OffsetSurface(_))
+        ) {
+            out.push(i);
+        }
     }
     Ok(out)
 }

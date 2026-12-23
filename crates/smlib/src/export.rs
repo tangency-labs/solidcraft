@@ -118,6 +118,7 @@ impl Brep {
         let r = match native_ordered(&arrays) {
             Ok((mut brep, report, order)) => {
                 self.with_definitions(&mut brep, &order)?;
+                self.with_net_sides(&mut brep, &order)?;
                 Ok((brep, order, report))
             }
             Err(refused @ ExportError::PcurveTooLarge(_)) => self.exact_offset_record()?.ok_or(refused),
@@ -197,6 +198,19 @@ impl Brep {
 }
 
 impl Brep {
+    /// Each free edge along a side of an offset face's net written as that side
+    /// ([`solidcore_ops::blend_definition::net_side_edges`]): the arrays carry the kernel's fit to
+    /// the offset. `order` places this body's faces in the record.
+    fn with_net_sides(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
+        let mut faces = crate::core::definition::offset_faces(self.core()).map_err(ExportError::Smlib)?;
+        if !order.faces.is_empty() {
+            for face in &mut faces {
+                *face = *order.faces.get(*face).ok_or_else(|| invalid("a face the order does not place"))?;
+            }
+        }
+        solidcore_ops::blend_definition::net_side_edges(record, &faces).map_err(invalid)
+    }
+
     /// The record's blend faces as their definitions: each face of this body whose surface carries
     /// a definition a record keeps (a procedural blend, a round of an exact class whose net has no
     /// analytic label) is written as that definition, with its net, the face's NURBS, as its form.

@@ -2154,10 +2154,14 @@ mod tests {
         .unwrap();
         let (body, _) = Body::from_record(&skin, true).unwrap();
         crate::offset::offset_sheet(&body, 0.5).unwrap();
-        let (offset, _) = body.to_record().unwrap();
+        let (mut offset, _) = body.to_record().unwrap();
+        // The record names the offset's definition and keeps its net as the face's form; the net
+        // alone, as an application's record holds it, is what reads as a net.
+        let face = &mut offset.faces[0];
+        assert!(matches!(face.surface, Surface::Blend { .. }));
+        face.surface = face.nurbs.take().unwrap();
         assert!(!face_surface_net(&offset, 0, 100_000).unwrap().trimmed);
-        let face = &offset.faces[0];
-        let Surface::Spline { points, .. } = face.nurbs.as_ref().unwrap_or(&face.surface) else {
+        let Surface::Spline { points, .. } = &offset.faces[0].surface else {
             panic!("an offset's net is a polynomial spline");
         };
         let mut sides = vec![
