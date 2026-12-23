@@ -12,6 +12,10 @@ mod raster;
 
 use solidcraft_ui_egui::scenario::Harness;
 
+// Links engine-app into this binary whatever its modules name, so that its `test-support` feature
+// installs every command family when the binary loads, before any module's first command lookup.
+use solidcraft_engine_app as _;
+
 #[path = "assistant_render.rs"]
 mod assistant_render;
 #[path = "browser_search.rs"]
