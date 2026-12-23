@@ -1980,8 +1980,11 @@ impl Body {
     /// edges and vertices (the kernel's ray fire, `topology::brep::p2::ray_fire`, at the body's
     /// own zone tolerance): the entity it meets, by record index, and the distance along the
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
-    /// the answer, so a ray through an edge names the edge, not one of its faces. The kernel's
-    /// solve may add UV trim curves to the body, as a point classification does.
+    /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
+    /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
+    /// different regions, which the point classification refuses: the start's region is not
+    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
