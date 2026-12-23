@@ -878,7 +878,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         let doc = &app.session.doc;
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
-        state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
+        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
+            standard.clone()
+        } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
             "iso2553_2019_a".into()
@@ -2267,6 +2269,11 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
+                }
+                "clash" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.clash_part", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Clash, message: "ui.weld.notice.clash_part", text: Some(text), action: None })
                 }
                 code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;

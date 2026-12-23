@@ -1204,3 +1204,21 @@ fn hole_presets_dirty_invalid_active_scalars_refuse_overwrite() {
         assert!(preset_dirty_save_enabled(&h));
     }
 }
+
+/// #36842: a click on an outside curved face lands on the mesh, inside the material.
+#[test]
+fn a_pick_just_inside_a_round_boss_drills_on_its_face() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"diameter": 36, "height": 10, "base": [0, 0, 0], "body_name": "Boss", "operation": "new"})).unwrap();
+    let side = h.app.session.world_state().unwrap();
+    let body = &side.bodies[0].body;
+    let index = (0..body.face_count())
+        .find(|&f| body.point_lies_on_face(f, Vec3::new(18.0, 0.0, 5.0), 1e-6).ok().flatten().is_some())
+        .expect("the boss has a round wall");
+    h.app.session.selection = vec![Sel::Face { body: "Boss".into(), index, point: Vec3::new(17.95, 0.0, 5.0) }];
+    h.app.start("solid.hole");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(4);
+    assert_eq!(h.app.session.doc.features.len(), 2, "the hole is drilled");
+}
