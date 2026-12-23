@@ -296,8 +296,10 @@ pub enum WeldNotice {
     },
     /// A floating weld's unusual corner (T79, Q199).
     Float(crate::weld_float::FloatNote),
-    /// What the curved bead builder left out or could not do ([`curved`]), in words.
+    /// What the curved bead builder could not do ([`curved`]), in words.
     Curved(String),
+    /// The roots of the joint the curved bead builder gave no bead, and why, in words.
+    CurvedRootsLeftOut(String),
 }
 
 impl WeldNotice {
@@ -385,7 +387,7 @@ impl WeldNotice {
                 "The path turns {:.0}° out of the sketch's plane: the weld's section is carried round the corner.",
                 angle.to_degrees()
             )),
-            Self::Curved(what) => Some(what.clone()),
+            Self::Curved(what) | Self::CurvedRootsLeftOut(what) => Some(what.clone()),
             // the fit-up notices the builders give in their own words (pg-guide-s2: FG07, FG08,
             // BF06, BF09, ED29, ST14, ST15 built with nothing said)
             Self::Groove(note) => {
@@ -3963,7 +3965,15 @@ pub fn fillet_picks_closed(settings: &WeldSettings, parts: &[(&str, &Body)]) -> 
 /// Whether a fillet told by `notices` left some of its joints without a bead: edges picked all the
 /// way round a part ([`fillet_picks_closed`]) are then not welded all around.
 pub fn sides_left_out(notices: &[WeldNotice]) -> bool {
-    notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::JointsTooNarrow { .. } | WeldNotice::AroundNotBuilt { .. }))
+    notices.iter().any(|n| {
+        matches!(
+            n,
+            WeldNotice::PicksSkipped { .. }
+                | WeldNotice::JointsTooNarrow { .. }
+                | WeldNotice::AroundNotBuilt { .. }
+                | WeldNotice::CurvedRootsLeftOut(_)
+        )
+    })
 }
 
 /// Whether All around gives a fillet of `s` nothing past the joint picked (W116), so the Weld panel

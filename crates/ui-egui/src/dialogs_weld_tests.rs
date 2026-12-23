@@ -657,6 +657,36 @@ fn weld_round_a_foot_with_a_flush_side_is_not_all_around_by_itself() {
     assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
 }
 
+/// W127, the curved bead builder: every edge picked round the foot of an elliptical bar with one flat
+/// side, where only the flat side gets a bead. The weld is not all around, and the panel does not
+/// tick All around by itself.
+#[test]
+fn weld_round_a_curved_foot_with_roots_left_out_is_not_all_around_by_itself() {
+    let mut app = app();
+    for (command, params) in [
+        ("solid.box", json!({"length":160,"width":160,"height":8,"corner":[-80,-80,-8],"operation":"new","body_name":"Base"})),
+        ("sketch.create", json!({"plane":"XY","name":"S"})),
+        ("sketch.ellipse", json!({"center":[10,0],"major":[10,30],"minor_radius":20})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch":"S","distance":40,"operation":"new","body_name":"Post"})),
+        ("solid.box", json!({"length":60,"width":100,"height":60,"corner":[20,-50,-5],"operation":"cut","targets":["Post"]})),
+    ] {
+        app.run(command, params).unwrap();
+    }
+    let edges = app.run("model.edges", json!({"body":"Post"})).unwrap();
+    let flat = |p: &serde_json::Value| p[2].as_f64().unwrap().abs() < 1e-9;
+    let foot = edges["edges"].as_array().unwrap().iter().filter(|e| ["start", "mid", "end"].iter().all(|at| flat(&e[*at])));
+    let line: Vec<_> = foot.map(|e| json!({"edge":e["mid"],"body":"Post","index":e["index"]})).collect();
+    assert!(line.len() > 1, "{line:?}");
+    let p = json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+    let (mut settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
+    let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(!built.beads.is_empty());
+    assert!(built.notices.iter().filter_map(|n| n.text()).any(|told| told.starts_with("No bead on")), "{:?}", built.notices);
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
+}
+
 /// W122: Done on an edit does not wait for a preview no longer asked for.
 #[test]
 fn weld_done_drops_a_preview_no_longer_asked_for() {

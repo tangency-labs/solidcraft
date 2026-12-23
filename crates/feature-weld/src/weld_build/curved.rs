@@ -383,11 +383,12 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         solidcraft_geom::note!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
     }
-    let mut notices = refusals(&joint.roots);
+    let left_out = refusals(&joint.roots);
     if bodies.is_empty() {
-        let why = notices.first().map_or("no root of the joint carries a bead", String::as_str);
+        let why = left_out.first().map_or("no root of the joint carries a bead", String::as_str);
         return Err(KernelError::Failed(format!("no curved bead was built: {why}")).into());
     }
+    let mut notices = Vec::new();
     let (length, covered) =
         joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
     if length - covered > 1.0 {
@@ -407,7 +408,8 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         let open: Vec<&str> = joint.joint.covers.iter().zip(parts).filter(|(cover, _)| cover.left_open()).map(|(_, part)| part.0).collect();
         notices.extend(hollow_notice(&open));
     }
-    Ok(BuiltWeld { bodies, notices: notices.into_iter().map(WeldNotice::Curved).collect() })
+    let left_out = left_out.into_iter().map(WeldNotice::CurvedRootsLeftOut);
+    Ok(BuiltWeld { bodies, notices: left_out.chain(notices.into_iter().map(WeldNotice::Curved)).collect() })
 }
 
 /// The one line told where beads run into the hollow of parts (`open`, by name) that could not be
