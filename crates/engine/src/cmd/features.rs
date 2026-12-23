@@ -409,6 +409,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
+            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets` or `participants` it is the only body drilled; a list of them that leaves it out is refused); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
             feature_common_doc!(),
@@ -618,7 +619,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::DrawnMaterial) => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled) => {
             let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1053,7 +1055,8 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::SidedCurves { .. }
-        | ProfileSel::DrawnMaterial => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled => {
             // Explicit identities retain the caller's semantics. Validate through the
             // same resolver as recomputation, including reserved-role precedence.
             solidcraft_doc::profile_selection_indices(ss, sel)?;
@@ -1184,7 +1187,7 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
-/// A feature holds the default pick ([`ProfileSel::DrawnMaterial`], #33362) only where it is
+/// A feature holds the default pick ([`ProfileSel::is_drawn_material`], #33362) only where it is
 /// the default, saved when `profiles` is left out ([`default_extrude_profiles`]): a solid extrude,
 /// a revolve, a sweep, a loft's sections, a cell grid, a living hinge or a base flange. Their
 /// editors keep it while the picks are unchanged; another feature's editor (a patch, a frame
@@ -1213,7 +1216,7 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
             | FeatureKind::SheetBase { .. }
     );
     // Each must be a whole selection of the feature's own, as the walker finds them.
-    let whole = kind.profile_sels().iter().filter(|(_, sel)| **sel == ProfileSel::DrawnMaterial).count();
+    let whole = kind.profile_sels().iter().filter(|(_, sel)| sel.is_drawn_material()).count();
     if !eligible || whole != anywhere {
         return Err(bad(
             cmd,
@@ -1223,14 +1226,14 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
     Ok(())
 }
 
-/// How many `{"type": "drawn_material"}` selections a saved feature holds, at any depth.
+/// How many default picks (with or without the mark) a saved feature holds, at any depth.
 fn drawn_material_count(v: &Value) -> usize {
     let mut count = 0;
     let mut stack = vec![v];
     while let Some(v) = stack.pop() {
         match v {
             Value::Object(fields) => {
-                if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+                if matches!(fields.get("type").and_then(Value::as_str), Some("drawn_material" | "drawn_material_filled")) {
                     count += 1;
                 }
                 stack.extend(fields.values());
@@ -1260,12 +1263,13 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             }
             // The saved form of "what an extrude takes when `profiles` is left out" (#33362), as
             // Timeline Edit sends a stored selection back.
-            if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+            // It is kept as sent: an edit that leaves the profiles alone adds no mark.
+            if let Some(tag @ ("drawn_material" | "drawn_material_filled")) = fields.get("type").and_then(Value::as_str) {
                 if fields.len() != 1 {
-                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
+                    return Err(bad(cmd, format!(r#"`{{"type": "{tag}"}}` takes no other fields"#)));
                 }
                 // Which features may hold it is checked on the feature ([`check_drawn_material`]).
-                return Ok(ProfileSel::DrawnMaterial);
+                return Ok(if tag == "drawn_material" { ProfileSel::DrawnMaterial } else { ProfileSel::DrawnMaterialFilled });
             }
             if !fields.contains_key("offset_boundaries") && fields.get("type").and_then(Value::as_str) != Some("offset_boundaries") {
                 return Err(bad(
@@ -1693,8 +1697,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
-        // A cut made now gives a body's name to its largest piece (#29302).
-        f.name_kept_by = solidcraft_doc::names_pieces_by_size(f).then(Vec::new);
+        // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
+        f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
         f.touching = touching;
         f.keep_removed = keep_removed;
@@ -2541,7 +2545,7 @@ fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result
 
 /// The profiles an extrude takes when `profiles` is omitted
 /// ([`solidcraft_doc::default_profile_selection`]): `All` where that is every drawn profile,
-/// otherwise [`ProfileSel::DrawnMaterial`], which the feature works out again from the sketch on
+/// otherwise [`ProfileSel::DrawnMaterialFilled`], which the feature works out again from the sketch on
 /// every evaluation, so it follows an outline drawn again with new curves (#33362).
 pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let st = s.model.state();
@@ -2558,7 +2562,7 @@ pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let picked = saved.clone();
     match stable_one(s, sketch, ss, &mut saved, false) {
         Ok(()) if matches!(saved, ProfileSel::LinkedFaces { .. }) => saved,
-        Ok(()) => ProfileSel::DrawnMaterial,
+        Ok(()) => ProfileSel::DrawnMaterialFilled,
         Err(_) => picked,
     }
 }
@@ -8527,6 +8531,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             return Err(bad(cmd, "`from_position` needs `position` without sketch points or reference edges"));
         }
     }
+    let body = hole_body(s, p, cmd)?;
     let depth = expr(p, "depth");
     // A depth that is given but not read (a number past the range of numeric parameters, or a
     // bad text) is never "no depth": that would drill through all, or call the position off the
@@ -8596,10 +8601,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // Into the face the position lies on: against the outward normal of the face
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
                 // names the bodies it drills goes by the face of one of them where one passes
-                // through the position, never that of a body touching it there (#12066).
-                let named = match string_list(cmd, p, "participants")? {
-                    v if v.is_empty() => string_list(cmd, p, "targets")?,
-                    v => v,
+                // through the position, never that of a body touching it there (#12066). A `body`
+                // is the one the position was picked on, so its face decides among them (#36994).
+                let named = match &body {
+                    Some(body) => vec![body.clone()],
+                    None => match string_list(cmd, p, "participants")? {
+                        v if v.is_empty() => string_list(cmd, p, "targets")?,
+                        v => v,
+                    },
                 };
                 let scope: &[String] = match (named.iter().any(|b| b == "*"), &picked) {
                     (true, _) => &[],
@@ -8803,41 +8812,45 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     let mut p = p.clone();
     let targets = string_list(cmd, &p, "targets")?;
-    if p.get("participants").is_none() {
-        // The bodies to drill, as `targets` (like an extrude's): its participants.
+    // The bodies to drill, as `hole_body` checks them: `participants`, else `targets` (like an
+    // extrude's), else `body`, an empty or null `participants` naming none (#36994).
+    if string_list(cmd, &p, "participants")?.is_empty() {
         if !targets.is_empty() {
             p["participants"] = json!(targets);
-        } else if position_in_component && let Some(body) = str_(&p, "body") {
+        } else if let Some(body) = &body {
             p["participants"] = json!([body]);
-        } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
-            // Holes at the points of a sketch on a body's face drill that body (#2882): a body
-            // further along, past the face, doesn't take them. Stored, so recomputes and
-            // reopening keep the same scope.
-            p["participants"] = json!([body]);
-        } else if points.is_none()
-            && !off_face
-            && !position_in_component
-            && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
-        {
-            // A hole picked on a body of another component (a moved one, shown where it is
-            // placed) cuts that body: the pick is already in that body's frame, and the
-            // component's own bodies alone would leave nothing to cut.
-            p["participants"] = json!([body]);
-        } else if let Some(mut shown) = shown_scope_for(s, Operation::Cut) {
-            // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
-            // hidden, it drills the shown ones (not a mesh body beside a solid, which a cut that
-            // names it is refused for, #33717), stored so showing the others later changes
-            // nothing. The body whose face was picked is drilled though hidden (picked through
-            // Select Other, or hidden with the dialog open): it is the one the hole is for.
-            if !shown.is_empty()
-                && points.is_none()
+        } else if p.get("participants").is_none() {
+            if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
+                // Holes at the points of a sketch on a body's face drill that body (#2882): a body
+                // further along, past the face, doesn't take them. Stored, so recomputes and
+                // reopening keep the same scope.
+                p["participants"] = json!([body]);
+            } else if points.is_none()
+                && !off_face
                 && !position_in_component
-                && let Some(body) = hidden_body_picked_at(s, position, &shown)
+                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
             {
-                shown.push(body);
-            }
-            if !shown.is_empty() {
-                p["participants"] = json!(shown);
+                // A hole picked on a body of another component (a moved one, shown where it is
+                // placed) cuts that body: the pick is already in that body's frame, and the
+                // component's own bodies alone would leave nothing to cut.
+                p["participants"] = json!([body]);
+            } else if let Some(mut shown) = shown_scope_for(s, Operation::Cut) {
+                // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
+                // hidden, it drills the shown ones (not a mesh body beside a solid, which a cut
+                // that names it is refused for, #33717), stored so showing the others later
+                // changes nothing. The body whose face was picked is drilled though hidden (picked
+                // through Select Other, or hidden with the dialog open): it is the one the hole
+                // is for.
+                if !shown.is_empty()
+                    && points.is_none()
+                    && !position_in_component
+                    && let Some(body) = hidden_body_picked_at(s, position, &shown)
+                {
+                    shown.push(body);
+                }
+                if !shown.is_empty() {
+                    p["participants"] = json!(shown);
+                }
             }
         }
     }
@@ -8914,6 +8927,24 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
         }
         _ => Ok(()),
     }
+}
+
+/// A hole's `body` (#36994): the body its position was picked on, and the one it drills when
+/// neither `participants` nor `targets` names any. A name that no body has, or one that the
+/// bodies named leave out, is refused.
+fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
+    let Some(body) = str_(p, "body").filter(|b| !b.trim().is_empty()) else { return Ok(None) };
+    if s.model.state().body(body).is_none() {
+        return Err(bad(cmd, format!("`body`: there is no body `{}`", brief(body))));
+    }
+    let (named, key) = match string_list(cmd, p, "participants")? {
+        v if v.is_empty() => (string_list(cmd, p, "targets")?, "targets"),
+        v => (v, "participants"),
+    };
+    if !named.is_empty() && !named.iter().any(|b| b == "*" || b == body) {
+        return Err(bad(cmd, format!("`body` is `{}`, which `{key}` leaves out: name the bodies to drill in `{key}` alone", brief(body))));
+    }
+    Ok(Some(body.to_string()))
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
@@ -9118,6 +9149,10 @@ fn body_with_face_at(
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
             let tolerance = solidcraft_doc::appearance::pick_tolerance(b);
+            // Its exact box is asked first: it holds every face, and needs no display mesh made.
+            if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
+                return None;
+            }
             // A body whose display mesh lies out of reach has no face within the tolerance: the
             // scan of its triangles would drop it, so it is dropped without one (#28134).
             if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {

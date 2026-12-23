@@ -2130,6 +2130,16 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     return Ok(settled);
                 }
             }
+            // A hole that opens into a cross bore has a circle at one end only: that end, by name,
+            // so the origin follows the hole and not a point (#34468). Only when that end is the
+            // circle asked for: under a curved mouth the one circle is the hole's floor.
+            if let Some(face) = joints::face_name_at(&s.doc, &st, component, local(world), true)
+                && let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::single_rim_end(&s.doc, &st, component, local(world), &face)
+                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, x: x.clone() }), v, cmd)
+                && same_place(s, &settled, local(world))
+            {
+                return Ok(settled);
+            }
             if secondary_axis {
                 return Err(e);
             }
@@ -2170,6 +2180,11 @@ fn picked_end_centre(s: &Session, o: &JointOrigin, pick: Vec3, z: Vec3) -> Optio
     let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), x: None };
     let m = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(o.occurrence, wall)).ok()?;
     Some(Vec3::new(m[3][0], m[3][1], m[3][2]))
+}
+
+/// Whether origin `o` resolves, now, to a frame at `at` (component coordinates).
+pub(super) fn same_place(s: &Session, o: &JointOrigin, at: Vec3) -> bool {
+    joints::resolve_origin(&s.doc, &s.model.state(), o).is_ok_and(|m| Vec3::new(m[3][0], m[3][1], m[3][2]).dist(at) <= 1e-6 * at.len().max(100.0))
 }
 
 /// Whether origin `o` resolves, now, to the frame at `at` with z along `z` (component coordinates;
