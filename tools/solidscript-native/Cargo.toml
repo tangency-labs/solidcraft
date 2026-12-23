@@ -1,0 +1,37 @@
+[package]
+name = "solidscript-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Opt-in SolidScript replay and native body editing"
+
+[workspace]
+
+[dependencies]
+solidscript-lab = { path = "../solidscript" }
+solidcraft-engine = { path = "../../crates/engine", default-features = false, features = ["solidcore"] }
+solidcraft-engine-app = { path = "../../crates/engine-app" }
+solidcraft-doc = { path = "../../crates/doc", default-features = false, features = ["solidcore"] }
+solidcraft-io = { path = "../../crates/io", default-features = false }
+solidcraft-kernel = { path = "../../crates/kernel", default-features = false, features = ["solidcore"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+# Use the same shader parser revision as the parent workspace.
+[patch.crates-io]
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+
+[dev-dependencies]
+solidcraft-engine-app = { path = "../../crates/engine-app", features = ["test-support"] }
+
+# Split the large command registry across smaller compilation units.
+[profile.dev.package.solidcraft-engine]
+codegen-units = 128

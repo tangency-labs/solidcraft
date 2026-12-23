@@ -19,6 +19,10 @@ Start with [rail.solid](examples/rail.solid). Each case starts from the same sou
 
 Require the original volume within a declared absolute tolerance of 0.00001 mm³ and locations within 0.000001 mm for this analytic fixture. Measurement tolerances in the test harness do not relax the engineering constraint. An enclosure overlapping the 7 mm threshold without an exact comparison must return indeterminate. Check all Y positions are zero, all diameters and the axial span [0, 8]. Vary the stock length separately and ensure the center rule survives. Refuse a quantity of 2.5, a nonpositive diameter, overlapping holes, or an out-of-stock center in this restricted profile.
 
+## Current native fixture
+
+Use [plate.solid](examples/plate.solid) for the first executable round trip. The original volume is 120 × 36 × 8 = 34,560 mm³. A parameter edit from 8 to 10 mm and a separate 2 mm offset each produce 43,200 mm³. Only the latter carries a second feature. Collapse that result to a single native base. Another 2 mm push should yield 51,840 mm³ in both history-free and tracked modes, with one and two features respectively. A reverse edit to the original gauge must preserve the original unit and all unrelated bytes. The [native tool](../../tools/solidscript-native/README.md) documents supported inputs. The rail below remains a broader acceptance target.
+
 ## Executable milestones
 
 | Milestone | Required work | Proof before broadening |

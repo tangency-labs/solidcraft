@@ -1,0 +1,12 @@
+solidscript 1
+
+part Plate {
+    param gauge = 8mm
+    let span = 120mm
+    @id(10) stock = box(span, 36mm, gauge)
+
+    // Read the final solid, including any later direct edits.
+    check material_volume: volume(stock)
+    check economy: volume(stock) <= 45000mm3
+    require minimum: volume(stock) >= 25920mm3
+}

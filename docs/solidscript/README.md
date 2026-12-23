@@ -1,12 +1,16 @@
 # SolidScript
 
-**Draft version 1 with a standalone Rust parser**
+**Draft version 1 with a standalone parser and opt-in native part replay**
 
 A designer opens a rail in SolidCraft, moves a mounting pattern and saves. A coding agent changes the stock thickness in the same text file. Both edits must survive a clean checkout, with the original feature names, equations and engineering requirements intact. This is the release test for SolidScript.
 
 SolidScript is a proposal for the editable source of a SolidCraft design. A person or agent can edit a `.solid` file directly. The same evaluator should serve desktop, web and a headless process. A project can build in a fresh process from its files and pinned dependencies. MCP can expose the same actions for remote or interactive use.
 
-## Start with a real component
+## Run an editable part today
+
+[plate.solid](examples/plate.solid) runs through the [native tool](../../tools/solidscript-native/README.md). It demonstrates three ways to increase thickness. Change the gauge, append a face offset, or freeze the part and push the face on the frozen body. Open the native output in SolidCraft and compare the histories. The tool also supports a narrow return path for edited numeric parameters.
+
+## The rail acceptance target
 
 [Guide rail](examples/rail.solid) is the smallest end-to-end design in this proposal. The rail has five through holes, 24 mm apart. Its outside dimensions and hole diameter stay fixed when the pattern moves.
 
@@ -44,6 +48,7 @@ Open [conveyor.solid](examples/conveyor.solid) to see six definitions in one fil
 
 | Surface | Status |
 |---|---|
+| [Native replay](../../tools/solidscript-native/README.md) | Single-body box stock, cylinder cuts and joins, direct face operations, checks, native save and reopen, parameter write-back and collapse. |
 | [Standalone Rust lab](../../tools/solidscript/README.md) | File and expression trees, nested outlines and byte-preserving numeric parameter previews. It has no application dependency. |
 | [Core language](language.md) | Syntax for parts, sketches, patterns, assemblies, configurations, poses and drawings. Native operation signatures and behavior remain proposals. |
 | [Document and editor](document.md) | Proposed identity, selection, edit, validation, packaging and collaboration rules. |
@@ -52,7 +57,7 @@ Open [conveyor.solid](examples/conveyor.solid) to see six definitions in one fil
 | [Conformance](conformance.md) | Independent analytical references and implementation sequence. |
 | [Agent workflow](agent.md) | File editing, proposed CLI contract and diagnostics. |
 
-A successful parse proves only that a document has the recognized structure. The lab cannot produce a solid, enforce a requirement or open a SolidCraft design. No app file readers, defaults, runtime commands, TSX work or existing storage formats change in this experiment.
+A successful parse proves only that a document has the recognized structure. The native tool executes a smaller subset and rejects unsupported statements. The rail and conveyor are parser fixtures until their operations are bound. No app file readers, defaults, runtime commands, TSX work or existing storage formats change in this experiment.
 
 ## Architecture decisions
 

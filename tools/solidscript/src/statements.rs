@@ -97,7 +97,9 @@ impl Parser<'_> {
             self.statement(scope, &mut item)?;
             item.span.end = self.end;
             item.rhs.end = self.end;
-            if id.is_some() && matches!(item.kind, Kind::Param | Kind::Let | Kind::Require | Kind::Override | Kind::Suppress | Kind::Standard) {
+            if id.is_some()
+                && matches!(item.kind, Kind::Param | Kind::Let | Kind::Check | Kind::Require | Kind::Override | Kind::Suppress | Kind::Standard)
+            {
                 return Err(at(self.source, start, "this statement cannot have an id"));
             }
             if !item.name.is_empty() && !names.insert(item.name.clone()) {
@@ -191,14 +193,14 @@ impl Parser<'_> {
                 item.values.push(self.expression()?);
                 if word == "param" { Kind::Param } else { Kind::Let }
             }
-            "require" if !variant => {
+            "check" | "require" if !variant => {
                 if self.labeled() {
                     item.name = self.name()?.to_owned();
                     self.advance();
                     item.rhs.start = self.token().start;
                 }
                 item.values.push(self.expression()?);
-                Kind::Require
+                if word == "check" { Kind::Check } else { Kind::Require }
             }
             "sketch" if model => {
                 item.name = self.name()?.to_owned();

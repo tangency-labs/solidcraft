@@ -107,6 +107,7 @@ pub enum Kind {
     Feature,
     Entity,
     Occurrence,
+    Check,
     Require,
     Sketch,
     Constraint,
@@ -205,7 +206,7 @@ fn quantity_prefix(s: &str) -> Option<(&str, &str, &str)> {
     let unit = suffix.get(..suffix.len() - rest.len())?;
     match unit {
         "" => Some((number, "", tail)),
-        "mm" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" => Some((number, unit, rest)),
+        "mm" | "mm2" | "mm3" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" => Some((number, unit, rest)),
         // A following keyword (e.g. "at" in a dimension) is a separate token.
         _ if suffix.len() < tail.len() => Some((number, "", tail)),
         _ => None,
@@ -269,10 +270,9 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected identifier"));
         }
         match s {
-            "solidscript" | "part" | "assembly" | "drawing" | "sketch" | "true" | "false" | "param" | "let" | "require" | "fn" | "function"
-            | "for" | "while" | "loop" | "if" | "else" | "return" | "break" | "continue" | "var" | "match" | "do" | "switch" | "eval" => {
-                Err(self.error("reserved word"))
-            }
+            "solidscript" | "part" | "assembly" | "drawing" | "sketch" | "true" | "false" | "param" | "let" | "check" | "require" | "fn"
+            | "function" | "for" | "while" | "loop" | "if" | "else" | "return" | "break" | "continue" | "var" | "match" | "do" | "switch"
+            | "eval" => Err(self.error("reserved word")),
             _ => {
                 self.advance();
                 Ok(s)
@@ -481,6 +481,20 @@ mod tests {
         assert!(parse("solidscript 1\npart Rail {").is_err());
         let error = parse(&part("x = α")).unwrap_err();
         assert_eq!((error.line, error.column), (3, 5));
+    }
+
+    #[test]
+    fn measurements_and_assertions_have_separate_kinds() -> Result<(), Error> {
+        let text = part("check volume(stock); check area_limit: area(stock) < 30mm2; require capacity: volume(stock) >= 10mm3");
+        let doc = parse(&text)?;
+        assert_eq!(doc.items[0].kind, Kind::Check);
+        assert_eq!(doc.items[1].kind, Kind::Check);
+        assert_eq!(doc.items[1].name, "area_limit");
+        assert_eq!(doc.items[2].kind, Kind::Require);
+        for bad in ["check", "check bad:", "@id(1) check x", "check a: 1; require a: true"] {
+            assert!(parse(&part(bad)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

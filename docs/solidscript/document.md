@@ -1,6 +1,6 @@
 # Document, edits and persistence
 
-**Proposed contract.** This document defines behavior that must agree across a headless process, the graphical editor and an agent patching files directly. The lab implements only a literal edit against exact source bytes.
+**Proposed contract.** This document defines behavior that must agree across a headless process, the graphical editor and an agent patching files directly. The [native tool](../../tools/solidscript-native/README.md) exercises numeric edits, single-feature appends, parameter write-back and native base snapshots on a single solid.
 
 ## One owner per model
 
@@ -28,6 +28,12 @@ A native operation can expand into helper features. Record `(owner, role, elemen
 4. Evaluate in a scratch document. On a failed feature, mark its descendants blocked. Show independent diagnostics. A partial result can be inspected as a preview only.
 5. Measure the completed candidate and re-evaluate affected requirements. A failed requirement is valid work in progress. A missing or stale measurement cannot clear a release gate.
 6. Commit only against the same snapshot. A request requiring verified release must refuse a failing or indeterminate candidate. On cancellation, an intervening edit or a failed native transaction discard the candidate and its temporary handles. Every successful editing command is one undo unit.
+
+## Choosing an edit
+
+Changing a driver modifies all its consumers. A tracked direct change appends a face operation and leaves the driver alone. A history-free change applies a face operation to a frozen base in a private session, validates the result and commits a new frozen base. This last choice keeps the previous revision available for undo. A user can switch back to tracked editing by appending an operation after a base.
+
+Collapse is explicit. The native prototype keeps the old source in the original revision, validates the new native records by reopening them, and pins their content digest in the new source file. It carries over checks and refuses a collapse if an expression would lose its binding. A saved native model is a derived copy. Bringing an edited copy back into the source requires an explicit comparison and a successful rebuild.
 
 ## Editing from the viewport
 

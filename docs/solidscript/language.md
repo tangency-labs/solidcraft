@@ -1,6 +1,6 @@
 # SolidScript 1 language reference
 
-The [standalone Rust reader](../../tools/solidscript/README.md) recognizes the syntax below. Each definition, statement and expression points back to the original text. Binding names, resolving units, building native history and evaluating requirements remain proposals. No code runs when a file opens.
+The [standalone Rust reader](../../tools/solidscript/README.md) recognizes the syntax below. Each definition, statement and expression points back to the original text. The [native tool](../../tools/solidscript-native/README.md) binds and evaluates a defined single-part subset. Parsing alone executes no commands.
 
 Start with [conveyor.solid](examples/conveyor.solid). A sketch defines a ring. Two parts use ordinary features. One assembly joins the sleeve to its frame. A second assembly patterns that subassembly and provides a longer configuration. A drawing references the resulting design. The whole file can be reviewed as one change.
 
@@ -8,7 +8,7 @@ Start with [conveyor.solid](examples/conveyor.solid). A sketch defines a ring. T
 
 A UTF-8 file has one version header and one or more named definitions. Definitions share one file namespace. The host selects which definition to build or display. If a consumer needs a single target and more than one matches, require a name. Never pick a root by declaration order. The single-part API accepts exactly one part.
 
-Names match `[A-Za-z_][A-Za-z_0-9]*` and are case sensitive. The version keyword, native definition keywords, `param`, `let`, `require`, Boolean literals and control-flow words are reserved as bindings. Other words are contextual. For example, `frame = Frame()` binds an occurrence. Argument labels and members accept identifier spellings even when reserved. Function definitions, loops, callbacks and conditionals have no syntax inside native definitions. Use a pattern for repetition and a configuration for named alternatives.
+Names match `[A-Za-z_][A-Za-z_0-9]*` and are case sensitive. The version keyword, native definition keywords, `param`, `let`, `check`, `require`, Boolean literals and control-flow words are reserved as bindings. Other words are contextual. For example, `frame = Frame()` binds an occurrence. Argument labels and members accept identifier spellings even when reserved. Function definitions, loops, callbacks and conditionals have no syntax inside native definitions. Use a pattern for repetition and a configuration for named alternatives.
 
 A newline or semicolon separates statements and definitions. A closing brace may end the last statement. The version header ends at a physical newline. Each opening brace shares the line with its header. LF and CRLF are accepted. Inside parentheses and brackets newlines count as spaces. A trailing comma is legal. Outside double-quoted strings, `//` starts a line comment. Strings accept UTF-8 text and the escapes `\\`, `\"`, `\n`, `\r` and `\t`. Raw control characters in strings are errors. A patch preserves whitespace, line endings, comments and unit spelling. The proposed canonical writer uses LF and four spaces per indent.
 
@@ -45,7 +45,7 @@ arg         = [ identifier, ":" ], expr ;
 list        = expr, { ",", expr }, [ "," ] ;
 number      = uint, [ ".", uint ], [ ( "e" | "E" ), [ "+" | "-" ], uint ] ;
 uint        = digit, { digit } ;
-unit        = "mm" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" ;
+unit        = "mm" | "mm2" | "mm3" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" ;
 ```
 
 For a standalone sketch without a support, the instantiating part supplies placement. Only a static name or dotted path may be called. Both `solid.extrude(...)` and `extrude(...)` are legal spellings. Positional arguments precede named arguments. A label occurs once per call. Accesses such as `rollers[0].shaft` preserve both the index expression and the member path. Use `lo <= x && x <= hi` for two comparisons. Calls on returned functions or indexed values are errors. Direct `kernel.*` calls are reserved for future procedures.
@@ -61,7 +61,7 @@ statement   = input_decl | requirement | binding | sketch_decl | constraint
             | group | link | model_item | assembly_item | variation
             | drawing_item | call ;
 input_decl  = ( "param" | "let" ), name, "=", expr ;
-requirement = "require", [ name, ":" ], expr ;
+requirement = ( "check" | "require" ), [ name, ":" ], expr ;
 binding     = name, "=", ( "pattern", expr, "at", expr | expr, [ "at", expr ] ) ;
 sketch_decl = "sketch", name, "on", expr, block ;
 constraint  = "constrain", call | "keep", expr ;
@@ -89,7 +89,7 @@ In the tables, `n` is a new name, `r` a reference, `e` an expression and `f(...)
 
 | Scope | Syntax | Meaning |
 |---|---|---|
-| Part, assembly, sketch, drawing, sheet | `param n = e`, `let n = e`, `require [n:] e` | Public input, local expression, or persistent check |
+| Part, assembly, sketch, drawing, sheet | `param n = e`, `let n = e`, `check [n:] e`, `require [n:] e` | Input, local expression, measurement or advisory check, and required condition |
 | Part | `n = e` | History feature, reference geometry, imported body or reusable sketch instance |
 | Sketch | `n = e`, `constrain f(...)`, `keep e` | Entity, solver constraint or equation. A requirement checks the result after solving. |
 | Part, assembly | `sketch n on e { ... }` | Local sketch supported by a plane or role. An assembly sketch can drive component placement. |
@@ -144,6 +144,10 @@ opaque    = "{", balanced_text, "}" ;
 
 A stub appears in the outline with its kind, name and location. The CLI returns a failure status and refuses edit previews for files containing stubs. Unknown top-level names and malformed headers are syntax errors. A future procedure profile can define logic inside `feature` without changing the declarative part or assembly grammar.
 
+## Checks
+
+A feature is validated when constructed. An inspection reads the finished design, including any later direct edits. A measurement such as `check volume(stock)` reports a quantity. A comparison such as `check economy: volume(stock) <= 45000mm3` reports both operands and a verdict. The same comparison after `require` guards publication. The [plate fixture](examples/plate.solid) uses both. The native tool can evaluate a one-off check without changing the file. It does not execute a second copy of the design for each check.
+
 ## Proposed binding and types
 
 | Construct | Meaning and editing |
@@ -151,6 +155,7 @@ A stub appears in the outline with its kind, name and location. The CLI returns 
 | `param` | Public input with its value or default formula. A literal can be changed in place. An expression requires editing a driver or explicitly replacing the formula. |
 | `let` | Immutable local expression, retained symbolically. Re-evaluate when an input changes. |
 | Named feature | A typed native history operation. The expression must produce a feature under the current profile. Its named output and roles can be used later. |
+| `check` | Report a value or an advisory comparison. A failed advisory lets the designer continue with a warning. |
 | `require` | Persistent Boolean predicate with no construction effects. Labeled predicates have unique stable diagnostic names. Unlabeled predicates use their source location for reporting. |
 | `@id(n)` | Optional stable positive unsigned 64-bit identity for the feature within this definition. Decimal spellings with leading zeroes denote the same value. |
 

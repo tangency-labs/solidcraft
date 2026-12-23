@@ -1,6 +1,6 @@
 # File-based agent workflow
 
-**Target interface.** The commands in this page describe the intended CLI. For today's parser and edit preview, use the [lab commands](../../tools/solidscript/README.md). Existing [SolidCraft CLI options](../book/src/guide/cli-reference.md) continue to work on their supported inputs.
+**Target interface.** The commands in this page describe the intended CLI. For the current implementation use the [parser](../../tools/solidscript/README.md) or the [native tool](../../tools/solidscript-native/README.md). Existing [SolidCraft CLI options](../book/src/guide/cli-reference.md) continue to work on their supported inputs.
 
 ## Working on a design
 

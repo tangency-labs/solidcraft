@@ -1,4 +1,4 @@
-use crate::{Item, Kind, parse_file, split_quantity};
+use crate::{Definition, DefinitionKind, ExprKind, Item, Kind, SourceFile, parse_file, split_quantity};
 use std::fmt;
 
 #[derive(Debug)]
@@ -6,6 +6,9 @@ pub enum EditError {
     Stale,
     Syntax(crate::Error),
     MissingParam,
+    MissingPart,
+    InvalidFeature,
+    MissingArgument,
     Ambiguous,
     Unsupported,
     Computed,
@@ -15,12 +18,15 @@ pub enum EditError {
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stale => f.write_str("source changed since the parameter was read"),
+            Self::Stale => f.write_str("source changed since the snapshot was taken"),
             Self::Syntax(error) => write!(f, "{error}"),
+            Self::MissingPart => f.write_str("no part with that name"),
+            Self::InvalidFeature => f.write_str("expected one named feature call"),
+            Self::MissingArgument => f.write_str("unknown argument label or index"),
             Self::MissingParam => f.write_str("no parameter with that name"),
             Self::Ambiguous => f.write_str("ambiguous parameter, supply the full path"),
             Self::Unsupported => f.write_str("cannot edit a file with unsupported definitions"),
-            Self::Computed => f.write_str("parameter must contain a single numeric literal"),
+            Self::Computed => f.write_str("value must contain a single numeric literal"),
             Self::InvalidNumber => f.write_str("enter a finite number without units"),
         }
     }
@@ -53,13 +59,7 @@ fn find_param<'a>(items: &'a [Item], path: &str, qualified: bool, found: &mut Op
 
 /// Edit a parameter from an unchanged source snapshot. The caller owns persistence.
 pub fn set_literal(base: &str, current: &str, name: &str, value: &str) -> Result<String, EditError> {
-    if base != current {
-        return Err(EditError::Stale);
-    }
-    let doc = parse_file(current).map_err(EditError::Syntax)?;
-    if doc.has_stubs() {
-        return Err(EditError::Unsupported);
-    }
+    let doc = snapshot(base, current)?;
     let mut found = None;
     let scope = name.split_once('.');
     for def in &doc.definitions {
@@ -72,17 +72,104 @@ pub fn set_literal(base: &str, current: &str, name: &str, value: &str) -> Result
         }
     }
     let param = found.ok_or(EditError::MissingParam)?;
-    let rhs = current.get(param.rhs.clone()).ok_or(EditError::Computed)?;
+    replace_number(current, param.rhs.clone(), value)
+}
+
+fn snapshot(base: &str, current: &str) -> Result<SourceFile, EditError> {
+    if base != current {
+        return Err(EditError::Stale);
+    }
+    let doc = parse_file(current).map_err(EditError::Syntax)?;
+    if doc.has_stubs() {
+        return Err(EditError::Unsupported);
+    }
+    Ok(doc)
+}
+
+fn target<'a>(doc: &'a SourceFile, owner: &str) -> Result<&'a Definition, EditError> {
+    doc.definitions.iter().find(|d| d.kind == DefinitionKind::Part && d.name == owner).ok_or(EditError::MissingPart)
+}
+
+fn replace_number(current: &str, span: std::ops::Range<usize>, value: &str) -> Result<String, EditError> {
+    let start = span.start;
+    let rhs = current.get(span).ok_or(EditError::Computed)?;
+    if value.len() > crate::MAX_BYTES {
+        return Err(EditError::InvalidNumber);
+    }
     let (number, _) = split_quantity(rhs).ok_or(EditError::Computed)?;
     if split_quantity(value) != Some((value, "")) || !value.parse::<f64>().is_ok_and(f64::is_finite) {
         return Err(EditError::InvalidNumber);
     }
 
     // Both byte boundaries come from the parser. Leave even the unit separator intact.
-    let start = param.rhs.start;
+
     let mut proposed = current.to_owned();
     proposed.replace_range(start..start + number.len(), value);
     parse_file(&proposed).map_err(EditError::Syntax)?;
+    Ok(proposed)
+}
+
+fn arguments<'a>(doc: &'a SourceFile, item: &Item) -> Result<&'a [crate::Argument], EditError> {
+    if item.kind == Kind::Feature
+        && !item.name.is_empty()
+        && let [root] = item.values.as_slice()
+        && let Some(ExprKind::Call { args, .. }) = doc.expressions.get(*root).map(|expr| &expr.kind)
+    {
+        return Ok(args);
+    }
+    Err(EditError::InvalidFeature)
+}
+
+/// Update one direct call argument by label or zero-based source position.
+pub fn set_argument(base: &str, current: &str, owner: &str, feature: &str, argument: &str, value: &str) -> Result<String, EditError> {
+    let doc = snapshot(base, current)?;
+    let part = target(&doc, owner)?;
+    let item = part.items.iter().find(|item| item.name == feature).ok_or(EditError::InvalidFeature)?;
+    let args = arguments(&doc, item)?;
+    let arg = if argument.bytes().all(|b| b.is_ascii_digit()) {
+        argument.parse::<usize>().ok().and_then(|index| args.get(index))
+    } else {
+        args.iter().find(|a| a.label.as_deref() == Some(argument))
+    }
+    .ok_or(EditError::MissingArgument)?;
+    let expr = doc.expressions.get(arg.value).ok_or(EditError::Computed)?;
+    replace_number(current, expr.span.clone(), value)
+}
+
+fn line_indent(prefix: &str) -> Option<&str> {
+    prefix.rsplit('\n').next().filter(|s| s.trim_matches([' ', '\t']).is_empty())
+}
+
+/// Append one call without reformatting the part or moving its closing trivia.
+pub fn append_feature(base: &str, current: &str, owner: &str, statement: &str) -> Result<String, EditError> {
+    let doc = snapshot(base, current)?;
+    let part = target(&doc, owner)?;
+    let statement = statement.trim_matches([' ', '\t']);
+    if statement.len() > crate::MAX_BYTES || statement.contains(['\r', '\n']) {
+        return Err(EditError::InvalidFeature);
+    }
+    let prefix = current.get(..part.body.end).ok_or(EditError::MissingPart)?;
+    let newline = if prefix.contains("\r\n") { "\r\n" } else { "\n" };
+    let closing = line_indent(prefix);
+    let at = prefix.len() - closing.map_or(0, str::len);
+    let leading = if closing.is_some() { "" } else { newline };
+    let outer = current.get(..part.span.start).and_then(line_indent).unwrap_or_default();
+    let fallback = format!("{outer}  ");
+    let indent = part.items.iter().rev().find_map(|item| current.get(..item.span.start).and_then(line_indent)).unwrap_or(&fallback);
+    let tail = if closing.is_none() { outer } else { "" };
+    let mut proposed = current.to_owned();
+    proposed.insert_str(at, &format!("{leading}{indent}{statement}{newline}{tail}"));
+
+    // Require the parser to consume exactly the supplied bytes as one new item.
+    // This also rejects trailing comments, extra separators and scope escapes.
+    let reopened = parse_file(&proposed).map_err(EditError::Syntax)?;
+    let updated = target(&reopened, owner)?;
+    let added = updated.items.last().ok_or(EditError::InvalidFeature)?;
+    let start = at + leading.len() + indent.len();
+    if updated.items.len() != part.items.len() + 1 || added.span != (start..start + statement.len()) {
+        return Err(EditError::InvalidFeature);
+    }
+    arguments(&reopened, added)?;
     Ok(proposed)
 }
 
@@ -159,5 +246,49 @@ mod tests {
     fn stub_blocks_even_an_unrelated_edit() {
         let src = part("2mm") + "study Strength of Rail {\nload = 120N\n}\n";
         assert!(matches!(set_literal(&src, &src, "Rail.span", "5"), Err(EditError::Unsupported)));
+    }
+
+    const SRC: &str =
+        "solidscript 1\r\npart Plate {\r\n\tparam span = 7mm\r\n\t@id(10) stock = box(span, 8mm, 2 * span) // ±\r\n}\r\npart Other {}\r\n";
+    const ADD: &str = "@id(22) raised = solid.offset_face(faces: [stock.top], distance: -2  mm)";
+
+    #[test]
+    fn append_and_adjust_are_byte_reversible() {
+        let next = append_feature(SRC, SRC, "Plate", ADD).unwrap();
+        assert_eq!(next, SRC.replacen("}", &format!("\t{ADD}\r\n}}"), 1));
+        let edit = set_argument(&next, &next, "Plate", "raised", "distance", "4.5").unwrap();
+        assert_eq!(edit, next.replace("-2  mm", "4.5  mm"));
+        assert_eq!(set_argument(&edit, &edit, "Plate", "raised", "1", "-2").unwrap(), next);
+        assert_eq!(set_argument(SRC, SRC, "Plate", "stock", "1", "6").unwrap(), SRC.replace("8mm", "6mm"));
+    }
+
+    #[test]
+    fn append_rejects_collisions_injection_and_wrong_scope() {
+        for bad in [
+            "stock = box()",
+            "@id(10) other = box()",
+            "x = box(); y = box()",
+            "x = box() //",
+            "x = box()\n}",
+            "let x = box()",
+            "x = 42",
+            "x = box() } part X { y = box()",
+        ] {
+            assert!(append_feature(SRC, SRC, "Plate", bad).is_err(), "{bad}");
+        }
+        assert!(append_feature(SRC, SRC, "Absent", ADD).is_err());
+        assert!(append_feature(SRC, "", "Plate", ADD).is_err());
+        let stub = format!("{SRC}study Strength of Plate {{}}");
+        assert!(matches!(append_feature(&stub, &stub, "Plate", ADD), Err(EditError::Unsupported)));
+    }
+
+    #[test]
+    fn arguments_reject_references_formulas_and_bad_selectors() {
+        for arg in ["0", "2", "3", "-1", "+1", "span", ""] {
+            assert!(set_argument(SRC, SRC, "Plate", "stock", arg, "7").is_err(), "{arg}");
+        }
+        assert!(set_argument(SRC, SRC, "Plate", "stock", "1", "2,3").is_err());
+        assert!(set_argument(SRC, SRC, "Plate", "span", "0", "2").is_err());
+        assert!(set_argument(SRC, "", "Plate", "stock", "1", "2").is_err());
     }
 }
