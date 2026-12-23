@@ -1885,6 +1885,7 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
         ("pointed", &[(150.0, 0.0), (100.0, 1.0)][..]),
         ("split", &[(150.0, 0.0), (150.0, 0.5), (150.0, 1.0), (125.0, 1.0), (100.0, 1.0)][..]),
         ("past the tangent line", &[(150.0, 0.0), (150.0, 3.5), (100.0, 3.5)][..]),
+        ("cut out from inside the relief's width on", &[(150.0, 0.0), (150.0, 1.0), (100.5, 1.0), (100.5, 40.0)][..]),
         ("cut into the bend", &[(150.0, 0.0), (150.0, 1.0), (90.0, 1.0), (90.0, 20.0)][..]),
     ] {
         let dev = build(&past(strip));
@@ -1915,19 +1916,20 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
     let lines = |pts: &[(f64, f64)]| -> Vec<Seg2> {
         pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect()
     };
-    // A side at 45 degrees from (110, 0) to (70, 40): a 0.5 mm round there touches it and the front
+    // A side at 45 degrees from (105, 0) to (65, 40): a 0.5 mm round there touches it and the front
     // 0.5 (1 + sqrt 2) from the corner.
     let back = 0.5 * (1.0 + SQRT_2);
-    let on_the_side = Vec2::new(110.0 - back * FRAC_1_SQRT_2, back * FRAC_1_SQRT_2);
+    let on_the_side = Vec2::new(105.0 - back * FRAC_1_SQRT_2, back * FRAC_1_SQRT_2);
     let round = [
-        Seg2::Arc { center: Vec2::new(110.0 - back, 0.5), radius: 0.5, start: -FRAC_PI_2, sweep: 0.75 * PI },
-        Seg2::Line { a: on_the_side, b: Vec2::new(70.0, 40.0) },
+        Seg2::Arc { center: Vec2::new(105.0 - back, 0.5), radius: 0.5, start: -FRAC_PI_2, sweep: 0.75 * PI },
+        Seg2::Line { a: on_the_side, b: Vec2::new(65.0, 40.0) },
     ];
     for (what, side) in [
-        ("sharp", lines(&[(110.0, 0.0), (70.0, 40.0)])),
-        ("split", lines(&[(110.0, 0.0), (109.0, 1.0), (70.0, 40.0)])),
-        ("chamfered", lines(&[(109.0, 0.0), (109.3, 0.7), (70.0, 40.0)])),
+        ("sharp", lines(&[(105.0, 0.0), (65.0, 40.0)])),
+        ("split", lines(&[(105.0, 0.0), (104.0, 1.0), (65.0, 40.0)])),
+        ("chamfered", lines(&[(104.0, 0.0), (104.3, 0.7), (65.0, 40.0)])),
         ("rounded", round.to_vec()),
+        ("chamfered, over the bend's end in the band", lines(&[(102.6, 0.0), (102.9, 0.7), (63.6, 40.0)])),
     ] {
         let dev = corner(&side);
         assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");

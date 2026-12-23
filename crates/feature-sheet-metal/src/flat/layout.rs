@@ -1448,9 +1448,14 @@ fn add_zone(
         // bend's to trim (#37295).
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
         let origins = out.panels.get(panel).and_then(Option::as_ref).and_then(|flat| flat.origins.first()).map(Vec::as_slice).unwrap_or_default();
-        let overhang = |u: f64, out_dir: f64, slot_depth: f64| {
+        // Its relief's slot is the bend's end too: what lies beside it there is cut off.
+        let overhang = |r: &Relief, u: f64, out_dir: f64, slot_depth: f64| {
+            let width = match *r {
+                Relief::Slot { width, .. } | Relief::Obround { width, .. } => width.max(0.0),
+                _ => 0.0,
+            };
             let inner = line - sign * (slot_depth + 2.0 * EDGE_TOL);
-            Overhang::of(region, origins, region_place, frame, (inner, line + depth), line, u, out_dir)
+            Overhang::of(region, origins, region_place, frame, (inner, line + depth), line, u + width * out_dir, out_dir)
         };
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
@@ -1464,7 +1469,7 @@ fn add_zone(
                 (None, None) => None,
             };
             (if out_dir < 0.0 { keeps[0] } else { keeps[1] })
-                || overhang(u, out_dir, slot_depth).strip
+                || overhang(r, u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
@@ -1482,11 +1487,11 @@ fn add_zone(
                 run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
             };
             let (at_start, at_end) = (trimmed(&bend.relief.0, u0 - lo, u0, -1.0), trimmed(&bend.relief.1, hi - u1, u1, 1.0));
-            for (end, at, u, out_dir) in [(0, at_start, u0, -1.0), (1, at_end, u1, 1.0)] {
+            for (end, at, relief, u, out_dir) in [(0, at_start, &bend.relief.0, u0, -1.0), (1, at_end, &bend.relief.1, u1, 1.0)] {
                 if !at {
                     continue;
                 }
-                if !overhang(u, out_dir, 0.0).closed {
+                if !overhang(relief, u, out_dir, 0.0).closed {
                     out.trimmed_corners.push((j, panel, u));
                 }
                 out.overhangs.push((j, side_no, end));
@@ -2507,8 +2512,11 @@ impl Course {
                     sides += usize::from(i < last && at > Self::STRAIGHT)
                         + usize::from(i > 1 && along > Self::STRAIGHT) * if along > 0.75 * PI { 2 } else { 1 };
                 }
+                // Back along the bend (at less than 1 : 2) to a cut-out's inner corner past the
+                // tangent line, round an end of the strip's own: a closed corner's side is steeper.
                 let ((u0, d0), (u1, d1)) = (place(back - 1), place(back));
-                let along_the_bend = sides > 1 && (u1 - u0).abs() > (d1 - d0).abs();
+                let turns_in = within(place(last).1) && turns(last).0 < -Self::STRAIGHT;
+                let along_the_bend = turns_in && sides > 1 && (u1 - u0).abs() > 2.0 * (d1 - d0).abs();
                 let on_the_tangent_line = (back..=last).any(|i| within(place(i).1) && place(i).1 > tangent - EDGE_TOL);
                 found.push(match () {
                     () if inner_corner || along_the_bend => Return::Strip,
@@ -2522,7 +2530,8 @@ impl Course {
 }
 
 impl Overhang {
-    /// Of `region` (its outer loop's edges from `origins`) past `u` the way of `out_dir`, between
+    /// Of `region` (its outer loop's edges from `origins`) past `u` (where the bend's end and its
+    /// relief end) the way of `out_dir`, between
     /// the two lines `band` across the bend, the one on the panel's side first; `line` is the
     /// panel's tangent line.
     fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), line: f64, u: f64, out_dir: f64) -> Self {
