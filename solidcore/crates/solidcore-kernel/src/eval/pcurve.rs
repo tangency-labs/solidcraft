@@ -1276,6 +1276,29 @@ pub fn on_edge_interval([a, b]: [f64; 2], [t0, t1]: [f64; 2]) -> bool {
     (a - t0).abs() <= slack && (b - t1).abs() <= slack
 }
 
+/// How many times `tolerance` the pcurve `made` on `surface` runs from `edge` at the same
+/// parameter, at the most, from samples in every knot span: a pcurve can lie on its edge and still
+/// run ahead of it in one short span. Infinite where neither can be evaluated.
+#[must_use]
+pub fn widest_gap(surface: &SurfaceEval, edge: &CurveEval, made: &Curve2, tolerance: f64) -> f64 {
+    const STEPS: i32 = 8;
+    let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = made;
+    let gap = |t: f64| {
+        let on = surface.point(eval(made, t)?)?;
+        Some((edge.point(t)? - on).length())
+    };
+    let widest = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter(|(a, b)| a < b)
+        .flat_map(|(&a, &b)| {
+            (0..=STEPS).map(move |i| a + (b - a) * (f64::from(i) / f64::from(STEPS)))
+        })
+        .filter_map(gap)
+        .reduce(f64::max);
+    widest.map_or(f64::INFINITY, |gap| gap / tolerance.max(f64::MIN_POSITIVE))
+}
+
 /// A producer's own pcurve on the use's interval ([`on_edge_interval`]). Its structure is checked by
 /// the caller, as a record.
 fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
