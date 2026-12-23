@@ -320,9 +320,11 @@ impl Product {
                     disabled_reason: None,
                     pressed: Some(app.preferences.history_sketch_contents),
                 }))
+                // The view buttons and the 2D options work in the bottom row only: History at a side, floating or in its own window offers none.
                 .chain(
                     self.header_actions()
                         .into_iter()
+                        .filter(|_| !crate::timeline::history_is_list(app))
                         .filter(|spec| [TIMELINE_SETTINGS, TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&spec.id.0.as_str()))
                         .map(|spec| RuntimeAction {
                             id: spec.id,

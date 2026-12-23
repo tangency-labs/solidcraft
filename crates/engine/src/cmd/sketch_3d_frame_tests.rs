@@ -560,6 +560,27 @@ fn rests_on_xy_with_3d_on(s: &Session, sketch: u64) -> bool {
         .is_some_and(|f| matches!(&f.kind, FeatureKind::Sketch { plane: PlaneRef::Origin { name }, sketch } if name == "XY" && sketch.view.three_d))
 }
 
+/// A plane picked for a sketch that was started by 3D Sketch is that sketch's plane from then on, so
+/// its tools stop following the view. One undo takes back the plane and that together.
+#[test]
+fn redefining_a_3d_sketchs_plane_says_the_plane_was_chosen_in_one_undo_step() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let unchosen = |s: &Session| s.doc.sketch(sketch).unwrap().view.no_plane_chosen;
+    assert!(unchosen(&s) && rests_on_xy_with_3d_on(&s, sketch));
+    let undo = s.undo.len();
+    // Also where the picked plane is the one it was on.
+    for plane in ["XZ", "XY"] {
+        run(&mut s, "sketch.redefine", json!({"sketch": sketch, "plane": plane}));
+        assert!(!unchosen(&s), "{plane} was picked");
+        assert!(s.doc.sketch(sketch).unwrap().view.three_d, "it is still a 3D sketch");
+        assert_eq!((rests_on_xy_with_3d_on(&s, sketch), s.undo.len()), (plane == "XY", undo + 1), "{plane}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(unchosen(&s) && rests_on_xy_with_3d_on(&s, sketch), "one undo brings both back");
+    }
+}
+
 #[test]
 fn create3d_starts_a_3d_sketch_with_no_plane_in_one_undo_step() {
     let mut s = Session::default();
@@ -571,6 +592,7 @@ fn create3d_starts_a_3d_sketch_with_no_plane_in_one_undo_step() {
     assert_eq!(s.active_sketch, Some(sketch), "the new sketch is the one being edited");
     assert_eq!(s.undo.len(), undo + 1, "the sketch and its 3D option are one undo step");
     assert!(rests_on_xy_with_3d_on(&s, sketch));
+    assert!(s.doc.sketch(sketch).unwrap().view.no_plane_chosen, "and says nobody chose that plane");
     // The 3D tools are offered at once: no plane to pick, no option to turn on.
     for id in ["sketch.line3d", "sketch.spline3d", "sketch.arc3d", "sketch.point3d"] {
         let info = crate::cmd::find_command(id).unwrap().info(&s);
