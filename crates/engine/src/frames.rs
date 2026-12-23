@@ -68,6 +68,15 @@ enum K {
     /// (else of the body it names), whether or not it lies on a body: a point in the air or a
     /// plane origin off the surface has no body under it to find the frame by.
     Plane,
+    /// What a surface extension runs up to (`surface.extend`'s `up_to`), which it reads in its
+    /// sheet's frame (#32918): a plane given by its place, as [`K::Plane`] (into the frame of the
+    /// first pick, the sheet's edge); a plane the design names, by its name (the extension finds
+    /// it again each time in its component, following its edits, and takes it into the sheet's
+    /// frame); a face `{body, point}`, the point a pick on that body, into its own frame
+    /// (the extension moves the body into the sheet's frame itself); a whole body `{body}`, by its
+    /// own name, neither of them a further placement of its part (refused: it would be read at
+    /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
+    UpTo,
     /// A body name, or a list of them.
     Body,
     /// Points on a combine's tools (one, or a list): into the frame of the body `target` names
@@ -138,6 +147,10 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// Commands of which [`table`] maps only the face picks: the rest of their geometry goes into the
+/// active component's frame with the feature, as for a command with no entry.
+const FACE_PICKS_ONLY: [&str; 2] = ["solid.pattern.rectangular", "solid.pattern.circular"];
+
 /// The keys whose values name bodies, wherever they are in a command's params: a body name given
 /// with spaces around it is looked up without them. Every `Body` key of `table` is here.
 pub(crate) const BODY_NAME_KEYS: &[&str] = &[
@@ -202,7 +215,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
@@ -213,6 +226,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
+        // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
+        // (`FACE_PICKS_ONLY`).
+        "solid.pattern.rectangular" | "solid.pattern.circular" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
         // surface as the tool body has it, so a tool face is found only on a body placed with the
@@ -228,6 +244,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.emboss" => &[("face", Make)],
         "solid.dome" => &[("face", Pick), ("body", Body)],
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
+        "solid.parting_draft" => &[("plane", Plane), ("exclude", Picks), ("body", Body)],
         "solid.press_pull" => &[("face", Pick), ("edges", Picks), ("body", Body), ("face_body", Body)],
         "solid.replace_face" => &[("faces", Picks), ("target_face", Pick), ("target", Plane), ("body", Body)],
         // A dogbone's edges, its faces and the bit's axis, all in the frame of the body picked.
@@ -241,11 +258,18 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
         "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
+        "surface.edit_face" => &[("face", Pick), ("body", Body)],
+        // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.
+        "form.edit_face" => &[("face", Pick), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
+        // edges go there, and what it runs up to is read from there (`K::UpTo`).
+        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -285,6 +309,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
+        // A helix's face and its start and end points (`{point}`; an `{angle}` stays as it is).
+        "sketch.helix" => &[("face", Here), ("start", Here), ("end", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         "surface.offset_curve" => &[("face", Here), ("from", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
@@ -322,7 +348,6 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.match"
             | "surface.fair"
             | "surface.morph"
-            | "surface.extend"
             | "surface.untrim"
             | "surface.blend"
             | "surface.patch"
@@ -910,6 +935,14 @@ impl Mapper<'_> {
                 out.insert((*k).to_string(), s.clone());
             }
         }
+        // A centre given beside the corner goes into the component with it, so the command
+        // compares the two in one frame.
+        if key == "corner"
+            && let Some(centre) = obj.get("center")
+            && let Some(centre) = self.make(centre)
+        {
+            out.insert("center".to_string(), centre);
+        }
         out.insert(key.to_string(), Value::Array(point));
         true
     }
@@ -1176,6 +1209,36 @@ impl Mapper<'_> {
             }
         }
         Some(Value::Object(m))
+    }
+
+    /// [`K::UpTo`]: what a surface extension runs up to.
+    fn up_to(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let o = match v {
+            Value::String(word) if matches!(word.trim(), "bounds" | "each_other") => return None,
+            // A plane the design names stays its name: a copy of where it is now would not follow it.
+            Value::String(_) | Value::Number(_) => return None,
+            Value::Object(o) if o.contains_key("body") => o,
+            _ => return self.limit(v, body),
+        };
+        let target = o.get("body").and_then(Value::as_str)?.to_string();
+        // The extension reads the target where it is shown from the sheet, through their
+        // components' placements: a further placement of either (`Stop (Part:2)`) would be read
+        // at its component's first one.
+        let further = |m: &Self, name: &str| m.f.bodies(m.s).iter().any(|(world, own, _)| world == name && own != name);
+        if further(self, &target) || body.is_some_and(|sheet| further(self, sheet)) {
+            refuse(
+                "a surface extends up to a body or face only between the first placements of their parts: pick the sheet and the target on those, or extend by a distance or up to a plane",
+            );
+            return None;
+        }
+        if o.get("point").is_some_and(|p| !p.is_null()) {
+            // A pick on the target's face: into the target's frame, its name the component's own.
+            return self.picks(v, Some(&target));
+        }
+        let own = self.own_name(&target)?;
+        let mut out = o.clone();
+        out.insert("body".into(), Value::String(own));
+        Some(Value::Object(out))
     }
 
     fn plane(&mut self, v: &Value) -> Option<Value> {
@@ -1532,7 +1595,8 @@ impl Nested {
         });
         if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
+            let maps = |i: &str| !FACE_PICKS_ONLY.contains(&i) && table(i).iter().any(|(_, k)| *k != PendingPicks);
+            MAPPED.with(|m| m.set(inner.is_none_or(maps)));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)
@@ -1719,7 +1783,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane | HerePlanes) => {}
+            Some(Pick | Picks | ToolFace | Plane | UpTo | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -1844,9 +1908,13 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         return Ok(None);
     }
     // A move of bodies in differently turned frames keeps its world vectors: `solid.move` splits
-    // it by frame and maps each part itself (`split_move`).
-    if id == "solid.move" && split_move(s, params)?.is_some() {
-        return Ok(None);
+    // it by frame and maps each part itself (`split_move`). The bodies welded to them move along
+    // (`with_welded`), so a weld across frames splits the move too, and is not mapped here first.
+    if id == "solid.move" {
+        let welded = crate::cmd::with_welded(s, params, "moved").map(|(p, _)| p);
+        if split_move(s, welded.as_ref().unwrap_or(params))?.is_some() {
+            return Ok(None);
+        }
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
@@ -2302,6 +2370,15 @@ fn map_local_with_input(
     let mut m =
         Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
+    // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
+    // body's frame too.
+    let body = body.or_else(|| {
+        let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
+            [b] => Some(b.name.clone()),
+            _ => None,
+        };
+        (id == "solid.parting_draft").then(|| input.map_or_else(|| only(&s.model.state()), only)).flatten()
+    });
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
     // the old pick in that body's frame when the position is actually on a placed face.
@@ -2313,6 +2390,25 @@ fn map_local_with_input(
                     position.as_array().is_some_and(|coordinates| coordinates.iter().any(Value::is_string))
                         || (body.is_some() && crate::params::vec3(position).is_some_and(|p| frame_at(s, world, &m.f, p, None, None).is_none()))
                 })));
+    // Two placements of one component have the same definition body. Compare
+    // their displayed names before either point is mapped into that definition.
+    if id == "solid.fillet"
+        && body.is_none()
+        && let Some([a, b]) = obj.get("between_faces").and_then(Value::as_array).map(Vec::as_slice)
+    {
+        let placement = |face: &Value| {
+            let Ok(crate::cmd::FaceRefForm::Point(point)) = crate::cmd::face_ref_form(face) else { return None };
+            let mut shown = Vec::new();
+            frame_at(s, world, &m.f, point, None, Some(&mut shown))?;
+            Some(shown)
+        };
+        if let (Some(first), Some(second)) = (placement(a), placement(b))
+            && (first.len() != 1 || first != second)
+        {
+            refuse("pick both faces on one solid in the same placement or give `body`");
+            return None;
+        }
+    }
     if id == "solid.vertex_chamfer"
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
@@ -2420,7 +2516,7 @@ fn map_local_with_input(
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane | ActivePicks);
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | Here | HerePlane | ActivePicks);
             if is_pick != pass {
                 continue;
             }
@@ -2549,6 +2645,7 @@ fn map_local_with_input(
                     tool
                 }
                 Plane => m.limit(v, body.as_deref()),
+                UpTo => m.up_to(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {

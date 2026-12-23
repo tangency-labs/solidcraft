@@ -152,9 +152,6 @@ impl Sketch {
         let CurveKind::Spline { pts, periodic, control, nurbs, .. } = &curve.kind else {
             return Err(SketchError::WrongKind(curve.id.clone(), "only a spline has points to remove".into()));
         };
-        if *control && self.curves.iter().any(|guide| guide.spline_control_polygon_of.as_deref() == Some(curve.id.as_str())) {
-            return Err(SketchError::Invalid("remove the control polygon before removing a spline point".into()));
-        }
         if *control && *periodic {
             return Err(SketchError::Invalid("not supported yet: removing a control point from a closed control spline".into()));
         }
@@ -188,9 +185,10 @@ impl Sketch {
         if pts.len() < if periodic { 5 } else { 3 } {
             return Err(SketchError::Invalid(format!("a spline keeps at least {} points", if periodic { 3 } else { 2 })));
         }
-        // The spline's own tangent handle lines (#6502) are part of it, not other geometry.
+        // The spline's own tangent handle lines (#6502) and control polygon sides are part of it,
+        // not other geometry.
         let spline_id = curve.id.clone();
-        let own = |c: &crate::model::Curve| c.spline_handle_of.as_deref() == Some(spline_id.as_str());
+        let own = |c: &crate::model::Curve| c.spline_guide_owner() == Some(spline_id.as_str());
         if !periodic && (at == 0 || at == last) {
             let joined = self.curves.iter().enumerate().any(|(i, c)| i != ci && !own(c) && c.kind.uses(p))
                 || self.constraints.iter().any(|k| {
@@ -203,6 +201,20 @@ impl Sketch {
                 ));
             }
         }
+        // A control polygon (#34855) follows the spline: the sides at the point go, and an inner
+        // point's two neighbours get one side across it. The other sides stay, with their names
+        // and the constraints on them.
+        let sides: Vec<usize> = self
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.spline_control_polygon_of.as_deref() == Some(spline_id.as_str()) && c.kind.uses(p))
+            .map(|(i, _)| i)
+            .collect();
+        let across = if sides.is_empty() || at == 0 || at == last { None } else { pts.get(at - 1).copied().zip(pts.get(at + 1).copied()) };
+        if across.is_some_and(|(a, b)| a == b) {
+            return Err(SketchError::Invalid("removing that point would put the same control point twice in a row; remove another one".into()));
+        }
         let mut left = pts;
         left.remove(at);
         if periodic {
@@ -210,6 +222,10 @@ impl Sketch {
                 left.iter().map(|i| self.point(*i).ok_or_else(|| SketchError::Unknown(format!("point {i}")))).collect::<Result<_>>()?;
             crate::periodic::validate_periodic_points(&pos)?;
         }
+        let across = match across {
+            Some((a, b)) => Some((a, b, self.fresh("h")?)),
+            None => None,
+        };
         // The point's tangent handle (#6502) goes with it: the handle point, and the construction
         // line from the point to it.
         let mut handle = None;
@@ -223,6 +239,16 @@ impl Sketch {
             let lines: Vec<usize> =
                 self.curves.iter().enumerate().filter(|(_, c)| own(c) && c.kind.uses(h) && c.kind.uses(p)).map(|(i, _)| i).collect();
             self.drop_curves(&lines);
+        }
+        if !sides.is_empty() {
+            self.drop_curves(&sides);
+        }
+        if let Some((a, b, name)) = across {
+            let line = self.add_line_pts(a, b, Some(&name))?;
+            if let Some(side) = self.curves.get_mut(line) {
+                side.construction = true;
+                side.spline_control_polygon_of = Some(spline_id.clone());
+            }
         }
         // The handle point goes unless something else still uses it; removed with `p` in one go,
         // so neither index shifts under the other.

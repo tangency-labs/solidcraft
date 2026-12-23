@@ -134,6 +134,9 @@ pub struct State {
     /// See [`Self::set_clipboard_shortcuts`].
     clipboard_shortcuts: bool,
 
+    /// The IME cursor area that the IME was last told, if it still has it.
+    ///
+    /// Reset when the IME may have lost it, so that it is sent again.
     ime_cursor_rect_px: Option<egui::Rect>,
     old_ime_purpose: egui::IMEPurpose,
 
@@ -492,7 +495,10 @@ impl State {
                 };
 
                 self.egui_input.focused = focused;
-                if !focused {
+                if focused {
+                    // The IME may have forgotten the cursor area while the window was unfocused.
+                    self.ime_cursor_rect_px = None;
+                } else {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
                     self.modifiers = egui::Modifiers::default();
                 }
@@ -580,7 +586,6 @@ impl State {
             | WindowEvent::Destroyed
             | WindowEvent::Occluded(_)
             | WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
             | WindowEvent::TouchpadPressure { .. }
             | WindowEvent::CloseRequested => EventResponse {
                 repaint: true,
@@ -589,6 +594,8 @@ impl State {
 
             // Things we completely ignore:
             WindowEvent::ActivationTokenDone { .. }
+            // No new frame needed: the compositor shows the last frame at the new position.
+            | WindowEvent::Moved(_)
             | WindowEvent::AxisMotion { .. }
             | WindowEvent::DoubleTapGesture { .. } => EventResponse {
                 repaint: false,
@@ -784,7 +791,12 @@ impl State {
             // [`winit::event::Ime::Enabled`] means different things in X11 and
             // Wayland, but it doesn't matter to us.
             // See <https://github.com/rust-windowing/winit/issues/2498>
-            winit::event::Ime::Enabled | winit::event::Ime::Disabled => {}
+            winit::event::Ime::Enabled => {
+                // A newly enabled IME doesn't know the cursor area yet. On Wayland, for example,
+                // enabling the text input resets its state.
+                self.ime_cursor_rect_px = None;
+            }
+            winit::event::Ime::Disabled => {}
             winit::event::Ime::Preedit(text, active_range_bytes) => {
                 let active_range_chars = match *active_range_bytes {
                     Some((start_bytes, end_bytes)) => {
@@ -1235,6 +1247,7 @@ impl State {
             accesskit_update,
             num_completed_passes: _,    // `egui::Context::run` handles this
             request_discard_reasons: _, // `egui::Context::run` handles this
+            embedded_views: _,          // eframe's `EmbeddedViews` handles this
         } = platform_output;
 
         for command in commands {
@@ -1272,6 +1285,7 @@ impl State {
 
             profiling::scope!("set_ime_allowed");
             window.set_ime_allowed(allow_ime);
+            self.ime_cursor_rect_px = None;
         }
 
         if let Some(ime) = ime {
@@ -1281,6 +1295,7 @@ impl State {
 
                 window.set_ime_allowed(false);
                 window.set_ime_allowed(true);
+                self.ime_cursor_rect_px = None;
             }
 
             if ime.purpose != self.old_ime_purpose {
@@ -1290,9 +1305,10 @@ impl State {
 
             let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
             let ime_cursor_rect_px = pixels_per_point * ime.cursor_rect;
-            if self.ime_cursor_rect_px != Some(ime_cursor_rect_px)
-                || self.egui_ctx.input(|i| !i.events.is_empty())
-            {
+            // Only when it changed, or the IME may have lost it. Calling `set_ime_cursor_area` in
+            // every frame would repaint in every frame on Wayland, where winit answers each call
+            // with an `Ime::Preedit`.
+            if self.ime_cursor_rect_px != Some(ime_cursor_rect_px) {
                 self.ime_cursor_rect_px = Some(ime_cursor_rect_px);
                 profiling::scope!("set_ime_cursor_area");
                 window.set_ime_cursor_area(
@@ -1483,13 +1499,16 @@ pub fn update_viewport_info(
         None
     };
 
-    let monitor_size = {
-        profiling::scope!("monitor_size");
+    let (monitor_size, monitor_refresh_rate) = {
+        profiling::scope!("monitor");
         if let Some(monitor) = window.current_monitor() {
             let size = monitor.size().to_logical::<f32>(pixels_per_point.into());
-            Some(egui::vec2(size.width, size.height))
+            let refresh_rate = monitor
+                .refresh_rate_millihertz()
+                .map(|millihertz| millihertz as f32 / 1000.0);
+            (Some(egui::vec2(size.width, size.height)), refresh_rate)
         } else {
-            None
+            (None, None)
         }
     };
 
@@ -1497,6 +1516,7 @@ pub fn update_viewport_info(
     viewport_info.native_pixels_per_point = Some(window.scale_factor() as f32);
 
     viewport_info.monitor_size = monitor_size;
+    viewport_info.monitor_refresh_rate = monitor_refresh_rate;
     viewport_info.inner_rect = inner_rect;
     viewport_info.outer_rect = outer_rect;
 
@@ -2233,9 +2253,11 @@ fn to_winit_ime_purpose(purpose: egui::IMEPurpose) -> winit::window::ImePurpose 
     }
 }
 
-/// Build and intitlaize a window.
+/// Build and initialize a window.
 ///
-/// Wrapper around `create_winit_window_builder` and `apply_viewport_builder_to_window`.
+/// This creates [`winit::window::WindowAttributes`] from the [`ViewportBuilder`],
+/// creates the window, and applies the remaining viewport settings with
+/// [`apply_viewport_builder_to_window`].
 ///
 /// # Errors
 /// Possible causes of error include denied permission, incompatible system, and lack of memory.
@@ -2554,7 +2576,8 @@ fn to_winit_icon(icon: &egui::IconData) -> Option<winit::window::Icon> {
     }
 }
 
-/// Applies what `create_winit_window_builder` couldn't
+/// Applies the viewport settings that could not be included in the initial
+/// [`winit::window::WindowAttributes`].
 pub fn apply_viewport_builder_to_window(
     egui_ctx: &egui::Context,
     window: &Window,
@@ -2567,7 +2590,7 @@ pub fn apply_viewport_builder_to_window(
     }
 
     {
-        // In `create_winit_window_builder` we didn't know
+        // Before creating the window we didn't know
         // on what monitor the window would appear, so we didn't know
         // how to translate egui ui point to native physical pixels.
         // Now we do know:
