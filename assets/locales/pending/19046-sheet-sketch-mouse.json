@@ -1,6 +1,7 @@
 {
   "en": {
     "cmd.sketch_dimension_value": "Change Dimension Value",
+    "sketch_sheet.dimension_gone": "The sketch has changed. Open the dimension again.",
     "sketch_sheet.sizes_in_view": "Sizes are the model’s, drawn at the view’s scale.",
     "sketch_sheet.sizes_on_paper": "Sizes are the printed ones.",
     "sketch_sheet.view_not_drawn": "This sketch’s view isn’t drawn, so the sketch can’t be shown.",
@@ -21,6 +22,7 @@
   },
   "ar": {
     "cmd.sketch_dimension_value": "تغيير قيمة البُعد",
+    "sketch_sheet.dimension_gone": "تغيّر الرسم. افتح البُعد مرة أخرى.",
     "sketch_sheet.sizes_in_view": "المقاسات هي مقاسات النموذج، وتُرسم بمقياس المسقط.",
     "sketch_sheet.sizes_on_paper": "المقاسات كما تُطبع على الورقة.",
     "sketch_sheet.view_not_drawn": "لم يُرسم مسقط هذا الرسم، لذا لا يمكن إظهار الرسم.",
@@ -41,6 +43,7 @@
   },
   "he": {
     "cmd.sketch_dimension_value": "שינוי ערך מידה",
+    "sketch_sheet.dimension_gone": "הסקיצה השתנתה. פתחו שוב את המידה.",
     "sketch_sheet.sizes_in_view": "המידות הן של המודל, ומצוירות בקנה המידה של התצוגה.",
     "sketch_sheet.sizes_on_paper": "המידות הן כפי שיודפסו על הגיליון.",
     "sketch_sheet.view_not_drawn": "התצוגה של הסקיצה הזו לא מצוירת, ולכן אי אפשר להציג את הסקיצה.",
@@ -61,6 +64,7 @@
   },
   "ja": {
     "cmd.sketch_dimension_value": "寸法値を変更",
+    "sketch_sheet.dimension_gone": "スケッチが変更されました。寸法をもう一度開いてください。",
     "sketch_sheet.sizes_in_view": "寸法はモデルの大きさで、ビューの尺度で描かれます。",
     "sketch_sheet.sizes_on_paper": "寸法はシートに印刷される大きさです。",
     "sketch_sheet.view_not_drawn": "このスケッチのビューが描画されていないため、スケッチを表示できません。",
@@ -81,6 +85,7 @@
   },
   "vi": {
     "cmd.sketch_dimension_value": "Thay đổi giá trị kích thước",
+    "sketch_sheet.dimension_gone": "Bản phác thảo đã thay đổi. Hãy mở lại kích thước.",
     "sketch_sheet.sizes_in_view": "Kích thước là của mô hình, được vẽ theo tỷ lệ của hình chiếu.",
     "sketch_sheet.sizes_on_paper": "Kích thước là kích thước in trên tờ bản vẽ.",
     "sketch_sheet.view_not_drawn": "Hình chiếu của phác thảo này chưa được vẽ nên không thể hiển thị phác thảo.",
@@ -101,6 +106,7 @@
   },
   "zh": {
     "cmd.sketch_dimension_value": "更改尺寸值",
+    "sketch_sheet.dimension_gone": "草图已更改。请重新打开该尺寸。",
     "sketch_sheet.sizes_in_view": "尺寸为模型的大小，按视图比例绘制。",
     "sketch_sheet.sizes_on_paper": "尺寸为图纸上打印的大小。",
     "sketch_sheet.view_not_drawn": "此草图所在的视图未绘制，因此无法显示草图。",
@@ -121,6 +127,7 @@
   },
   "de": {
     "cmd.sketch_dimension_value": "Maßwert ändern",
+    "sketch_sheet.dimension_gone": "Die Skizze hat sich geändert. Öffnen Sie das Maß erneut.",
     "sketch_sheet.sizes_in_view": "Maße sind die des Modells, gezeichnet im Maßstab der Ansicht.",
     "sketch_sheet.sizes_on_paper": "Maße gelten so, wie sie gedruckt werden.",
     "sketch_sheet.view_not_drawn": "Die Ansicht dieser Skizze ist nicht gezeichnet, daher kann die Skizze nicht angezeigt werden.",
@@ -141,6 +148,7 @@
   },
   "ko": {
     "cmd.sketch_dimension_value": "치수 값 변경",
+    "sketch_sheet.dimension_gone": "스케치가 변경되었습니다. 치수를 다시 여세요.",
     "sketch_sheet.sizes_in_view": "치수는 모델의 크기이며 뷰의 축척으로 그려집니다.",
     "sketch_sheet.sizes_on_paper": "치수는 시트에 인쇄되는 크기입니다.",
     "sketch_sheet.view_not_drawn": "이 스케치의 뷰가 그려지지 않아 스케치를 표시할 수 없습니다.",

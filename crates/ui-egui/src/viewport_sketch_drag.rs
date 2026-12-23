@@ -224,14 +224,12 @@ pub(super) fn drag(
     }
     if resp.drag_stopped() {
         crate::sketch_text_handles::drag_end(app);
-        if let Some((_, depth, _, _, _)) = app.viewport.point_drag.clone() {
+        if app.viewport.point_drag.is_some() {
             // Letting go on a point, midpoint or curve adds the matching constraint, then the
             // whole model follows the drag, all in the drag's undo step.
             super::save_sketch_drag(app, &json!({ "constraint": crate::drag_snap::release() }));
-            app.session.undo.truncate(depth + 1);
         }
         crate::drag_snap::reset_drag();
-        app.viewport.point_drag = None;
         crate::sketch_text_move::end_drag(app);
         crate::dim_view::drag_end();
         crate::sketch3d::drag_end();

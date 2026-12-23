@@ -443,7 +443,7 @@ pub(super) fn box_select(
     canvas: Rect,
     free: bool,
 ) {
-    crate::viewport::note_drag_view(app, ui, response);
+    crate::viewport::note_drag_view(app, response);
     if crate::viewport::drags_elsewhere(app, ui) {
         return;
     }

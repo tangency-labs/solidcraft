@@ -570,8 +570,8 @@ pub struct ViewportState {
     pub boxsel: Option<BoxSel>,
     /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
     pub(crate) boxsel_origin: Option<Pos2>,
-    /// The window and the tile the last drag on a canvas began in ([`drags_elsewhere`]).
-    drag_view: Option<(egui::ViewportId, Option<u64>)>,
+    /// The tile the window's last drag on a canvas began in ([`drags_elsewhere`]).
+    drag_tile: Option<u64>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces
     /// are highlighted.
     pub hover_feature: Option<u64>,
@@ -9752,7 +9752,6 @@ pub(crate) fn end_lost_sketch_drag(app: &mut SolveApp, ui: &egui::Ui) {
         return;
     }
     if app.viewport.point_drag.is_some() {
-        app.viewport.point_drag = None;
         crate::drag_snap::reset_drag();
         save_sketch_drag(app, &json!({}));
         crate::sketch_text_move::end_drag(app);
@@ -9762,21 +9761,24 @@ pub(crate) fn end_lost_sketch_drag(app: &mut SolveApp, ui: &egui::Ui) {
     }
 }
 
-/// Saves what a drag of the open sketch's geometry left. One that can't be saved says why, and the
-/// sketch stays as it was before the drag; a sketch closed under the drag has nothing to save.
+/// Ends the drag of the open sketch's geometry and saves what it left, all in one undo step. One that
+/// can't be saved says why, and the sketch stays as it was before the drag; a sketch closed under the
+/// drag has nothing to save.
 fn save_sketch_drag(app: &mut SolveApp, params: &serde_json::Value) {
+    let Some((_, depth, ..)) = app.viewport.point_drag.take() else { return };
     let open = crate::sketch_view::in_hand(app).is_some();
     if let Err(error) = app.session.execute("sketch.drag_end", params)
         && open
     {
         app.set_status(error.to_string(), true);
     }
+    app.session.undo.truncate(depth + 1);
 }
 
 /// Keeps which view a drag of the primary button begins in, for [`drags_elsewhere`].
-pub(crate) fn note_drag_view(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response) {
+pub(crate) fn note_drag_view(app: &mut SolveApp, response: &egui::Response) {
     if response.drag_started_by(egui::PointerButton::Primary) {
-        app.viewport.drag_view = Some((ui.ctx().viewport_id(), app.viewport.tile));
+        app.viewport.drag_tile = app.viewport.tile;
     }
 }
 
@@ -9784,9 +9786,7 @@ pub(crate) fn note_drag_view(app: &mut SolveApp, ui: &egui::Ui, response: &egui:
 /// that view follows and ends it: with several views shown, this one may be drawn first. A frame
 /// after the release any view ends a drag still held, as its own view is no longer drawn.
 pub(crate) fn drags_elsewhere(app: &SolveApp, ui: &egui::Ui) -> bool {
-    let (window, tile) = (ui.ctx().viewport_id(), app.viewport.tile);
-    app.viewport.drag_view.is_some_and(|(began, of)| began == window && of != tile)
-        && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+    app.viewport.drag_tile != app.viewport.tile && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
 }
 
 /// What a click on the open sketch's annotations picks: a dimension or a constraint, or the group whose

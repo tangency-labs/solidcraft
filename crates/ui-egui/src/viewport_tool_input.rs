@@ -84,7 +84,7 @@ impl ToolInput<'_> {
     /// dragged out, a Trim path. True when a tangent arc ended here.
     pub(super) fn drags(&self, app: &mut SolveApp) -> bool {
         let ToolInput { ui, resp, proj, rect, mods, primary_down, pen_line, .. } = *self;
-        super::note_drag_view(app, ui, resp);
+        super::note_drag_view(app, resp);
         // A tool's click that moved on the way (#2448) clicks where the button is let go.
         if app.viewport.tool_click && resp.drag_stopped() {
             app.viewport.tool_click = false;

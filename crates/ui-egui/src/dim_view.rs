@@ -1557,7 +1557,7 @@ fn paper_dimension<'a>(app: &'a SolveApp, id: &str) -> Option<(InHand, &'a solid
 /// changes nothing, so it is no undo step.
 fn change_paper_value(app: &mut SolveApp, hand: InHand, id: &str, typed: &str) -> Result<serde_json::Value, String> {
     let Some((_, c)) = paper_dimension(app, id).filter(|(now, _)| *now == hand) else {
-        return Err("The sketch changed; open the dimension again".into());
+        return Err(tr!("sketch_sheet.dimension_gone").into());
     };
     let kind = quantity(&c.kind);
     let shown = crate::length_input::paper(&app.session.doc, c.param.as_deref().unwrap_or_default(), kind);

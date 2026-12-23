@@ -2487,7 +2487,10 @@ fn a_closed_shape_of_any_curves_takes_a_hatch() {
     use solidcraft_geom::paper::Item;
     let circle = |x: f64, y: f64, radius: f64| ("sketch.circle.center", json!({"center":[x, y],"radius":radius}));
     let arc = |through: [f64; 2]| ("sketch.arc.three_point", json!({"start":[20, 47],"through":through,"end":[60, 47]}));
+    let mut plate = vec![("sketch.rectangle.two_point", json!({"p0":[10, 10],"p1":[110, 110]}))];
+    plate.extend((0..100).map(|n| circle(15.0 + 10.0 * f64::from(n % 10), 15.0 + 10.0 * f64::from(n / 10), 3.0)));
     let shapes = [
+        ("a plate with a hundred holes", plate, 100),
         ("a disk", vec![circle(43.0, 31.0, 12.0)], 0),
         ("a disk with a hole off its centre", vec![circle(43.0, 31.0, 12.0), circle(47.0, 33.0, 4.0)], 1),
         ("a disk with two holes", vec![circle(43.0, 31.0, 12.0), circle(37.0, 31.0, 3.0), circle(49.0, 31.0, 3.0)], 2),
