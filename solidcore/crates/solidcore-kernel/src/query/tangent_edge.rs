@@ -1744,20 +1744,22 @@ fn bernstein_roots_between(
     left && right
 }
 
-/// The most rounding a run of `j` coefficients next to a contact can carry, over the bound on the
-/// value there: `3^j` (derived at [`bernstein_roots_and_contacts`]).
-const CONTACT_GROWTH: f64 = 3.0;
+/// The most rounding the coefficients next to a contact are taken to carry, over the bound on the
+/// value there (derived at [`bernstein_roots_and_contacts`]).
+const CONTACT_SPREAD: f64 = 3.0;
 
 /// `c` with the coefficients at its start (at its end: `at_end`) that a contact there explains
-/// taken as 0: the `j`-th from that end while it is at most `3^j bound`. An end farther than
-/// `bound` from 0 is no contact, and nothing changes.
+/// taken as 0: the end itself where it is at most `bound`, then each next one while it is at most
+/// [`CONTACT_SPREAD`] times that. An end farther than `bound` from 0 is no contact, and nothing
+/// changes. The polynomial moves by at most `CONTACT_SPREAD bound` anywhere on `[0, 1]`: its
+/// change is a convex combination of the coefficients taken as 0.
 fn zero_contact(c: &mut [f64], bound: f64, at_end: bool) {
     let mut limit = bound;
     let mut zero = |x: &mut f64| {
         let explained = x.abs() <= limit;
         if explained {
             *x = 0.0;
-            limit *= CONTACT_GROWTH;
+            limit = CONTACT_SPREAD * bound;
         }
         explained
     };
@@ -1782,12 +1784,15 @@ fn zero_contact(c: &mut [f64], bound: f64, at_end: bool) {
 ///
 /// **0 to rounding.** De Casteljau's value at degree `n` is a convex combination of the
 /// coefficients, so it carries their `error` and at most `gamma_{3n} max |c|` of its own. That is
-/// the bound `F`. At a root of multiplicity `m` the first `m` coefficients of a side are 0. The
-/// `i`-th difference of coefficients known to `F` is known to `2^i F`, so where the first `j`
-/// differences are 0, coefficient `j`, their sum with binomial weights, is within
-/// `sum_i C(j, i) 2^i F = 3^j F`. Coefficients within that are taken as 0; the next one's sign is
-/// the polynomial's own. A contact nearer to a crossing pair, or to a miss, than `F` cannot be told
-/// from one, and is taken as the contact.
+/// the bound `F`. At a contact the first two coefficients of a side, `b_0` and `b_1`, are 0: the
+/// value, and the value plus the first difference. Coefficients known to `F` have a difference
+/// known to `2 F`, so `|b_0| <= F` and `|b_1| <= 3 F`. Coefficients within that next to the contact
+/// are taken as 0, which moves the polynomial by at most `3 F` anywhere; the next one's sign is the
+/// polynomial's own. At a root of higher multiplicity rounding could in the worst case leave more
+/// than `3 F` in a later coefficient: it is kept, and the root is then refused rather than
+/// guessed. A contact nearer to a crossing pair, or to a miss, than `F` cannot be told from one,
+/// and is taken as the contact. A part that is 0 to rounding all along holds no isolated root, and
+/// is refused.
 pub fn bernstein_roots_and_contacts(c: &[f64], error: f64) -> Option<Vec<f64>> {
     let degree = c.len().saturating_sub(1);
     let largest = c.iter().fold(0.0f64, |m, x| m.max(x.abs()));
@@ -1827,7 +1832,8 @@ pub fn bernstein_roots_and_contacts(c: &[f64], error: f64) -> Option<Vec<f64>> {
         rest = after;
         from = s;
     }
-    if !bernstein_roots(&rest, from, 1.0, MAX_DEPTH, &mut work, &mut out) {
+    let flat = rest.iter().all(|x| *x == 0.0);
+    if flat || !bernstein_roots(&rest, from, 1.0, MAX_DEPTH, &mut work, &mut out) {
         return None;
     }
     // a contact ends the part before it and starts the part after it
@@ -5404,6 +5410,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A long run of zeros next to an end does not hide a small coefficient after it: with
+    /// `c_8 = -1e-10`, `c_17 = 1` and the rest 0, `C(17, 8) 1e-10 t^8 (1 - t)^9 = t^17` where
+    /// `t / (1 - t) = (24310e-10)^(1/9)`, a crossing at 0.19211.
+    #[test]
+    fn a_small_coefficient_past_a_run_of_zeros_keeps_its_crossing() {
+        let mut c = vec![0.0; 18];
+        c[8] = -1e-10;
+        c[17] = 1.0;
+        let found = bernstein_roots_and_contacts(&c, gamma(113)).unwrap();
+        let ratio = 24310e-10_f64.powf(1.0 / 9.0);
+        let [start, crossing] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(start, 0.0);
+        assert!(
+            (crossing - ratio / (1.0 + ratio)).abs() < 1e-12,
+            "{crossing}"
+        );
+    }
+
+    /// Coefficients all within their rounding hold no isolated root: refused, not the two ends.
+    #[test]
+    fn a_polynomial_that_is_zero_to_rounding_is_refused() {
+        let error = gamma(23) * 1e8;
+        assert_eq!(
+            bernstein_roots_and_contacts(&[1e-8, -1e-8, 1e-8], error),
+            None
+        );
+        assert_eq!(bernstein_roots_and_contacts(&[0.0; 3], error), None);
     }
 
     /// A polynomial that passes 0 by more than its rounding has no contact, and one that crosses
