@@ -2056,21 +2056,15 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
     for faces in &components {
         let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
-        // the joined sheet as a body with its history over `body`
-        let joined = joined.map(|joined| match joined {
-            imp::Joined::Made(joined, provenance) => {
-                let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
-                Ok(joined.with_checked_history(h, &record::counts(&[body])))
-            }
-            imp::Joined::Smooth => Err(None),
-            imp::Joined::Apart(note) => Err(Some(note)),
-        });
         let note = match joined {
-            Ok(Ok(sheet)) => {
-                made.push(sheet);
+            // the joined sheet as a body with its history over `body`
+            Ok(imp::Joined::Made(joined, provenance)) => {
+                let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
+                made.push(joined.with_checked_history(h, &record::counts(&[body])));
                 continue;
             }
-            Ok(Err(note)) => note,
+            Ok(imp::Joined::Smooth) => None,
+            Ok(imp::Joined::Apart(note)) => Some(note),
             // any error of the joined offset but a stop moves the faces apart, its words said
             Err(e) => Some(unless_stopped(e)?),
         };
