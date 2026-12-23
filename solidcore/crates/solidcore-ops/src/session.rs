@@ -236,6 +236,38 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with the last-resort distinct-vertex-planes boolean retry active (PR #35114),
+/// restoring the previous state on exit or panic.
+fn with_vp_retry<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VP_RETRY_ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(VP_RETRY_ACTIVE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`settling_contacts`]'s last-resort distinct-vertex-planes pass.
+pub(crate) fn vp_retry_active() -> bool {
+    VP_RETRY_ACTIVE.with(Cell::get)
+}
+
+/// Whether this thread is currently inside [`settling_contacts`].
+pub(crate) fn in_settling_contacts() -> bool {
+    SETTLING_DEPTH.with(|c| c.get() > 0)
+}
+
+/// Records that a boolean inside [`settling_contacts`] failed with a retryable boolean or
+/// non-solid failure, so [`settling_contacts`] can run one final pass after every alternate
+/// contact reading fails without doing any tolerance scan on the first try.
+pub(crate) fn note_vp_retry_candidate() {
+    if in_settling_contacts() && !vp_retry_active() {
+        VP_RETRY_CANDIDATE.with(|c| c.set(true));
+    }
+}
+
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
@@ -251,6 +283,24 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore {
+        prev_candidate: bool,
+        prev_depth: u32,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VP_RETRY_CANDIDATE.with(|c| c.set(self.prev_candidate));
+            SETTLING_DEPTH.with(|c| c.set(self.prev_depth));
+        }
+    }
+    let _restore = Restore {
+        prev_candidate: VP_RETRY_CANDIDATE.with(|c| c.replace(false)),
+        prev_depth: SETTLING_DEPTH.with(|c| {
+            let prev = c.get();
+            c.set(prev.saturating_add(1));
+            prev
+        }),
+    };
     let mut readings = ContactReadings::by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut attempt);
     if readings.gave_exact() {
@@ -259,6 +309,7 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
+        VP_RETRY_CANDIDATE.with(|c| c.set(false));
         readings = ContactReadings::default();
         first = reading_contacts(readings.clone(), &mut attempt);
     }
@@ -288,12 +339,19 @@ fn settling<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
 ) -> T {
-    if others.is_empty() || stands(&first) {
+    let has_vp_candidate = VP_RETRY_CANDIDATE.with(Cell::get);
+    if (others.is_empty() && !has_vp_candidate) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
         let answer = reading_contacts(other, &mut attempt);
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    if VP_RETRY_CANDIDATE.with(Cell::get) && !vp_retry_active() {
+        let answer = with_vp_retry(|| reading_contacts(ContactReadings::default(), &mut attempt));
         if stands(&answer) {
             return answer;
         }
@@ -718,6 +776,12 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
+    /// Whether this thread is inside [`settling_contacts`]'s last-resort vertex-plane retry pass.
+    static VP_RETRY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Whether a failed boolean inside [`settling_contacts`] can try vertex-plane tightening.
+    static VP_RETRY_CANDIDATE: Cell<bool> = const { Cell::new(false) };
+    /// Nesting depth of [`settling_contacts`] on this thread.
+    static SETTLING_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
