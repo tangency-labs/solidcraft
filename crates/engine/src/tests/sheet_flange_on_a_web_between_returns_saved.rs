@@ -135,6 +135,15 @@ fn an_offset_face_0_69_0_put_on_a_taller_walls_end_moves_the_part_above_its_neig
     }
 }
 
+/// #34134: the same end moved out by 1 in 0.70.0, whose Offset Face keeps a name for all the parts a
+/// face is split into: here the end's two, 38 high together, which move as the one face did.
+#[test]
+fn an_offset_face_0_70_0_put_on_a_taller_walls_end_moves_all_of_it() {
+    let c = 0.5_f64.sqrt();
+    let walls = 98.0 * 58.0 + (98.0 + 58.0) * BEND + (59.0 - c) * 38.0 + 8.0 * (99.0 - c) + (1.0 + c) * (30.0 - c);
+    opens("sheet-offset-face-on-a-whole-taller-walls-end-0.70.0.sc", (9091.039428514006, 20), (walls + 38.0, 22));
+}
+
 /// #34134: a wall 40 high beside one 10 high has its end in two faces, 8 + c high beside the shorter
 /// wall and 30 - c above it, each 1 thick. An Offset Face moves the ones picked, also where only the
 /// lower one is, which goes by the whole end's name: made, edited, picked again, saved and opened.
