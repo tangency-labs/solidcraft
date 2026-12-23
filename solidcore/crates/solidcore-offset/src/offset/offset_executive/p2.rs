@@ -5702,7 +5702,7 @@ pub(super) fn cone_equation(surface: &crate::surface::surface::Surface) -> Optio
 }
 
 /// A point and the unit normal of `surface`, where it is a plane.
-pub(super) fn plane_equation(
+fn plane_equation(
     surface: &crate::surface::surface::Surface,
 ) -> Option<(crate::math::Point3, Vec3)> {
     use crate::surface::implicit::{AnalyticSupport, Implicit};

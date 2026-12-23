@@ -3026,23 +3026,6 @@ impl OffsetExecutive {
                 return self.stitch_assembled_offset(kernel, notifications, false);
             }
         }
-        // (not upstream, solidcraft#37280) the pieces of a convex polyhedron's rounded outset
-        // only touch where they are sewn: each point outside it has one nearest point on it.
-        // Cutting them against each other can only lose some, so they are sewn as they are
-        // (where the sewing closes; else the merge takes them as before). Only an outset longer
-        // than an edge loses pieces to the merge, so a shorter one is merged as ever.
-        if !self.inset()
-            && !self.extend_convex_edges()
-            && self.shell_faces().is_empty()
-            && self.unmated_edgeuses.is_empty()
-            && faceuses.len() == original.face_list().len()
-            && self.reaches_past_an_edge(original)?
-            && self.every_corner_rounded(original)?
-            && is_convex_polyhedron(kernel, original)?
-            && sews_into_a_solid(kernel, result)?
-        {
-            return self.stitch_assembled_offset(kernel, notifications, false);
-        }
         self.clear_relations();
         // Shrink the geometry - this helps some for self intersections
         shrink_geometry(kernel, present(self.offset_brep.as_mut(), NO_OFFSET)?)?;
@@ -3060,38 +3043,6 @@ impl OffsetExecutive {
         );
         self.offset_brep = offset;
         result
-    }
-
-    /// Whether the offset distance is longer than some edge of `original`, by its ends.
-    fn reaches_past_an_edge(&self, original: &Brep) -> Result<bool> {
-        for &edge in original.edge_list() {
-            let (Some(start), Some(end)) = edge::start_end_vertices(original, edge)? else {
-                continue;
-            };
-            let span = original.vertex(end)?.point - original.vertex(start)?.point;
-            if span.length() < self.offset_distance.abs() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether every edge of `original` has a face along it, and every vertex, where three
-    /// or four edges meet, a face at it: the cap of such a vertex is bounded by those edges'
-    /// faces (at more edges it is a whole ball, which the merge has to cut).
-    fn every_corner_rounded(&self, original: &Brep) -> Result<bool> {
-        for &edge in original.edge_list() {
-            if self.edge_to_faces.seconds(edge).is_empty() {
-                return Ok(false);
-            }
-        }
-        for v in bp1::vertices(original, None)? {
-            let edges = vertex::edges(original, v, None)?.len();
-            if !(3..=4).contains(&edges) || self.vertex_to_faces.second(v).is_none() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     fn stitch_assembled_offset(
@@ -4232,48 +4183,6 @@ fn relates_mated_offsets(
         return Ok(true);
     }
     tangent_sector()
-}
-
-/// Whether `b` is bounded by planes alone, each with every vertex of `b` on one side of it
-/// (within the body's tolerance): a convex polyhedron. A second lump or a cavity puts
-/// vertices on both sides of some face's plane.
-fn is_convex_polyhedron(kernel: &Kernel, b: &Brep) -> Result<bool> {
-    let tol = b.tolerance();
-    let vertices = bp1::vertices(b, None)?;
-    for &face in b.face_list() {
-        kernel.check_cancelled(OP)?;
-        let Some((origin, normal)) = b
-            .face(face)?
-            .surface
-            .as_ref()
-            .and_then(super::p2::plane_equation)
-        else {
-            return Ok(false);
-        };
-        let (mut front, mut back) = (false, false);
-        for &v in &vertices {
-            let height = (b.vertex(v)?.point - origin).dot(normal);
-            front |= height > tol;
-            back |= height < -tol;
-        }
-        if front && back {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Whether sewing the faces of `pieces` as they stand makes one closed manifold solid,
-/// tried on a copy.
-fn sews_into_a_solid(kernel: &mut Kernel, pieces: &Brep) -> Result<bool> {
-    let mut trial = pieces.clone_for_trial()?;
-    let sewn = stitch::stitch_into_solid_with(kernel, &mut trial, None, true);
-    Ok(match ignored_unless_defect(sewn)? {
-        Some(sewn) => {
-            sewn.produces_a_solid && crate::topology::brep::p2::is_manifold_solid(&trial)?
-        }
-        None => false,
-    })
 }
 
 /// A resolved edge close enough for the merge to see a coincidence in its endpoint
