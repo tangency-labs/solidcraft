@@ -574,10 +574,14 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         } else if let Frames::Checked(ch) = &mut d.frames {
             ch.behind = false;
         }
-    } else if let Frames::Applied { behind, .. } = &mut d.frames {
+    } else {
         // A view edge-on to the drag's plane runs no frame either: none is left to go on with
         // until the pointer can aim at the plane again.
-        *behind = false;
+        match &mut d.frames {
+            Frames::Applied { behind, .. } => *behind = false,
+            Frames::Checked(ch) => ch.behind = false,
+            Frames::Shown(_) => {}
+        }
     }
     app.viewport.joint_drag = Some(d);
 }
@@ -2141,40 +2145,48 @@ mod tests {
 
     /// A drag whose part trails the pointer goes on with the pointer still only while frames run: a
     /// view turned edge-on to the drag's plane runs none, so it stops asking to be drawn at once and
-    /// leaves the arm where it is. Facing the plane again, the drag takes the arm on.
+    /// leaves the arm where it is. Facing the plane again, the drag takes the arm on. So it is with
+    /// the frames run on the design ([`super::ON_THE_DESIGN`] set) and on the drag's copy.
     #[test]
     fn a_drag_whose_plane_turns_edge_on_to_the_view_stops_asking_for_frames() {
-        let (mut h, end, a, b) = blocked_arm();
-        run(&mut h, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
-        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
-        h.frames(2);
-        super::CHECKS.with(|c| c.set(1));
-        h.app.synthetic.push(egui::Event::PointerMoved(a));
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: a,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        });
-        h.app.synthetic.push(egui::Event::PointerMoved(b));
-        while !h.app.synthetic.is_empty() {
+        for on_the_design in [true, false] {
+            super::ON_THE_DESIGN.with(|c| c.set(on_the_design));
+            let way = if on_the_design { "on the design" } else { "on the copy" };
+            let (mut h, end, a, b) = blocked_arm_in_contact();
+            let start = arm_at(&h, end);
+            super::CHECKS.with(|c| c.set(1));
+            h.app.synthetic.push(egui::Event::PointerMoved(a));
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: a,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            h.app.synthetic.push(egui::Event::PointerMoved(b));
+            while !h.app.synthetic.is_empty() {
+                h.frame();
+            }
+            assert_eq!(checked(&h).is_none(), on_the_design);
+            let first = posed_at(&h, "Arm", end);
+            assert!(first.dist(start) > 1e-3, "the first frame moves the arm, {way}: {first:?}");
+            assert!(super::behind(&h.app), "one check does not take the arm all the way, {way}: {first:?}");
+            // The view turned a quarter turn down: its rays lie in the drag's plane, square to the
+            // view the drag began in.
+            let mut side = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("a viewport"));
+            side.cam.pitch -= std::f64::consts::FRAC_PI_2;
+            let normal = h.app.viewport.joint_drag.as_ref().expect("the drag").normal;
+            assert!(side.ray(b).1.dot(normal).abs() < 1e-9, "the turned view is edge-on to the drag's plane");
+            super::to(&mut h.app, &side, b);
+            assert!(!super::behind(&h.app), "a frame that cannot aim at the plane does not ask for another, {way}");
+            let left = posed_at(&h, "Arm", end);
+            assert!(left.dist(first) < 1e-9, "and leaves the arm where it was, {way}: {left:?}");
             h.frame();
+            super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
+            let on = posed_at(&h, "Arm", end);
+            assert!(on.dist(first) > 1e-3, "facing the plane again, the drag takes the arm on, {way}: {on:?}");
+            release(&mut h, b);
         }
-        let first = arm_at(&h, end);
-        assert!(super::behind(&h.app), "one check does not take the arm all the way: {first:?}");
-        // The view turned a quarter turn down: its rays lie in the drag's plane, square to the view
-        // the drag began in.
-        let mut side = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("a viewport"));
-        side.cam.pitch -= std::f64::consts::FRAC_PI_2;
-        let normal = h.app.viewport.joint_drag.as_ref().expect("the drag").normal;
-        assert!(side.ray(b).1.dot(normal).abs() < 1e-9, "the turned view is edge-on to the drag's plane");
-        super::to(&mut h.app, &side, b);
-        assert!(!super::behind(&h.app), "a frame that cannot aim at the plane does not ask for another");
-        assert!(arm_at(&h, end).dist(first) < 1e-9, "and leaves the arm where it was: {:?}", arm_at(&h, end));
-        h.frame();
-        super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
-        assert!(arm_at(&h, end).dist(first) > 1e-3, "facing the plane again, the drag takes the arm on: {:?}", arm_at(&h, end));
-        release(&mut h, b);
+        super::ON_THE_DESIGN.with(|c| c.set(false));
     }
 
     /// The ball of [`ball_on_socket`] (turned about its pivot, no limits) in a contact set with a
