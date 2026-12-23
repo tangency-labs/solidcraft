@@ -3980,6 +3980,60 @@ fn periodic_uvs_near(
     uvs
 }
 
+/// Not upstream (solidcraft#34578): whether a transverse boundary crossing `start`
+/// lies on the opposite crossing branch from `prev` (separated by a locus where
+/// `N0 × N1 = 0`).
+///
+/// A transverse boundary start point has its tangent oriented into the domain
+/// (`compute_point_values_on`), so a trace arriving from inside the domain must
+/// reach it along `-start.crv_deriv()`. Along one smooth crossing branch the sign
+/// of `T · (N0 × N1)` is invariant; opposite signs mean `start` ends a different
+/// hyperbolic branch across a near-saddle and cannot end `prev`'s curve.
+fn opposite_crossing_branch(prev: &TsectPnt, start: &TsectPnt) -> bool {
+    if prev.point_type != IntersectionPointType::Crossing
+        || start.point_type != IntersectionPointType::Crossing
+    {
+        return false;
+    }
+    let strictly_enters = |s: SrfIndex| {
+        let d = start.uv_deriv(s);
+        (start.u_param_type(s) == ExtentPointType::Start && d.x > EFF_ZERO)
+            || (start.u_param_type(s) == ExtentPointType::End && d.x < -EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::Start && d.y > EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::End && d.y < -EFF_ZERO)
+    };
+    let leaves = |s: SrfIndex| {
+        let d = start.uv_deriv(s);
+        (start.u_param_type(s) == ExtentPointType::Start && d.x < -EFF_ZERO)
+            || (start.u_param_type(s) == ExtentPointType::End && d.x > EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::Start && d.y < -EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::End && d.y > EFF_ZERO)
+    };
+    if leaves(SrfIndex::First)
+        || leaves(SrfIndex::Second)
+        || !(strictly_enters(SrfIndex::First) || strictly_enters(SrfIndex::Second))
+    {
+        return false;
+    }
+    let prev_cross = prev
+        .srf_norm(SrfIndex::First)
+        .cross(prev.srf_norm(SrfIndex::Second));
+    let start_cross = start
+        .srf_norm(SrfIndex::First)
+        .cross(start.srf_norm(SrfIndex::Second));
+    let prev_orient = prev.crv_deriv().dot(prev_cross);
+    let arrive_orient = (-start.crv_deriv()).dot(start_cross);
+    // Require `prev` to arrive opposite `start`'s inward tangent and `N0 × N1` to have
+    // reversed in 3D: when `prev` moves along `+start.crv_deriv()` with `prev_cross · start_cross > 0`
+    // (e.g. grazing a boundary or crossing a periodic seam on the same smooth branch), `N0 × N1`
+    // did not cross zero.
+    prev_orient.abs() > EFF_ZERO
+        && arrive_orient.abs() > EFF_ZERO
+        && (prev_orient > 0.0) != (arrive_orient > 0.0)
+        && prev.crv_deriv().dot(start.crv_deriv()) < 0.0
+        && prev_cross.dot(start_cross) < 0.0
+}
+
 /// The largest UV derivative across a boundary of a domain whose larger side is `size` with
 /// which a curve runs along that boundary rather than across it ([`test_point_with`]).
 fn along_boundary_limit(size: f64) -> f64 {
@@ -4086,6 +4140,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     continue;
                 }
             }
+        }
+
+        // Not upstream (solidcraft#34578): skip a transverse boundary start point
+        // that lies on the opposite crossing branch from `prev` (where `N0 × N1`
+        // reverses across a near-saddle).
+        if opposite_crossing_branch(v.intersector().point(p1)?, v.intersector().point(start)?) {
+            continue;
         }
 
         // if StartTsp is on xsect curve segment
