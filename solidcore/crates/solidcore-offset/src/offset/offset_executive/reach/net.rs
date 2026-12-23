@@ -277,12 +277,34 @@ impl Net {
         Self::of_bare(k, surface, tolerance, false)
     }
 
+    /// The net of a swept wall that a local operation keeps where it is, `None` for any other
+    /// surface: the executive extends the wall by its net, and the extension keeps no
+    /// definition ([`Surface::procedural_sweep`]), so the net is the surface the neighbours'
+    /// new surfaces meet. A wall read back from a record keeps its definition as a label and
+    /// is bounded on its net by [`Net::of`]; a wall still live from its sweep is bounded so
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_kept_sweep(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        if surface.procedural_sweep().is_none() {
+            return Ok(None);
+        }
+        Self::of_bare(k, surface, tolerance, true)
+    }
+
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
     /// ([`Surface::procedural_sweep`]) rides on its net, which is only within the
     /// definition's bound of the swept surface, so the net itself stands for a wall only
-    /// where the net is what is used: `as_offset_base`, for the base of an offset surface,
-    /// which the executive offsets and extends as that net (the offset keeps no definition)
-    /// whatever the definition beside it says.
+    /// where the net is what is used: `net_used`, for the base of an offset surface, which
+    /// the executive offsets and extends as that net (the offset keeps no definition), and
+    /// for a wall that is only extended ([`Net::of_kept_sweep`]), whatever the definition
+    /// beside it says.
     ///
     /// # Errors
     ///
@@ -291,7 +313,7 @@ impl Net {
         k: &Kernel,
         surface: &Surface,
         tolerance: f64,
-        as_offset_base: bool,
+        net_used: bool,
     ) -> Result<Option<Self>> {
         if !matches!(
             surface.kind(),
@@ -299,7 +321,7 @@ impl Net {
                 | SurfaceKind::SurfOfExtrusion(_)
                 | SurfaceKind::SurfOfRevolution(_)
         ) || crate::surface::implicit::AnalyticSupport::of(surface).is_some()
-            || (!as_offset_base && surface.procedural_sweep().is_some())
+            || (!net_used && surface.procedural_sweep().is_some())
         {
             return Ok(None);
         }
@@ -3700,6 +3722,44 @@ mod tests {
             .unwrap();
         assert!((apart - 0.5).abs() < 1e-9, "{apart}");
         assert_eq!(joined_rows(&k, &moved(&a), &b, inside, 1e-6).unwrap(), None);
+    }
+
+    /// Half a turn of a trapezoid swept about Z: a slanted side's wall keeps its sweep's
+    /// definition. Moved, it has no net of its own here; kept, its net stands, since the
+    /// executive's extension of it keeps no definition.
+    #[test]
+    fn a_kept_sweep_wall_is_bounded_on_the_net_its_extension_is_made_of() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::sweep::screw::screw_sweep_walls;
+
+        let mut k = Kernel::default();
+        let corners = [
+            Vec3::new(9.2, 0.0, -2.1),
+            Vec3::new(9.2, 0.0, -1.1),
+            Vec3::new(7.1, 0.0, -0.6),
+            Vec3::new(7.1, 0.0, -2.6),
+        ];
+        let profile: [Curve; 4] = core::array::from_fn(|i| {
+            Curve::from(Line::from_points(corners[i], corners[(i + 1) % corners.len()], 3).unwrap())
+        });
+        let swept =
+            screw_sweep_walls(&mut k, &profile, Vec3::ZERO, Vec3::Z, 3.4, 0.5, 1e-4).unwrap();
+        let wall = swept
+            .walls
+            .iter()
+            .filter_map(|&(id, _)| swept.brep.face(id).unwrap().surface.as_ref())
+            .find(|surface| surface.procedural_sweep().is_some())
+            .unwrap();
+
+        assert!(Net::of(&k, wall, 1e-4).unwrap().is_none());
+        assert!(Net::of_kept_sweep(&k, wall, 1e-4).unwrap().is_some());
+        let extended = super::super::extended_by_margin(&k, wall, 0.1).unwrap();
+        assert!(extended.procedural_sweep().is_none());
+        assert!(Net::of(&k, &extended, 1e-4).unwrap().is_some());
+        // no sweep, nothing to add to `Net::of`
+        let plain = strip(0.0, 1.0);
+        assert!(Net::of_kept_sweep(&k, &plain, 1e-4).unwrap().is_none());
     }
 
     #[test]
