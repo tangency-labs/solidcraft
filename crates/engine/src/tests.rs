@@ -2320,6 +2320,7 @@ mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
+mod round_under_taller_wall_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod solid_sweep_saved;
