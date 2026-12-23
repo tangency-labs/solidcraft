@@ -2,7 +2,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
-use crate::{CurveSide, DocError, Loop3d, ProfileSel, Result, SidedCurve, SolvedSketch, WholeProfileBoundary};
+use crate::{CurveSide, DocError, Loop3d, ProfileSel, Result, SidedCurve, SketchId, SolvedSketch, WholeProfileBoundary};
 
 const MAX_SELECTIONS: usize = 128;
 /// Grid cells picked together can number in the hundreds (#33081). Only references
@@ -193,6 +193,11 @@ fn loop_boundaries(ss: &SolvedSketch) -> Vec<BTreeSet<&str>> {
     ss.profiles_3d.iter().map(|p| p.outer_curves.iter().map(String::as_str).collect()).collect()
 }
 
+/// Whether one of two boundaries has all the curves of the other.
+fn within(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.is_subset(b) || b.is_subset(a))
+}
+
 /// The curves that name the 3D loops at `indices`, to save with a patch; empty when the sketch
 /// lacks one of them.
 pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> {
@@ -200,7 +205,8 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
     let named = indices.iter().map(|&i| {
         let curves = now.get(i)?;
         let nth = now.iter().take(i).filter(|other| *other == curves).count();
-        Some(Loop3d { index: i, curves: curves.iter().map(|id| id.to_string()).collect(), nth })
+        let exact = now.iter().any(|other| other != curves && within(other, curves));
+        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves: curves.iter().map(|id| id.to_string()).collect(), nth, exact })
     });
     named.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
@@ -211,7 +217,8 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
 ///
 /// A loop bounded by exactly the saved curves is it. Failing that, the only loop that has all of
 /// them and more (a corner was rounded), or only curves among them (the rounding was taken out).
-/// Anything less could be a neighbour that shares a side, so it is never taken.
+/// Anything less could be a neighbour that shares a side, so it is never taken; nor is a near
+/// match when such a loop was there beside it from the start (`Loop3d::exact`).
 pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
     let now = loop_boundaries(ss);
     let find = |want: &Loop3d| {
@@ -223,11 +230,14 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         if same.peek().is_some() {
             return same.nth(want.nth);
         }
-        let mut near = now.iter().enumerate().filter(|(_, l)| l.is_superset(&curves) || (!l.is_empty() && l.is_subset(&curves))).map(|(i, _)| i);
+        if want.exact {
+            return None;
+        }
+        let mut near = now.iter().enumerate().filter(|(_, l)| within(l, &curves)).map(|(i, _)| i);
         let only = near.next()?;
         near.next().is_none().then_some(only)
     };
-    let at = |(k, &i): (usize, &usize)| match saved.get(k).filter(|l| l.index == i) {
+    let at = |(k, &i): (usize, &usize)| match saved.get(k).filter(|l| l.names(ss.feature, i)) {
         Some(named) => find(named),
         None => (i < now.len()).then_some(i),
     };
@@ -2004,11 +2014,19 @@ mod tests {
         let second = saved(&["abcd", "w", "w"], 2);
         assert_eq!(found(&["w", "w"], 2, &second), Some(1));
         assert_eq!(found(&["w", "abcd"], 2, &second), None);
+        // A loop that had another's curves and one more: without that one, the other is not it.
+        let wider = saved(&["w", "wx"], 1);
+        assert_eq!(found(&["wx"], 1, &wider), Some(0));
+        assert_eq!(found(&["w"], 1, &wider), None);
+        assert_eq!(found(&["wx"], 0, &saved(&["w", "wx"], 0)), None);
         // Without curves saved for it the index stands: an older design, or one whose patch a
         // release that does not know them gave another loop.
         assert_eq!(found(&["abcd", "efgh"], 1, &[]), Some(1));
         assert_eq!(found(&["abcd", "efgh"], 2, &[]), None);
         assert_eq!(found(&["abcd", "efgh"], 0, &own), Some(0));
+        let mut other_sketch = with_3d_loops(&["efgh", "abcd"]);
+        other_sketch.feature += 1;
+        assert_eq!(patch_loops(&other_sketch, &[1], &own), [Some(1)], "given a loop of another sketch");
         assert!(capture_patch_loops(&with_3d_loops(&["abcd"]), &[0, 1]).is_empty(), "a loop the sketch lacks has no curves to save");
     }
 

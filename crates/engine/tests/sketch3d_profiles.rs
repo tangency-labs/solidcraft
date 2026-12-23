@@ -259,6 +259,23 @@ fn a_patch_whose_3d_loop_is_deleted_asks_for_its_boundary() {
     assert!(said.contains("no longer in sketch `A`") && said.contains("pick its boundary again"), "{said}");
 }
 
+/// With the history marker before the sketch its loops can't be read: another loop is refused, and
+/// the same one sent again keeps the curves saved for it (#36913).
+#[test]
+fn a_patch_keeps_its_3d_loop_when_edited_with_its_sketch_rolled_back() {
+    let (mut s, wires) = squares(&[40.0, 10.0, 20.0]);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1], "body_name": "P", "name": "Patch1" }));
+    run(&mut s, "timeline.rollback", json!({ "position": 0 }));
+    let refused = s.execute("timeline.edit", &json!({ "feature": "Patch1", "set": { "profiles_3d": [2] } })).unwrap_err().to_string();
+    assert!(refused.contains("past the history marker") && refused.contains("3D loops"), "{refused}");
+    run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [1] } }));
+    run(&mut s, "timeline.rollback", json!({}));
+    delete(&mut s, &wires[0]);
+    assert_eq!(patch_error(&s), None);
+    let (area, _) = patched(&mut s);
+    assert!((area - 100.0).abs() < 1e-9, "{area}");
+}
+
 /// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does
 /// not move to a neighbour, and the patch on a side that did not stays (#36913).
 #[test]

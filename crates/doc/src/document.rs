@@ -342,8 +342,10 @@ pub enum ProfileSel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Loop3d {
-    /// The index in `profiles_3d` these curves were saved for. A release that does not know the
-    /// curves keeps them unread when it gives the patch another loop: they don't hold for that one.
+    /// The sketch and the index in `profiles_3d` these curves were saved for. A release that does
+    /// not know the curves keeps them unread when it gives the patch another loop, or a loop of
+    /// another sketch: they don't hold for that one.
+    pub sketch: SketchId,
     pub index: usize,
     /// The boundary's curve ids, each once, sorted.
     pub curves: Vec<String>,
@@ -351,6 +353,17 @@ pub struct Loop3d {
     /// single curve that crosses itself bounds several).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub nth: usize,
+    /// Another loop of the sketch was bounded by some of these curves alone, or by all of them and
+    /// more, when they were saved: only a loop of exactly these curves is this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+}
+
+impl Loop3d {
+    /// Whether these curves were saved for the loop at `index` of `sketch`.
+    pub fn names(&self, sketch: u64, index: usize) -> bool {
+        self.sketch.0 == sketch && self.index == index
+    }
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
