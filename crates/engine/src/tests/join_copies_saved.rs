@@ -227,6 +227,49 @@ fn half_rings_of_unequal_height_saved_by_0_69_0_keep_their_offset() {
     is_right(&mut opened, "rebuilt");
 }
 
+/// A ring of `degrees` (radius 10 to 20, 5 high) with `slots` slots 4 wide cut through its wall from
+/// radius 14 out, the wall moved out by 0.5 over `moved` degrees with a slot's side at both ends: the
+/// slot takes the arc's area over `|v| < 2` less 28 off, and each end the strip `v < 2` off what moved.
+fn slotted_ring(degrees: f64, slots: f64, moved: f64) -> f64 {
+    let strip = |r: f64| (2.0 * (r * r - 4.0).sqrt() + r * r * (2.0 / r).det_asin()) / 2.0;
+    let slot = 2.0 * (strip(20.0) - 2.0 * 14.0);
+    let body = degrees.to_radians() * 150.0 - slots * slot;
+    5.0 * (body + moved.to_radians() / 2.0 * (20.5 * 20.5 - 400.0) - 2.0 * (strip(20.5) - strip(20.0)))
+}
+
+/// #14423: rings of two half turns with slots in their wall, an Offset Face of 0.5 on a piece of the
+/// second half's wall. 0.69.0 and 0.70.0 named the piece after that half and what it lies beside; the
+/// joined wall's pieces are named after the first half, and the saved name still finds the one it was
+/// picked on. The third was slotted before the join and picked on both pieces of that half.
+#[test]
+fn a_piece_of_the_second_halfs_wall_saved_by_a_release_is_found_on_the_joined_wall() {
+    for (fixture, slots, moved) in [
+        ("half-rings-slotted-offset-0.69.0.sc", 1.0, 360.0),
+        ("half-rings-two-slots-offset-0.70.0.sc", 2.0, 180.0),
+        ("half-rings-one-slotted-offset-0.70.0.sc", 1.0, 360.0),
+    ] {
+        let want = slotted_ring(360.0, slots, moved);
+        let is_right = |s: &mut Session, what: &str| {
+            let v = volumes(s);
+            assert!(v.len() == 1 && rel(v[0], want) < 1e-9, "{fixture}, {what}: {v:?} against {want}");
+        };
+        let mut opened = opened_and_rebuilt(fixture, is_right);
+        is_right(&mut opened, "rebuilt");
+    }
+}
+
+/// The third of those rings with its second half shortened to 110 degrees: one of the half's two
+/// picks, at 135 degrees round, is left on nothing. The list names the half once for each pick, which
+/// is all its wall, so what is left past the slot moves with the rest, as in 0.70.0.
+#[test]
+fn a_shortened_half_keeps_the_offset_of_all_its_wall() {
+    let mut opened = opened_and_rebuilt("half-rings-one-slotted-offset-0.70.0.sc", |_, _| ());
+    run(&mut opened, "timeline.edit", json!({"feature": "HalfB", "set": {"angle": "-110 deg"}}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let (v, want) = (volumes(&mut opened), slotted_ring(290.0, 1.0, 290.0));
+    assert!(v.len() == 1 && rel(v[0], want) < 1e-9, "{v:?} against {want}");
+}
+
 /// Only the parts of one turn answer to their old names on the face they were joined into. The
 /// ring's flat top is one face too, but a step that picked one half of it did not pick the rest,
 /// and neither did one that picked one of two like cylinders stacked end to end: those names still

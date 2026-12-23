@@ -3232,7 +3232,8 @@ fn split_face_list_names(b: &ModelBody, stem: &str, picks: usize) -> Vec<String>
 /// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
 /// whole, or pieces on several bodies. `None` too for the name of a part of one turn (one half of
 /// a ring joined from two, [`crate::history_names::FaceInfo::parts`]), which means the piece its
-/// pick lies on, unless the list (`listed`, all its names) names every part: that is the whole wall.
+/// pick lies on, unless the list (`listed`, all its names) names every part: that is the whole wall. A
+/// list that names one part for several picks has all of its pieces, whatever an edit leaves of them.
 pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3, listed: &[String]) -> Option<Vec<(usize, usize, Vec3)>> {
     if crate::history_names::whole_name(name) != name {
         return None;
@@ -3242,12 +3243,25 @@ pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3, list
     let names = naming::names(b);
     let is_listed = |part: &String| listed.contains(part) || listed.contains(&crate::history_names::whole_name(part));
     let mut pieces = pieces;
+    let mut of_turn: Vec<usize> = Vec::new();
+    let mut all_parts = true;
     for (face, info) in names.info.iter().enumerate().filter(|(_, info)| info.part_of_turn(name)) {
-        if !info.parts.iter().all(is_listed) {
-            return None;
-        }
+        all_parts &= info.parts.iter().all(is_listed);
+        of_turn.push(face);
         if !pieces.contains(&face) {
             pieces.push(face);
+        }
+    }
+    if !all_parts {
+        // Named once a pick, the part was picked piece by piece, all of them. A pick an edit has left on
+        // none of them stands for the pieces that are the part's alone, not joined into the wall.
+        let again = listed.iter().filter(|other| *other == name).count() > 1;
+        if !again || piece_picked(b, &pieces, p).is_some() {
+            return None;
+        }
+        pieces.retain(|face| !of_turn.contains(face));
+        if pieces.is_empty() {
+            return None;
         }
     }
     pieces
