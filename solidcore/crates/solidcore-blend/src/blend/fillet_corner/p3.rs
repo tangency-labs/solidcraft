@@ -317,6 +317,10 @@ pub struct FilletCorner {
     /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
     /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
     pub met_at: Option<[Point3; 2]>,
+    /// Not upstream: the refusal for its size this End would have had, were its round not
+    /// carried on to the one facing it: the executive holds it
+    /// ([`HeldEnd`](crate::blend::fillet_executive::p3::HeldEnd)) until the blend is built.
+    pub(crate) refusal_carried_past: Option<crate::blend::blend_corner::end::EndRefusal>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -741,6 +745,7 @@ impl FilletCorner {
             end_cap: None,
             runs_into_end_face: None,
             met_at: None,
+            refusal_carried_past: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,

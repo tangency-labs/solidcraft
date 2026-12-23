@@ -2301,6 +2301,7 @@ impl FilletSolver {
         } else {
             // (not of a round run on to the one facing it: its seam is in the middle of the gap
             // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
             angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 

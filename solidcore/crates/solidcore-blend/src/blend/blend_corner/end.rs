@@ -4414,15 +4414,33 @@ pub fn calc_end_edge_geom(
             // short of the rail, so the round run on past the vertex never leaves the part
             // through the end face. The End is cut square to its edge at the vertex or at the
             // side edge's nearest approach instead.
-            match cap_end_whose_rail_misses_side_edge(
+            let ended = cap_end_whose_rail_misses_side_edge(
                 k, target, pseudo, corner, solvers, fil_eu, miss_fv, side_eu,
-            )? {
-                MissedEnd::Capped => {
-                    return Ok(EndEdges::of(calc_end_cap_edges(
-                        k, target, pseudo, corner, solvers,
-                    )?));
+            )
+            .and_then(|end| {
+                Ok(match end {
+                    MissedEnd::Capped => {
+                        match calc_end_cap_edges(k, target, pseudo, corner, solvers)? {
+                            Some(refusal) => MissedEnd::Refused(refusal),
+                            None => MissedEnd::Capped,
+                        }
+                    }
+                    end => end,
+                })
+            });
+            let ended = match ended {
+                // an End carried on that fails is refused for its size, as it was
+                Err(e) if carried_on && !e.is_unported_or_cancelled() => MissedEnd::NotTaken,
+                ended => ended?,
+            };
+            match ended {
+                MissedEnd::Capped | MissedEnd::Snapped => {
+                    // and so is one whose blend fails in a later step
+                    if carried_on {
+                        corner.refusal_carried_past = first.ok().flatten();
+                    }
+                    return Ok(EndEdges::Built);
                 }
-                MissedEnd::Snapped => return Ok(EndEdges::Built),
                 // the size named above builds; this one's is only the same edge's estimate
                 MissedEnd::Refused(_) if carried_on => {}
                 MissedEnd::Refused(refusal) => return Ok(EndEdges::Refused(refusal)),
