@@ -66,7 +66,9 @@ cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcraft-engine = { workspace = true }
+# plugins: local sessions (`--plugins-dir`, plugin.install, importers) and headless MCP run plugins (the workspace
+# dependency leaves them off, #34335).
+solidcraft-engine = { workspace = true, features = ["plugins"] }
 solidcraft-engine-app = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }

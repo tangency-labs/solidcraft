@@ -1264,7 +1264,13 @@ impl FilletCorner {
                                     BlendCornerEvent::Join,
                                     BlendEnd::OnEndFace,
                                 ))
-                            } else if p1::check_nx1_degeneracy(k, b, vertex, eu0)? {
+                            } else if p1::check_nx1_degeneracy_status_tol(
+                                k,
+                                b,
+                                vertex,
+                                eu0,
+                                tan_tol_deg.min(crate::geom::tol::ANG_TOL_DEG),
+                            )?? {
                                 // Not upstream (#16654): two edges of one pair of faces meet
                                 // at an angle only where those faces touch tangentially (two
                                 // tubes of one radius), and both blends shrink to the vertex
@@ -3212,8 +3218,10 @@ fn pinched_across_smooth_edges(
             return Ok(false);
         }
     }
+    let normal_tol_deg = tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
     for eu in blended {
-        if !p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false) {
+        if !p1::check_nx1_degeneracy_status_tol(k, b, vertex, eu, normal_tol_deg)?.unwrap_or(false)
+        {
             return Ok(false);
         }
     }

@@ -338,7 +338,8 @@ pub struct RevolveParams {
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
-    /// points. The handler ignores every other value.
+    /// points. `positive` turns one way, the same as leaving it out. The command refuses every
+    /// other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// When true, the same as `direction: symmetric`.
