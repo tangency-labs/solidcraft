@@ -20,7 +20,8 @@
 //!   default); only the software renderer replaces it. One step is added for Automatic on
 //!   Windows: when Direct3D 12 offers only WARP (no GPU), OpenGL's GPU is tested next, and a
 //!   pass there starts the window on OpenGL ([`opengl_after_d3d12`], [`window_api`]). WARP chosen
-//!   by name in Preferences › Graphics is kept: no OpenGL step.
+//!   by name in Preferences › Graphics is kept: no OpenGL step. The 32-bit Windows program also
+//!   takes that step when Direct3D 12 fails to draw ([`opengl_after_failure`]).
 //! - A crash or a failure is kept; a test that runs out of time ([`TIMEOUT`]) is kept only when it
 //!   does so twice in a row, since a busy machine can be slow.
 //! - A test that can't run at all (no program to start) is not a failure: the app starts as
@@ -34,7 +35,8 @@ use std::time::{Duration, Instant};
 pub const ARG: &str = "--gpu-probe";
 /// `off`: no test; `always`: test even when a result is kept.
 pub const ENV: &str = "SOLIDCRAFT_GPU_PROBE";
-/// Tests only: the child `crash`es, `hang`s, `fail`s or `pass`es without touching the GPU.
+/// Tests only: the child `crash`es, `hang`s, `fail`s or `pass`es (`pass-gl`: on OpenGL) without
+/// touching the GPU.
 pub const FAKE_ENV: &str = "SOLIDCRAFT_GPU_PROBE_FAKE";
 /// How long the child may take, in milliseconds ([`TIMEOUT`] when unset).
 pub const TIMEOUT_ENV: &str = "SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS";
@@ -271,6 +273,60 @@ pub fn is_named(summary: &str, adapter: Option<&str>) -> bool {
 pub fn window_api(windows: bool, backend: Option<&str>, passed_on: Option<&str>) -> Option<&'static str> {
     let on_opengl = passed_on.is_some_and(|adapter| adapter.starts_with(&format!("{:?} ", eframe::wgpu::Backend::Gl)));
     (windows && automatic(backend) && on_opengl).then_some(OPENGL)
+}
+
+/// Whether the test tries OpenGL after Direct3D 12 made a device and then failed to draw: only in
+/// the 32-bit Windows program (`startup::PROGRAM_32_BIT`), for Automatic and the software renderer.
+/// Nowhere else: there a failure is the driver's own, and the software renderer works.
+pub fn opengl_after_failure(program_32_bit: bool, backend: Option<&str>) -> bool {
+    program_32_bit && (automatic(backend) || crate::startup::cpu_renderer_env(backend))
+}
+
+/// The test of the software renderer, for the 32-bit Windows program ([`opengl_after_failure`]).
+/// Not kept: it runs only on the launches that would draw with it.
+pub fn run_software() -> Outcome {
+    if Mode::read(std::env::var(ENV).ok().as_deref()) == Mode::Off {
+        return Outcome::Unavailable("the start-up test is off".into());
+    }
+    let timeout = timeout(std::env::var(TIMEOUT_ENV).ok().as_deref());
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let mut command = std::process::Command::new(exe);
+            command.arg(ARG).arg("cpu").env_remove("SOLIDCRAFT_WATCHDOG_CHILD");
+            run_child(command, timeout)
+        }
+        Err(e) => Outcome::Unavailable(format!("no program to run: {e}")),
+    }
+}
+
+/// How the window starts, once the tests are done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// On the software renderer.
+    pub software: bool,
+    /// This launch is the software one, also when OpenGL then took its place: a window that fails
+    /// is reported (`no_window`), not started on software again, which would end up here without
+    /// end.
+    pub tried_software: bool,
+    /// The API in place of the chosen one ([`window_api`]).
+    pub opengl: Option<&'static str>,
+    pub gl_auto_finish: bool,
+}
+
+impl Start {
+    /// The 32-bit program's software launch after its test ([`run_software`]): on OpenGL when that
+    /// is what drew, else as it was. `Err`: nothing draws, and why.
+    pub fn after_software_test(self, outcome: Outcome) -> Result<Self, String> {
+        let (adapter, gl_auto_finish) = match outcome {
+            Outcome::Passed(adapter) => (adapter, false),
+            Outcome::PassedAutoFinish(adapter) => (adapter, true),
+            Outcome::Failed(why) => return Err(why),
+            Outcome::Hung(_) | Outcome::Unavailable(_) => return Ok(self),
+        };
+        let Some(api) = window_api(true, None, Some(&adapter)) else { return Ok(self) };
+        log::warn!("graphics: the software renderer can't draw in the 32-bit app; starting {api} on {adapter}");
+        Ok(Self { software: false, opengl: Some(api), gl_auto_finish, ..self })
+    }
 }
 
 /// The start-up test for this launch, before the window's graphics device: `backend` is the API
@@ -611,6 +667,10 @@ pub fn child(args: &[String], adapter: Option<&str>, options: impl Fn(Option<&st
             say("ok fake adapter".into());
             std::process::exit(0);
         }
+        Some("pass-gl") => {
+            say("ok Gl fake adapter".into());
+            std::process::exit(0);
+        }
         _ => {}
     }
     let backend = args.first().map(String::as_str).filter(|b| !b.trim().is_empty());
@@ -626,6 +686,17 @@ pub fn child(args: &[String], adapter: Option<&str>, options: impl Fn(Option<&st
             match opengl {
                 Ok(Ok((gpu, device, auto_finish))) if device != eframe::wgpu::DeviceType::Cpu => Ok(Ok((gpu, device, auto_finish))),
                 _ => Ok(Ok((warp, device, false))),
+            }
+        }
+        // The 32-bit program: Direct3D 12 refuses its pipelines, so OpenGL is all there is.
+        Ok(Err(Failure::Driver(why))) if opengl_after_failure(crate::startup::PROGRAM_32_BIT, backend) => {
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let opengl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_or_auto_finish(|| options(Some(OPENGL)))));
+            std::panic::set_hook(hook);
+            match opengl {
+                Ok(Ok(passed)) => Ok(Ok(passed)),
+                _ => Ok(Err(Failure::Driver(why))),
             }
         }
         tested => tested,
@@ -1036,6 +1107,35 @@ mod tests {
         assert!(!is_named(line, Some("  ")));
         assert!(!is_named(line, None));
         assert!(!is_named("", Some("Microsoft Basic Render Driver")));
+    }
+
+    /// #37249: in the 32-bit Windows program Direct3D 12 draws nothing, on a GPU or WARP.
+    #[test]
+    fn only_the_32_bit_program_tries_opengl_after_a_direct3d_12_failure() {
+        for backend in [None, Some("auto"), Some("cpu")] {
+            assert!(opengl_after_failure(true, backend), "{backend:?}");
+            assert!(!opengl_after_failure(false, backend), "{backend:?}: the 64-bit app keeps the software renderer");
+        }
+        for chosen in ["dx12", "vulkan", "gl"] {
+            assert!(!opengl_after_failure(true, Some(chosen)), "{chosen} was chosen");
+        }
+    }
+
+    /// The 32-bit program's software launch: OpenGL when that drew, software as before when that
+    /// did, and the reason when nothing did.
+    #[test]
+    fn the_software_launch_starts_on_what_drew() {
+        let software = Start { software: true, tried_software: true, opengl: None, gl_auto_finish: false };
+        let gl = "Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x".to_string();
+        let on_gl = Start { software: false, opengl: Some(OPENGL), ..software };
+        // The test draws without a window, so the window can still fail: that is reported, as
+        // another software launch would come back here without end.
+        assert!(on_gl.tried_software);
+        assert_eq!(software.after_software_test(Outcome::Passed(gl.clone())), Ok(on_gl));
+        assert_eq!(software.after_software_test(Outcome::PassedAutoFinish(gl)), Ok(Start { gl_auto_finish: true, ..on_gl }));
+        assert_eq!(software.after_software_test(Outcome::Passed(warp().summary())), Ok(software));
+        assert_eq!(software.after_software_test(Outcome::Unavailable("off".into())), Ok(software));
+        assert_eq!(software.after_software_test(Outcome::Failed("refused".into())), Err("refused".into()));
     }
 
     /// A chosen API (or the software renderer), and macOS and Linux, never take the OpenGL step:
