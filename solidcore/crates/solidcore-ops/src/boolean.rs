@@ -25,6 +25,7 @@ use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
@@ -711,6 +712,52 @@ pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
     union_all_with(bodies, Contract::Closed)
 }
 
+/// Fit every tool outside all supports before uniting the survivors. The difference
+/// distributes over the union, but only in this order can we name a tool that would
+/// disappear entirely. A single tool keeps its own history without an extra union.
+/// No tools give `None`.
+/// The routed operations carry the caller's body handles and history through each step.
+///
+/// # Errors
+/// The first failed operation, or `consumed` with the zero-based tool index and the
+/// support whose subtraction left it empty.
+pub fn trim_and_union<T, S, E>(
+    mut tools: Vec<T>,
+    supports: &[S],
+    mut cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    consumed: impl FnOnce(usize, &S) -> E,
+    unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    for (index, tool) in tools.iter_mut().enumerate() {
+        for support in supports {
+            let Some(remainder) = cut(tool, support)? else {
+                return Err(consumed(index, support));
+            };
+            *tool = remainder;
+        }
+    }
+    if tools.len() < 2 {
+        return Ok(tools.pop());
+    }
+    unite(&tools.iter().collect::<Vec<_>>()).map(Some)
+}
+
+/// Whether the kernel's certified cusp heal ([`kernel_heal_curve_cusps`]) changed `b`: it trims,
+/// splits or refits B-spline edge curves and UV trims that fail `SmBSplineCurve` tests 13 and
+/// 14, within the tolerances `b` already has and raising none.
+///
+/// # Errors
+/// Cancellation; a failed heal is no change.
+fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
+    match solidcore::topology::brep::p3::edit_brep(k, b, |k, b, scope| {
+        kernel_heal_curve_cusps(k, b, scope.env)
+    }) {
+        Ok(h) => Ok(h.any_changed()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// [`union_all`] under `contract`. Each pairwise result gets [`after_boolean`]'s update as
 /// it is made, so a later level unions repaired operands.
 ///
@@ -742,7 +789,13 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     && booleans.load(Ordering::Relaxed)
                 {
                     if let Some(test) = validity_failure(k, &mut r)? {
-                        return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                        // a pairwise union's intersection curve can leave a tangent contact
+                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                        // the certified cusp heal refits such a curve within half its edge's
+                        // tolerance, raising none, and the result is kept only if it then passes
+                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                        }
                     }
                 }
                 finished(k, r, expect, contract)
@@ -1032,6 +1085,22 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn trim_and_union_reports_a_tool_consumed_by_successive_cuts() {
+        // A bit for each region. Only the second tool disappears, on the second cut.
+        let result = trim_and_union(
+            vec![0b111u8, 0b110],
+            &[0b010u8, 0b100],
+            |tool, support| {
+                let rest = *tool & !*support;
+                Ok((rest != 0).then_some(rest))
+            },
+            |index, support| (index, *support),
+            |_| panic!("a lost tool must be reported before the union"),
+        );
+        assert_eq!(result, Err((1, 0b100)));
     }
 
     #[test]
