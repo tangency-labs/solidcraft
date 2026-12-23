@@ -16,5 +16,11 @@
   },
   "vi": {
     "timeline.separate_touching": "Tách các phần chỉ chạm nhau"
+  },
+  "ar": {
+    "timeline.separate_touching": "فصل القطع المتلامسة فقط"
+  },
+  "he": {
+    "timeline.separate_touching": "הפרדת חלקים שרק נוגעים זה בזה"
   }
 }

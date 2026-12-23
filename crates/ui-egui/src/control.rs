@@ -3404,7 +3404,8 @@ pub(crate) mod tests {
         h.app.home.open = false;
         h.app.session.settle_recheck(true);
         h.frame();
-        let bodies = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.len();
+        // The spoke and its copies stay beside the wheel.
+        let bodies = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).count();
         assert_eq!(bodies(&h), 1);
         let offers = |h: &crate::scenario::Harness| -> Vec<(u64, usize)> {
             h.app.session.doc.features.iter().map(|f| (f.id, crate::timeline::touching_items(f).len())).filter(|(_, n)| *n > 0).collect()

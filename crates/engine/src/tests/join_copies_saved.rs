@@ -256,7 +256,7 @@ fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_set_apart() {
     // A link gives each loose piece of a body a body of its own, in 0.69.0 too: hub and rim, both moved.
     let both_moved = |s: &Session, when: &str| {
         let state = s.model.state();
-        let low: Vec<f64> = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap().min.y).collect();
+        let low: Vec<f64> = state.bodies.iter().filter(|b| b.name.starts_with("Wheel")).map(|b| b.body.exact_bounds().unwrap().min.y).collect();
         let all: f64 = wheels(s).iter().map(|(_, v)| v).sum();
         assert!(low.len() == 2 && low.iter().all(|y| (y - 10.0).abs() < 1e-6) && rel(all, 9641.257) < 1e-6, "{when}: {low:?}, {all}");
     };
