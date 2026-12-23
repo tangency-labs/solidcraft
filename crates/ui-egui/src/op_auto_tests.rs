@@ -584,6 +584,31 @@ fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
     assert!(st.bodies.iter().any(|b| b.body.is_mesh()), "the scan stays a mesh");
 }
 
+/// A Deboss with a body hidden names the shown solid as its target, not the mesh body shown beside
+/// it, which a cut that names it is refused for (#33717).
+#[test]
+fn a_deboss_beside_a_mesh_names_only_the_solid() {
+    let mut h = Harness::new();
+    let path = h.dir.join("scan.obj");
+    std::fs::write(&path, "v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
+    let scan = h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    h.app.run("component.activate", json!({"component": scan["component"]})).unwrap();
+    for (name, x) in [("Block", 10), ("Hidden", 30)] {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    h.app.run("browser.visibility", json!({"items": ["Hidden"], "visible": false})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap_or_default();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [12, 2], "p1": [18, 8]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.emboss");
+    let mut d = h.app.dialog.clone().expect("the Emboss window");
+    let Kind::Emboss { deboss, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *deboss = true;
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["targets"], json!(["Block"]));
+}
+
 /// Pipe and Thicken have Target Bodies too: two 20 mm boxes, the second hidden, a path through
 /// both at half height. At All a Cut cuts both, the hidden one too, as an Extrude's does; with
 /// the shown box picked there it cuts that one alone, and an edit keeps it as the one target.
