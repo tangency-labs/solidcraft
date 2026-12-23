@@ -398,7 +398,9 @@ impl Shares {
 }
 
 /// Precompute exact mass properties and tight bounding boxes for `bodies` not yet measured,
-/// deduplicated by underlying record identity, in parallel via [`crate::measure_mass_many`].
+/// deduplicated by underlying record identity, in parallel via [`crate::measure_mass_many`]: a
+/// part placed many times is integrated once, and each rigidly placed copy takes its volume, area
+/// and moved centre from it (a healed, scaled or mirrored one is integrated on its own).
 /// Individual measurement failures are ignored so an unmeasurable body never blocks caching;
 /// a body that fails mass integration still tries [`crate::Body::exact_bounds`]. Stopped when
 /// `until` is cancelled: the bodies left stay unmeasured.

@@ -283,10 +283,15 @@ pub(crate) fn grown_bounds(bodies: &[Body]) -> Result<Vec<(solidcraft_geom::Aabb
 /// copy of the first template and waited on its cell, so the templates were measured one after
 /// another. The order changes only who waits: each body's box is the same.
 pub(crate) fn cold_cells_first(bodies: &[Body]) -> (Vec<usize>, usize) {
+    one_per_cell_first(bodies.iter().map(Body::cold_bounds_key))
+}
+
+/// [`cold_cells_first`] for items by the cell each has still to measure (`None`: nothing left).
+pub(crate) fn one_per_cell_first(cells: impl Iterator<Item = Option<usize>>) -> (Vec<usize>, usize) {
     let mut seen = std::collections::BTreeSet::new();
     let (mut first, mut rest) = (Vec::new(), Vec::new());
-    for (i, b) in bodies.iter().enumerate() {
-        match b.cold_bounds_key() {
+    for (i, cell) in cells.enumerate() {
+        match cell {
             Some(cell) if seen.insert(cell) => first.push(i),
             _ => rest.push(i),
         }

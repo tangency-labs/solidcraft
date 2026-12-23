@@ -110,6 +110,9 @@ pub(crate) struct LazyMove {
     /// Weak handle to `source`'s SMLib form so the first copy measuring `source_bounds` reuses it
     /// if alive without pinning it past [`Body::release_kernel_form`].
     source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+    /// The mass properties of `source` where it is, the unmoved body's own slot ([`Body::mass`])
+    /// shared with all its lazy copies, so a part placed many times is integrated once.
+    source_mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
     motion: crate::placement::Rigid,
     matrix: [[f64; 4]; 4],
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
@@ -120,10 +123,11 @@ impl LazyMove {
         source: std::sync::Arc<Brep>,
         source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
         source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+        source_mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
         motion: crate::placement::Rigid,
         matrix: [[f64; 4]; 4],
     ) -> LazyMove {
-        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
+        LazyMove { source, source_bounds, source_smlib, source_mass, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
@@ -153,6 +157,10 @@ impl LazyMove {
 
     pub(crate) fn source_smlib(&self) -> &std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>> {
         &self.source_smlib
+    }
+
+    pub(crate) fn source_mass(&self) -> &std::sync::Arc<std::sync::Mutex<MassKept>> {
+        &self.source_mass
     }
 
     pub(crate) fn motion(&self) -> &crate::placement::Rigid {
@@ -323,8 +331,9 @@ pub struct Body {
     /// clones because they share the record.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
     /// SMLib mass properties measured on first use and shared by clones because they share the
-    /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
-    /// ([`MassKept`]).
+    /// record; a rigidly moved copy has a slot of its own because the centroid moves and a turn
+    /// turns the tensor ([`MassKept`]). A lazily moved copy fills it from its source's
+    /// ([`LazyMove::source_mass`]).
     pub(crate) mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
@@ -3341,14 +3350,15 @@ impl Body {
             Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
             None => None,
         };
-        let (source, source_bounds, source_smlib, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
+        let (source, source_bounds, source_smlib, source_mass, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
             Some(inner) => (
                 inner.source().clone(),
                 inner.source_bounds().clone(),
                 inner.source_smlib().clone(),
+                inner.source_mass().clone(),
                 solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
             ),
-            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
+            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), self.mass.clone(), matrix),
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
@@ -3357,7 +3367,7 @@ impl Body {
             return None;
         }
         Some(Body {
-            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, motion, matrix))),
+            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, source_mass, motion, matrix))),
             placing: self.placing.clone(),
             smlib: std::sync::Arc::default(),
             ops: std::sync::Arc::default(),
@@ -3605,6 +3615,31 @@ impl Body {
         Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
     }
 
+    /// The SMLib form of `lazy.source()`, the unmoved part: the source body's own if it still
+    /// keeps one, else made from the record now and not kept. `what` names the caller in an error.
+    pub(crate) fn lazy_source_form(&self, lazy: &LazyMove, what: &str) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(form) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
+            return Ok(form);
+        }
+        solidcraft_smlib::stop::unstoppable(|| self.smlib_import_of(lazy.source())).map(std::sync::Arc::new).map_err(|e| crate::smlib_error(what, e))
+    }
+
+    /// Identity of the slot that would be integrated if [`crate::measure_mass`] ran now (a lazily
+    /// moved copy's is its source's), or `None` when nothing is left to integrate or the body is
+    /// not SMLib's to measure.
+    pub(crate) fn cold_mass_key(&self) -> Option<usize> {
+        if !self.caches_smlib_mass() || self.has_cached_mass() {
+            return None;
+        }
+        let b = self.own().unwrap_or(self);
+        let cell = match b.record.lazy() {
+            Some(lazy) => lazy.source_mass(),
+            None => &b.mass,
+        };
+        let cold = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values.is_none();
+        cold.then(|| std::sync::Arc::as_ptr(cell) as usize)
+    }
+
     /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
     /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
     /// every rigidly placed copy of the same template shares one measurement.
@@ -3613,14 +3648,7 @@ impl Body {
         if let Some(b) = *src_slot {
             return Ok(b);
         }
-        let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
-            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
-        } else {
-            let fast = self.unchecked_faces();
-            let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
-                .map_err(|e| crate::smlib_error("SMLib bounds", e))?;
-            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
-        };
+        let (lo, hi) = self.lazy_source_form(lazy, "SMLib bounds")?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
         let b = Aabb3 { min: v3(lo), max: v3(hi) };
         *src_slot = Some(b);
         Ok(b)

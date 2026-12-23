@@ -13191,6 +13191,115 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     assert_eq!(recovered.warnings, want_warnings);
 }
 
+/// A part an assembly places several times, moved and turned, is integrated once for the import
+/// cache, and each copy keeps the figures its own integration gives (#36921). Two parts, each the
+/// 10 mm cube with a corner on its own origin, are placed four times each: instance `k` is turned
+/// by `a = 0.7 k` about Z and moved 50 k along X. Its volume is 10³, its area 6·10², its centre
+/// (5, 5, 5) turned and moved: (50 k + 5 cos a - 5 sin a, 5 sin a + 5 cos a, 5). Its box is that
+/// of the turned square's corners (0, 0), 10 (cos a, sin a), 10 (-sin a, cos a) and their sum.
+#[test]
+fn a_kept_import_integrates_a_part_placed_many_times_once() {
+    let read = step_import(&instanced_assembly_of(2, 8)).unwrap();
+    assert_eq!(read.bodies.len(), 8, "{:?}", read.warnings);
+    // Every copy's own record, moved now, so that each address is one record's while they are counted.
+    let own: Vec<usize> = read.bodies.iter().map(|b| Arc::as_ptr(b.body.record.arc()) as usize).collect();
+    let from = crate::measure::INTEGRATED.lock().unwrap().len();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let mut parts: Vec<usize> = read.bodies.iter().map(|b| integrated_record(&b.body)).collect();
+    parts.sort_unstable();
+    parts.dedup();
+    assert_eq!(parts.len(), 2, "two parts, four copies each");
+    for part in &parts {
+        assert_eq!(integrations_since(from, *part), 1, "one integration per part");
+    }
+    for own in own.into_iter().filter(|own| !parts.contains(own)) {
+        assert_eq!(integrations_since(from, own), 0, "a placed copy was integrated");
+    }
+    for (k, b) in kept.bodies.iter().enumerate() {
+        let (at, a) = (50.0 * k as f64, 0.7 * k as f64);
+        let (c, s) = (a.det_cos(), a.det_sin());
+        let (volume, area, centre) = b.body.cached_mass().expect("the copy comes back measured");
+        let bounds = b.body.cached_bounds().expect("the copy comes back with its box");
+        let near = |got: f64, want: f64, by: f64, what: &str| assert!((got - want).abs() <= by, "copy {k}: {what} {got} against {want}");
+        // The integration is asked for a relative 1e-8.
+        near(volume, 1000.0, 1e-5, "volume");
+        near(area, 600.0, 6e-6, "area");
+        let want = Vec3::new(at + 5.0 * c - 5.0 * s, 5.0 * s + 5.0 * c, 5.0);
+        assert!((centre - want).len() <= 1e-7, "copy {k}: centre {centre:?} against {want:?}");
+        let (xs, ys) = ([0.0, 10.0 * c, -10.0 * s, 10.0 * c - 10.0 * s], [0.0, 10.0 * s, 10.0 * c, 10.0 * s + 10.0 * c]);
+        let least = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let most = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        near(bounds.min.x, at + least(xs), 1e-9, "least x");
+        near(bounds.max.x, at + most(xs), 1e-9, "greatest x");
+        near(bounds.min.y, least(ys), 1e-9, "least y");
+        near(bounds.max.y, most(ys), 1e-9, "greatest y");
+        near(bounds.min.z, 0.0, 1e-9, "least z");
+        near(bounds.max.z, 10.0, 1e-9, "greatest z");
+        // And a body made of the copy's own record, which knows no part, measures the same.
+        let own = Body::from_record(read.bodies[k].body.record().clone()).unwrap();
+        let direct = crate::measure_mass(&own).unwrap();
+        near(volume, direct.volume, 1e-5, "volume, measured directly,");
+        near(area, direct.area, 6e-6, "area, measured directly,");
+        assert!((centre - direct.centroid).len() <= 1e-7, "copy {k}: centre {centre:?} against {:?} measured directly", direct.centroid);
+        assert!((bounds.min - direct.bbox.min).len() <= 1e-9 && (bounds.max - direct.bbox.max).len() <= 1e-9, "copy {k}: {bounds:?}");
+    }
+}
+
+/// Copies that are not the part under a rigid motion are integrated on their own for the import
+/// cache, although they show the part's display (#36921). Of the 10 mm cube with a corner on the
+/// origin: its mirror image in the plane x = 0 has its centre at (-5, 5, 5); scaled by 2 its
+/// volume is 8·10³, its area 4·600 and its centre (10, 10, 10); a healed part of other geometry, a
+/// 4 × 5 × 6 block, has volume 120, area 2 (20 + 24 + 30) = 148 and centre (2, 2.5, 3).
+#[test]
+fn a_kept_import_integrates_a_healed_mirrored_or_scaled_copy_on_its_own() {
+    let mut read = step_import(&instanced_assembly(4)).unwrap();
+    assert_eq!(read.bodies.len(), 4, "{:?}", read.warnings);
+    let cube = read.bodies[0].body.clone();
+    let (share, _) = cube.display_share().expect("the copies share a display");
+    let mapped = |x: f64, y: f64, z: f64| {
+        let m: M4 = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        crate::transform_matrix(&cube, m).unwrap().with_display_share(&share, m)
+    };
+    read.bodies[2].body = mapped(-1.0, 1.0, 1.0);
+    read.bodies[3].body = mapped(2.0, 2.0, 2.0);
+    let healed = box_solid(Vec3::ZERO, Vec3::new(4.0, 5.0, 6.0)).unwrap().with_display_share(&share, IDENTITY);
+    let heal = HealedBody { index: 1, body: healed.clone(), face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+    read.report.checks = ImportChecks::ended_for_tests(Vec::new(), vec![heal]);
+
+    let from = crate::measure::INTEGRATED.lock().unwrap().len();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let part = integrated_record(&cube);
+    assert_eq!(integrated_record(&read.bodies[1].body), part, "the second copy is the part, moved");
+    let own = [&read.bodies[2].body, &read.bodies[3].body, &healed].map(integrated_record);
+    for record in own.into_iter().chain([part]) {
+        assert_eq!(integrations_since(from, record), 1, "each distinct body once");
+    }
+    assert!(!own.contains(&part));
+    let heals = kept.report.checks.heals().expect("the healed part comes back");
+    let cases = [
+        ("mirrored", &kept.bodies[2].body, 1000.0, 600.0, Vec3::new(-5.0, 5.0, 5.0)),
+        ("scaled", &kept.bodies[3].body, 8000.0, 2400.0, Vec3::new(10.0, 10.0, 10.0)),
+        ("healed", &heals.bodies()[0].body, 120.0, 148.0, Vec3::new(2.0, 2.5, 3.0)),
+    ];
+    for (what, body, volume, area, centre) in cases {
+        let got = body.cached_mass().expect("it comes back measured");
+        assert!((got.0 - volume).abs() <= 1e-8 * volume, "{what}: volume {} against {volume}", got.0);
+        assert!((got.1 - area).abs() <= 1e-8 * area, "{what}: area {} against {area}", got.1);
+        assert!((got.2 - centre).len() <= 2e-7, "{what}: centre {:?} against {centre:?}", got.2);
+    }
+}
+
+/// The address of the record `body`'s mass properties are integrated from: its part's when it is a
+/// placed copy, else its own.
+fn integrated_record(body: &Body) -> usize {
+    Arc::as_ptr(body.record.lazy().map_or_else(|| body.record.arc(), |lazy| lazy.source())) as usize
+}
+
+/// How often the live record at `record` was integrated after the first `from` integrations.
+fn integrations_since(from: usize, record: usize) -> usize {
+    crate::measure::INTEGRATED.lock().unwrap()[from..].iter().filter(|r| **r == record).count()
+}
+
 /// A program about to end keeps an import without measuring its bodies: the entry comes back the
 /// same, and the bodies are measured when asked for.
 #[test]

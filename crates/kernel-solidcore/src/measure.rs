@@ -61,7 +61,7 @@ const MEASURE_THREADS: usize = 16;
 /// [`measure`]'s volume, area, centre and box alone (for callers that need no topology counts,
 /// such as an interference check). SMLib's `(volume, area, centroid)` integration is cached per
 /// record so repeated measurements (such as `assembly.bom` followed by `component.properties`)
-/// reuse it without re-integrating.
+/// reuse it without re-integrating, and a lazily placed copy takes its part's, moved.
 pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure_mass");
     if let Some(mb) = &b.mesh {
@@ -91,6 +91,9 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cached) = slot.values {
             cached
+        } else if let Some(placed) = placed_mass(b) {
+            slot.values = Some(placed);
+            placed
         } else {
             *slot = integrate(b)?;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
@@ -110,8 +113,53 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again.
 fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m =
-        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
+    #[cfg(test)]
+    count_integration(b.kernel_record());
+    integrate_form(|| b.smlib())
+}
+
+/// The mass properties of a lazily moved copy, from those of the record it moves: a rigid motion
+/// keeps the volume and the area, and moves the centroid. The source is integrated where it is, at
+/// most once, into the unmoved body's own slot, which all its copies share. Only a body that is
+/// its source under a rigid motion has such a record ([`Body::moved_lazily`]): one that was
+/// healed, scaled, mirrored or changed has a record of its own and gives `None` here, as does one
+/// whose source SMLib cannot measure; the caller then integrates the body itself.
+fn placed_mass(b: &Body) -> Option<(f64, f64, Vec3)> {
+    let b = b.own().unwrap_or(b);
+    let lazy = b.record.lazy()?;
+    let (volume, area, c) = {
+        // Held while integrating, so the other copies wait for this integration.
+        let mut slot = lazy.source_mass().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.values.is_none() {
+            #[cfg(test)]
+            count_integration(lazy.source());
+            match integrate_form(|| b.lazy_source_form(lazy, "SMLib mass properties")) {
+                Ok(m) => *slot = m,
+                Err(e) => {
+                    log::debug!("a placed copy is measured on its own: its part was not ({e})");
+                    return None;
+                }
+            }
+        }
+        slot.values?
+    };
+    let [x, y, z] = lazy.motion().point([c.x, c.y, c.z]);
+    let centroid = Vec3::new(x, y, z);
+    centroid.is_finite().then_some((volume, area, centroid))
+}
+
+/// The records integrated so far, by address, for tests that count integrations.
+#[cfg(test)]
+pub(crate) static INTEGRATED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn count_integration(record: &std::sync::Arc<solidcore_record::brep::Brep>) {
+    INTEGRATED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::sync::Arc::as_ptr(record) as usize);
+}
+
+/// SMLib's integration of the form `form` gives.
+fn integrate_form(form: impl FnOnce() -> Result<std::sync::Arc<solidcraft_smlib::Brep>>) -> Result<crate::body::MassKept> {
+    let m = crate::guard("SMLib mass properties", || form()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
@@ -137,8 +185,12 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     if slot.inertia.is_some() {
         return Ok(slot.inertia);
     }
-    // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
-    *slot = integrate(b)?;
+    // Not integrated yet, or its values came without a tensor: seeded from a saved cache, or taken
+    // from the part a placed copy moves. The values are those `measure_mass` gives, whichever of
+    // the two is asked first.
+    let values = slot.values.or_else(|| placed_mass(b));
+    let own = integrate(b)?;
+    *slot = crate::body::MassKept { values: values.or(own.values), inertia: own.inertia };
     slot.inertia
         .map(Some)
         .ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
@@ -161,15 +213,7 @@ pub fn measure_many(bodies: &[&Body]) -> Vec<Result<BodyMeasure>> {
         }
         return vec![measure(body)];
     }
-    crate::par::map_on_threads(bodies, MEASURE_THREADS, |&b| {
-        if crate::watch::cancelled() {
-            return Err(crate::watch::cancelled_error("measure"));
-        }
-        measure(b)
-    })
-    .into_iter()
-    .map(|r| r.unwrap_or_else(|| Err(crate::KernelError::Internal("parallel measure worker failed".into()))))
-    .collect()
+    on_threads(bodies, measure)
 }
 
 /// Mass properties (`volume`, `area`, `centroid`, `bbox`) of every body in `bodies` in parallel
@@ -189,15 +233,23 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
         }
         return vec![measure_mass(body)];
     }
-    crate::par::map_on_threads(bodies, MEASURE_THREADS, |&b| {
+    on_threads(bodies, measure_mass)
+}
+
+/// `f` on every body on threads, results in input order. One body per part still to integrate goes
+/// first ([`Body::cold_mass_key`]): placed copies of one part share its integration, so in input
+/// order every thread could take a copy of the first part and wait there while the others stand.
+fn on_threads<R: Send>(bodies: &[&Body], f: impl Fn(&Body) -> Result<R> + Sync) -> Vec<Result<R>> {
+    let (order, _) = crate::ops::one_per_cell_first(bodies.iter().map(|b| b.cold_mass_key()));
+    let measured = crate::par::map_on_threads(&order, MEASURE_THREADS, |&i| {
         if crate::watch::cancelled() {
-            return Err(crate::watch::cancelled_error("measure"));
+            return Some(Err(crate::watch::cancelled_error("measure")));
         }
-        measure_mass(b)
-    })
-    .into_iter()
-    .map(|r| r.unwrap_or_else(|| Err(crate::KernelError::Internal("parallel measure worker failed".into()))))
-    .collect()
+        bodies.get(i).map(|b| f(b))
+    });
+    let mut done: Vec<(usize, Option<Option<Result<R>>>)> = order.into_iter().zip(measured).collect();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r.flatten().unwrap_or_else(|| Err(crate::KernelError::Internal("parallel measure worker failed".into())))).collect()
 }
 
 /// How far `b` reaches along `plane`'s normal, measured from the plane: the least and greatest

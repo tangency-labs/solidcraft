@@ -105,11 +105,17 @@ impl crate::Body {
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
     pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
+        self.smlib_import_of(self.record())
+    }
+
+    /// [`Self::smlib_import`] of `record`: the body's own, or the one it was rigidly moved from,
+    /// which has the same faces and so the same unchecked ones.
+    pub(crate) fn smlib_import_of(&self, record: &solidcore_record::brep::Brep) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
         if !fast.is_empty() {
             CARRIED.with(|c| c.set(true));
         }
-        solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
+        solidcraft_smlib::Brep::from_record_unchecked(record, true, &fast)
     }
 
     /// Disposable SMLib round shaft stock, preserving its certified cylinders.
