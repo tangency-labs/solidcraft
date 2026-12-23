@@ -2709,6 +2709,25 @@ fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
     for u in [-1.0, -0.5, 0.5, 1.0] {
         assert_eq!(su(&open, u, up), None, "{u}");
     }
+    // The same sheet with its `u` starting at 2^20 reads the same: a boundary 5e-4 past the knot is
+    // inside the span, and one a few units in the last place (2^-32) off it is at the knot.
+    let start = f64::from(1 << 20);
+    let far = sheet(
+        [-1.0, -1.0, 0.0, 1.0, 1.0].map(|u| start + u).to_vec(),
+        &[[-1.0, 0.0], [0.0, 0.0], [2.0, 0.0]],
+    );
+    for (s, start) in [(&open, 0.0), (&far, start)] {
+        for u in [-5e-4, 5e-4] {
+            assert_eq!(su(s, start + u, up), None, "{start} + {u}");
+        }
+        for u in [-(2.0_f64.powi(-31)), 0.0, 2.0_f64.powi(-31)] {
+            let at = if start == 0.0 { u * 1e-4 } else { start + u };
+            for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+                let d = su(s, at, run).unwrap();
+                assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{at}: {d:?}");
+            }
+        }
+    }
     // Of two knots within rounding of each other, neither side reads the sliver between them,
     // where `x` runs 5 a unit: 1 a unit below both and (2 - 5e-10) / (1 - 1e-10) above.
     let sliver = sheet(

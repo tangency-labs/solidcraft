@@ -101,6 +101,14 @@ pub fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
 /// off by a pcurve's evaluation), not an extrapolation.
 const BOUNDARY_ROUNDING: f64 = 1e-9;
 
+/// How far from an interior knot, relative to the range's width, a parameter is still at the knot:
+/// what a projection leaves of it.
+const KNOT_ROUNDING: f64 = 1e-9;
+
+/// How many units in the last place of the range's larger bound such a parameter may be off as
+/// well: where the range starts far from 0, its width says nothing of the rounding there.
+const KNOT_ROUNDING_ULPS: f64 = 64.0;
+
 /// `t` on the knot range `[knots[p], knots[n]]`: the range's end when `t` is past it by no more
 /// than rounding ([`BOUNDARY_ROUNDING`]), `None` when farther out (higher derivatives are taken
 /// on the surface, never on its extrapolation), `t` inside.
@@ -517,14 +525,15 @@ impl Nurbs {
     }
 
     /// The knot of direction `d` that `t` (on its range) is at, to rounding
-    /// ([`BOUNDARY_ROUNDING`]): an interior knot (of several, the last one the step `into` passes),
+    /// ([`KNOT_ROUNDING`], the same wherever the range starts): an interior knot (of several, the last one the step `into` passes),
     /// or where the spline closes along `d` the end of the range that a step `into` runs into the
     /// range from. `None` at no knot and at an open end.
     fn knot_at(&self, d: usize, t: f64, into: f64) -> Option<f64> {
         let knots = self.knots.get(d)?;
         let lo = *knots.get(*self.degree.get(d)?)?;
         let hi = *knots.get(*self.count.get(d)?)?;
-        let slack = BOUNDARY_ROUNDING * (hi - lo).abs().max(lo.abs()).max(hi.abs()).max(1.0);
+        let slack = KNOT_ROUNDING * (hi - lo).abs()
+            + KNOT_ROUNDING_ULPS * f64::EPSILON * lo.abs().max(hi.abs());
         let at = |k: f64| (t - k).abs() <= slack;
         if at(lo) || at(hi) {
             let closed = *self.closed.get(d)?;
@@ -893,7 +902,7 @@ impl EvalSurface {
     /// boundary is no part of the face. A knot that crosses the boundary has the face on both
     /// sides: it is read as [`Self::partials`] reads it, so two faces that meet along the boundary
     /// read it alike. `along` is the tangent the caller reads the shape along. The ends of a
-    /// direction the spline closes along are a knot too. `None` where no knot runs along the boundary (to rounding, [`BOUNDARY_ROUNDING`]),
+    /// direction the spline closes along are a knot too. `None` where no knot runs along the boundary (to rounding, [`KNOT_ROUNDING`]),
     /// where `along` runs along the boundary, where the kept span has no tangent plane, and on any
     /// other surface.
     #[must_use]
