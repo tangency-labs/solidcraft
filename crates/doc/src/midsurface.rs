@@ -5708,8 +5708,13 @@ pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &B
     };
     let analysis = analyze(body, opts)?;
     let fillets: Vec<usize> = analysis.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).map(|l| l.face).collect();
-    match made(&analysis) {
-        Err(e) if !fillets.is_empty() && !matches!(e, DocError::Kernel(KernelError::Stopped(_))) => {
+    if fillets.is_empty() {
+        return made(&analysis);
+    }
+    // The kernel's check of the sewn sheets is what refuses such a joint. An evaluation leaves it to
+    // the end of the feature, past the choice made here, so it runs with the sewing.
+    match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(&analysis)).0 {
+        Err(e) if !matches!(e, DocError::Kernel(KernelError::Stopped(_))) => {
             let (bodies, mut notes) = made(&analyze_with(body, opts, false)?)?;
             notes.push(format!(
                 "{} root fillet faces {fillets:?} were not bridged: the sheets extended to the sharp corners could not be joined",
