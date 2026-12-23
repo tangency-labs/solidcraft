@@ -1,0 +1,1 @@
+boolean: two solids overlapping in a lens a little past a face tolerance, whose caps lie on each other only near the rim, are built where they were refused

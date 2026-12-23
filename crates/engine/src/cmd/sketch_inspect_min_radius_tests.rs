@@ -515,3 +515,41 @@ fn a_dome_and_an_inch_sphere_read_their_radius() {
     let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
     assert!((r["min_radius"].as_f64().unwrap() - 25.4).abs() <= 25.4e-9, "1 in sphere: {r}");
 }
+
+/// Two bends in one profile, a control point spline of 64 unit knot spans with its points 2 mm
+/// apart along x: one point 2 mm off the line bends it at `2 · 2 / 2² = 1` per mm, one 4/3 mm off
+/// at 2/3 per mm, each at its own top and less everywhere else (a cubic's second derivative is
+/// linear between its knots). The extruded side reads the tighter one, 1 mm, where it is (#36107):
+/// a search from the sharpest of 32 even stations alone read 1.5 mm.
+#[test]
+fn a_face_with_two_bends_reads_the_tighter() {
+    let mut s = Session::default();
+    let y = |i: usize| {
+        if i == 22 {
+            2.0
+        } else if i == 45 {
+            4.0 / 3.0
+        } else {
+            0.0
+        }
+    };
+    // The end points of a clamped cubic closer together keep its speed even: x = 2 u.
+    let x = |i: usize| match i {
+        0 => 0.0,
+        1 => 2.0 / 3.0,
+        65 => 128.0 - 2.0 / 3.0,
+        66 => 128.0,
+        i => 2.0 * (i as f64 - 1.0),
+    };
+    let points: Vec<[f64; 2]> = (0..67).map(|i| [x(i), y(i)]).collect();
+    let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[128, 0], [128, -10], [0, -10], [0, 0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 20})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[64, 0, 10]]})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-6), "{r}");
+    // The top: two thirds of the control point's height, at its x.
+    let at = r["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!((at[0] - 42.0).abs() < 1e-3 && (at[1] - 4.0 / 3.0).abs() < 1e-3, "{r}");
+}

@@ -931,10 +931,84 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
+}
+
+/// A cylinder band from the built surface, enclosing its boundary witnesses too.
+/// Unproved curves or nonanalytic surfaces supply no bound.
+///
+/// # Errors
+/// Those of the topology queries and certified curve residual bound.
+pub fn face_cylinder_band(
+    brep: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+    use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+    use cad_geom::interval::Interval as I;
+    let Some(surface) = crate::topology::face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    let Some(support @ AnalyticSupport::Cylinder { placement, radius }) =
+        AnalyticSupport::of(surface)
+    else {
+        return Ok(None);
+    };
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let origin = array(placement.origin());
+    let axis = array(placement.x_axis().cross(placement.y_axis()));
+    let mut boundary = 0.0_f64;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        let Some(form) = curve.b_spline_base() else {
+            return Ok(None);
+        };
+        let Some(bound) = curve_off_bound(form, &support.implicit())? else {
+            return Ok(None);
+        };
+        let tolerance = edge::tolerance(brep, e)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(bound).max(tolerance);
+    }
+    for vertex in crate::topology::face::p4::vertices(brep, face, None, false, None)? {
+        let p = array(crate::topology::vertex::point(brep, vertex)?);
+        let Some(d) = cad_geom::cylinder::box_axis_distances(origin, axis, p, p) else {
+            return Ok(None);
+        };
+        let off = d.sub(I::point(radius));
+        let tolerance = crate::topology::vertex::tolerance(brep, vertex)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(off.lo.abs()).max(off.hi.abs()).max(tolerance);
+    }
+    let reach = face_reach_tolerance(brep, face)?;
+    if !tol.is_finite() || tol < 0.0 || !reach.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
+    let range = I::point(radius).add(I {
+        lo: -margin.hi,
+        hi: margin.hi,
+    });
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
