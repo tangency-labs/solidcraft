@@ -37,8 +37,11 @@
 //!
 //! Deviations: no upstream counterpart.
 
+mod arrange;
+mod certify;
 pub mod moves;
 pub mod one_sided;
+pub mod planar;
 pub mod shadow;
 pub mod traced;
 
@@ -102,6 +105,24 @@ pub enum Refusal {
     /// revolution screwed about an axis not parallel to its own: its characteristic is no line
     /// or circle.
     ScrewOffAxis,
+    /// The region a section sweeps in its plane: no loops put together from its boundary's curves
+    /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
+    /// tolerance).
+    Region,
+    /// A section given in a plane whose axes are not finite unit vectors square to each other,
+    /// a corner that is not finite, or a tolerance that is not finite and positive.
+    Section,
+    /// A motion that does not keep the plane of the section it moves on itself.
+    OutOfPlane,
+    /// A path or an envelope that no curve fits within the tolerance.
+    Fit,
+    /// A section, its motion or its plane so far from the origin that rounding hides what is no
+    /// smaller than the tolerance.
+    FarFromOrigin,
+    /// The caller's stop, asked while the region a section sweeps is built.
+    Cancelled,
+    /// The region a section sweeps takes more work to build and show right than is done for one.
+    TooMuchWork,
 }
 
 impl Refusal {
@@ -122,6 +143,23 @@ impl Refusal {
             }
             Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
+            Refusal::Region => {
+                "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::Section => {
+                "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
+            }
+            Refusal::OutOfPlane => "swept volume: the motion leaves the plane of the section",
+            Refusal::Fit => {
+                "swept volume: a path the section's boundary runs along does not fit within the tolerance"
+            }
+            Refusal::FarFromOrigin => {
+                "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
+            }
+            Refusal::Cancelled => "swept volume: stopped by the caller",
+            Refusal::TooMuchWork => {
+                "swept volume: showing the region the section sweeps right takes more work than is done for one"
+            }
             Refusal::ScrewOffAxis => {
                 "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
             }
