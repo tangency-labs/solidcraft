@@ -803,6 +803,63 @@ fn a_short_part_of_a_source_on_a_joined_face_is_offset_too() {
     assert!(o.curves.iter().all(|c| points(c, 4).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{o:?}");
 }
 
+/// A source curve is parted between two curved faces at their shared edge, not where the picked
+/// one's reading ends past it. A half cylinder R10 about (20, 10), 20 tall, of two quarter faces that
+/// meet along the ruling through (30, 10). The arc at z = 3 round it, from the first face's far side
+/// or from 0.0015 rad (0.015 long) before the ruling, to the second's far side, offset 2 up at the
+/// tolerance 0.01 with either face picked: the arcs at z = 5, 10 long per radian, that meet on the
+/// ruling at (30, 10, 5). The 0.015 is longer than the reading (0.01), so it is not lost.
+#[test]
+fn a_source_over_two_curved_faces_is_parted_at_their_shared_edge() {
+    let quarter = |start: f64| Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![quarter(-PI / 2.0), quarter(0.0)]], 0.0, 20.0).unwrap();
+    // the point at `t` round from the first face's far side, the ruling they share at π / 2
+    let round = |t: f64, z: f64| Vec3::new(20.0 + 10.0 * t.det_sin(), 10.0 - 10.0 * t.det_cos(), z);
+    let frame = brep::Frame { origin: [20.0, 10.0, 3.0], x_axis: [0.0, -1.0, 0.0], y_axis: [1.0, 0.0, 0.0] };
+    let (first, second) = (face_at(&body, round(0.8, 3.0)), face_at(&body, round(2.3, 3.0)));
+    assert_ne!(first, second);
+    let seam = Vec3::new(30.0, 10.0, 5.0);
+    for from in [0.0, PI / 2.0 - 0.0015] {
+        let source = [(brep::Curve::Circle { frame: frame.clone(), radius: 10.0 }, [from, PI])];
+        let parts = [(first, round(from, 5.0), 10.0 * (PI / 2.0 - from)), (second, round(PI, 5.0), 5.0 * PI)];
+        for (picked, other, toward) in [(0, 1, 0.8), (1, 0, 2.3)] {
+            let faces = [first, second];
+            let o = offset_on_face(&body, faces[picked], OffsetFrom::Curves(&source), 2.0, round(toward, 12.0), 0.01).unwrap();
+            assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(faces[other])], "{from}: {o:?}");
+            assert!(!o.clipped && o.warnings.is_empty(), "{from}: {o:?}");
+            for (c, part) in o.curves.iter().zip([picked, other]) {
+                let (_, far, long) = parts[part];
+                assert!(same_ends(ends(c), far, seam, 1e-6), "{from}: {o:?}");
+                assert!((length(c) - long).abs() < 1e-4, "{from}: {} {o:?}", length(c));
+            }
+        }
+    }
+}
+
+/// A source curve that ends at a smooth edge at a shallow angle is offset from its own face alone,
+/// however long the next face reads it. The issue's sheet (#34046) 20 tall, the plane x in [0, 20]
+/// and the quarter cylinder R10 tangent to it, and on the plane the line from (18, 0, 3) that meets
+/// the seam x = 20 at 10°, 2 / sin 10° long: read as on the cylinder for one reading over sin 10°,
+/// almost six. Picked on the cylinder and offset 2 toward it, the sheet unrolled gives the parallel
+/// line as long, from x = 18 + 2 cos 10° at z = 3 - 2 sin 10°: one curve, the plane's.
+#[test]
+fn a_source_that_ends_at_a_smooth_edge_at_a_shallow_angle_is_offset_from_its_own_face() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 20.0).unwrap();
+    let round = |along: f64, z: f64| Vec3::new(20.0 + 10.0 * (along / 10.0).det_sin(), 10.0 - 10.0 * (along / 10.0).det_cos(), z);
+    let toward = round(5.0, 8.0);
+    let (picked, plane) = (face_at(&body, toward), face_at(&body, Vec3::new(10.0, 0.0, 10.0)));
+    let (sin, cos) = ((PI / 18.0).det_sin(), (PI / 18.0).det_cos());
+    let top = 3.0 + 2.0 * cos / sin;
+    let source = [(brep::Curve::Line { start: [18.0, 0.0, 3.0], end: [20.0, 0.0, top] }, [0.0, 1.0])];
+    let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, TOL).unwrap();
+    assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{o:?}");
+    let (low, high) = (Vec3::new(18.0 + 2.0 * cos, 0.0, 3.0 - 2.0 * sin), round(2.0 * cos, top - 2.0 * sin));
+    assert!(same_ends(ends(&o.curves[0]), low, high, 1e-3), "{o:?}");
+    assert!((length(&o.curves[0]) - 2.0 / sin).abs() < 1e-3, "{} {o:?}", length(&o.curves[0]));
+}
+
 /// Where the whole body cannot be read for the faces that carry on, the offset stays on the face
 /// picked and says why; a body of one face has none, and says nothing. On the issue's sheet
 /// (#34046) the plane's bottom edge offset 5 is then the plane's own, z = 5 and 20 long.

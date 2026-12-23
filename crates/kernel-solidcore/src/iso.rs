@@ -228,6 +228,13 @@ impl<'a> FaceTrims<'a> {
         false
     }
 
+    /// Whether `p`, whose parameters on the surface are `uv` ([`Self::uv_of`]), lies on the face
+    /// itself, to within `mm` along it: `uv` is in the trims, and is `p`'s foot. Past the side of a
+    /// bounded surface it is not: `p` then lies beside its nearest point (the kernel's `is_foot`).
+    pub(crate) fn holds_foot(&self, uv: [f64; 2], p: Vec3, mm: f64) -> bool {
+        self.eval.is_foot(uv, p, mm) == Some(true) && self.contains(uv, self.widths(mm))
+    }
+
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.
     pub(crate) fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
         let held = usize::from(along_u);

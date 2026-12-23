@@ -28,7 +28,9 @@
 //! boundary that cuts the offset is the joined faces' outline. Where the chain or the offset
 //! stops (a crease, a corner, the outline) is reported. A piece cut no longer than [`TOUCH`] times
 //! the reading of a point as on a face only touches the faces and is left out
-//! ([`Region::touches`]). A face with no smooth neighbour is offset exactly as before.
+//! ([`Region::touches`]). A source curve that runs over several joined faces is parted at the
+//! edges between them ([`up_to_crossing`]), each part offset from its own face. A face with no
+//! smooth neighbour is offset exactly as before.
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -51,6 +53,10 @@ const EDGE_STEPS: usize = 48;
 /// one reading is no limit), and one over the sine of the angle where it does not: less than twice
 /// above 30°.
 const TOUCH: f64 = 2.0;
+/// How near its own trims, in sizes of the body, a point lies squarely on a face: a source curve
+/// that runs on across a smooth edge is parted between the two faces within this of the edge, a
+/// hundredth of what the offset's curves are joined within (`size * 1e-6`).
+const SQUARELY: f64 = 1e-8;
 
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
@@ -426,24 +432,42 @@ pub fn offset_on_face_to(
                 check_on_faces(&region, curve, *range)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
+                let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
+                // the runs of the curve each face reads as on it; one that reads all of it leaves
+                // the faces after it nothing
+                let mut reads: Vec<Vec<[f64; 2]>> = Vec::new();
+                for o in &ons {
+                    let (runs, _) = cut(&|p: Vec3| o.inside_near(p, near), curve, *range)?;
+                    let whole = runs.contains(range);
+                    reads.push(runs);
+                    if whole {
+                        break;
+                    }
+                }
                 let mut taken: Vec<[f64; 2]> = Vec::new();
-                for (i, (on_part, f)) in ons.iter().zip(region.faces.iter().copied()).enumerate() {
+                for (i, ((on_part, runs), f)) in ons.iter().zip(&reads).zip(region.faces.iter().copied()).enumerate() {
                     if taken.contains(range) {
                         break;
                     }
-                    let (runs, _) = cut(&|p: Vec3| on_part.inside_near(p, near), curve, *range)?;
                     // whether a face still to come reads the whole of a part this short
-                    let later = ons.get(i + 1..).unwrap_or_default();
                     let elsewhere = |[a, b]: [f64; 2]| {
-                        let reads = |c: &ExactCurve, o: &OnFace<'_>| {
-                            [a, 0.5 * (a + b), b].iter().all(|&t| c.point(t).is_some_and(|p| o.inside_near(p, near)))
-                        };
-                        ExactCurve::read(curve).is_ok_and(|c| later.iter().any(|o| reads(&c, o)))
+                        let holds = |o: &OnFace<'_>| [a, 0.5 * (a + b), b].iter().all(|&t| c.point(t).is_some_and(|p| o.inside_near(p, near)));
+                        ons.iter().zip(&reads).skip(i + 1).any(|(o, _)| holds(o))
                     };
-                    for run in without(&runs, &taken) {
+                    let later: Vec<[f64; 2]> = reads.iter().skip(i + 1).flatten().copied().collect();
+                    let squarely = |t: f64| c.point(t).is_some_and(|p| on_part.squarely(p, near, size * SQUARELY));
+                    for run in without(runs, &taken) {
                         // a part no longer than the reading only touches this face, and so does one
                         // no longer than `reach` that a face still to come takes whole
                         if run != *range && (!longer(curve, run, reading)? || (!longer(curve, run, reach)? && elsewhere(run))) {
+                            continue;
+                        }
+                        // the reading runs on past the smooth edge, over what is the next face's:
+                        // each face has its part up to the edge. One with next to none of its own
+                        // (a curve that ends at the edge at a shallow angle) only touches it
+                        let read = run;
+                        let run = up_to_crossing(read, *range, &later, &squarely);
+                        if run != read && (run[1] <= run[0] || (!longer(curve, run, reading)? && elsewhere(run))) {
                             continue;
                         }
                         taken.push(run);
@@ -585,6 +609,36 @@ fn without(runs: &[[f64; 2]], taken: &[[f64; 2]]) -> Vec<[f64; 2]> {
         left = left.into_iter().flat_map(|[a, b]| [[a, b.min(lo)], [a.max(hi), b]]).filter(|[a, b]| b > a).collect();
     }
     left
+}
+
+/// `run`, the part of a source curve over `range` that a face reads as on it, up to where the curve
+/// leaves the face itself (`squarely`): a face reads a curve as on it for a little way past its
+/// boundary, where its geodesics would all start from the boundary. Only an end inside `range` that
+/// lies in a run of `later` (what the faces still to come read) is moved, and only over that run, so
+/// one of them takes what is given up. An end is left where it is where the face holds it squarely,
+/// or none of the run they share.
+fn up_to_crossing(run: [f64; 2], range: [f64; 2], later: &[[f64; 2]], squarely: &impl Fn(f64) -> bool) -> [f64; 2] {
+    let crossing = |mut out: f64, mut inn: f64| {
+        for _ in 0..EDGE_STEPS {
+            let mid = 0.5 * (out + inn);
+            if squarely(mid) { inn = mid } else { out = mid }
+        }
+        inn
+    };
+    let [mut lo, mut hi] = run;
+    if hi != range[1]
+        && !squarely(hi)
+        && let Some(on) = later.iter().filter(|r| r[0] < hi && hi <= r[1]).map(|r| r[0].max(lo)).find(|&t| squarely(t))
+    {
+        hi = crossing(hi, on);
+    }
+    if lo != range[0]
+        && !squarely(lo)
+        && let Some(on) = later.iter().filter(|r| r[0] <= lo && lo < r[1]).map(|r| r[1].min(hi)).find(|&t| squarely(t))
+    {
+        lo = crossing(lo, on);
+    }
+    [lo, hi]
 }
 
 /// The points of a source's two ends, its range's ends on its curve.
@@ -833,6 +887,12 @@ impl OnFace<'_> {
     fn inside_near(&self, p: Vec3, near: f64) -> bool {
         self.trims.uv_of(p, self.accept.max(near)).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
+
+    /// Whether `p`, off the surface by up to `near` or the face's own reading, lies on the face
+    /// itself, within `mm` along it, and not only within a reading past its boundary.
+    fn squarely(&self, p: Vec3, near: f64, mm: f64) -> bool {
+        self.trims.uv_of(p, self.accept.max(near)).is_some_and(|uv| self.trims.holds_foot(uv, p, mm))
+    }
 }
 
 /// How far off a face's surface a point may lie and still be read as on it, past the face's own
@@ -916,6 +976,27 @@ mod region_tests {
         assert_eq!(without(&[[0.0, 0.5], [0.75, 1.0]], &[[0.25, 0.75]]), [[0.0, 0.25], [0.75, 1.0]]);
         assert_eq!(without(&[[0.0, 1.0]], &[[0.5, 1.0], [0.0, 0.5]]), [[0.0; 2]; 0]);
         assert_eq!(without(&[[0.5, 1.0]], &[[0.0, 0.25]]), [[0.5, 1.0]]);
+    }
+
+    /// A run read past a face's boundary is cut back to the boundary, over what a later face reads
+    /// alone: the face is [1, 2] squarely and read over [0.9, 2.1].
+    #[test]
+    fn a_run_goes_up_to_the_crossing_where_a_later_face_takes_the_rest() {
+        let on = |t: f64| (1.0..=2.0).contains(&t);
+        let up_to = |run: [f64; 2], range: [f64; 2], later: &[[f64; 2]]| up_to_crossing(run, range, later, &on);
+        let is = |got: [f64; 2], want: [f64; 2]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12);
+        let read = [0.9, 2.1];
+        assert!(is(up_to(read, [0.0, 3.0], &[[0.0, 1.1], [1.9, 3.0]]), [1.0, 2.0]));
+        assert!(is(up_to(read, [0.0, 3.0], &[[1.9, 3.0]]), [0.9, 2.0]));
+        // no later face, one that does not reach the end, and the curve's own ends: as read
+        assert_eq!(up_to(read, [0.0, 3.0], &[]), read);
+        assert_eq!(up_to(read, [0.0, 3.0], &[[1.2, 1.8]]), read);
+        assert_eq!(up_to(read, read, &[[0.9, 2.1]]), read);
+        // nothing of the part shared is squarely the face's: as read
+        assert_eq!(up_to([2.05, 2.1], [0.0, 2.1], &[[0.0, 3.0]]), [2.05, 2.1]);
+        // a curve that ends on the boundary: nothing but its end
+        let got = up_to([0.9, 1.0], [0.0, 1.0], &[[0.0, 1.0]]);
+        assert!(is(got, [1.0, 1.0]), "{got:?}");
     }
 
     /// The plane y = 0 (x in [0, 20], z in [0, 10]) extruded 10 up from the line (0, 0)-(20, 0),
