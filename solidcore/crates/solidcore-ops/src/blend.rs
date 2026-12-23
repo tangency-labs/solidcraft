@@ -10269,6 +10269,16 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
     let made = attempt();
+    // PROBE #38178, not for merging: what the retry below throws away
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "probe 38178: {} open chains held station by station, error {:?}",
+            open_chains_held_stationwise().wrapping_sub(before),
+            made.as_ref().err()
+        );
+    }
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,
