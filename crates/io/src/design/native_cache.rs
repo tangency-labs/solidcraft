@@ -8,10 +8,17 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
-// Only caches with drafted walls need a reader that understands them. A reader
-// that sees the old format could turn the difference into permanent base features.
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
 fn model_format(records: &Value) -> &'static str {
-    if records.get("rib_draft_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/10+rib-draft" } else { FORMAT }
+    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
+        (true, false) => "solidcraft-model-cache/10+rib-draft",
+        (false, true) => "solidcraft-model-cache/10+rib-new-body",
+        (false, false) => FORMAT,
+    }
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -993,7 +1000,7 @@ thread_local! {
 /// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
 /// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
-pub(super) fn import_store_identity() -> Option<String> {
+pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;

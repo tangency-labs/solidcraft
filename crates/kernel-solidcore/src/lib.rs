@@ -336,6 +336,7 @@ pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
+pub use body::EdgeBox;
 pub use body::EdgeCurve;
 pub use body::EdgeInfo;
 pub use body::FaceInfo;
@@ -635,6 +636,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::angle_between_deg;
