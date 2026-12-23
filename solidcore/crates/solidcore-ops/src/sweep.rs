@@ -4234,9 +4234,10 @@ pub struct PastFace {
 /// (`solidcore::sweep::past_face`). A piece that cannot be continued is given as the face cuts
 /// it, never refused.
 ///
-/// Curves that run on into each other (the spans of one spline) past the face's edge, one of them
-/// missing the face altogether or both leaving it before they meet, go on past the face there: they
-/// are projected as one curve ([`runs_past_face`]).
+/// Where curves that run on into each other (the spans of one spline) meet past the face's edge, one
+/// may go on past the face in the other: a curve that misses the face altogether, or one whose own
+/// pieces do not come back to where they meet. They are projected as one curve
+/// ([`runs_past_face`]).
 ///
 /// # Errors
 /// As [`project_curves`].
@@ -4305,8 +4306,8 @@ pub fn project_curves_past_face(
 struct SpanMade {
     /// The pieces on the face and what they go on as past it; none where the curve misses it.
     pieces: Vec<PastFace>,
-    /// Whether the projection is on the face where the curve starts, and where it ends.
-    on_at_ends: [bool; 2],
+    /// Whether the pieces, continued, reach the point where the curve starts, and where it ends.
+    reached: [bool; 2],
 }
 
 /// The pieces of `c` on `face` and what they go on as past it, in the record's terms.
@@ -4326,7 +4327,7 @@ fn past_face_pieces(
         }
         Err(e) => return Ok(Err(status(e))),
     };
-    let on_at_ends = past_face::on_face_at_ends(k, &pieces, c, v3(direction), tolerance)?;
+    let reached = past_face::reached_ends(k, &pieces, c, v3(direction), tolerance)?;
     let mut out = Vec::with_capacity(pieces.len());
     for p in pieces {
         let mut on_face = Vec::with_capacity(p.on_face.len());
@@ -4346,14 +4347,15 @@ fn past_face_pieces(
     }
     Ok(Ok(SpanMade {
         pieces: out,
-        on_at_ends,
+        reached,
     }))
 }
 
 /// The indices of `curves` (`given` the kernel's, `made` what each projects to alone) in runs, each
 /// to be projected as one curve: two spans that meet end to end within `tolerance` are one run
-/// where one of them misses the face, or neither is on it where they meet; two that meet on the
-/// face are not. The list may close on itself. An arc is a curve of its own, in no run.
+/// where one of them misses the face, or only one of the two reaches the point where they meet (the
+/// other turns away behind the surface first, seen along the projection). The list may close on
+/// itself. An arc is a curve of its own, in no run.
 fn runs_past_face(
     k: &Kernel,
     curves: &[Curve],
@@ -4363,9 +4365,9 @@ fn runs_past_face(
 ) -> solidcore::Result<Vec<Vec<usize>>> {
     let n = curves.len();
     let after = |i: usize| (i + 1) % n;
-    let off = |i: usize, j: usize| match (made.get(i), made.get(j)) {
+    let parts = |i: usize, j: usize| match (made.get(i), made.get(j)) {
         (Some(a), Some(b)) => {
-            a.pieces.is_empty() || b.pieces.is_empty() || !(a.on_at_ends[1] || b.on_at_ends[0])
+            a.pieces.is_empty() || b.pieces.is_empty() || a.reached[1] != b.reached[0]
         }
         _ => false,
     };
@@ -4375,7 +4377,7 @@ fn runs_past_face(
     for i in 0..n {
         let j = after(i);
         joins.push(match (given.get(i), given.get(j)) {
-            (Some(a), Some(b)) if n > 1 && off(i, j) && span(i) && span(j) => {
+            (Some(a), Some(b)) if n > 1 && parts(i, j) && span(i) && span(j) => {
                 arc::curves_meet(k, a, b, tolerance)?.is_yes()
             }
             _ => false,

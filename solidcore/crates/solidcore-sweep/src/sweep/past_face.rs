@@ -545,12 +545,12 @@ fn turns_of(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
 }
 
 /// Whether the projection of `curve` along `direction` (any length) that gave `made`
-/// ([`project_past_face`], with this `tolerance`) is on the face where `curve` starts, and where it
-/// ends: a piece on the face ends on the projecting line through that point.
+/// ([`project_past_face`], with this `tolerance`) reaches the point where `curve` starts, and the
+/// one where it ends: a piece, continued where it could be, ends on the projecting line through it.
 ///
 /// # Errors
 /// `InvalidInput` ([`OP`]) for a direction not finite or not longer than `1e-12`; the evaluator's.
-pub fn on_face_at_ends(
+pub fn reached_ends(
     k: &Kernel,
     made: &[PastFace],
     curve: &Curve,
@@ -565,15 +565,15 @@ pub fn on_face_at_ends(
     })?;
     let near = 10.0 * tolerance;
     let source = source_ends(k, curve)?;
-    let mut on = [false; 2];
-    for piece in made.iter().flat_map(|p| &p.on_face) {
+    let mut reached = [false; 2];
+    for piece in made.iter().flat_map(|p| p.on_face.iter().chain(&p.whole)) {
         for p in source_ends(k, piece)? {
-            for (on, s) in on.iter_mut().zip(source) {
-                *on |= off_line(p, s, dir) <= near;
+            for (reached, s) in reached.iter_mut().zip(source) {
+                *reached |= off_line(p, s, dir) <= near;
             }
         }
     }
-    Ok(on)
+    Ok(reached)
 }
 
 /// The two end points of `curve` over its natural interval.
