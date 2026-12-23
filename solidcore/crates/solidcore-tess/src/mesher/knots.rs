@@ -6,7 +6,7 @@
 
 use crate::vec::VecExt as _;
 use solidcore::Vec3;
-use solidcore::eval::plan::EvalSurface;
+use solidcore::eval::plan::{EvalSurface, uv::closed_curve};
 
 /// The knot lines of a spline surface, by the parameter they are at along u and along v,
 /// increasing, each once; over three periods where the surface closes on itself (a side may
@@ -24,7 +24,7 @@ impl KnotLines {
                 [lines(u, degree[0], closed[0]), lines(v, degree[1], closed[1])]
             }
             EvalSurface::Revolved { profile, swap, .. } => {
-                let along = lines(&profile.knots, profile.degree, false);
+                let along = lines(&profile.knots, profile.degree, closed_curve(profile));
                 if *swap { [Vec::new(), along] } else { [along, Vec::new()] }
             }
         })
@@ -138,5 +138,41 @@ mod tests {
         };
         assert_eq!(turned(false), [vec![0.0, 1.0, 3.0], vec![]]);
         assert_eq!(turned(true), [vec![], vec![0.0, 1.0, 3.0]]);
+    }
+
+    /// A turned profile closed on itself (a square ring here) is looked at past its seam too: a
+    /// side across a corner strays there the same a period on, whichever parameter the profile is.
+    #[test]
+    fn a_closed_turned_profile_has_knot_lines_past_its_seam() {
+        for swap in [false, true] {
+            let ring = EvalSurface::Revolved {
+                profile: EvalCurve {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+                    ctrl: vec![
+                        [3.0, 0.0, 0.0, 1.0],
+                        [4.0, 0.0, 0.0, 1.0],
+                        [4.0, 0.0, 1.0, 1.0],
+                        [3.0, 0.0, 1.0, 1.0],
+                        [3.0, 0.0, 0.0, 1.0],
+                    ],
+                },
+                origin: Vec3::ZERO.into(),
+                axis: Vec3::Z.into(),
+                transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                swap,
+            };
+            let along = |t: f64| if swap { [0.0, t] } else { [t, 0.0] };
+            let point = |q: [f64; 2]| ring.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0);
+            let strays = |from: f64, to: f64| {
+                let side = [along(from), along(to)];
+                let ends = side.map(|q| point(q).expect("on the ring"));
+                KnotLines::of(&ring).strays(point, side, ends, 0.01)
+            };
+            assert_eq!(strays(0.5, 1.5), Some(along(1.0)));
+            assert_eq!(strays(4.5, 5.5), Some(along(5.0)), "a period on");
+            assert_eq!(strays(-3.5, -2.5), Some(along(-3.0)), "a period back");
+            assert_eq!(strays(3.5, 4.5), Some(along(4.0)), "over the seam");
+        }
     }
 }
