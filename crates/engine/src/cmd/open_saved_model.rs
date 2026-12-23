@@ -847,10 +847,14 @@ fn keep_bodies(
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
     let mut warnings = hardware_differing(saved_state, &rebuilt, &s.doc, &differing_bodies);
-    // Each body a step that fails now had used up, under the first such step.
+    let refused = refused_steps(&s.model.results, built);
+    for step in &refused {
+        warnings.push(no_longer_builds(step));
+    }
+    // Each body a step that fails now had used up, under the last such step that works on it: an
+    // earlier one built while the body was still there.
     let mut used: Vec<(Refused, Vec<String>)> = Vec::new();
-    for step in refused_steps(&s.model.results, built) {
-        warnings.push(no_longer_builds(&step));
+    for step in refused.into_iter().rev() {
         let mut bodies = used_up(&s.doc, step.feature, saved_state, &rebuilt);
         bodies.retain(|body| !used.iter().any(|(_, taken)| taken.contains(body)) && !edited.is_some_and(|edited| edited.stay.contains(body)));
         if !bodies.is_empty() {
@@ -1733,6 +1737,35 @@ mod tests {
         assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(names(&s), ["A", "B"]);
+    }
+
+    /// Two refused steps that both work on B: B is joined with C, then A intersected with B. B is
+    /// used up by the second, C by the first, and each is named for its own.
+    #[test]
+    fn a_body_two_refused_steps_work_on_is_named_for_the_one_that_used_it_up() {
+        let mut s = Session::default();
+        for (name, size) in [("A", 10), ("B", 20), ("C", 5)] {
+            s.execute("solid.box", &json!({"body_name": name, "length": size, "width": size, "height": size})).unwrap();
+        }
+        s.execute("solid.combine", &json!({"target": "B", "tools": ["C"], "operation": "join"})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"})).unwrap();
+        let saved = s.model.state();
+        let built: std::collections::BTreeSet<u64> = s.model.results.iter().map(|r| r.id).collect();
+        // Both Combines refused: each target listed as its own tool too.
+        let mut doc = (*s.doc).clone();
+        for feature in doc.features.iter().map(|f| f.id).collect::<Vec<_>>() {
+            if let Some(solidcraft_doc::FeatureKind::Combine { target, tools, .. }) = doc.feature_mut(feature).map(|f| &mut f.kind) {
+                tools.push(target.clone());
+            }
+        }
+        s.set_doc(doc);
+        s.refresh();
+
+        let (said, _) = super::keep_bodies(&mut s, &saved, &built, None);
+        let said = said.join(" ");
+        assert!(said.contains("B is left out: Combine2 had used it up"), "{said}");
+        assert!(said.contains("C is left out: Combine1 had used it up"), "{said}");
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
     }
 
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
