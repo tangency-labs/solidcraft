@@ -4219,6 +4219,50 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
 
+/// #32499: the ball of #31802 on the post's -y side. From the pole the wall leaves the ball's
+/// seam by x²/2r at x along it, and the end of the piece the two share lies at x²/2r = 1.33e-5
+/// mm (post r 2, x = 0.0073), 1.34e-5 (r 2.5, x = 0.0082) and 1.009e-5 (r 1.5, x = 0.0055):
+/// past the joined edge's 1e-5, within the 2e-5 of both edges by which they were made one. The
+/// edge's trim on the ball stayed at the far end of the period (a gap in U of 0.9997 in the
+/// loop) though the volume was right. The reference integrates the circular section overlap
+/// independently of the boolean; the rounded volumes are from the report.
+#[test]
+fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (r, h, big, rounded) in [
+        (2.0, 5.0, 3.0, 146.9853),
+        (2.5, 5.0, 5.0, 566.0309),
+        (1.5, 5.0, 6.0, 913.9107),
+        (1.5, 12.0, 6.0, 913.9107),
+    ] {
+        let want = PI * r * r * h + 4.0 / 3.0 * PI * big * big * big
+            - ball_on_wall_inside(r, h, big, big + 1.0);
+        assert!(
+            (want - rounded).abs() < 0.00005,
+            "post r {r} h {h}, ball r {big}: integral {want}, report {rounded}"
+        );
+        // both orders on this side, and the other side; every size is reported
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            -r,
+            &[(BooleanOp::Union, false), (BooleanOp::Union, true)],
+            None,
+        ));
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            r,
+            &[(BooleanOp::Union, false)],
+            None,
+        ));
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
 /// The post and ball of #31802 on either side of the post, the wall running through one pole or
 /// (the taller post) through both: joined, cut and intersected, each either way round.
 #[test]

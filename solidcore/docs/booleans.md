@@ -935,7 +935,11 @@ other side is the face itself. Such a run, proved within the intersection tolera
 (`are_coincident_maybe`, `intersect/curve_class/p7.rs`), and its end is where it leaves the seam,
 known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
-vertex on the seam was left open there (tangency-labs/solidcore#3339).
+vertex on the seam was left open there (tangency-labs/solidcore#3339). The merged edge keeps the
+intersection's curve, which can lie on the far side of the seam from the face, so its trim there is
+put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The run was proved within
+the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
+proved gap as its tolerance where its own is smaller.
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
