@@ -106,5 +106,5 @@ fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
     let block = 60000.0 - 13.86 * 11.39 * 15.64 - bore - ball;
     assert!(rel(volume(&mut s), block) < 1e-9, "the block: {} not {block}", volume(&mut s));
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-    assert!(matches!(refused[..], [e] if e.contains("not a manifold solid")), "{refused:?}");
+    assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
 }
