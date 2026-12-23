@@ -130,7 +130,7 @@ The header has two rows:
      not roll back. In the Assembly & Joints track, a click on a joint step moves the assembly
      marker. It does not roll back the design or change the joints.
 2. **Group row**:
-   - Shows a header for each open feature group.
+   - Shows a header for each open feature group that has features of its own.
    - Shows the **movable corridor** (`[ ... ]`) while a feature is selected: the steps the feature
      can move to.
 
@@ -181,7 +181,10 @@ You can put features in named groups:
    the design's file. A group you never folded or opened shows open here and folded in the 1D strip.
    - An open group shows its icon, its name, the number of features in it and an arrow in a blue
      header over its steps. A blue tray goes from the header down through all the rows, around the
-     group's columns. A group inside another group has its own header and tray.
+     group's columns. A group inside another group has its own header and tray. The outer group then
+     has a header over its own features on each side of the inner one.
+   - An open group that holds only other groups has a tray but no header, so you cannot fold it or
+     open its menu here. Do that in the 1D strip.
    - A folded group is a single upright chip through all the rows. It is grey, and blue while one of
      its features is selected.
    - A name that is too long ends in an ellipsis (`...`). Hover over the group to see the full name

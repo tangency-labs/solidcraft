@@ -28,9 +28,9 @@ pub(super) struct OpenSpan {
     pub depth: usize,
     pub first: usize,
     pub last: usize,
-    /// The columns its header covers: the first run of its own columns, as a group inside it has
-    /// a header or chip of its own there. `None` when it holds nothing but groups.
-    pub head: Option<(usize, usize)>,
+    /// The columns its headers cover: each run of its own columns, as a group inside it has a
+    /// header or chip of its own there. Empty when it holds nothing but groups.
+    pub heads: Vec<(usize, usize)>,
 }
 
 /// The open groups the columns are in, outer ones first.
@@ -46,13 +46,12 @@ pub(super) fn open_spans(columns: &[VisualColumn], groups: &[TimelineGroup]) -> 
         let chain: Vec<ObjectId> = std::iter::successors(innermost, |id| parent_of.get(id).copied().flatten()).take(groups.len()).collect();
         for (up, &id) in chain.iter().enumerate() {
             let depth = chain.len() - 1 - up;
-            let span = spans.entry(id).or_insert(OpenSpan { id, depth, first: col, last: col, head: None });
+            let span = spans.entry(id).or_insert(OpenSpan { id, depth, first: col, last: col, heads: vec![] });
             span.last = col;
             if own == Some(id) {
-                match &mut span.head {
-                    None => span.head = Some((col, col)),
+                match span.heads.last_mut() {
                     Some((_, end)) if *end + 1 == col => *end = col,
-                    Some(_) => {}
+                    _ => span.heads.push((col, col)),
                 }
             }
         }
@@ -75,11 +74,10 @@ pub(super) fn paint_trays(p: &Painter, spans: &[OpenSpan], left: f32, top: f32, 
     }
 }
 
-/// An open group's header between `top` and `bottom`, kept in view while its columns scroll past
-/// `view`; `None` once they are out of it.
-pub(super) fn header_rect(span: &OpenSpan, left: f32, top: f32, bottom: f32, view: egui::Rangef) -> Option<Rect> {
-    let (first, last) = span.head?;
-    let inset = TRAY_INSET + span.depth as f32;
+/// The header over columns `first` to `last` of an open group in `depth` others, between `top` and
+/// `bottom`, kept in view while they scroll past `view`; `None` once they are out of it.
+pub(super) fn header_rect((first, last): (usize, usize), depth: usize, left: f32, top: f32, bottom: f32, view: egui::Rangef) -> Option<Rect> {
+    let inset = TRAY_INSET + depth as f32;
     let start = (left + first as f32 * COL_WIDTH).max(view.min) + inset;
     let end = (left + (last + 1) as f32 * COL_WIDTH).min(view.max) - inset;
     (end > start).then(|| Rect::from_min_max(pos2(start, top), pos2(end, bottom)))
@@ -87,7 +85,7 @@ pub(super) fn header_rect(span: &OpenSpan, left: f32, top: f32, bottom: f32, vie
 
 /// Draws group `id` at `rect`, as its header while it is `open` and else as an upright chip. A
 /// click folds or opens it, and its menu also renames, selects, ungroups or deletes it.
-/// `features`: every feature in it, in timeline order.
+/// `part`: which of its headers this is. `features`: every feature in it, in timeline order.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group_chip(
     app: &mut SolveApp,
@@ -97,6 +95,7 @@ pub(super) fn group_chip(
     rect: Rect,
     id: ObjectId,
     open: bool,
+    part: usize,
     features: &[u64],
     component_names: &BTreeMap<u64, String>,
     accent: TabAccent,
@@ -117,7 +116,7 @@ pub(super) fn group_chip(
         warning: status == Some(Status::Warning),
         accent,
     };
-    let response = ui.interact(rect.intersect(p.clip_rect()), ui.scope_id().with(("group_2d", id, open)), Sense::click());
+    let response = ui.interact(rect.intersect(p.clip_rect()), ui.scope_id().with(("group_2d", id, open, part)), Sense::click());
     crate::scenario::publish_handle(&format!("{}:{name}", if open { "group_pill" } else { "group_card" }), rect.center());
     if open {
         chip.paint_header(p, rect, response.hover_pos());
@@ -149,6 +148,7 @@ pub(super) fn group_chip(
     // its other form: it must not undo the first.
     if response.clicked() && !response.double_clicked() {
         crate::timeline_folders::set_open(app, id, !open);
+        state.group_clicked = true;
         ui.ctx().request_repaint();
     }
     group_menu(app, &response, state, id, open, features);
@@ -195,21 +195,21 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, state: &mut Timelin
 mod tests {
     use super::*;
 
-    /// A group in an open group has its own header, and the outer one's covers only its own first
-    /// columns; the outer tray still reaches around both, also when the inner group is folded.
+    /// A group in an open group has its own header, and the outer one has a header over its own
+    /// columns on each side; the outer tray still reaches around both, also when the inner group is folded.
     #[test]
     fn an_open_groups_tray_holds_the_groups_in_it() {
         let (outer, inner) = (ObjectId::numbered(1), ObjectId::numbered(2));
         let group = |id, parent, features: &[u64]| TimelineGroup { id, name: String::new(), parent, features: features.to_vec(), joints: vec![] };
         let groups = [group(outer, None, &[2, 5]), group(inner, Some(outer), &[3, 4])];
         let feature = |id: u64, open_group| VisualColumn::Features { step_number: id as usize, features: vec![id], open_group };
-        let span = |id, depth, first, last, head| OpenSpan { id, depth, first, last, head: Some(head) };
+        let span = |id, depth, first, last, heads: &[(usize, usize)]| OpenSpan { id, depth, first, last, heads: heads.to_vec() };
 
         let open = [feature(1, None), feature(2, Some(outer)), feature(3, Some(inner)), feature(4, Some(inner)), feature(5, Some(outer))];
-        assert_eq!(open_spans(&open, &groups), [span(outer, 0, 1, 4, (1, 1)), span(inner, 1, 2, 3, (2, 3))]);
+        assert_eq!(open_spans(&open, &groups), [span(outer, 0, 1, 4, &[(1, 1), (4, 4)]), span(inner, 1, 2, 3, &[(2, 3)])]);
 
         let folded =
             [feature(1, None), feature(2, Some(outer)), VisualColumn::FoldedGroup { group_id: inner, features: vec![3, 4] }, feature(5, Some(outer))];
-        assert_eq!(open_spans(&folded, &groups), [span(outer, 0, 1, 3, (1, 1))]);
+        assert_eq!(open_spans(&folded, &groups), [span(outer, 0, 1, 3, &[(1, 1), (3, 3)])]);
     }
 }

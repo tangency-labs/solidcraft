@@ -957,6 +957,55 @@ mod tests {
         assert_eq!(shown(), (false, true), "a double click folds it and leaves it folded");
     }
 
+    /// The second click of a double click on a folded group lands on the feature the first one
+    /// revealed: the group opens, and the feature is neither selected nor edited.
+    #[test]
+    fn a_double_click_on_a_folded_group_only_opens_it() {
+        use crate::scenario::handle_at;
+        let (mut h, group, [first, _]) = two_grouped_boxes("Pair");
+        let feature = format!("timeline_2d:{}", h.app.session.doc.feature(first).unwrap().name);
+        let at = handle_at(&feature).expect("the first feature's chip");
+        crate::timeline_folders::set_open(&mut h.app, group, false);
+        h.frames(30);
+        for _ in 0..2 {
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        }
+        h.frames(30);
+        assert!(handle_at("group_pill:Pair").is_some(), "the group is open");
+        assert!(h.app.dialog.is_none(), "no feature is edited");
+        assert!(crate::timeline::selected_feature_ids(&h.app).is_empty(), "nor selected");
+
+        // A double click of its own still edits the feature.
+        for _ in 0..2 {
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        }
+        h.frames(3);
+        assert!(h.app.dialog.is_some(), "a later double click on the feature edits it");
+    }
+
+    /// A group with features before and after a group inside it has a header over both parts, so
+    /// it can be folded while only the later part is in view.
+    #[test]
+    fn a_group_folds_from_its_columns_after_an_inner_group() {
+        use crate::scenario::handle_at;
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        for x in 0..4 {
+            h.app.run("solid.box", json!({"length": 20.0, "width": 20.0, "height": 10.0, "corner": [x * 30, 0, 0]})).unwrap();
+        }
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        h.app.run_heavy("timeline.group", json!({"features": ids, "name": "Outer"})).unwrap();
+        h.app.run_heavy("timeline.group", json!({"features": ids[1..3], "name": "Inner"})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        let last = handle_at(&format!("timeline_2d:{}", h.app.session.doc.features[3].name)).expect("the last feature's chip");
+        let header = handle_at("group_pill:Outer").expect("the outer group's header");
+        h.step(&json!({"click": [last.x, header.y]})).unwrap();
+        h.frames(30);
+        assert!(handle_at("group_card:Outer").is_some(), "a click over the last column folds the group");
+    }
+
     /// A name longer than its columns is cut, in the header and in the chip.
     #[test]
     fn a_long_group_name_paints_in_the_header_and_the_chip() {

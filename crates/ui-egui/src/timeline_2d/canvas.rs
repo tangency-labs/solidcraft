@@ -524,6 +524,12 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
 
     // 8. Paint Multi-Component Dotted Connectors & Action Chips
     let mut action_to_edit: Option<u64> = None;
+    // Opening a group can bring a feature under the pointer: the second click of a double click on
+    // the group is not for that feature.
+    let for_group = state.group_clicked && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        state.group_clicked = false;
+    }
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     // The suppressed features as the design has them now; rebuilt after a chip's command runs.
     let mut suppressed_ids = DependencyGraph::suppressed_ids(&app.session.doc);
@@ -652,11 +658,11 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
 
                         // Selection clicks are handled after the chips are drawn: an open dialog may
                         // take the feature first, as in the 1D timeline.
-                        if resp.clicked() {
+                        if resp.clicked() && !for_group {
                             clicked_chip = Some((fid, ui.input(|i| i.modifiers)));
                         }
 
-                        if resp.double_clicked() {
+                        if resp.double_clicked() && !for_group {
                             action_to_edit = Some(fid);
                         }
 
@@ -815,9 +821,11 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
         let tier_2 = groups_painter.with_clip_rect(Rect::from_x_y_ranges(view, top..=header_bottom));
         super::groups::paint_trays(&tier_2, &open_groups, left, top, tracks_bottom - 1.0, accent);
         for span in &open_groups {
-            if let Some(rect) = super::groups::header_rect(span, left, top, header_bottom - 1.0, view) {
-                let features: Vec<u64> = visual_columns[span.first..=span.last].iter().flat_map(|col| col.feature_ids()).copied().collect();
-                super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, span.id, true, &features, &component_names, accent);
+            let features: Vec<u64> = visual_columns[span.first..=span.last].iter().flat_map(|col| col.feature_ids()).copied().collect();
+            for (part, head) in span.heads.iter().enumerate() {
+                if let Some(rect) = super::groups::header_rect(*head, span.depth, left, top, header_bottom - 1.0, view) {
+                    super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, span.id, true, part, &features, &component_names, accent);
+                }
             }
         }
         for (col_idx, col) in visual_columns.iter().enumerate() {
@@ -830,7 +838,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 let bottom = (tracks_bottom - 1.0).min(total_rect.bottom() - 6.0).max(top + 52.0);
                 let rect =
                     Rect::from_min_max(pos2(col_x + (COL_WIDTH - CHIP_WIDTH) / 2.0, top), pos2(col_x + (COL_WIDTH + CHIP_WIDTH) / 2.0, bottom));
-                super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, *group_id, false, features, &component_names, accent);
+                super::groups::group_chip(app, ui, &groups_painter, &mut state, rect, *group_id, false, 0, features, &component_names, accent);
             }
         }
     }

@@ -54,6 +54,8 @@ pub struct Timeline2DState {
     pub assembly_marker_step: Option<usize>,
     /// Feature IDs that were explicitly/separately suppressed by the user.
     pub separately_suppressed_features: BTreeSet<u64>,
+    /// The last click folded or opened a group: a double click's second click is not for a feature.
+    pub group_clicked: bool,
 }
 
 impl Default for Timeline2DState {
@@ -75,6 +77,7 @@ impl Default for Timeline2DState {
             joint_anchor: None,
             assembly_marker_step: None,
             separately_suppressed_features: BTreeSet::new(),
+            group_clicked: false,
         }
     }
 }
