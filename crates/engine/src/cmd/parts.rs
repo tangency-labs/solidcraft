@@ -2678,7 +2678,7 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
 /// `parts.insert` itself uses, so a dialog shows the part a script would insert.
 fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.hole_size";
-    let args: PartsHoleSizeParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: PartsHoleSizeParams = crate::schema::read(cmd, p)?;
     if args.picks.is_empty() || args.picks.len() > MAX_HOLES {
         return Err(bad(cmd, "`picks` takes 1 to 1000 bore wall or rim picks"));
     }
@@ -3331,7 +3331,13 @@ fn resolve_insert_pick(
         return Ok((wall, path.clone(), origin));
     }
     if let Some((wall, outward)) = curved_mouth(body, pick) {
-        return Ok((wall, path.clone(), SeatOrigin::At(Some(outward))));
+        // A hole that opens into a cross bore has a circular rim at one end only: that end, by name,
+        // so the part follows the hole and not a point (#34468).
+        // The rim is also an edge of the face it is drilled into, round or not: the wall's own radius.
+        let named = pick_cylinder_face(body, pick, Some(wall.radius))
+            .and_then(|face| named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd))
+            .map(SeatOrigin::Named);
+        return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(outward)))));
     }
     let planar_faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
@@ -3348,10 +3354,28 @@ fn resolve_insert_pick(
             && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
         {
             let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
-            return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
+            // The rim of a hole that opens into a cross bore: its round face has one circular rim only, so
+            // the part is joined to that rim by name and follows the hole (#34468).
+            let named = matches!(pick.kind, BorePickKind::Edge)
+                .then(|| pick_cylinder_face(body, pick, None))
+                .flatten()
+                .and_then(|round| named_bore_origin(s, placed, st, source, *component, path, &wall, round, cmd))
+                .map(SeatOrigin::Named);
+            return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(normal.vec())))));
         }
     }
     Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+/// The cylindrical face a bore pick is on: the face itself, or the round one of the picked rim's faces.
+fn pick_cylinder_face(body: &solidcraft_doc::ModelBody, pick: &BorePick, of_radius: Option<f64>) -> Option<usize> {
+    let faces = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => body.body.topology().edge_faces(pick.index),
+    };
+    faces.into_iter().find(|&face| {
+        matches!(solidcraft_kernel::face_surface(&body.body, face), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if of_radius.is_none_or(|r| (radius - r).abs() <= 1e-9 * r.max(1.0)))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3369,16 +3393,24 @@ fn named_bore_origin(
     let source_body = st.body(source)?;
     let circle = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
     let inv = placed.path_transform(component, path).and_then(|m| solidcraft_doc::mat_inverse(&m))?;
-    let mut snap =
-        solidcraft_doc::joints::Snap::CircleCenter { pick: solidcraft_doc::apply_point(&inv, wall.at), face: Some(circle), end: None, x: None };
+    let at = solidcraft_doc::apply_point(&inv, wall.at);
+    let mut snap = solidcraft_doc::joints::Snap::CircleCenter { pick: at, face: Some(circle.clone()), end: None, x: None };
     solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
+    // A round face with one circular rim only (a hole into a cross bore) has no two rims to pin an end by.
+    // That rim must be where the part is seated: under a curved mouth the one circle is the hole's floor.
+    let lone_rim = solidcraft_kernel::cylinder_between_rims(&source_body.body, face).is_none();
+    if matches!(snap, solidcraft_doc::joints::Snap::CircleCenter { end: None, .. })
+        && let Some(single) = solidcraft_doc::joints::single_rim_end(placed, st, component, at, &circle)
+    {
+        snap = single;
+    }
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
         return None;
     };
     let origin = BoreOrigin { body: source.to_string(), occurrence: path.last().copied().unwrap_or(0), path: path.to_vec(), circle, end };
     let value = reply(cmd, &origin).ok()?;
-    super::joints::origin_param(s, Some(&value), cmd).ok()?;
-    Some(value)
+    let resolved = super::joints::origin_param(s, Some(&value), cmd).ok()?;
+    (!lone_rim || super::joints::same_place(s, &resolved, at)).then_some(value)
 }
 
 /// [`hole_wall_in`] for a single pick, reading the scene itself.

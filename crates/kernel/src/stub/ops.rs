@@ -16,6 +16,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn leaves_support_edge<'a>(_solids: impl IntoIterator<Item = &'a Body>, _probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    refused("edge support")
+}
+
 /// Fit tools outside the supports and unite them.
 ///
 /// # Errors
@@ -46,6 +54,14 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
 /// Always, in the stub build.
 pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> {
     refused("fillet chord")
+}
+
+/// Curvature-continuous (G2) fillets of the edges nearest `edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
+    refused("fillet g2")
 }
 
 /// `crate::fillet` whose corners where three or more rounded edges meet are G2 patches, set
@@ -393,6 +409,14 @@ pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMoti
     refused("swept volume")
 }
 
+/// [`swept_volume`] where the kernel joins it directly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_direct(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// Bodies that together are [`swept_volume`], not joined.
 ///
 /// # Errors
@@ -598,6 +622,14 @@ pub fn as_surface(_body: &Body) -> Result<Body> {
     refused("as surface")
 }
 
+/// The closed shells of a surface body round material again.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_closed_shells(_body: &Body) -> Result<Body> {
+    refused("fill closed shells")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
@@ -692,6 +724,21 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 /// Always, in the stub build.
 pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     refused("fillet max each")
+}
+
+/// Two equal rounds on the edges of a step that use up its riser, built as a pair where
+/// [`fillet_removing`] refuses them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paired_riser_rounds(
+    _refused: crate::KernelError,
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+) -> Result<(Body, Vec<Vec3>)> {
+    refused("paired riser rounds")
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it (`blend_edges`): its faces meet
@@ -1856,12 +1903,13 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
     refused("boundary patch")
 }
 
-/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
-/// along the loop plane's normal, the sheet's edges kept.
+/// The one-face sheet of a planar loop raised to a smooth dome, `crown` times the loop's size high
+/// along the loop plane's normal, the sheet's edges kept and the plane kept along them to the
+/// highest of `orders`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64, _orders: &[Continuity]) -> Result<Body> {
     refused("crown loop sheet")
 }
 

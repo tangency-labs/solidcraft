@@ -237,8 +237,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
             "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
-            "radius: expr (required except with type: two_distance); ",
-            "tangent_chain?: bool (default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
+            "radius: expr (required except with type: two_distance or full_round); ",
+            "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
+            "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
@@ -617,7 +618,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::DrawnMaterial) => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled) => {
             let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1052,7 +1054,8 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::SidedCurves { .. }
-        | ProfileSel::DrawnMaterial => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled => {
             // Explicit identities retain the caller's semantics. Validate through the
             // same resolver as recomputation, including reserved-role precedence.
             solidcraft_doc::profile_selection_indices(ss, sel)?;
@@ -1183,7 +1186,7 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
-/// A feature holds the default pick ([`ProfileSel::DrawnMaterial`], #33362) only where it is
+/// A feature holds the default pick ([`ProfileSel::is_drawn_material`], #33362) only where it is
 /// the default, saved when `profiles` is left out ([`default_extrude_profiles`]): a solid extrude,
 /// a revolve, a sweep, a loft's sections, a cell grid, a living hinge or a base flange. Their
 /// editors keep it while the picks are unchanged; another feature's editor (a patch, a frame
@@ -1212,7 +1215,7 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
             | FeatureKind::SheetBase { .. }
     );
     // Each must be a whole selection of the feature's own, as the walker finds them.
-    let whole = kind.profile_sels().iter().filter(|(_, sel)| **sel == ProfileSel::DrawnMaterial).count();
+    let whole = kind.profile_sels().iter().filter(|(_, sel)| sel.is_drawn_material()).count();
     if !eligible || whole != anywhere {
         return Err(bad(
             cmd,
@@ -1222,14 +1225,14 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
     Ok(())
 }
 
-/// How many `{"type": "drawn_material"}` selections a saved feature holds, at any depth.
+/// How many default picks (with or without the mark) a saved feature holds, at any depth.
 fn drawn_material_count(v: &Value) -> usize {
     let mut count = 0;
     let mut stack = vec![v];
     while let Some(v) = stack.pop() {
         match v {
             Value::Object(fields) => {
-                if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+                if matches!(fields.get("type").and_then(Value::as_str), Some("drawn_material" | "drawn_material_filled")) {
                     count += 1;
                 }
                 stack.extend(fields.values());
@@ -1259,12 +1262,13 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             }
             // The saved form of "what an extrude takes when `profiles` is left out" (#33362), as
             // Timeline Edit sends a stored selection back.
-            if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+            // It is kept as sent: an edit that leaves the profiles alone adds no mark.
+            if let Some(tag @ ("drawn_material" | "drawn_material_filled")) = fields.get("type").and_then(Value::as_str) {
                 if fields.len() != 1 {
-                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
+                    return Err(bad(cmd, format!(r#"`{{"type": "{tag}"}}` takes no other fields"#)));
                 }
                 // Which features may hold it is checked on the feature ([`check_drawn_material`]).
-                return Ok(ProfileSel::DrawnMaterial);
+                return Ok(if tag == "drawn_material" { ProfileSel::DrawnMaterial } else { ProfileSel::DrawnMaterialFilled });
             }
             if !fields.contains_key("offset_boundaries") && fields.get("type").and_then(Value::as_str) != Some("offset_boundaries") {
                 return Err(bad(
@@ -2526,7 +2530,7 @@ fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result
 
 /// The profiles an extrude takes when `profiles` is omitted
 /// ([`solidcraft_doc::default_profile_selection`]): `All` where that is every drawn profile,
-/// otherwise [`ProfileSel::DrawnMaterial`], which the feature works out again from the sketch on
+/// otherwise [`ProfileSel::DrawnMaterialFilled`], which the feature works out again from the sketch on
 /// every evaluation, so it follows an outline drawn again with new curves (#33362).
 pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let st = s.model.state();
@@ -2543,7 +2547,7 @@ pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let picked = saved.clone();
     match stable_one(s, sketch, ss, &mut saved, false) {
         Ok(()) if matches!(saved, ProfileSel::LinkedFaces { .. }) => saved,
-        Ok(()) => ProfileSel::DrawnMaterial,
+        Ok(()) => ProfileSel::DrawnMaterialFilled,
         Err(_) => picked,
     }
 }
@@ -4157,6 +4161,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         if solidcraft_doc::persistent_name::is_blend(&name) {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
+                FeatureKind::Fillet { style: solidcraft_doc::FilletStyle::FullRound, .. } => {
+                    return Err(bad(cmd, "the sides set the radius of a full round. Edit the distance between them instead"));
+                }
                 FeatureKind::Fillet { radius, .. } => ("radius", radius.clone()),
                 FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => ("distance", distance.clone()),
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
@@ -4308,6 +4315,16 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
+    let kind = str_(p, "type").map(str::to_ascii_lowercase);
+    let full_round = kind.as_deref() == Some("full_round");
+    if full_round {
+        if let Some(key) = crate::schema::features::FULL_ROUND_FORBIDDEN.iter().find(|&&k| p.get(k).is_some()) {
+            return Err(bad(cmd, format!("a full round takes three faces and sets its own radius. Omit `{key}`")));
+        }
+        if p.get("faces").and_then(Value::as_array).is_none_or(|faces| faces.len() != 3) {
+            return Err(bad(cmd, "a full round takes three flat faces in order: a side, the end to round and the parallel side"));
+        }
+    }
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
@@ -4345,12 +4362,17 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
-    let kind = str_(p, "type").map(str::to_ascii_lowercase);
-    let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
-    let radius = req_expr(cmd, p, size_key)?;
-    check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+    let radius = if full_round {
+        Expr::default()
+    } else {
+        let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
+        let radius = req_expr(cmd, p, size_key)?;
+        check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+        radius
+    };
     let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
+        Some("full_round") => solidcraft_doc::FilletStyle::FullRound,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
         Some("two_distance") => {
             let distance2 = req_expr(cmd, p, "distance2")?;
@@ -4407,7 +4429,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
         }
-        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
+        Some(o) => {
+            return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, full_round, variable, spline or curvature)")));
+        }
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
         // `keep_edge`, from older scripts, is the default fit now: it builds that round.
@@ -4446,7 +4470,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // where the mitre does not build (`auto`), except one at per-edge radii, which is mitred;
     // `swept` sweeps each turn where the swept turn builds and mitres the rest.
     let turn = match str_(p, "turn").map(str::to_ascii_lowercase).as_deref() {
-        None if edge_radii.is_empty() => solidcraft_doc::FilletTurn::Auto,
+        None if edge_radii.is_empty() && !full_round => solidcraft_doc::FilletTurn::Auto,
         Some("auto") => solidcraft_doc::FilletTurn::Auto,
         None | Some("mitre") => solidcraft_doc::FilletTurn::Mitre,
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
@@ -4455,7 +4479,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!between);
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
@@ -4480,7 +4504,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
         None => add_feature(s, p, kind)?,
     };
-    // The radii the fillet used, when `fit: reduce` reduced it.
+    // The radii the fillet chose for a full round or a reduced fit.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
         && let Some(r) = state.fitted_radius(id)
@@ -9078,6 +9102,10 @@ fn body_with_face_at(
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
             let tolerance = solidcraft_doc::appearance::pick_tolerance(b);
+            // Its exact box is asked first: it holds every face, and needs no display mesh made.
+            if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
+                return None;
+            }
             // A body whose display mesh lies out of reach has no face within the tolerance: the
             // scan of its triangles would drop it, so it is dropped without one (#28134).
             if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
@@ -10547,6 +10575,41 @@ mod optional_value_tests {
     fn run(s: &mut Session, id: &str, p: Value) {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id} {p}: {e}");
+        }
+    }
+
+    /// Body Scale accepts factors between 1e-9 and 1e6. A positive factor outside them was told it
+    /// "must be positive"; it is told the limits, as Sketch Scale tells it.
+    #[test]
+    fn a_body_scale_factor_out_of_range_is_named_as_out_of_range() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", solidcraft_derive::json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        let made = s.doc.features.len();
+        let mut refusal = |mut p: Value| {
+            p["bodies"] = solidcraft_derive::json!(["A"]);
+            let err = s.execute("solid.scale", &p).expect_err("refused").to_string();
+            assert_eq!(s.doc.features.len(), made, "{p}: a refused Scale left a feature");
+            err
+        };
+        for p in [
+            solidcraft_derive::json!({"factor": 1e6}),
+            solidcraft_derive::json!({"factor": 1e7}),
+            solidcraft_derive::json!({"factor": 1e-10}),
+            solidcraft_derive::json!({"factor": "1000 * 10000"}),
+            solidcraft_derive::json!({"factors": [1, 1e8, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("between 1e-9 and 1e6"), "{p}: {err}");
+        }
+        // Not a size problem: zero and a negative are still "positive", also beside a huge one.
+        for p in [
+            solidcraft_derive::json!({"factor": 0}),
+            solidcraft_derive::json!({"factor": -2}),
+            solidcraft_derive::json!({"factors": [1, 0, 1]}),
+            solidcraft_derive::json!({"factors": [1e8, -1, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("must be positive"), "{p}: {err}");
         }
     }
 
