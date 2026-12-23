@@ -171,7 +171,7 @@ mod tests {
                 let mut unpacked = Vec::new();
                 part.read_to_end(&mut unpacked).unwrap();
                 if holds(&unpacked) {
-                    found.push(part.name().to_owned());
+                    found.push(part.name().unwrap().into_owned());
                 }
             }
         }
