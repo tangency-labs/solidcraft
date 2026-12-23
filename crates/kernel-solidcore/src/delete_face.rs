@@ -724,7 +724,11 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     };
     // Only a refusal asks the heals below, so no selection healed above changes. A refusal
     // for the cone's overlap, or for one that could not be checked, has had the cone run already.
-    let cone_ran = matches!(&refused, KernelError::Invalid(m) if m.ends_with(CONE_OVERLAP) || m.ends_with(CONE_UNCHECKED));
+    let cone_ran = match &refused {
+        KernelError::Invalid(m) => m.ends_with(CONE_OVERLAP),
+        KernelError::Failed(m) => m.ends_with(CONE_UNCHECKED),
+        _ => false,
+    };
     if !cone_ran {
         match guard("delete face", || heal_by_cone(body, faces)) {
             Ok(Some(healed)) => return Ok(healed.inherit_split_lines(&[body])),
@@ -1009,7 +1013,8 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
             let cone = match guard("delete face", || cone_run(body, faces, false)) {
                 Ok(ConeRun::Healed(healed)) => Some(*healed),
                 Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
-                Ok(ConeRun::Unchecked) => return Err(fail(CONE_UNCHECKED)),
+                // a failure, not a wrong pick: certified proofs may still make the booleans
+                Ok(ConeRun::Unchecked) => return Err(KernelError::Failed(format!("Delete Face: {CONE_UNCHECKED}"))),
                 Ok(ConeRun::Not) => None,
                 Err(e) if stopped() => return Err(e),
                 Err(e) => {
@@ -4313,8 +4318,9 @@ mod tests {
         let one = refusal(&bracket, &[BoolOp::Union]);
         assert!(one.ends_with(super::CONE_OVERLAP), "{one}");
         for b in [&bracket, &pin] {
-            let both = refusal(b, &[BoolOp::Union, BoolOp::Intersect]);
-            assert!(both.ends_with(super::CONE_UNCHECKED), "{both}");
+            let both = with_plug_failing(&[BoolOp::Union, BoolOp::Intersect], || delete_faces(b, &top_of(b))).map(|_| ()).unwrap_err();
+            // a failure, so a feature's certified second run is not skipped
+            assert!(matches!(&both, crate::KernelError::Failed(m) if m.ends_with(super::CONE_UNCHECKED)), "{both:?}");
         }
         let healed = with_plug_failing(&[BoolOp::Union], || delete_faces(&pin, &top_of(&pin))).unwrap();
         let counts = |b: &crate::Body| {
