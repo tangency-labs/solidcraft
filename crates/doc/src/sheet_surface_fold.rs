@@ -366,9 +366,9 @@ fn reach(sheet: &Sheet, cut: &[bool], start: usize) -> Vec<Option<(usize, usize)
 
 /// [`solid`] of a whole `sheet`, as its body. Where one flat panel lies face to face on another,
 /// as a lap's tab on its wall, the two are sewn apart and joined by the boolean that joins two
-/// bodies, which merges the faces they share (see [`lying_apart`]). Where that boolean refuses them,
-/// as a hem closed to a few millionths of a millimetre, the sheet is sewn whole, as one with no
-/// panel on another.
+/// bodies, which merges the faces they share (see [`lying_apart`]). Where that boolean refuses them
+/// or its result fails its check, as a hem closed to a few millionths of a millimetre, the sheet is
+/// sewn whole, as one with no panel on another.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lapped_solid(
     sheet: &Sheet,
@@ -409,7 +409,10 @@ pub(crate) fn lapped_solid(
         joined = Some(match joined {
             None => (body, names),
             Some((before, had)) => {
-                let Ok(Some(one)) = kernel::boolean(&before, &body, kernel::BoolOp::Union) else {
+                // Checked at once: a check left for the end of the feature would be made on the
+                // sheet sewn whole too, after a union that was refused.
+                let union = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&before, &body, kernel::BoolOp::Union)).0;
+                let Ok(Some(one)) = union else {
                     return solid_of(&folded, pieces, forms, perforations, work, name);
                 };
                 let names = crate::sheet::carried_from(&had, &names, &one);
