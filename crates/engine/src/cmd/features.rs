@@ -172,7 +172,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "length, width, height: expr; ",
-            "corner?: [x,y,z] | center?: [x,y,z] (numbers in mm or length expressions; default: the origin; a box placed by its center stays centred there when its size changes); ",
+            "corner?: [x,y,z] | center?: [x,y,z] (numbers in mm or length expressions, a world point also with a moved component active; default: the component's origin; a box placed by its center stays centred there when its size changes; with a component active that is turned other than by quarter turns, length, width and height run along its own axes, and the reply warns); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -183,7 +183,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "radius | diameter, height: expr; ",
-            "base?: [x,y,z] (centre of the bottom: numbers in mm or length expressions; default: the origin); ",
+            "base?: [x,y,z] (centre of the bottom: numbers in mm or length expressions, a world point also with a moved component active; default: the component's origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only), or [{circle: [x,y,z], offset?: [x,y]}] (as solid.hole's: on the centre of a circle or arc edge square to the axis); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]",
@@ -3404,7 +3404,41 @@ fn prim_box_body(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
     };
-    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })
+    let askew = askew_box_note(s, p, &corner, centred);
+    let mut out = add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })?;
+    if let Some(note) = askew {
+        let warning = out.get("warning").and_then(Value::as_str).map_or_else(|| note.clone(), |w| format!("{w} {note}"));
+        if let Some(reply) = out.as_object_mut() {
+            reply.insert("warning".into(), Value::String(warning));
+        }
+    }
+    Ok(out)
+}
+
+/// What a new box says when its `corner` or `center` came as a world point into a component turned
+/// off the world axes: the point is mapped as any other, but a box can't lie askew in its
+/// component, so its sizes run along the component's axes rather than the world's. A caller who
+/// meant the component's own coordinates reads here where the point went. A quarter turn says
+/// nothing: the sizes then follow the world axes like the point (`Mapper::world_box`).
+fn askew_box_note(s: &Session, p: &Value, point: &solidcraft_doc::PointExpr, centred: bool) -> Option<String> {
+    let key = if centred { "center" } else { "corner" };
+    p.get(key).filter(|_| crate::frames::mapped())?;
+    let frame = s.active_component_frame();
+    let along_an_axis = |v: Vec3| [v.x, v.y, v.z].into_iter().any(|c| (c.abs() - 1.0).abs() <= 1e-9);
+    if [Vec3::X, Vec3::Y, Vec3::Z].into_iter().all(|a| along_an_axis(solidcraft_doc::apply_vector(&frame, a))) {
+        return None;
+    }
+    let local = s.doc.eval_point(point).ok()?;
+    let world = solidcraft_doc::apply_point(&frame, local);
+    Some(format!(
+        "the active component is turned off the world axes: `{key}` was read as the world point [{}, {}, {}], which is [{}, {}, {}] in the component, and length, width and height run along the component's own axes.",
+        coord(world.x),
+        coord(world.y),
+        coord(world.z),
+        coord(local.x),
+        coord(local.y),
+        coord(local.z)
+    ))
 }
 
 fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {

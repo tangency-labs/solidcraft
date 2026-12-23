@@ -1030,6 +1030,39 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
     );
 }
 
+/// A component turned off the world axes cannot hold a box square to the world: the corner is read
+/// as a world point, the sizes run along the component, and the reply says both, with the point the
+/// component's coordinates get. A quarter turn, a component at its origin and a box with no corner
+/// given say nothing.
+#[test]
+fn a_box_placed_by_a_world_point_in_a_turned_component_says_how_it_was_read() {
+    let turned = |angle: &str| {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 1, 0], "angle": angle, "translate": [100, 0, 30]}));
+        run(&mut s, "component.activate", json!({"component": part["component"]}));
+        s
+    };
+    let sizes = |point: Value| {
+        let mut p = json!({"length": 10, "width": 10, "height": 10});
+        p.as_object_mut().unwrap().extend(point.as_object().unwrap().clone());
+        p
+    };
+    for point in [json!({"corner": [-20, 0, -5]}), json!({"center": [-20, 0, -5]})] {
+        let mut s = turned("30 deg");
+        let reply = run(&mut s, "solid.box", sizes(point.clone()));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        let key = if point.get("corner").is_some() { "`corner`" } else { "`center`" };
+        assert!(warning.contains(key) && warning.contains("the world point [-20, 0, -5]"), "{reply}");
+        assert!(warning.contains("in the component") && !warning.contains("which is [-20, 0, -5]"), "{reply}");
+    }
+    for (angle, point) in [("90 deg", json!({"corner": [-20, 0, -5]})), ("0 deg", json!({"corner": [-20, 0, -5]})), ("30 deg", json!({}))] {
+        let mut s = turned(angle);
+        let reply = run(&mut s, "solid.box", sizes(point.clone()));
+        assert!(reply["warning"].is_null(), "{angle} {point}: {reply}");
+    }
+}
+
 /// Editing a box that was moved into a turned component keeps its turn: lengthening the plate
 /// from 40 to 50 leaves the bore at (9, 8) in the world and the plate 50 x 30 x 6 less the bore.
 #[test]
