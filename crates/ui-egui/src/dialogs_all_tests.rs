@@ -6263,6 +6263,59 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
 }
 
+/// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
+/// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
+/// still is.
+#[test]
+fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nested = [Sel::Occurrence { path: vec![outer, inner] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &nested), "a pattern of it is kept");
+    let again = h.app.run("occurrence.copy", json!({"component": "Outer", "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let in_second = [Sel::Occurrence { path: vec![again, inner] }];
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &in_second), "in the second placement it is placed once");
+}
+
+/// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
+/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// Before, the window showed it by its own id alone, which names no placement from the root: OK
+/// sent `components: []`.
+#[test]
+fn editing_the_quantity_of_a_pattern_of_a_placement_in_a_subassembly_keeps_its_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let listed = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let (components, copies) = listed(&h);
+    assert_eq!((components.len(), copies), (1, 2), "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![outer, inner] }]);
+    let Kind::PatternRect { count, .. } = &mut d.kind else { panic!("a rectangular pattern") };
+    *count = "4".into();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_ne!(params.get("components"), Some(&json!([])), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(listed(&h), (components, 3), "the pattern keeps its component and places one more copy");
+}
+
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
 /// the body copies' options (#22942).
 #[test]

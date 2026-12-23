@@ -219,6 +219,7 @@ pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
+pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
