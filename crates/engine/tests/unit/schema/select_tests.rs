@@ -18,7 +18,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);
     assert_keys(input_schema_for::<SameLookParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<ParallelEdgesParams>(), &["body", "edge"]);
-    assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body"]);
+    assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body", "convexity"]);
 }
 
 /// #16536: `select.filter` takes one of three words and answers it, and says so: the published
