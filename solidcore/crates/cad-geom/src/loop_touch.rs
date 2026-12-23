@@ -136,7 +136,7 @@ pub fn touching(lp: &Loop2, [a, b]: [Vec2; 2], tol: f64) -> Loop2 {
         .collect();
     let mut touched = false;
     for (k, &from) in clear.iter().enumerate() {
-        let Some(&to) = clear.get(k + 1).or(clear.first()) else {
+        let Some(&to) = clear.get(k + 1).or_else(|| clear.first()) else {
             break;
         };
         let n = segs.len();
@@ -192,11 +192,11 @@ mod tests {
     /// its top, its top `gap` short of the line.
     fn circle(gap: f64, turn: f64) -> Loop2 {
         let (step, r) = (std::f64::consts::TAU / 12.0, 7.0);
-        let k = r * 4.0 / 3.0 * (step / 4.0).tan();
+        let k = r * 4.0 / 3.0 * crate::det::tan(step / 4.0);
         let centre = Vec2::new(0.0, -r - gap);
         let at = |i: i32| {
             let t = turn + f64::from(i) * step;
-            let way = Vec2::new(-t.sin(), t.cos());
+            let way = Vec2::new(-crate::det::sin(t), crate::det::cos(t));
             (centre + way * r, way.perp() * k)
         };
         let segs = (0..12).map(|i| {
