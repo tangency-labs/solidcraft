@@ -3351,7 +3351,7 @@ impl FilletSession<'_> {
             let mut supports: BTreeSet<FaceId> = BTreeSet::new();
             // WR-717: the supports that hold one of the edges to the trim's own tolerance
             let mut held: BTreeSet<FaceId> = BTreeSet::new();
-            // those of them the sheet meets across, not tangentially, along the rail they hold
+            // those of them the sheet meets across, not tangentially, along every edge they hold
             let mut held_across: BTreeSet<FaceId> = BTreeSet::new();
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 if bx.are_disjoint(&sheet_box, on_tol) {
@@ -3359,10 +3359,30 @@ impl FilletSession<'_> {
                 }
                 let mut holds = false;
                 for &e in &sheet_edges {
-                    if holds {
+                    if holds && !held_across.contains(&f) {
                         break;
                     }
                     if !edge::is_lamina(&sheet, e)? {
+                        continue;
+                    }
+                    if holds {
+                        // #37479: a round may meet a face across at its end and still touch it
+                        // tangentially along its rail (a cylinder's side, by a rim with
+                        // notches). Beside that rail a fitted round is through the face and back
+                        // by less than its tolerance: no crossing.
+                        if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                            && !meets_across_at_rail(
+                                k,
+                                &sheet,
+                                s,
+                                e,
+                                self.objects.target,
+                                f,
+                                face_tangency,
+                            )?
+                        {
+                            held_across.remove(&f);
+                        }
                         continue;
                     }
                     holds = edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?;
