@@ -16294,3 +16294,165 @@ fn a_cut_beside_a_bend_end_keeps_the_strip_it_leaves() {
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", cut, 2, ["inside", "outside"]);
 }
+
+/// The same cut made first, and the flange put on the edge beside it (#37295): the plate less 50 x
+/// 18 x 2 mm, the flange, and its two 2 mm reliefs, which at the cut find only the 1 mm strip. The
+/// strip is a loose piece past the relief, as in 0.69.0. 0.70.0 dropped it without a word: a design it
+/// saved opens as saved, says it came out differently, and Undo shows it with the strip.
+#[test]
+fn a_flange_beside_a_cut_keeps_the_strip_past_its_bends_end() {
+    let plate = |outline: Value, setback: f64, cut: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        run(&mut s, "sketch.line", json!({"points": outline}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+        if cut {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, -38], "p1": [260, -20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "operation": "cut", "distance": 5, "direction": "negative"}));
+        }
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, -39, -2]], "height": 12, "position": "material_outside", "start_setback": setback, "end_setback": setback}),
+        );
+        s
+    };
+    let square = json!([[-250, -39], [250, -39], [250, 39], [-250, 39], [-250, -39]]);
+    let holds = |s: &mut Session, when: &str, expected: f64, shells: usize| {
+        let got = volume(s);
+        assert!((got - expected).abs() < 1e-3, "{when}: volume {got}, expected {expected}");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), shells, "{when}");
+    };
+    // The relief beside the cut takes 2 x 1 mm less of the plate, which the cut had taken.
+    let cut = volume(&mut plate(square.clone(), 50.0, false)) - 2.0 * (50.0 * 18.0 - 2.0 * 1.0);
+    let mut s = plate(square, 50.0, true);
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    holds(&mut s, "cut first", cut, 2);
+    let f = flat(&mut s);
+    assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
+
+    for (version, saved, shells) in [("0.69.0", cut, 2), ("0.70.0", cut - 48.0 * 2.0, 1)] {
+        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-cut-{version}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("came out differently"), shells == 1, "{version}: {said:?}");
+        holds(&mut s, &format!("{version}, kept as saved"), saved, shells);
+        if shells == 1 {
+            run(&mut s, "edit.undo", json!({}));
+            holds(&mut s, "rebuilt", cut, 2);
+        }
+    }
+
+    // The corners of a plate that widens towards the bend are still cut away past its ends, but the
+    // flange says so.
+    let s = plate(json!([[-250, -39], [250, -39], [172, 39], [-172, 39], [-250, -39]]), 3.0, false);
+    assert_eq!(s.model.state().bodies[0].body.shell_count(), 1);
+    let said = format!("{:?}", s.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+    assert_eq!(said.matches("the corner past the bend's end at").count(), 2, "{said}");
+}
+
+/// A slanted plate's corners past a bend's ends go with the bend however the plate's outline is drawn
+/// there (#37295): with one point more on their straight sides, chamfered by 1 mm, or rounded by 0.5 mm,
+/// the flange is the one the sharp corners get, all of each corner lying in what the bend takes.
+#[test]
+fn a_split_chamfered_or_rounded_corner_past_a_bends_end_goes_with_the_bend() {
+    // The right corner's points from the front edge up (the left one's mirrored), whether an arc of
+    // 0.5 mm joins them, and how much shorter the front edge is at each end.
+    let made = |corner: &[[f64; 2]], round: bool, shorter: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        let left: Vec<[f64; 2]> = corner.iter().rev().map(|&[x, y]| [-x, y]).collect();
+        let top = [[70.0, 30.0], [-70.0, 30.0]];
+        if round {
+            let ([a, b], [c, d]) = ([corner[0], corner[1]], [left[0], left[1]]);
+            run(&mut s, "sketch.arc.center_point", json!({"center": [a[0], a[1] + 0.5], "start": a, "end": b}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [d[0], d[1] + 0.5], "start": c, "end": d}));
+            run(&mut s, "sketch.line", json!({"points": [d, a]}));
+            run(&mut s, "sketch.line", json!({"points": [b, top[0], top[1], c]}));
+        } else {
+            let outline: Vec<[f64; 2]> = corner.iter().chain(&top).chain(&left).chain(&corner[..1]).copied().collect();
+            run(&mut s, "sketch.line", json!({"points": outline}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+        let setback = 3.0 - shorter;
+        let flange = json!({"type": "edge", "edges": [[0, -30, -2]], "height": 12, "start_setback": setback, "end_setback": setback, "position": "material_outside"});
+        run(&mut s, "sheet.flange", flange);
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1);
+        let said = format!("{:?}", s.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+        assert_eq!(said.matches("the corner past the bend's end at").count(), 2, "{said}");
+        volume(&mut s)
+    };
+    let sharp = made(&[[100.0, -30.0]], false, 0.0);
+    // The side runs from (100, -30) at 1 : 2 back: 1 mm along it is (1, 2) / sqrt 5, and a round of
+    // 0.5 mm touches both sides (1 + sqrt 5) / 4 from the corner. The bend takes the plate's first 1 mm.
+    let (w, back) = (1.0 / 5f64.sqrt(), (1.0 + 5f64.sqrt()) / 4.0);
+    let up = |far: f64| [100.0 - far * w, -30.0 + 2.0 * far * w];
+    for (what, corner, round, shorter) in [
+        ("split", [[100.0, -30.0], [99.4, -28.8]], false, 0.0),
+        ("chamfered", [[99.0, -30.0], up(1.0)], false, 1.0),
+        ("rounded", [[100.0 - back, -30.0], up(back)], true, back),
+    ] {
+        let got = made(&corner, round, shorter);
+        assert!((got - sharp).abs() < 1e-6, "{what}: {got}, sharp {sharp}");
+    }
+}
+
+/// So do the corners of a plate whose sides are arcs bowing into it, wider at the bend: the flange is
+/// the one 0.70.0 builds, one piece in the part and in the flat, and it says that the corners were cut
+/// away. By hand: the plate past the bend's tangent line, a bend as wide as the plate is there, and
+/// the flange above it. The first plate's arcs were taken for cut-outs and the flange refused,
+/// the second's corners stayed as two loose pieces of 14.8 mm².
+#[test]
+fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
+    for (radius, relief, width, center, end, top) in [
+        (2.0_f64, json!({"relief_width": 3, "bend_relief_shape": "obround"}), 72.798, [-50.816_f64, 50.412], [15.160_f64, 22.649], 50.212),
+        (1.0, json!({"relief_width": 0.5}), 117.255, [-104.661, 406.353], [42.180, 13.270], 31.815),
+    ] {
+        let mut s = Session::default();
+        let mut rule = json!({"name": "Sheet", "thickness": 2, "bend_radius": radius, "k_factor": 0.44, "active": true});
+        for (key, value) in relief.as_object().unwrap() {
+            rule[key.as_str()] = value.clone();
+        }
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        // The center given to three decimals, put exactly as far from both of its arc's ends.
+        let (mid, chord) = ([end[0] / 2.0, end[1] / 2.0], end[0].det_hypot(end[1]));
+        let square = [-end[1] / chord, end[0] / chord];
+        let off = (center[0] - mid[0]) * square[0] + (center[1] - mid[1]) * square[1];
+        let center = [mid[0] + square[0] * off, mid[1] + square[1] * off];
+        let mirrored = |p: [f64; 2]| [width - p[0], p[1]];
+        // Anticlockwise about their centers: the left one from its lower end up, the right one down.
+        run(&mut s, "sketch.arc.center_point", json!({"center": center, "start": [0, 0], "end": end}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": mirrored(center), "start": mirrored(end), "end": [width, 0]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [width, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [end, [end[0], top], mirrored([end[0], top]), mirrored(end)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[width / 2.0, 0, -2]], "height": 15, "angle": 90, "position": "inside"}));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1);
+        let said = format!("{:?}", s.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+        assert_eq!(said.matches("the corner past the bend's end at").count(), 2, "{said}");
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "no loose piece: {f}");
+        // The arc's x at height y is cx + sqrt(r^2 - (y - cy)^2), and its integral up to y as below.
+        let ([cx, cy], thick) = (center, 2.0);
+        let (r, line) = (cx.det_hypot(cy), radius + thick);
+        let root = |y: f64| (r * r - (y - cy) * (y - cy)).sqrt();
+        let up_to = |y: f64| cx * y + ((y - cy) * root(y) + r * r * (y - cy).det_atan2(root(y))) / 2.0;
+        let plate = width * (top - line) - 2.0 * (up_to(end[1]) - up_to(line)) - 2.0 * end[0] * (top - end[1]);
+        let wide = width - 2.0 * (cx + root(line));
+        let bend = wide * std::f64::consts::FRAC_PI_4 * (line * line - radius * radius);
+        let expected = thick * plate + bend + wide * thick * (15.0 - line);
+        let got = volume(&mut s);
+        assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
+    }
+}
