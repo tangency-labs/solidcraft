@@ -2777,6 +2777,31 @@ fn several_corners_are_set_at_once() {
     assert!(h.widget("All 1 corners").is_none() && h.widget("All 2 corners").is_none());
 }
 
+/// With a mitre among the corners picked, the card's Coped shows and sets the butt's alone: clicked, it stays ticked
+/// and the butt is coped; clicked again, it is clear and the butt follows the frame.
+#[test]
+fn the_coped_of_several_corners_leaves_a_mitre_out() {
+    let (mut h, picks) = overrides_dialog("butt");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    m.overrides.iter_mut().find(|o| o.pick == picks[0]).unwrap().corner = corner_type("mitre");
+    h.frames(2);
+    let ([x, y], _) = frame_coped(&h);
+    let tick = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("All 2 corners").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under All 2 corners"))
+    };
+    for want in [Some(true), None] {
+        let [cx, cy] = tick(&h);
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+        let m = member(h.app.dialog.as_mut().unwrap());
+        let coped = |pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+        assert_eq!((coped(&picks[0]), coped(&picks[1])), (None, want), "the mitre, then the butt");
+    }
+}
+
 /// A corner taken out of Corner Overrides forgets its own type and flip: picked again, it starts
 /// as the feature's type, unflipped.
 #[test]

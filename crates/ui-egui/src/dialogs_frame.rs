@@ -1239,9 +1239,11 @@ fn corners_together(
     let before = chosen;
     let mut gap = same(rows.iter().map(|o| o.gap.trim().to_string()).collect()).unwrap_or_default();
     let typed = gap.clone();
-    let was = same(rows.iter().map(|o| o.coped.unwrap_or(frame_coped).to_string()).collect()).as_deref() == Some("true");
+    // Ticked when each of the corners it sets is coped: a mitre among them, which has no Coped, doesn't count.
+    let copes: Vec<&&Override> = rows.iter().filter(|o| takes_coped(o, frame)).collect();
+    let can = !copes.is_empty();
+    let was = can && copes.iter().all(|o| o.coped.unwrap_or(frame_coped));
     let mut on = was;
-    let can = frame != NONE && rows.iter().any(|o| override_flips(override_type(o.corner, frame)));
     let fields = vec![
         Field::choice("type", "Corner Type", &mut chosen, &options),
         Field::expr("gap", "Gap", &mut gap, frame_gap),
@@ -1251,6 +1253,11 @@ fn corners_together(
     let corner = (chosen != before && chosen < labels.len()).then_some(chosen + skip);
     set_corners(m, picks, corner, (gap != typed).then_some(gap.as_str()), (on != was).then_some(on));
     enter
+}
+
+/// Whether override `o` can have a Coped of its own on a frame of type `frame`: a butt, or Auto's.
+fn takes_coped(o: &Override, frame: usize) -> bool {
+    frame != NONE && override_flips(override_type(o.corner, frame))
 }
 
 /// Give each of the corners `picks` type `corner`, gap `gap` (empty: the frame's) and Coped `coped`, each when given.
@@ -1265,7 +1272,7 @@ fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option
         if let Some(g) = gap {
             o.gap = g.to_string();
         }
-        if let Some(c) = coped.filter(|_| frame != NONE && override_flips(override_type(o.corner, frame))) {
+        if let Some(c) = coped.filter(|_| takes_coped(o, frame)) {
             o.coped = (c != frame_coped).then_some(c);
         }
     }
