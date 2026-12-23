@@ -5731,10 +5731,34 @@ impl OffsetGeometryCreation {
         Ok(boundaries)
     }
 
-    /// One reported root of a genuine boundary's displaced support on this SSI
-    /// component. Distinct curve parameters do not establish endpoint ownership. (Not
-    /// upstream) A limit root leaves it unresolved.
+    /// The edge use whose face bounds the offset beyond the genuine boundary `across`: its
+    /// radial, or, where the radial's face collapsed (a round no larger than the wall) and
+    /// one face is found behind it, the use on that face, whose offset the boundary is mated
+    /// with ([`Self::edgeuse_across_collapsed_face`]). Behind a collapsed face with no such
+    /// face the radial stands, and it has no offset.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::edgeuse_across_collapsed_face`].
+    fn support_beyond<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        across: O,
+    ) -> Result<O> {
+        let radial = brep
+            .edgeuse_radial(across)?
+            .ok_or(dangling("boundary without radial"))?;
+        let behind = self.edgeuse_across_collapsed_face(k, brep, executive, Some(radial), None)?;
+        Ok(behind.unwrap_or(radial))
+    }
+
+    /// One reported root of a genuine boundary's displaced support
+    /// ([`Self::support_beyond`]) on this SSI component. Distinct curve parameters do not
+    /// establish endpoint ownership. (Not upstream) A limit root leaves it unresolved.
     fn unique_boundary_root<O: ClassObject + SolutionObject>(
+        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &mut impl OffsetExecutive<O>,
@@ -5742,11 +5766,9 @@ impl OffsetGeometryCreation {
         across: O,
         tolerance: f64,
     ) -> Result<BoundaryRoot> {
-        let radial = brep
-            .edgeuse_radial(across)?
-            .ok_or(dangling("boundary without radial"))?;
+        let beyond = self.support_beyond(k, brep, &*executive, across)?;
         let offset = executive
-            .offset_edgeuse(radial)
+            .offset_edgeuse(beyond)
             .ok_or(dangling("boundary without offset"))?;
         let face = brep
             .edgeuse_face(offset)?
@@ -5936,7 +5958,8 @@ impl OffsetGeometryCreation {
     /// support beyond `across` toward its rim root `parameter`, leaves that support to the
     /// side the original edge of `edgeuse` leaves it at its far vertex (the end that is not
     /// `vertex`). The edge's side is the sign of its tangent there, directed toward `vertex`,
-    /// along the third face's surface normal; the candidate's is the sign of its tangent at
+    /// along the third face's surface normal (behind a collapsed face, the normal at the point
+    /// of its rail nearest that vertex); the candidate's is the sign of its tangent at
     /// the far root, directed toward the rim root, along the normal of that face's
     /// displaced, extended surface at the root's `far_uv`. A regular offset keeps its
     /// base's parameters and orientation, so the two normals have one sense. `None` where
@@ -5948,6 +5971,7 @@ impl OffsetGeometryCreation {
     /// [`SolidError::InvalidInput`] for missing topology; those of the evaluations.
     #[allow(clippy::too_many_arguments)]
     fn leaves_far_support_as_edge<O: ClassObject + SolutionObject>(
+        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &mut impl OffsetExecutive<O>,
@@ -5983,8 +6007,9 @@ impl OffsetGeometryCreation {
         let radial = brep
             .edgeuse_radial(across)?
             .ok_or(dangling("boundary without radial"))?;
+        let beyond = self.support_beyond(k, brep, &*executive, across)?;
         let third = brep
-            .edgeuse_face(radial)?
+            .edgeuse_face(beyond)?
             .ok_or(dangling("boundary without face"))?;
         let third_surface = brep
             .face_surface(third)?
@@ -5992,12 +6017,29 @@ impl OffsetGeometryCreation {
         let far = brep
             .edge_other_vertex(base, vertex)?
             .ok_or(dangling("edge without other vertex"))?;
-        let radial_end = if brep.edgeuse_vertex(radial)? == Some(far) {
-            0.0
+        let at = if beyond == radial {
+            if brep.edgeuse_vertex(radial)? == Some(far) {
+                0.0
+            } else {
+                1.0
+            }
         } else {
-            1.0
+            let rail = brep
+                .edgeuse_edge(beyond)?
+                .ok_or(dangling("edge use without edge"))?;
+            let far_point = brep.vertex_point(far)?;
+            let Some(nearest) = brep.edge_closest_point(k, rail, far_point)? else {
+                return Ok(None);
+            };
+            let over = brep.edge_interval(rail)?;
+            let along_rail = (nearest.parameter - over.min()) / (over.max() - over.min());
+            if brep.edgeuse_orientation(beyond)? == OrientType::Opposite {
+                1.0 - along_rail
+            } else {
+                along_rail
+            }
         };
-        let uv = edgeuse_normalized_evaluate(k, brep, radial, radial_end, true, false, true)?;
+        let uv = edgeuse_normalized_evaluate(k, brep, beyond, at, true, false, true)?;
         let before = edge_tangent.dot(surface_of(brep, third_surface)?.evaluate_normal(
             k,
             Point2::new(uv.x, uv.y),
@@ -6005,7 +6047,7 @@ impl OffsetGeometryCreation {
             Side::Left,
         )?);
         let offset = executive
-            .offset_edgeuse(radial)
+            .offset_edgeuse(beyond)
             .ok_or(dangling("boundary without offset"))?;
         let face = brep
             .edgeuse_face(offset)?
@@ -6036,9 +6078,11 @@ impl OffsetGeometryCreation {
     /// The active interval must leave each far support as the edge does; a rim root
     /// behind the far end keeps the ordinary trim. Without genuine supports on both
     /// sides, a chart miss does not establish seam removal: ordinary endpoint trimming
-    /// still supplies the constraint.
+    /// still supplies the constraint. A face that collapsed supports nothing; the one behind
+    /// it does ([`Self::support_beyond`]).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn periodic_boundary_end<O: ClassObject + SolutionObject>(
+        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &mut impl OffsetExecutive<O>,
@@ -6094,32 +6138,31 @@ impl OffsetGeometryCreation {
                 .ok_or(dangling("SSI without UV curve"))?;
             let mut seam_root: Option<(f64, Point3)> = None;
             for &across in &boundaries {
-                let candidate =
-                    match Self::unique_boundary_root(k, brep, executive, curve, across, tolerance)?
-                    {
-                        BoundaryRoot::One(t, p, _) => (t, p),
-                        BoundaryRoot::NoCut => {
-                            // This component never meets the rim support. It cannot
-                            // undergo the seam/rim incidence change considered here;
-                            // its chart crossing remains the trimming constraint.
-                            let interval = curve_of(brep, curve)?.natural_interval();
-                            if Self::intersects_periodic_chart(
-                                k, brep, executive, seam, uv, &interval,
-                            )? {
-                                ordinary_end = true;
-                                continue 'seams;
-                            }
-                            return Ok(PeriodicEnd::Unresolved);
-                        }
-                        BoundaryRoot::Contains => {
-                            // No support bounds the component on this side of the seam: as
-                            // where there is none, the construction does not apply and the
-                            // ordinary trim does (T-1504).
+                let candidate = match self
+                    .unique_boundary_root(k, brep, executive, curve, across, tolerance)?
+                {
+                    BoundaryRoot::One(t, p, _) => (t, p),
+                    BoundaryRoot::NoCut => {
+                        // This component never meets the rim support. It cannot
+                        // undergo the seam/rim incidence change considered here;
+                        // its chart crossing remains the trimming constraint.
+                        let interval = curve_of(brep, curve)?.natural_interval();
+                        if Self::intersects_periodic_chart(k, brep, executive, seam, uv, &interval)?
+                        {
                             ordinary_end = true;
                             continue 'seams;
                         }
-                        BoundaryRoot::Unresolved => return Ok(PeriodicEnd::Unresolved),
-                    };
+                        return Ok(PeriodicEnd::Unresolved);
+                    }
+                    BoundaryRoot::Contains => {
+                        // No support bounds the component on this side of the seam: as
+                        // where there is none, the construction does not apply and the
+                        // ordinary trim does (T-1504).
+                        ordinary_end = true;
+                        continue 'seams;
+                    }
+                    BoundaryRoot::Unresolved => return Ok(PeriodicEnd::Unresolved),
+                };
                 if let Some((previous_parameter, _)) = seam_root {
                     if candidate.0 != previous_parameter {
                         return Ok(PeriodicEnd::Unresolved);
@@ -6135,7 +6178,7 @@ impl OffsetGeometryCreation {
             let mut far_boundary_roots = Vec::new();
             for across in opposite {
                 let BoundaryRoot::One(t, p, far_uv) =
-                    Self::unique_boundary_root(k, brep, executive, curve, across, tolerance)?
+                    self.unique_boundary_root(k, brep, executive, curve, across, tolerance)?
                 else {
                     return Ok(PeriodicEnd::Unresolved);
                 };
@@ -6158,7 +6201,7 @@ impl OffsetGeometryCreation {
             // ordinary trim supplies the constraint (#19714).
             let mut leaves_as_edge = true;
             for &(across, _, far_uv) in &far_boundary_roots {
-                match Self::leaves_far_support_as_edge(
+                match self.leaves_far_support_as_edge(
                     k,
                     brep,
                     executive,
@@ -6769,7 +6812,7 @@ impl OffsetGeometryCreation {
                 None => false,
             };
             if genuine_pair {
-                match Self::periodic_boundary_end(
+                match self.periodic_boundary_end(
                     k,
                     brep,
                     executive,
