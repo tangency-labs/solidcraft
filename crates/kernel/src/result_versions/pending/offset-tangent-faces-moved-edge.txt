@@ -1,1 +1,0 @@
-offset: a shell keeps the edge between two tangent faces on that edge moved by the wall, not on another curve where their offsets cross (#37302)

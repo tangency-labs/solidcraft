@@ -320,22 +320,31 @@ use solidcore_kernel::Beside;
 use crate::curve::joint_copies::joint_knot_tolerance;
 pub(crate) use crate::curve::joint_copies::remove_joint_copies;
 
-/// How many steps along the moved edge [`OffsetGeometryCreation::follows_moved_edge`] looks
+/// How many steps along the edge [`OffsetGeometryCreation::follows_offset_corner`] looks
 /// through for the nearest point before it searches between them.
-const MOVED_EDGE_SAMPLES: usize = 32;
+const CORNER_SAMPLES: usize = 32;
 
-/// How many points of a curve [`OffsetGeometryCreation::follows_moved_edge`] measures.
-const FOLLOWING_STATIONS: usize = 9;
+/// How many points of a curve [`OffsetGeometryCreation::follows_offset_corner`] measures.
+const CORNER_STATIONS: usize = 9;
 
-/// The share of the offset distance within which a curve follows the moved edge: where two
-/// surfaces are tangent a trace is only loosely placed across the contact, while the other branch
-/// through a node leaves it by a good part of the wall.
-const FOLLOWING_SHARE: f64 = 0.02;
+/// The least `1 + n1·n2` of two faces' unit normals for which the point where their offsets
+/// meet is worked out: faces turned by up to a right angle, the point at most `√2` offsets from
+/// the edge. Nearer to opposite normals it runs away, and nothing is judged by it.
+const CORNER_LEAST: f64 = 1.0;
 
-/// The angle within which two pieces that both follow the moved edge are joined: each is already
-/// on it, so their ends need not agree as closely as those of two pieces nothing else is known
-/// about.
-const FOLLOWING_JOIN_DEGREES: f64 = 10.0;
+/// A curve leaves the offset's corner only when it strays this many times as far from it as the
+/// nearest curve does.
+const CORNER_RATIO: f64 = 4.0;
+
+/// And farther than this share of the offset distance. The corner is exact for flat faces; a
+/// face of curvature radius `R` moves the true one by about `d² tan²(θ/2) / 2R`, at most a
+/// tenth of the offset `d` for faces turned by `θ` up to a right angle and `d ≤ R / 5`.
+const CORNER_SHARE: f64 = 0.1;
+
+/// The angle within which two pieces that both follow the offset's corner are joined: each is
+/// already on it, so their ends need not agree as closely as those of two pieces nothing else is
+/// known about.
+const CORNER_JOIN_DEGREES: f64 = 10.0;
 
 const OP_LOCAL: &str =
     "offset::offset_geometry_creation::LocalOperationGeometryCreation::faceuse_offset";
@@ -8478,14 +8487,15 @@ impl OffsetGeometryCreation {
     }
 
     /// (not upstream, solidcraft#37302) The point of the edge of `edgeuse` at the normalised
-    /// parameter `at`, moved by the offset along the normal of that use's face there.
-    fn moved_edge_point<O: ClassObject + SolutionObject>(
+    /// parameter `at`, and the unit normal of that use's face there, turned the way the face is
+    /// offset.
+    fn edge_point_and_offset_normal<O: ClassObject + SolutionObject>(
         &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         edgeuse: O,
         at: f64,
-    ) -> Result<(Point3, Point3)> {
+    ) -> Result<(Point3, Vec3)> {
         let faceuse = brep
             .edgeuse_faceuse(edgeuse)?
             .ok_or(dangling("edge use without face use"))?;
@@ -8508,62 +8518,74 @@ impl OffsetGeometryCreation {
             Side::Right,
             Side::Right,
         )?;
-        Ok((point, point + normal * (sign * self.offset_distance)))
+        Ok((point, normal * sign))
     }
 
-    /// (not upstream, solidcraft#37302) Where the two faces of an edge are tangent along it, the
-    /// offset's edge is that edge moved by the offset along their common normal. The offset
-    /// surfaces touch there, and can also cross on another curve through a point of it, along
-    /// which one face's offset is carried on past the edge: the wall there is not the offset. For
-    /// each of `curves`, whether it lies on the moved edge (measured at [`FOLLOWING_STATIONS`]
-    /// points, those past the edge's ends left out). `None` where the two faces do not move the
-    /// edge to one place at every sample, so nothing is known.
+    /// (not upstream, solidcraft#37302) Where the offsets of an edge's two faces meet, to first
+    /// order, at the normalised parameter `at` of the first use: `p + d (n1 + n2) / (1 + n1·n2)`,
+    /// the point `d` from both tangent planes at the edge point `p`. Tangent faces (`n1 = n2`)
+    /// move the edge along their common normal. `None` past [`CORNER_LEAST`].
+    fn offset_corner_point<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        uses: [O; 2],
+        at: f64,
+    ) -> Result<Option<Point3>> {
+        let [first, second] = uses;
+        let (point, n1) = self.edge_point_and_offset_normal(k, brep, first, at)?;
+        // (the other use may run the other way)
+        let there = edgeuse_normalized_evaluate(k, brep, second, at, false, false, true)?;
+        let back = edgeuse_normalized_evaluate(k, brep, second, 1.0 - at, false, false, true)?;
+        let at = if distance(back, point) < distance(there, point) {
+            1.0 - at
+        } else {
+            at
+        };
+        let (_, n2) = self.edge_point_and_offset_normal(k, brep, second, at)?;
+        let spread = 1.0 + n1.dot(n2);
+        Ok((spread >= CORNER_LEAST).then(|| point + (n1 + n2) * (self.offset_distance / spread)))
+    }
+
+    /// (not upstream, solidcraft#37302) The offset of an edge is where the offsets of its two
+    /// faces meet. Those surfaces, carried on past the faces, can also cross on another curve
+    /// through a point of it, along which one face's offset runs on past the edge: the wall there
+    /// is not the offset. For each of `curves`, whether it stays on the first-order corner
+    /// ([`Self::offset_corner_point`]) as well as the best of them does, measured at
+    /// [`CORNER_STATIONS`] points, those past the edge's ends left out. `None` where the corner
+    /// is not known at every sample.
     ///
     /// # Errors
     ///
     /// Those of the evaluations.
-    fn follows_moved_edge<O: ClassObject + SolutionObject>(
+    fn follows_offset_corner<O: ClassObject + SolutionObject>(
         &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         uses: [O; 2],
         curves: &[Curve],
     ) -> Result<Option<Vec<bool>>> {
-        let [first, second] = uses;
-        let same_tol = 10.0 * self.this_approx_tol_3d;
-        let step = 1.0 / MOVED_EDGE_SAMPLES as f64;
-        let mut moved = Vec::new();
-        for i in 0..=MOVED_EDGE_SAMPLES {
-            let at = i as f64 * step;
-            let (point, image) = self.moved_edge_point(k, brep, first, at)?;
-            // (the other use may run the other way)
-            let there = edgeuse_normalized_evaluate(k, brep, second, at, false, false, true)?;
-            let back = edgeuse_normalized_evaluate(k, brep, second, 1.0 - at, false, false, true)?;
-            let at = if distance(back, point) < distance(there, point) {
-                1.0 - at
-            } else {
-                at
-            };
-            let (_, other) = self.moved_edge_point(k, brep, second, at)?;
-            if distance(image, other) > same_tol {
+        let step = 1.0 / CORNER_SAMPLES as f64;
+        let mut corners = Vec::new();
+        for i in 0..=CORNER_SAMPLES {
+            let Some(corner) = self.offset_corner_point(k, brep, uses, i as f64 * step)? else {
                 return Ok(None);
-            }
-            moved.push(image);
+            };
+            corners.push(corner);
         }
-        let tol = smos_max(same_tol, FOLLOWING_SHARE * self.offset_distance.abs());
-        let mut follows = Vec::new();
+        // how far each curve strays from the corner, where it was measured
+        let mut strays = Vec::new();
         for curve in curves {
             if curve.is_degenerate(k, EFF_ZERO, None)? {
-                follows.push(false);
+                strays.push(None);
                 continue;
             }
             let interval = curve.natural_interval();
-            let mut measured = 0;
-            let mut off = false;
-            for station in 0..FOLLOWING_STATIONS {
-                let t = interval.evaluate(station as f64 / (FOLLOWING_STATIONS - 1) as f64);
+            let mut stray: Option<f64> = None;
+            for station in 0..CORNER_STATIONS {
+                let t = interval.evaluate(station as f64 / (CORNER_STATIONS - 1) as f64);
                 let q = curve.evaluate_point(k, t)?;
-                let nearest = moved
+                let nearest = corners
                     .iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| distance(**a, q).total_cmp(&distance(**b, q)))
@@ -8572,8 +8594,11 @@ impl OffsetGeometryCreation {
                 let mut high = smos_min(1.0, (nearest as f64 + 1.0) * step);
                 for _ in 0..24 {
                     let third = (high - low) / 3.0;
-                    let (_, a) = self.moved_edge_point(k, brep, first, low + third)?;
-                    let (_, b) = self.moved_edge_point(k, brep, first, high - third)?;
+                    let a = self.offset_corner_point(k, brep, uses, low + third)?;
+                    let b = self.offset_corner_point(k, brep, uses, high - third)?;
+                    let (Some(a), Some(b)) = (a, b) else {
+                        return Ok(None);
+                    };
                     if distance(a, q) < distance(b, q) {
                         high -= third;
                     } else {
@@ -8584,16 +8609,27 @@ impl OffsetGeometryCreation {
                 if !(1e-3..=1.0 - 1e-3).contains(&at) {
                     continue;
                 }
-                let (_, image) = self.moved_edge_point(k, brep, first, at)?;
-                measured += 1;
-                if distance(image, q) > tol {
-                    off = true;
-                    break;
-                }
+                let Some(corner) = self.offset_corner_point(k, brep, uses, at)? else {
+                    return Ok(None);
+                };
+                let off = distance(corner, q);
+                stray = Some(stray.map_or(off, |s| smos_max(s, off)));
             }
-            follows.push(measured > 0 && !off);
+            strays.push(stray);
         }
-        Ok(Some(follows))
+        let Some(best) = strays.iter().copied().flatten().min_by(f64::total_cmp) else {
+            return Ok(None);
+        };
+        let limit = smos_max(
+            CORNER_RATIO * best,
+            CORNER_SHARE * self.offset_distance.abs(),
+        );
+        Ok(Some(
+            strays
+                .iter()
+                .map(|s| s.is_some_and(|s| s <= limit))
+                .collect(),
+        ))
     }
 
     /// The neighbour classification of `TrimExtendedEdge` (repeated for each end of
@@ -9915,8 +9951,8 @@ impl OffsetGeometryCreation {
             )?,
         }
 
-        // Not upstream (solidcraft#37302): where the faces are tangent along the edge, which of
-        // several curves is the edge moved by the offset, its pieces joined. Evidence for the
+        // Not upstream (solidcraft#37302): which of several curves stay where the two faces'
+        // offsets meet, their pieces joined where another curve leaves it. Evidence for the
         // ranking below only, so a measurement that fails says nothing.
         let shell_faces = executive.shell_faces();
         let mut opened = false;
@@ -9926,20 +9962,20 @@ impl OffsetGeometryCreation {
                 .is_some_and(|f| contains(&shell_faces, &f));
         }
         let mut follows = if ssi.curves_3d.len() > 1 && !opened && !executive.is_local_operation() {
-            match self.follows_moved_edge(k, brep, [edgeuse, other_edgeuse], &ssi.curves_3d) {
+            match self.follows_offset_corner(k, brep, [edgeuse, other_edgeuse], &ssi.curves_3d) {
                 Err(e) if !e.is_unported_or_cancelled() => None,
                 r => r?,
             }
         } else {
             None
         };
-        if let Some(follows) = follows.as_mut() {
+        if let Some(follows) = follows.as_mut().filter(|f| f.contains(&false)) {
             join_pieces(
                 k,
                 &mut ssi,
                 [&s1, other],
                 tol,
-                FOLLOWING_JOIN_DEGREES * PI / 180.0,
+                CORNER_JOIN_DEGREES * PI / 180.0,
                 Some(follows),
             )?;
         }
@@ -9966,7 +10002,7 @@ impl OffsetGeometryCreation {
         // Now see if we have an intersection curve that has proper trimming
         let mut off_curve: Option<SolidError> = None;
         let mut min_dist = BIG_DOUBLE;
-        // (not upstream) whether the chosen curve leaves the moved edge of tangent faces
+        // (not upstream) whether the chosen curve leaves the corner of the two offsets
         let mut min_leaves = true;
         // (not upstream) the chosen curve's trim points that no neighbour gave
         let mut min_dropped = usize::MAX;
@@ -10159,8 +10195,8 @@ impl OffsetGeometryCreation {
                     // by a periodic chart's seam, past the neighbours' offsets), so it is not
                     // the edge's offset, however near its middle lies. The midpoint decides
                     // between curves bounded alike, as upstream. Before either (#37302), a
-                    // curve on the moved edge of tangent faces comes before one that leaves it
-                    // ([`Self::follows_moved_edge`]).
+                    // curve on the corner of the two offsets comes before one that leaves it
+                    // ([`Self::follows_offset_corner`]).
                     let leaves = follows.as_ref().is_some_and(|f| f.get(ii) == Some(&false));
                     if (leaves, my_dropped, dist) < (min_leaves, min_dropped, min_dist) {
                         min_leaves = leaves;

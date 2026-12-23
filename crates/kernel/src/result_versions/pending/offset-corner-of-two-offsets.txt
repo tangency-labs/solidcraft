@@ -1,0 +1,1 @@
+offset: a shell keeps an edge where its two faces' offsets meet, not on another curve where the offset surfaces also cross (#37302)

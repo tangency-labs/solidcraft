@@ -799,15 +799,28 @@ fn ellipse_circle_slot_loft(wall: Option<f64>) -> Session {
     s
 }
 
-/// #37302: two neighbouring sides of this loft are tangent along their seam on the +X side, since
-/// all three sections run along +Y there. So the inner edge between them is that seam moved by the
-/// wall along the sides' common normal, which has no Y part: each of its points is one wall from
-/// the unshelled loft, straight along X and Z from the nearest point of it. The sides' offsets
-/// also cross on a second curve through a point of that edge, and at most walls the edge turned
-/// onto it, one side's offset carried on past the seam: the wall there was too thick, and the
-/// part up to 0.26 mm³ too large. The volume runs smoothly with the wall.
+/// #37302: two neighbouring sides of this loft meet along their seam on the +X side, turned from
+/// each other by up to θ = 34.3° (at the ellipse, whose closed spline has a corner there) and by
+/// under 5° above the circle. The inner edge between them is where the sides' offsets meet, which
+/// for a wall `t` is `t / cos(θ/2)` from the seam: from `t` to 1.047 `t`. The offsets also cross
+/// on a second curve through a point of that edge, and at some walls the edge turned onto it, up
+/// to 2 mm from the seam, one side's offset carried on past it: the wall there was too thick, and
+/// the part up to 0.26 mm³ too large. The volume runs smoothly with the wall.
 #[test]
-fn shell_keeps_to_the_seam_of_two_tangent_loft_sides() {
+fn shell_keeps_to_the_seam_of_two_loft_sides() {
+    let mut outer = ellipse_circle_slot_loft(None);
+    let edges = outer.execute("model.edges", &json!({"body": "B"})).unwrap();
+    let index = edges["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            let name = e["name"].as_str().unwrap_or_default();
+            name.contains("F4:side:s1#4") && name.contains("F4:side:s1#5")
+        })
+        .and_then(|e| e["index"].as_u64())
+        .unwrap();
+    let seam = usize::try_from(index).unwrap();
     let mut volumes = Vec::new();
     for wall in [0.77, 0.772, 0.774] {
         let mut s = ellipse_circle_slot_loft(Some(wall));
@@ -825,13 +838,14 @@ fn shell_keeps_to_the_seam_of_two_tangent_loft_sides() {
             .map(|e| e["mid"].clone())
             .collect();
         assert!(!mids.is_empty(), "wall {wall}: no inner edge at the seam: {edges}");
-        let mut outer = ellipse_circle_slot_loft(None);
         let said = outer.execute("inspect.distance_to_body", &json!({"body": "B", "points": mids})).unwrap();
         for (mid, hit) in mids.iter().zip(said["results"].as_array().unwrap()) {
             let distance = hit["distance_mm"].as_f64().unwrap().abs();
-            let aside = hit["closest"][1].as_f64().unwrap() - mid[1].as_f64().unwrap();
             assert!((distance - wall).abs() < 0.01, "wall {wall}: {mid} is {distance} mm from the loft");
-            assert!(aside.abs() < 0.01, "wall {wall}: {mid} is {aside} mm along Y off the seam");
+            let body = &outer.model.state().bodies[0].body;
+            let p: [f64; 3] = serde_json::from_value(mid.clone()).unwrap();
+            let aside = body.edge_distance(seam, cad_values::Vec3::new(p[0], p[1], p[2]), 1e-4).unwrap();
+            assert!(aside > wall - 0.01 && aside < 1.047 * wall + 0.01, "wall {wall}: {mid} is {aside} mm from the seam");
         }
     }
     let bend = volumes[1] - 0.5 * (volumes[0] + volumes[2]);
