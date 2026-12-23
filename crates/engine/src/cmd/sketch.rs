@@ -3180,9 +3180,7 @@ fn size_dimension(
     if e.len() > 4096 || e.trim().is_empty() || e.chars().any(char::is_control) {
         return Err(bad(cmd, "sheet dimension expression must be nonempty, at most 4096 bytes and contain no controls"));
     }
-    if solidcraft_doc::expr::definition(e).is_some() {
-        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
-    }
+    no_paper_definition(cmd, e)?;
     let wanted = doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
     Ok(sk.add_constraint(mk(wanted), Some(e.to_string()))?)
 }
@@ -6450,9 +6448,10 @@ fn place_text(sk: &mut Sketch, id: &str, at: Option<Vec2>, offset: Option<Vec2>)
 }
 
 /// A sheet's dimension defines no parameter of the design.
-fn no_paper_definition(cmd: &str, authored: &str) -> Result<()> {
+pub(super) fn no_paper_definition(cmd: &str, authored: &str) -> Result<()> {
     if solidcraft_doc::expr::definition(authored).is_some() {
-        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+        let why = "A dimension on a sheet can't define a parameter. Type a value, or an expression that uses the design's parameters.";
+        return Err(bad(cmd, why));
     }
     Ok(())
 }

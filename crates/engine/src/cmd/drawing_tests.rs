@@ -2542,6 +2542,35 @@ fn a_closed_shape_of_any_curves_takes_a_hatch() {
     }
 }
 
+/// A sheet's sketch a person opened and finished with nothing drawn in it goes, as a model's does. One a
+/// script made stays, and so does one that a fill was made for.
+#[test]
+fn a_blank_sheet_sketch_a_person_opened_goes_when_it_is_finished() {
+    let there = |s: &Session, drawing: u64, sketch: u64| s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).is_some();
+    for person in [true, false] {
+        for drawn in [true, false] {
+            let (mut s, drawing, sketch, _) = sheet_editor();
+            if person {
+                s.mark_sketch_entered_by_person();
+            }
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points":[[10, 10],[30, 10]]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            assert_eq!(there(&s, drawing, sketch), drawn || !person, "by a person: {person}, drawn in: {drawn}");
+        }
+    }
+    let (mut s, drawing, sketch, made, boundary) = sheet_fill_fixture(false);
+    run(&mut s, "drawing.sketch.fill", json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"solid"}}));
+    run(&mut s, "drawing.sketch.edit", json!({"sketch":made["sketch"]}));
+    s.mark_sketch_entered_by_person();
+    let curves: Vec<String> = open_one(&s).sheet_sketch(sketch).unwrap().sketch.curves.iter().map(|curve| curve.id.clone()).collect();
+    run(&mut s, "sketch.delete", json!({"entities":curves}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(there(&s, drawing, sketch), "the fill still names its sketch");
+    open_one(&s).validate().unwrap();
+}
+
 #[test]
 fn sheet_pattern_snapshots_preserve_duplicates_phase_units_and_references() {
     let (mut s, _, _, made, boundary) = sheet_fill_fixture(false);

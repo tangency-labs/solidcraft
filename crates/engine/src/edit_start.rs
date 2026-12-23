@@ -335,11 +335,11 @@ impl Session {
         }
         if let Some(entry) = self.active_sheet_sketch.clone() {
             let sheet = entry.sheet(&self.doc).ok_or_else(|| EngineError::Other("the edited sketch's sheet no longer exists".into()))?;
-            let (name, empty) = self
+            let name = self
                 .doc
                 .drawing(entry.drawing)
                 .and_then(|drawing| drawing.sheet_sketch(entry.sketch))
-                .map(|record| (record.name.clone(), empty_geometry(&record.sketch)))
+                .map(|record| record.name.clone())
                 .unwrap_or_default();
             let mut event = SketchFinishEvent {
                 sequence: 0,
@@ -348,9 +348,7 @@ impl Session {
                 view: entry.view,
                 domain: SketchDomain::Sheet { drawing: entry.drawing, sheet },
             };
-            if empty && let Some(drawing) = self.doc_mut().drawings.iter_mut().find(|drawing| drawing.id == entry.drawing) {
-                Arc::make_mut(drawing).sketches.retain(|record| record.id != entry.sketch);
-            }
+            self.drop_blank_sheet_sketch(&entry);
             self.active_sheet_sketch = None;
             self.clear_selection();
             self.revision = self.revision.saturating_add(1);
@@ -361,6 +359,18 @@ impl Session {
             }
         }
         Ok(first)
+    }
+
+    /// Takes the sketch of `entry` out of its drawing when nothing is drawn in it, unless a fill was made
+    /// for a shape it had: the fill still names it.
+    pub(crate) fn drop_blank_sheet_sketch(&mut self, entry: &crate::SheetSketchEdit) {
+        let blank = self.doc.drawing(entry.drawing).is_some_and(|drawing| {
+            drawing.sheet_sketch(entry.sketch).is_some_and(|record| empty_geometry(&record.sketch))
+                && drawing.fills.iter().all(|fill| fill.sketch != entry.sketch)
+        });
+        if blank && let Some(drawing) = self.doc_mut().drawings.iter_mut().find(|drawing| drawing.id == entry.drawing) {
+            Arc::make_mut(drawing).sketches.retain(|record| record.id != entry.sketch);
+        }
     }
 
     pub(crate) fn run_nested_edit(&mut self, spec: &CommandSpec, params: &Value, continuation: bool) -> Result<Value> {

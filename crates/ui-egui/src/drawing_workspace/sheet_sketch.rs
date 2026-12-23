@@ -40,8 +40,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
 pub(crate) fn on_sheet(app: &mut SolveApp, objects: &[SheetObject], sheet: u64, point: Vec2, sheet_only: bool, clicked: bool) -> Option<u64> {
     let view = if sheet_only { None } else { detail::view_at(objects, point) };
     if clicked {
-        match app.run("drawing.sketch.create", json!({"owner": ids::encode(view.unwrap_or(sheet))})) {
-            Ok(_) => {
+        match crate::sketch_view::enter_sheet_sketch(app, "drawing.sketch.create", json!({"owner": ids::encode(view.unwrap_or(sheet))})) {
+            Ok(()) => {
                 close_panel(app);
             }
             Err(error) => app.set_status(error, true),

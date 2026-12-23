@@ -1005,6 +1005,8 @@ pub struct SheetSketchEdit {
     pub view: Option<u64>,
     pub sketch: u64,
     pub(crate) original: Option<Arc<solidcraft_doc::drawing::SheetSketch>>,
+    /// Entered by a person from the UI ([`Session::mark_sketch_entered_by_person`]).
+    pub(crate) by_person: bool,
 }
 
 impl SheetSketchEdit {
@@ -4126,6 +4128,9 @@ impl Session {
     /// nothing drawn deletes it, where a sketch a script or an agent made stays.
     pub fn mark_sketch_entered_by_person(&mut self) {
         self.sketch_by_person = self.active_sketch;
+        if let Some(entry) = &mut self.active_sheet_sketch {
+            Arc::make_mut(entry).by_person = true;
+        }
     }
 
     /// Evaluates the model for the placements the design holds now, without solving its joints:

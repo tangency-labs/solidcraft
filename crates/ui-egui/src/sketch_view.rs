@@ -370,7 +370,11 @@ pub(crate) fn reopen_finished(app: &mut SolveApp, event: solidcraft_engine::Sket
                 Ok(())
             }
             .and_then(|()| {
-                app.run("drawing.sketch.edit", serde_json::json!({"sketch":solidcraft_engine::doc::ids::encode(event.sketch),"view":owner}))
+                enter_sheet_sketch(
+                    app,
+                    "drawing.sketch.edit",
+                    serde_json::json!({"sketch":solidcraft_engine::doc::ids::encode(event.sketch),"view":owner}),
+                )
             });
 
             if let Err(error) = result {
@@ -641,6 +645,13 @@ pub(crate) fn start_sheet(app: &mut SolveApp) -> Result<(), String> {
         return Ok(());
     }
     let owner = owner.unwrap_or(sheet);
-    app.run("drawing.sketch.create", serde_json::json!({"owner":solidcraft_engine::doc::ids::encode(owner),"view":focused}))?;
+    enter_sheet_sketch(app, "drawing.sketch.create", serde_json::json!({"owner":solidcraft_engine::doc::ids::encode(owner),"view":focused}))
+}
+
+/// Runs `command`, which opens a drawing's sketch, for the person at the window: a sketch they finish
+/// with nothing drawn in it goes, as a model's does.
+pub(crate) fn enter_sheet_sketch(app: &mut SolveApp, command: &str, params: serde_json::Value) -> Result<(), String> {
+    app.run(command, params)?;
+    app.session.mark_sketch_entered_by_person();
     Ok(())
 }

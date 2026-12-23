@@ -996,7 +996,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     // A sketch opens on its sheet, as from the notice after Finish, not in a panel.
     if kind == "sketch" {
         close_panel(app);
-        if let Err(error) = app.run("drawing.sketch.edit", serde_json::json!({"sketch": solidcraft_engine::doc::ids::encode(object)})) {
+        let sketch = serde_json::json!({"sketch": solidcraft_engine::doc::ids::encode(object)});
+        if let Err(error) = crate::sketch_view::enter_sheet_sketch(app, "drawing.sketch.edit", sketch) {
             app.set_status(error, true);
         }
         return;

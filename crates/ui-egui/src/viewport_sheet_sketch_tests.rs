@@ -406,6 +406,42 @@ fn a_sheet_dimension_is_typed_and_typed_again() {
     }
 }
 
+/// `name = value` typed for a sheet's dimension defines no parameter: it is refused in the app's own words.
+#[test]
+fn a_sheet_dimension_that_would_define_a_parameter_says_why_not() {
+    let mut h = sketching(Place::Sheet);
+    h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]]})).unwrap();
+    let line = h.app.session.drawing("test").unwrap().sketches[0].sketch.curves[0].id.clone();
+    let sized = |h: &mut Harness, value: &str| h.app.run("sketch.dimension", json!({"entities": [line], "value": value}));
+    let why = sized(&mut h, "Width = 30").unwrap_err();
+    assert!(crate::friendly_error("sketch.dimension", &why).ends_with(tr!("sketch.error.paper_definition")), "{why}");
+    sized(&mut h, "30").unwrap();
+    let id = sizes(&h)[0].0.clone();
+    let why = h.app.run("sketch.dimension_value", json!({"dimension": id, "value": "Width = 25"})).unwrap_err();
+    assert!(crate::friendly_error("sketch.dimension_value", &why).ends_with(tr!("sketch.error.paper_definition")), "{why}");
+}
+
+/// The Sheet Sketch button's sketch goes when it is finished with nothing drawn in it, and stays with a
+/// line in it.
+#[test]
+fn a_blank_sheet_sketch_goes_when_it_is_finished() {
+    for drawn in [false, true] {
+        let mut h = sketching(Place::Sheet);
+        h.app.finish_sketch();
+        let before = h.app.session.drawing("test").unwrap().sketches.len();
+        crate::sketch_view::start_sheet(&mut h.app).unwrap();
+        h.frames(3);
+        assert!(h.app.session.active_sheet_sketch.is_some());
+        if drawn {
+            h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]]})).unwrap();
+        }
+        h.app.finish_sketch();
+        h.frames(3);
+        assert!(h.app.session.active_sheet_sketch.is_none());
+        assert_eq!(h.app.session.drawing("test").unwrap().sketches.len(), before + usize::from(drawn), "a line drawn: {drawn}");
+    }
+}
+
 /// Two dimensions may hold the same text: changing one leaves the other. The same value again, and a
 /// value that can't be used, change nothing.
 #[test]

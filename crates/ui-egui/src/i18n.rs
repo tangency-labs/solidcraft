@@ -707,6 +707,10 @@ pub fn tr_engine_error(error: &str) -> String {
             "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
             "sketch.error.geometry_later_in_timeline",
         ),
+        (
+            "A dimension on a sheet can't define a parameter. Type a value, or an expression that uses the design's parameters.",
+            "sketch.error.paper_definition",
+        ),
     ] {
         if text == english {
             return tr_by_id(id).to_string();

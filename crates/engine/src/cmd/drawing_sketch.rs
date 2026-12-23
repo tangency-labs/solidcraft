@@ -99,7 +99,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         drawing.sketches.push(Arc::new(SheetSketch { id: sketch, owner: place, name, sketch: Sketch::new(), format: false }));
         Ok(())
     })?;
-    s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: place, view, sketch, original: None }));
+    s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: place, view, sketch, original: None, by_person: false }));
     s.clear_selection();
     reading(s, sketch, cmd)
 }
@@ -126,7 +126,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Solving first refuses a sketch that can't be edited, before the entry is made.
     s.doc.solve_sheet_sketch(owner.id, sketch)?;
-    s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: original.owner, view, sketch, original: Some(original) }));
+    s.active_sheet_sketch =
+        Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: original.owner, view, sketch, original: Some(original), by_person: false }));
     s.clear_selection();
     s.revision += 1;
     reading(s, sketch, cmd)
@@ -299,6 +300,10 @@ pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {
     let _: contract::Empty = parsed("sketch.finish", p)?;
     let entry = sketch_store::sheet_target(s, &Value::Null, "sketch.finish")?;
     let mut result = reading(s, entry.sketch, "sketch.finish")?;
+    // As a model's sketch does: one a script or an agent made stays, for a later command to draw in.
+    if entry.by_person {
+        s.drop_blank_sheet_sketch(&entry);
+    }
     s.active_sheet_sketch = None;
     s.clear_selection();
     s.revision += 1;
