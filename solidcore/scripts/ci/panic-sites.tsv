@@ -671,7 +671,6 @@ crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::bo
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::step_size	int-div	1	proven	(l_min + l_max) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::trace_curve_2_in	Vec::remove	1	open	remove(0)	
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	add_break	Vec::insert	1	open	insert(insertion, new_break)	
-crates/solidcore-kernel/src/intersect/surface_drop_lib/boundary_moves.rs	copy_polygon	copy_from_slice	1	proven	copy_from_slice(input)	the length mismatch returns PointCountNotTaken before either slice changes
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	f64::clamp	1	proven	clamp(ivl.min(), ivl.max())	u_interval/v_interval order the bounds and NaN bounds return Err before clamp
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	step_by	1	proven	step_by(degree)	returns Ok(None) when degree == 0
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	pieces	windows	1	proven	windows(2)	constant non-zero size
