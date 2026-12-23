@@ -5182,14 +5182,24 @@ const ROLLS_OVER_AT_A_JOINT: ChainPlate = ChainPlate {
 /// faces beside its edges, so it is built again with that side rolled over.
 ///
 /// The body has the plate's 11 faces (top, bottom, four walls, the chamfer's face, the bevel and
-/// three rounds) and one for each pair of faces the ball touches on its way. In plan, moved in by
+/// three rounds) and 9 of the round. The round has a face for each pair of faces the ball touches
+/// on its way, and two of those pairs are cut in two. In plan, moved in by
 /// r = 4.25, its centre leaves the side wall at y = 56.043, the side's round for the chamfer's
 /// face at 58.086, that face for the back's round at 64.876 and that round for the back wall at
 /// 65.750; moved down by r, it leaves the flat top for the top's round at 58.182 and that round
 /// for the bevel at 61.716. In that order: side wall and top, side's round and top, chamfer's
 /// face and top (0.112 long), chamfer's face and top's round, chamfer's face and bevel, back's
-/// round and bevel, back wall and bevel. These are 7, as many as the chain's edges, but not edge
-/// for face: the edge between the side's round and the top's round gets none.
+/// round and bevel, back wall and bevel. These are 7 pairs.
+///
+/// The round is made edge by edge along the chain, and the faces of neighbouring edges meet in the
+/// plane square to the chain at their joint. At two joints the ball has the same pair on both
+/// sides of that plane, so the pair has two faces:
+/// - side's round and top. The side's round's edge with the flat top ends where the top's round
+///   starts, at y = 58.182. Square to the chain there the ball is 15.1 degrees round the side's
+///   round (8.22 sin 15.1 = 58.182 - 56.043) and stays on this pair to 30.97 degrees.
+/// - chamfer's face and top's round. The chamfer face's edge with the top's round ends where that
+///   round meets the bevel, at y = 62.986. Square to the chain there the ball's centre is at
+///   y = 59.959 and stays on this pair to 61.716.
 #[test]
 fn a_chain_round_that_has_to_roll_over_at_a_joint_builds() {
     use solidcore_ops::tangent_chain;
@@ -5230,7 +5240,7 @@ fn a_chain_round_that_has_to_roll_over_at_a_joint_builds() {
         faces()
     );
     let count = b.counts().unwrap()[0];
-    assert_eq!(count, 18, "the faces:\n{}", faces());
+    assert_eq!(count, 20, "the faces:\n{}", faces());
 }
 
 /// Lone curved-edge round (R = 3 mm) rolling wholly over a 1.5 mm narrow cylindrical band onto

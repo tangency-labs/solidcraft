@@ -2227,7 +2227,7 @@ fn a_round_past_a_short_edge_of_its_chain_is_built() {
     // below and above the 1.199 mm where the refusal began
     for radius in [1.0, 2.0] {
         let mut rounded = stand_in(Some(json!({"radius": radius})));
-        assert_one_sound_chain_round(&rounded, "Plate");
+        assert_one_sound_chain_round(&rounded, "Plate", 18);
         let (removed, expected) = (sharp - volume(&mut rounded), chain_round_removes(radius));
         assert!((removed - expected).abs() < 1e-6, "{radius}: {removed} != {expected}");
     }
@@ -2254,21 +2254,24 @@ fn stand_in(round: Option<serde_json::Value>) -> Session {
     s
 }
 
-/// One closed valid body of 18 faces: the plate's 11 (top, bottom, four walls, the chamfer's face,
-/// the bevel and three rounds) and one for each of the 7 edges of its top chain.
-fn assert_one_sound_chain_round(s: &Session, name: &str) {
+/// One closed valid body of `faces` faces: the plate's 11 (top, bottom, four walls, the chamfer's
+/// face, the bevel and three rounds) and the round's along the 7 edges of its top chain, one an
+/// edge at the small radii of [`a_round_past_a_short_edge_of_its_chain_is_built`].
+fn assert_one_sound_chain_round(s: &Session, name: &str, faces: usize) {
     let state = s.model.state();
     let body = &state.body(name).unwrap().body;
     assert_eq!(body.shell_count(), 1, "{name}");
     assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
-    assert_eq!(body.face_count(), 18, "{name}");
+    assert_eq!(body.face_count(), faces, "{name}");
 }
 
 /// A round of 4.25 on a plate as [`stand_in`]'s that also touches its own face at the joint,
 /// but has to roll onto the next face all the same: kept on its own face it is refused as larger
 /// than the faces beside its edges, so it is then built with that side rolled over (#20018).
 /// It takes off 322.256695 mm3, the integral of [`CHAIN_ROUND_REMOVES`] for this plate's sizes,
-/// computed in solidcore-ops' `a_chain_round_that_has_to_roll_over_at_a_joint_builds`.
+/// computed in solidcore-ops' `a_chain_round_that_has_to_roll_over_at_a_joint_builds`, which also
+/// derives the 20 faces: 9 of the round, on 7 pairs of faces the ball touches, two of the pairs
+/// cut in two at a joint of the chain.
 #[test]
 fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
     let mut s = Session::default();
@@ -2282,33 +2285,51 @@ fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
     }
     let sharp = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 10, 25]], "radius": 4.25}));
-    assert_one_sound_chain_round(&s, "P");
+    assert_one_sound_chain_round(&s, "P", 20);
     let (removed, expected) = (sharp - volume(&mut s), 322.256_694_821);
     assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
 }
 
 /// `chain-round-reduce-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
 /// with a round of 1.6 along its top chain, `fit: reduce`, which 0.69.0 refused above 1.199 and
-/// saved at that. The whole 1.6 builds now. Opened, the plate is shown as saved, the rebuild says
-/// it came out differently and keeps it, and Undo shows it rebuilt, nothing reduced (#20018).
+/// saved at that. The whole 1.6 builds now in a new design. The saved one keeps its 1.199, as
+/// every reduced round keeps the size it was saved with, and nothing is said to have changed.
 #[test]
-fn a_reduced_chain_round_saved_by_0_69_0_says_it_came_out_differently() {
+fn a_reduced_chain_round_saved_by_0_69_0_keeps_its_size() {
     let sharp = volume(&mut stand_in(None));
     let saved = sharp - chain_round_removes(1.199);
     let want = sharp - chain_round_removes(1.6);
     let mut fresh = stand_in(Some(json!({"radius": 1.6, "fit": "reduce", "name": "F"})));
     assert!((volume(&mut fresh) - want).abs() < 1e-6, "{} vs {want}", volume(&mut fresh));
+    let round = fresh.model.results.iter().find(|r| r.name == "F").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chain-round-reduce-0.69.0.sc");
+    let (mut opened, said) = opened_as_saved("chain-round-reduce-0.69.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "as saved: {} vs {saved}", volume(&mut opened));
+    let used = radii(&opened, "F").expect("still reduced");
+    assert!(!used.is_empty() && used.iter().all(|r| (r - 1.199).abs() < 1e-12), "{used:?}");
+    assert!(warning(&opened, "F").contains("as it was saved"), "{}", warning(&opened, "F"));
+}
+
+/// `chain-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
+/// with a round along its top chain whose radius is the parameter `r`, built at 1 and then set to
+/// 2, which 0.69.0 refused, so it saved the plate without the round. The 2 mm round builds now.
+/// Opened, the plate is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rounded (#20018).
+#[test]
+fn a_chain_round_saved_refused_by_0_69_0_now_builds() {
+    let sharp = volume(&mut stand_in(None));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chain-round-refused-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first: {} vs {saved}", volume(&mut opened));
-    assert!(opened.rechecking(), "the saved round must be rechecked");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {sharp}", volume(&mut opened));
+    assert!(opened.rechecking(), "the saved refusal must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
     run(&mut opened, "edit.undo", json!({}));
-    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {} vs {want}", volume(&mut opened));
-    let round = opened.model.results.iter().find(|r| r.name == "F").expect("the round");
-    assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
+    assert_one_sound_chain_round(&opened, "Plate", 18);
+    let (removed, expected) = (sharp - volume(&mut opened), chain_round_removes(2.0));
+    assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
 }
