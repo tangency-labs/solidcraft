@@ -33,7 +33,13 @@ pub fn rip_tangent_at(
 ///
 /// Returns `None` when the bend edge has zero length.
 #[must_use]
-pub fn bend_end_alongside(end_0: Vec3, end_1: Vec3, at_end: bool, rip_way: Option<Vec3>, alongside: f64) -> Option<bool> {
+pub fn bend_end_alongside(
+    end_0: Vec3,
+    end_1: Vec3,
+    at_end: bool,
+    rip_way: Option<Vec3>,
+    alongside: f64,
+) -> Option<bool> {
     let d = (end_1 - end_0).normalized()?;
     let into = if at_end { -d } else { d };
     Some(rip_way.is_some_and(|w| w.dot(into).abs() > alongside))
@@ -56,18 +62,66 @@ mod tests {
     fn rip_tangent_at_cuts_back_and_crosses() {
         // Tangent line along y = 2 from x = 0 toward +X; rip runs along x = 10 toward +Y,
         // cut back by 1 into the left side (x = 9).
-        let at = rip_tangent_at(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 2.0), Vec2::new(10.0, 0.0), Vec2::Y, 1.0);
+        let at = rip_tangent_at(
+            Vec2::ZERO,
+            Vec2::X,
+            Vec2::new(0.0, 2.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::Y,
+            1.0,
+        );
         assert_eq!(at, Some(9.0));
         // Parallel rip returns None.
-        assert_eq!(rip_tangent_at(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 2.0), Vec2::new(0.0, 5.0), Vec2::X, 1.0), None);
+        assert_eq!(
+            rip_tangent_at(
+                Vec2::ZERO,
+                Vec2::X,
+                Vec2::new(0.0, 2.0),
+                Vec2::new(0.0, 5.0),
+                Vec2::X,
+                1.0
+            ),
+            None
+        );
         // Zero-length rip returns None.
-        assert_eq!(rip_tangent_at(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 2.0), Vec2::new(10.0, 0.0), Vec2::ZERO, 1.0), None);
+        assert_eq!(
+            rip_tangent_at(
+                Vec2::ZERO,
+                Vec2::X,
+                Vec2::new(0.0, 2.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::ZERO,
+                1.0
+            ),
+            None
+        );
     }
 
     #[test]
     fn bend_end_alongside_distinguishes_across_from_along() {
-        assert_eq!(bend_end_alongside(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), false, Some(Vec3::Y), 0.9), Some(false));
-        assert_eq!(bend_end_alongside(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), false, Some(Vec3::X), 0.9), Some(true));
-        assert_eq!(bend_end_alongside(Vec3::ZERO, Vec3::ZERO, false, Some(Vec3::Y), 0.9), None);
+        assert_eq!(
+            bend_end_alongside(
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                false,
+                Some(Vec3::Y),
+                0.9
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            bend_end_alongside(
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                false,
+                Some(Vec3::X),
+                0.9
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            bend_end_alongside(Vec3::ZERO, Vec3::ZERO, false, Some(Vec3::Y), 0.9),
+            None
+        );
     }
 }
