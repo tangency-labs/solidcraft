@@ -62,15 +62,13 @@ fn two_overlapping_boxes() {
 /// A pocket cut into a block's top that stops a wall `w` short of the block's side, the two
 /// boxes made as the app makes them (tangency-labs/solidcraft#27209): each a rectangle extruded
 /// up, the pocket from z = 0.17 by 0.25 - 0.17 (a rounding under 0.08), and every tolerance
-/// 0.00002, as they reach the kernel. A wall thinner than that tolerance is merged into the
-/// side (0.6 x 0.4 x 0.25 less the pocket run out to the side, 0.0592); from a wall of exactly
-/// the tolerance it is kept (0.0592 + 0.1 * 0.08 * w). At exactly the tolerance the pocket's rim
-/// corners lie the tolerance off the block's top edge, their drop a rounding past it: the edge
-/// was left unsplit under the rim's use, and the body failed its own check (a use trimmed to
-/// [0.375, 0.625] of an edge on [0, 1]). Each row is checked in full and as a record. Walls
-/// between the tolerance and twice it (0.00002 < w < 0.00004) are left out: their top face
-/// keeps the rim edge and the block's edge within their tolerances of each other, which the
-/// full check reports, on main as here.
+/// 0.00002, as they reach the kernel. The pocket's wall is parallel to the side, so the wall
+/// between them is kept wherever it is wider than the 0.00001 within which two places are one
+/// (0.6 x 0.4 x 0.25 less 0.1 x (0.1 - w) x 0.08, or 0.0592 + 0.1 * 0.08 * w), and merged into
+/// the side at 0.00001 (0.0592). At exactly the tolerance the pocket's rim corners lie the
+/// tolerance off the block's top edge, their drop a rounding past it: the edge was once left
+/// unsplit under the rim's use, and the body failed its own check (a use trimmed to
+/// [0.375, 0.625] of an edge on [0, 1]). Each row is checked in full and as a record.
 #[test]
 fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_tolerance() {
     all_fixes();
@@ -104,9 +102,8 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     };
     let (block, pocket) = (0.6 * 0.4 * 0.25, 0.1 * 0.1 * 0.08);
     // Just past the tolerance (by 1e-10, far more than the drop's rounding) the rim corners are
-    // off the block's top edge: the edge stays whole and the wall is kept. The full check is
-    // left out here, as for every wall between the tolerance and twice it (above); a split taken
-    // any looser than the tolerance to its rounding would put a vertex on that edge.
+    // off the block's top edge: the edge stays whole and the wall is kept. A
+    // split taken any looser than the tolerance to its rounding would put a vertex on that edge.
     let w = tolerance + 1e-10;
     let cut = boolean(
         made([0.0, 0.0, 0.6, 0.4], 0.0, 0.25),
@@ -115,6 +112,8 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     )
     .unwrap()
     .unwrap_or_else(|| panic!("w = {w}: the cut is empty"));
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "w = {w}: {}", report.text);
     let (record, _) = cut
         .to_record()
         .unwrap_or_else(|e| panic!("w = {w}: no record: {e:?}"));
@@ -137,17 +136,17 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     // A wall kept: the block (6 faces, 12 edges, 8 vertices) and the pocket's 5 faces, 12 edges
     // and 8 vertices, its rim an inner loop of the top. Merged into the side: the top a U, the
     // pocket's 4 faces, its rim's 2 outer corners and floor's 2 on the block's top edge and the
-    // side's (V - E + F = 2). An extra split of an edge adds a vertex and an edge to either. At
-    // the tolerance itself the wall is kept and the rim's 2 outer corners, within the tolerance of
-    // the block's top edge, split it: 2 more edges and 2 more vertices.
-    let (kept_counts, merged_counts, split_counts) = ([11, 24, 16], [10, 24, 16], [11, 26, 18]);
+    // side's (V - E + F = 2). An extra split of an edge adds a vertex and an edge to either.
+    let (kept_counts, merged_counts) = ([11, 24, 16], [10, 24, 16]);
     let mut counts = vec![(w, cut.counts().unwrap(), kept_counts)];
-    for (w, kept, split) in [
-        (0.00001, false, false),
-        (0.000019999, false, false),
-        (0.00002, true, true),
-        (0.00004, true, false),
-        (0.0001, true, false),
+    for (w, kept) in [
+        (0.00001, false),
+        (0.000019999, true),
+        (0.00002, true),
+        (0.000025, true),
+        (0.00003, true),
+        (0.00004, true),
+        (0.0001, true),
     ] {
         let cut = boolean(
             made([0.0, 0.0, 0.6, 0.4], 0.0, 0.25),
@@ -166,11 +165,7 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
             (got - want).abs() <= 1e-12,
             "w = {w}: volume {got:.15} != {want:.15}"
         );
-        let expected = match (kept, split) {
-            (true, true) => split_counts,
-            (true, false) => kept_counts,
-            (false, _) => merged_counts,
-        };
+        let expected = if kept { kept_counts } else { merged_counts };
         counts.push((w, cut.counts().unwrap(), expected));
     }
     assert!(
@@ -179,19 +174,20 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     );
 }
 
-/// Two blocks with a pocket cut into the top that stops exactly the tolerance, 0.00002, short of
-/// the block's side (tangency-labs/solidcraft#27209). The pocket's rim corners split the block's
-/// top edge, as in the pockets above, but here the full check refuses the body: the cut runs once
-/// more with that edge left whole, and is right (the block less the pocket). They are cut as a
-/// design that does not certify its geometry is, the app's default. A cut whose first answer
-/// stands (a stopped cut's does) and one that splits no edge so run once.
+/// Turned about the upright, the walls of a block and of a pocket that stops exactly the
+/// tolerance, 0.00002, short of its side are parallel only to rounding, so nothing tells the two
+/// apart but the pocket's corners at the block's top edge (tangency-labs/solidcraft#27209). Split
+/// there, the first block is the block less the pocket; left whole, the full check refused it. The
+/// second lost the wall between the pocket and the side. Each is cut in one run,
+/// certified or not, checked in full as read back from its record.
 #[test]
-fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_turned_pocket_a_tolerance_short_of_a_blocks_side_keeps_the_wall() {
     all_fixes();
-    // a box as the app makes it: a rectangle extruded from its foot, read back
-    let made = |lo: [f64; 3], hi: [f64; 3]| {
-        let ([x0, y0, z], [x1, y1, top]) = (lo, hi);
-        let p = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+    let (sin, cos) = det::sin_cos(0.3_f64);
+    let made = |[x0, y0, x1, y1]: [f64; 4], z: f64, height: f64| {
+        let p = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            .map(|[x, y]| [x * cos - y * sin, x * sin + y * cos, z]);
         let rectangle: Vec<Curve> = (0..4)
             .map(|i| Curve::Line {
                 start: p[i],
@@ -199,7 +195,60 @@ fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
             })
             .collect();
         let up = [0.0, 0.0, 1.0];
-        let body = extrude(&rectangle, up, top - z, 0.0, DraftCorner::Curvature, true).unwrap();
+        let body = extrude(&rectangle, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    for ([x, y, z], [x0, x1, y0], floor) in [
+        ([4.5, 6.0, 2.8], [1.125, 2.7, 1.8], 1.12),
+        ([4.5, 6.0, 2.8], [1.35, 3.15, 1.8], 1.12),
+    ] {
+        let wall = y - 0.00002;
+        for certified in [false, true] {
+            let cut = session::certifying(certified, || {
+                boolean(
+                    made([0.0, 0.0, x, y], 0.0, z),
+                    made([x0, y0, x1, wall], floor, z - floor),
+                    BooleanOp::Subtract,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            let (record, _) = cut.to_record().unwrap();
+            let read = Body::from_record(&record, true).unwrap().0;
+            let report = read.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "x0 = {x0}: {}", report.text);
+            assert_eq!(cut.counts().unwrap()[0], 11, "x0 = {x0}");
+            let whole = x * y * z;
+            let want = whole - (x1 - x0) * (wall - y0) * (z - floor);
+            let got = volume(&cut);
+            assert!((got - want).abs() <= 1e-12 * whole, "{got} != {want}");
+        }
+    }
+}
+
+/// Two blocks with a pocket cut into the top whose corner stops the tolerance, 0.00002, short of
+/// the block's side, the pocket's wall there turned from the side by a millionth of the block's
+/// depth over its length (tangency-labs/solidcraft#27209). Not parallel to the side, the wall is
+/// not told apart from it by a tighter tolerance; its corner splits the block's top edge and the
+/// full check refuses the body. The cut runs once more with that edge left whole, and is right:
+/// the block less the pocket. They are cut as a design that does not certify its geometry is, the
+/// app's default. A cut whose first answer stands (a stopped cut's does) and one that splits no
+/// edge so run once, and so do the same blocks with the wall parallel to the side, built at once.
+#[test]
+fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
+    all_fixes();
+    // a prism as the app makes it: a profile extruded from its foot, read back
+    let made = |profile: [[f64; 2]; 4], z: f64, top: f64| {
+        let p = profile.map(|[x, y]| [x, y, z]);
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&lines, up, top - z, 0.0, DraftCorner::Curvature, true).unwrap();
         let (record, _) = body.to_record().unwrap();
         Body::from_record(&record, true).unwrap().0
     };
@@ -209,47 +258,60 @@ fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
         read.check(CheckLevel::All).unwrap().is_valid()
     };
     let runs = std::cell::Cell::new(0);
-    for (block, lo, hi) in [
-        ([4.5, 6.0, 2.8], [0.45, 1.8, 1.12], [3.375, 5.99998, 2.8]),
+    // the pocket from x0 to x1 and from y0 to the wall, at `far` at x0 and `near` at x1
+    for ([bx, by, top], [x0, x1, y0], [far, near], floor) in [
         (
-            [0.82, 0.82, 0.11],
-            [0.205, 0.41, 0.044],
-            [0.492, 0.41 + 0.40998, 0.11],
+            [4.5, 6.0, 2.8],
+            [0.45, 3.375, 1.8],
+            [5.99998, 5.999974],
+            1.12,
+        ),
+        (
+            [0.6, 0.4, 0.25],
+            [0.06, 0.45, 0.12],
+            [0.39998, 0.3999796],
+            0.1,
         ),
     ] {
-        let cut = |hi: [f64; 3]| {
+        let block = [[0.0, 0.0], [bx, 0.0], [bx, by], [0.0, by]];
+        let cut = |[far, near]: [f64; 2]| {
             runs.set(runs.get() + 1);
             session::certifying(false, || {
-                boolean(made([0.0; 3], block), made(lo, hi), BooleanOp::Subtract)
+                let pocket = made([[x0, y0], [x1, y0], [x1, near], [x0, far]], floor, top);
+                boolean(made(block, 0.0, top), pocket, BooleanOp::Subtract)
             })
         };
-        let whole: f64 = block.iter().product();
-        runs.set(0);
-        let body =
-            session::settling_contacts(|| cut(hi), |r| matches!(r, Ok(Some(body)) if valid(body)))
-                .unwrap()
-                .unwrap();
-        assert_eq!(runs.get(), 2, "block {block:?}");
-        assert!(valid(&body), "block {block:?}");
-        assert_eq!(body.counts().unwrap()[0], 11, "block {block:?}");
-        let pocket: f64 = (0..3).map(|i| hi[i] - lo[i]).product();
-        let (want, got) = (whole - pocket, volume(&body));
-        assert!((got - want).abs() <= 1e-12 * whole, "{got} != {want}");
+        let whole = bx * by * top;
+        for (wall, times) in [([far, near], 2), ([far, far], 1)] {
+            runs.set(0);
+            let body = session::settling_contacts(
+                || cut(wall),
+                |r| matches!(r, Ok(Some(body)) if valid(body)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(runs.get(), times, "wall {wall:?}");
+            assert!(valid(&body), "wall {wall:?}");
+            assert_eq!(body.counts().unwrap()[0], 11, "wall {wall:?}");
+            let pocket = (x1 - x0) * ((wall[0] + wall[1]) / 2.0 - y0) * (top - floor);
+            let (want, got) = (whole - pocket, volume(&body));
+            assert!((got - want).abs() <= 1e-12 * whole, "{got} != {want}");
+        }
 
         // the first answer kept where it stands
         runs.set(0);
-        session::settling_contacts(|| cut(hi), |_| true)
+        session::settling_contacts(|| cut([far, near]), |_| true)
             .unwrap()
             .unwrap();
-        assert_eq!(runs.get(), 1, "block {block:?}");
+        assert_eq!(runs.get(), 1, "wall {far} {near}");
 
         // the pocket half as long: nothing near the side, so nothing to do another way
         runs.set(0);
-        let half = [hi[0], (lo[1] + hi[1]) / 2.0, hi[2]];
-        session::settling_contacts(|| cut(half), |_| false)
+        let half = (y0 + near) / 2.0;
+        session::settling_contacts(|| cut([half, half]), |_| false)
             .unwrap()
             .unwrap();
-        assert_eq!(runs.get(), 1, "block {block:?}");
+        assert_eq!(runs.get(), 1, "wall {half}");
     }
 }
 

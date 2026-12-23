@@ -3311,28 +3311,35 @@ fn booleans_found_by_the_survey() {
     assert!(vu > PI * 64.0 * 20.0 && vu < PI * 64.0 * 20.0 + 1620.0, "{vu}");
 }
 
-/// #27209: a pocket in a block's top that stops 0.00002 mm, the bodies' tolerance, short of the
-/// block's side. With the block's top edge split at the pocket's corners the full check refuses
-/// these two in a design that does not certify its geometry, the default; the cut then runs again
-/// without the split, whether each step is checked or the feature's end is, and is the block less
-/// the pocket.
+/// #27209: a pocket in a block's top whose corner stops 0.00002 mm, the bodies' tolerance, short
+/// of the block's side, its wall there turned from the side by a millionth of the block's depth
+/// over its length. With the block's top edge split at that corner the full check refuses these two
+/// in a design that does not certify its geometry, the default; the cut then runs again without the
+/// split, whether each step is checked or the feature's end is, and is the block less the pocket.
+/// With the wall parallel to the side the cut is right at once.
 #[test]
 fn a_pocket_a_tolerance_short_of_a_side_is_cut_where_the_split_edge_is_refused() {
     use crate::validation::{Validation, check_kept, validating};
-    for (block, lo, hi) in [
-        (Vec3::new(4.5, 6.0, 2.8), Vec3::new(0.45, 1.8, 1.12), Vec3::new(3.375, 5.99998, 2.8)),
-        (Vec3::new(0.82, 0.82, 0.11), Vec3::new(0.205, 0.41, 0.044), Vec3::new(0.492, 0.41 + 0.40998, 0.11)),
+    // the pocket from x0 to x1 and from y0 to the wall, at `far` at x0 and `near` at x1
+    for (block, [x0, x1, y0], [far, near], floor) in [
+        (Vec3::new(4.5, 6.0, 2.8), [0.45, 3.375, 1.8], [5.99998, 5.999974], 1.12),
+        (Vec3::new(0.6, 0.4, 0.25), [0.06, 0.45, 0.12], [0.39998, 0.3999796], 0.1),
     ] {
-        let (part, pocket) = (box_solid(Vec3::ZERO, block).unwrap(), box_solid(lo, hi).unwrap());
-        let size = hi - lo;
-        let want = block.x * block.y * block.z - size.x * size.y * size.z;
-        for mode in [Validation::EachStep, Validation::EachFeature] {
-            let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &pocket, BoolOp::Cut)));
-            let cut = cut.unwrap().unwrap();
-            check_kept(&cut).unwrap();
-            assert_eq!(cut.face_count(), 11, "{mode:?}");
-            let got = cut.volume_at(1e-9).unwrap();
-            assert!((got - want).abs() <= 1e-12 * want.max(1.0), "{mode:?}: {got} is not {want}");
+        let part = box_solid(Vec3::ZERO, block).unwrap();
+        for near in [near, far] {
+            let profile = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, near), Vec2::new(x0, far)];
+            let region = Region2 { outer: Loop2::polygon(&profile), holes: vec![] };
+            let pocket = extrude(&Plane::XY, &[region], floor, block.z).unwrap().pop().unwrap();
+            let area = (x1 - x0) * ((far + near) / 2.0 - y0);
+            let want = block.x * block.y * block.z - area * (block.z - floor);
+            for mode in [Validation::EachStep, Validation::EachFeature] {
+                let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &pocket, BoolOp::Cut)));
+                let cut = cut.unwrap().unwrap();
+                check_kept(&cut).unwrap();
+                assert_eq!(cut.face_count(), 11, "{mode:?} {near}");
+                let got = cut.volume_at(1e-9).unwrap();
+                assert!((got - want).abs() <= 1e-12 * want.max(1.0), "{mode:?} {near}: {got} is not {want}");
+            }
         }
     }
 }
