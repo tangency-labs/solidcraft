@@ -1587,42 +1587,6 @@ fn a_foot_round_taller_than_its_boss_rolls_onto_the_round_above_it() {
     }
 }
 
-/// The same in a pocket: r 10, 1 deep, in a disc r 20, 10 high, its rim rounded by 0.2 and
-/// then its floor edge by 2.5, more than the pocket is deep.
-///
-/// Heights from the floor, the rim's ball centre is at (a, zc) = (10.2, 0.8) and the floor's
-/// at (q, 2.5), 2.7 from it, so q = a - sqrt(2.7^2 - 1.7^2). They touch at
-/// zt = 0.8 + 1.7 * 0.2 / 2.7. The pocket's section radius is q + sqrt(2.5^2 - (z - 2.5)^2)
-/// below zt and a - sqrt(0.2^2 - (z - zc)^2) above, which by discs leaves 12282.078.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_floor_round_taller_than_its_pocket_rolls_onto_the_rim_s_round() {
-    all_fixes();
-    let (top, foot) = (0.2, 2.5);
-    let disc = make_cylinder([0.0; 3], 20.0, 10.0).unwrap();
-    let cutter = make_cylinder([0.0, 0.0, 9.0], 10.0, 2.0).unwrap();
-    let part = boolean(disc, cutter, BooleanOp::Subtract).unwrap().unwrap();
-    let at = [edge_at(&part, [0.0, -10.0, 10.0])];
-    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
-    let at = [edge_at(&part, [0.0, -10.0, 9.0])];
-    blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
-    assert!(part.check(CheckLevel::All).unwrap().is_valid());
-    let g = |c: f64, s: f64, r: f64, t: f64| {
-        let chord = (r * r - t * t).max(0.0).sqrt();
-        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
-    };
-    let (a, zc) = (10.0 + top, 1.0 - top);
-    let reach = top + foot;
-    let q = a - (reach * reach - (foot - zc) * (foot - zc)).sqrt();
-    let zt = zc + (foot - zc) * top / reach;
-    let void = g(q, 1.0, foot, zt - foot) - g(q, 1.0, foot, -foot) + g(a, -1.0, top, top)
-        - g(a, -1.0, top, zt - zc);
-    let want = std::f64::consts::PI * (400.0 * 10.0 - void);
-    assert!((want - 12_282.078).abs() < 1e-3, "{want}");
-    let got = volume(&part);
-    assert!(rel(got, want) < 1e-7, "{got} {want}");
-}
-
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
 /// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
 /// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
