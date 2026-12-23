@@ -1669,8 +1669,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
-        // A cut made now gives a body's name to its largest piece (#29302).
-        f.name_kept_by = solidcraft_doc::names_pieces_by_size(f).then(Vec::new);
+        // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
+        f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
         f.touching = touching;
         f.keep_removed = keep_removed;

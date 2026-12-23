@@ -1641,6 +1641,82 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     }
 }
 
+/// #37253, the issue's wheel: a rim (a ring of radius 66 and 63, 3 high), a hub (radius 12), and
+/// filleted spokes from the hub to the rim, which touch the hub only along a line, patterned
+/// around the axis, then a Move on `Wheel`.
+fn spoked_wheel(s: &mut Session, count: u32) {
+    run(s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
+    run(s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
+    run(s, "solid.cylinder", json!({"radius": 12, "height": 3, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+    run(s, "solid.box", json!({"corner": [12.0, 0.5, -1.25], "length": 52, "width": 2, "height": 2.5, "body_name": "Spoke", "name": "SpokeF"}));
+    let edges = json!([[42.0, 0.5, -1.25], [42.0, 2.5, -1.25], [42.0, 0.5, 1.25], [42.0, 2.5, 1.25]]);
+    run(s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
+    run(s, "solid.combine", json!({"target": "Wheel", "tools": ["Spoke"], "operation": "join", "name": "J"}));
+    run(s, "solid.pattern.circular", json!({"features": ["SpokeF", "J"], "axis": "Y", "count": count, "angle": "360 deg", "name": "Spokes"}));
+    run(s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0], "name": "Lift"}));
+}
+
+fn body_volume(s: &mut Session, name: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// The hub is π · 12² · 3. The ring is π (66² − 63²) · 3 = 1161π. A spoke adds, from the hub
+/// (x = 12) to the ring's inner face (x = √(63² − z²)), its section of area A = 2h − (4 − π)/4
+/// (2 by h with four corners of radius 0.5): 51 A less ∫z² dA / 126. For h = 2.5 that is
+/// 4.785398 · 51 − 0.018 = 244.037, for h = 2.4 4.585398 · 51 − 0.016 = 233.839. 31 spokes
+/// overlap each other near the hub, so their piece is only bounded: more than 19 spokes' 8284.
+const HUB: f64 = 144.0 * 3.0 * PI;
+const RING: f64 = 1161.0 * PI;
+
+/// #37253: the rim, the larger piece, keeps the name at every count, and the Move is on it.
+#[test]
+fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
+    for (count, spokes) in [(9, Some(9.0)), (19, Some(19.0)), (31, None)] {
+        let mut s = Session::default();
+        spoked_wheel(&mut s, count);
+        let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+        assert!((hub - HUB).abs() < 1e-3, "{count} spokes: {wheel} {hub}");
+        match spokes {
+            Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{count} spokes: {wheel}"),
+            None => assert!(wheel > 8285.0, "{count} spokes: {wheel}"),
+        }
+    }
+}
+
+/// #37253: the pattern saves which piece it gave the name to, and the name stays on the rim when
+/// the count and then the spoke's height change.
+#[test]
+fn a_joins_kept_name_stays_on_its_piece_when_count_and_size_change() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 31);
+    let saved = s.doc.features.iter().find(|f| f.name == "Spokes").and_then(|f| f.name_kept_by.clone());
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the pattern saves the piece that kept the name");
+    run(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": 9}}));
+    let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "9 spokes: {wheel} {hub}");
+    run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"corner": [12.0, 0.5, -1.2], "height": 2.4}}));
+    let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 233.839)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "2.4 high: {wheel} {hub}");
+}
+
+/// #37253: SolidCraft 0.69.0 saved `spoked-wheel-31-0.69.0.sc` from the wheel above with 31
+/// spokes, with the hub as `Wheel` and moved. It has no record of the piece, as cuts saved before
+/// #29302 have none, so it is shown as saved, the rebuild says it came out differently, and after
+/// Undo the pieces take their names by their faces: the rim is `Wheel`.
+#[test]
+fn a_spoked_wheel_saved_by_0_69_0_is_shown_as_saved_and_then_names_pieces_by_their_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let (wheel, hub) = (body_volume(&mut opened, "Wheel"), body_volume(&mut opened, "Wheel (1)"));
+    assert!(wheel > 8285.0 && (hub - HUB).abs() < 1e-3, "rebuilt: {wheel} {hub}");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
