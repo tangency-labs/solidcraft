@@ -273,7 +273,7 @@ pub fn fixes() -> Vec<&'static str> {
         .collect()
 }
 
-fn current_fixes() -> UpstreamFixes {
+pub(crate) fn current_fixes() -> UpstreamFixes {
     if let Some(fixes) = THREAD_FIXES.with(Cell::get) {
         return fixes;
     }
@@ -362,6 +362,7 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
+    let force_serial = force_serial || crate::fuel::is_counting();
     // a panic in `work` is the item's Error::Internal here as on the workers
     let guarded = |item: T| {
         catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
@@ -1054,7 +1055,11 @@ fn run_with<T: Answer>(
     // its own change no result, only the work, so what they hold, which depends on the calls that
     // ran on it before (other threads' among them), would change the count. The memos kernels
     // share it shares as every call does: the application's, or this thread's.
-    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let counting_fuel = crate::fuel::is_counting();
+    let fuel_limit = crate::fuel::limit(call);
+    let counted = counting_fuel
+        || fuel_limit.is_some()
+        || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     if let Some(memos) = thread_memos() {
         k.share_memos(&memos);
@@ -1065,7 +1070,11 @@ fn run_with<T: Answer>(
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
-    let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
+    let tank = match fuel_limit {
+        Some(limit) => Some(CancelToken::with_fuel(limit)),
+        None if counting_fuel => Some(CancelToken::after_polls(u64::MAX)),
+        None => None,
+    };
     k.cancel = match (&tank, &token) {
         (Some(t), Some(c)) => Some(t.either(c)),
         (Some(t), None) => Some(t.clone()),
@@ -1122,6 +1131,11 @@ fn run_with<T: Answer>(
     let empty = EMPTY
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
+    if counting_fuel {
+        if let Some(spent) = tank.as_ref().and_then(CancelToken::polls) {
+            crate::fuel::add_spent(spent);
+        }
+    }
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
     let words = WORDS.with(std::cell::RefCell::take);
