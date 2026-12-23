@@ -69,3 +69,25 @@ fn a_pointed_pin_saved_by_0_69_0_opens_with_no_message() {
     assert_eq!(counts(&mut s), (8, 16, 11), "as rebuilt");
     assert!(rel(volume(&mut s), pin) < 1e-6, "{} vs {pin}", volume(&mut s));
 }
+
+/// `delete-face-pointed-pin-filleted-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): the same pointed pin, its chamfer sized by the parameter `w` (1 mm), with a 0.5 mm
+/// fillet (`Round`) on the edge between the pin's wall and its cone. The fillet names that edge by
+/// the two faces, so the pin must keep it in one piece: the design opens with no message, and at
+/// `w` = 1.6 mm the fillet follows. The pin is then 8.4 high under a cone 5 high, 6000 + 210π +
+/// 125π/3, less the 0.168 the round takes off: 6790.466 in 9 faces, as 0.69.0 itself gives.
+#[test]
+fn a_fillet_on_a_pointed_pin_saved_by_0_69_0_follows_the_chamfer_size() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-pointed-pin-filleted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["kernel"]["faces"].as_u64().unwrap();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(faces(&mut s), 9, "as 0.69.0 saved it");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "1.6 mm"}));
+    assert_eq!(error_of(&s, "Delete"), None);
+    assert_eq!(error_of(&s, "Round"), None);
+    assert_eq!(faces(&mut s), 9);
+    assert!(rel(volume(&mut s), 6790.466193) < 1e-6, "{}", volume(&mut s));
+}
