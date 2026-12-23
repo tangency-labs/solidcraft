@@ -673,7 +673,7 @@ pub struct ViewportState {
     /// How fast frames with ambient occlusion come while the view moves ([`shades_contacts`]).
     pub(crate) ao_pace: AoPace,
     /// The same while the view holds still and the pointer moves over it.
-    pub(crate) ao_still_pace: AoPace,
+    pub(crate) ao_still_pace: AoStillPace,
     /// The right-click menu, open at this screen position.
     pub context_menu: Option<Pos2>,
     /// The last frame's view could answer pointer motion without a frame: see [`QuietMotion`].
@@ -2218,8 +2218,7 @@ pub(crate) fn sky_uniform(dark_parts: bool, finish: bool, look: crate::prefs::Vi
     }
 }
 
-/// Whether ambient occlusion is drawn while the view, or the pointer over a still view, moves, for
-/// the design in it.
+/// Whether ambient occlusion is drawn while the view moves, for the design in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AoPace {
     /// When the last frame that moved the view was drawn with it (app time, s).
@@ -2266,28 +2265,92 @@ impl AoPace {
     }
 }
 
+/// Whether a still view is slow to draw again with ambient occlusion, for the design in it.
+///
+/// Most frames of a still view show the picture drawn last; only a new highlight, or a part being
+/// dragged, has it drawn again. The time that takes can hold up a later frame than the next one,
+/// as the window queues a few. So a few frames follow each redraw, until one of them came late.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AoStillPace {
+    /// What was drawn last: the keys of the scene and of its highlight.
+    picture: (u64, u64),
+    /// When the last frame since a redraw was drawn (s), and how many are still to follow.
+    following: Option<(f64, u8)>,
+    /// Slow redraws in a row.
+    slow: u8,
+    /// The design ([`solidcraft_engine::Session::uid`]) that is slow.
+    off_for: Option<u64>,
+}
+
+/// The frames that follow a redraw of a still view: more than the window queues.
+const AO_STILL_FRAMES: u8 = 4;
+
+impl AoStillPace {
+    /// Take in a frame of a still view with ambient occlusion at `now` (s, by the wall clock);
+    /// `redrawn`: it does not show the picture drawn last. Whether the next frame is to follow at once.
+    fn drawn(&mut self, design: u64, redrawn: bool, now: f64) -> bool {
+        if self.off_for == Some(design) {
+            return false;
+        }
+        if let Some((at, left)) = self.following.take() {
+            let took = now - at;
+            if took < AO_STALL && took > AO_SLOW_FRAME {
+                self.slow += 1;
+                if self.slow >= AO_SLOW_FRAMES {
+                    self.off_for = Some(design);
+                    self.slow = 0;
+                    return false;
+                }
+            } else if took < AO_STALL && left > 1 {
+                self.following = Some((now, left - 1));
+            } else if took < AO_STALL {
+                self.slow = 0;
+            }
+        }
+        if redrawn && self.following.is_none() {
+            self.following = Some((now, AO_STILL_FRAMES));
+        }
+        self.following.is_some()
+    }
+}
+
 /// Whether this frame has ambient occlusion: on in the settings, and quick enough while the view
-/// moves or the pointer does ([`AoPace`]). Called after [`view_settled`] has seen this frame's view.
-fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool) -> bool {
+/// moves ([`AoPace`]) or the pointer does over a still one ([`AoStillPace`]). `picture`: the keys of
+/// the scene and its highlight; `dragged`: a part follows the pointer; `clock`: the wall clock (s).
+/// Called after [`view_settled`] has seen this frame's view.
+fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool, picture: (u64, u64), dragged: bool, clock: f64) -> bool {
     if ao_radius(app) == 0.0 {
         return false;
     }
-    let (now, pointer_moved) = ctx.input(|i| (i.time, i.pointer.delta() != egui::Vec2::ZERO));
     let design = app.session.uid;
-    let rest_in = pointer_rests_in(ctx);
-    let new_view = moving && app.viewport.ss_view.1 == now;
-    let in_orbit = app.viewport.ao_pace.draws(design, moving, new_view, now);
-    // A still view is drawn again as the pointer hovers over parts or drags one, with every sample.
-    let hovering = !moving && rest_in.is_some();
-    let in_hover = app.viewport.ao_still_pace.draws(design, hovering, hovering && pointer_moved, now) && !left_out_still(app, ctx, moving);
-    let draws = in_orbit && in_hover;
-    if draws && (new_view || (hovering && pointer_moved)) {
+    let last = std::mem::replace(&mut app.viewport.ao_still_pace.picture, picture);
+    if last.0 != picture.0 {
+        // The time a new scene takes to build is not the shading's.
+        app.viewport.ao_still_pace.following = None;
+    }
+    let redrawn = last.0 == picture.0 && (last.1 != picture.1 || (dragged && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO)));
+    if moving {
+        let now = ctx.input(|i| i.time);
+        let changed = app.viewport.ss_view.1 == now;
+        let draws = app.viewport.ao_pace.draws(design, true, changed, now);
+        app.viewport.ao_still_pace.following = None;
+        if draws && changed {
+            ctx.request_repaint();
+        }
+        return draws;
+    }
+    app.viewport.ao_pace.moved_at = None;
+    // A still view is drawn again with every sample.
+    if !left_out_still(app, ctx) && app.viewport.ao_still_pace.drawn(design, redrawn, clock) {
         ctx.request_repaint();
     }
-    if !in_hover && let Some(wait) = rest_in {
+    if !left_out_still(app, ctx) {
+        return true;
+    }
+    if let Some(wait) = pointer_rests_in(ctx) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
     }
-    draws
+    false
 }
 
 /// How long (s) until the pointer has rested for [`SS_SETTLE`]; `None` once it has.
@@ -2298,9 +2361,9 @@ fn pointer_rests_in(ctx: &egui::Context) -> Option<f64> {
 
 /// Whether a still view leaves ambient occlusion out for now: the pointer moves, and frames with it
 /// have proved slow for this design. Slow with an orbit's few samples is slow with all of them.
-fn left_out_still(app: &SolveApp, ctx: &egui::Context, moving: bool) -> bool {
-    let slow = [app.viewport.ao_pace, app.viewport.ao_still_pace].iter().any(|p| p.off_for == Some(app.session.uid));
-    !moving && slow && pointer_rests_in(ctx).is_some()
+fn left_out_still(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let slow = [app.viewport.ao_pace.off_for, app.viewport.ao_still_pace.off_for].contains(&Some(app.session.uid));
+    slow && pointer_rests_in(ctx).is_some()
 }
 
 fn ao_samples(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], size_px: [f32; 2]) -> u32 {
@@ -2340,7 +2403,7 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && !draws_instanced_edges(app);
     // Sketches kept from an earlier view while the camera moved are drawn for this one first.
     !sketch_scene_held(app)
-        && (ao_radius(app) == 0.0 || !left_out_still(app, ctx, false))
+        && (ao_radius(app) == 0.0 || !left_out_still(app, ctx))
         && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
@@ -13473,7 +13536,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::frame_watch::step(app, "highlight scene");
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
-        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion) { ao_radius(app) } else { 0.0 };
+        let dragged = layered || joint_motions::world(app).is_some();
+        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion, (key, hk), dragged, crate::now_ms() / 1000.0) { ao_radius(app) } else { 0.0 };
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
@@ -20966,39 +21030,52 @@ mod tests {
         let mut app = pole_revolve_app();
         let ctx = egui::Context::default();
         assert!(ao_radius(&app) > 0.0);
-        // One frame at `time`: whether it has the shading, a screenshot may be taken, and when the next is due.
-        let frame = |app: &mut SolveApp, time: f64, x: Option<f32>, moving: bool| {
+        // One frame at `time` with the pointer at `x` and the highlight `lit`: whether it has the
+        // shading, whether a screenshot may be taken, and when the next frame is due.
+        let frame = |app: &mut SolveApp, time: f64, x: Option<f32>, lit: u64| {
             let events = x.map(|x| egui::Event::PointerMoved(egui::pos2(x, 100.0))).into_iter().collect();
             let mut on = (false, false);
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-                on = (shades_contacts(app, ui.ctx(), moving), !left_out_still(app, ui.ctx(), moving));
+                on = (shades_contacts(app, ui.ctx(), false, (1, lit), false, time), !left_out_still(app, ui.ctx()));
             });
             let due = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             out.textures_delta.clear();
             (on.0, on.1, due)
         };
-        app.viewport.ss_view.1 = -10.0;
-        for k in 0..60 {
-            assert!(frame(&mut app, 1.0 + 0.016 * f64::from(k), Some(10.0 + k as f32), false).0, "quick redraws keep it: {k}");
+        for k in 0..70u8 {
+            assert!(frame(&mut app, 1.0 + 0.016 * f64::from(k), Some(10.0 + f32::from(k)), k.min(60).into()).0, "quick redraws keep it: {k}");
         }
-        let slow: Vec<bool> = (0..12).map(|k| frame(&mut app, 10.0 + 0.2 * f64::from(k), Some(200.0 + k as f32), false).0).collect();
+        // Slow frames that show the picture drawn last say nothing about the shading.
+        for k in 0..20u8 {
+            assert!(frame(&mut app, 3.0 + 0.2 * f64::from(k), Some(80.0 + f32::from(k)), 60).0, "nothing redrawn: {k}");
+        }
+        // The pointer lights up another face now and then. The next two frames are queued at once
+        // and the third waits for that redraw; then quick ones show the same picture.
+        let mut slow = Vec::new();
+        for k in 0..8u8 {
+            let (at, lit) = (10.0 + f64::from(k), 100 + u64::from(k));
+            slow.push(frame(&mut app, at, Some(200.0 + f32::from(k)), lit).0);
+            for later in [0.016, 0.032, 0.45, 0.466, 0.482, 0.498, 0.514, 0.53] {
+                frame(&mut app, at + later, None, lit);
+            }
+        }
         let off = usize::from(AO_SLOW_FRAMES);
         assert!(slow[..off].iter().all(|&on| on) && slow[off..].iter().all(|&on| !on), "{slow:?}");
-        let (on, shot, due) = frame(&mut app, 12.3, Some(300.0), false);
+        let (on, shot, due) = frame(&mut app, 20.0, Some(300.0), 7);
         assert!(!on && !shot && due <= std::time::Duration::from_secs_f64(SS_SETTLE + 0.02), "a frame is due when the pointer has rested: {due:?}");
         // The pointer's speed is smoothed, so it counts as moving for a few frames more.
-        for k in 0..8 {
-            frame(&mut app, 12.35 + 0.05 * f64::from(k), None, false);
+        for k in 0..8u8 {
+            frame(&mut app, 20.05 + 0.05 * f64::from(k), None, 7);
         }
-        let (on, shot, _) = frame(&mut app, 13.2, None, false);
+        let (on, shot, _) = frame(&mut app, 21.0, None, 7);
         assert!(on && shot, "back once the pointer rests");
-        assert!(!frame(&mut app, 13.3, Some(320.0), false).0, "decided for this design");
-        assert!(frame(&mut app, 13.31, Some(321.0), true).0, "an orbit draws fewer samples and is measured on its own");
-        app.viewport.ao_still_pace = AoPace::default();
-        app.viewport.ao_pace = AoPace { off_for: Some(app.session.uid), ..Default::default() };
-        assert!(!frame(&mut app, 13.4, Some(340.0), false).0, "slow in an orbit is slow here too");
+        assert!(!frame(&mut app, 21.1, Some(320.0), 7).0, "decided for this design");
+        app.viewport.ao_still_pace = AoStillPace::default();
+        assert!(frame(&mut app, 21.2, Some(330.0), 7).0);
+        app.viewport.ao_pace.off_for = Some(app.session.uid);
+        assert!(!frame(&mut app, 21.3, Some(340.0), 7).0, "slow in an orbit is slow here too");
         app.preferences.ambient_occlusion = false;
-        assert!(!frame(&mut app, 20.0, None, false).0);
+        assert!(!frame(&mut app, 30.0, None, 7).0);
     }
 
     #[test]
