@@ -1164,9 +1164,9 @@ fn l_block() -> Body {
 /// them at V and the wedge's whole section): `(s - w) (35 + s - w) + s^2 / 2`, `35 s^2 / 2 +
 /// 5 s^3 / 6` in all; at depth `s < w < 3 s / 2` what is left of the wedge between the planes,
 /// `(3 s - 2 w)^2 / 2`, `s^3 / 12` in all, down to the mitre point `(s / 2, s / 2, 3 s / 2)`.
-/// So the solid is `18000 - 15 s^2 / 2 - 11 s^3 / 12`, with three more faces. The mitre is the
-/// corner whether asked or not; a Facet asked there is refused, naming the vertex, and leaves
-/// the body as it was.
+/// So the solid is `18000 - 15 s^2 / 2 - 11 s^3 / 12`, with three more faces. The facet
+/// through the rail crossings `(-s,-s,0)`, `(0,s,s)` and `(s,0,s)` adds the tetrahedron
+/// between that plane and the mitre point. Its volume by the scalar triple product is `s^3 / 4`.
 #[test]
 fn an_l_block_s_inner_corner_of_three_chamfers_is_mitred() {
     all_fixes();
@@ -1201,7 +1201,7 @@ fn an_l_block_s_inner_corner_of_three_chamfers_is_mitred() {
 
     let b = l_block();
     let e = [[20.0, 15.0, 10.0], [30.0, 15.0, 20.0], [20.0, 22.0, 20.0]].map(|p| edge_at(&b, p));
-    let r = blend_with(
+    blend_with(
         &b,
         Blend::Chamfer,
         &e,
@@ -1212,18 +1212,124 @@ fn an_l_block_s_inner_corner_of_three_chamfers_is_mitred() {
             chamfer_corner: ChamferCorner::Facet,
             ..BlendOptions::default()
         },
-    );
-    match r {
-        Err(Error::CornerUnsupported {
-            why: Some(why),
-            at: Some(at),
-        }) if why.contains("a facet of chamfers of convex and of concave edges is not built")
-            && at == [20.0, 15.0, 20.0] => {}
-        other => panic!("the facet: refused as {other:?}"),
-    }
+    )
+    .unwrap();
+    let want_facet = want + s * s * s / 4.0;
     let v = b.volume(1e-10).unwrap();
-    assert!((v - 18000.0).abs() <= 1e-9 * 18000.0, "the facet: {v}");
-    assert_eq!(b.counts().unwrap()[0], 8, "the facet");
+    assert!(
+        (v - want_facet).abs() <= 1e-9 * want_facet,
+        "the facet: {v}"
+    );
+    assert_eq!(b.counts().unwrap()[0], 12, "the facet");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// #35976's flat stair, and a stair with one more riser. With three 1 mm chamfers
+/// at a foot (x, 0, z), their rail crossings are (x-1, 1, z), (x+1, 0, z-1)
+/// and (x, 1, z+1), one each on the shelf, the side wall and the riser.
+#[test]
+fn planar_stair_step_feet_take_the_chamfer_facet() {
+    use solidcore_record::brep::{Loop, Surface};
+
+    struct Staircase {
+        outline: &'static [[f64; 2]],
+        feet: &'static [[f64; 2]],
+    }
+
+    all_fixes();
+    let stairs = [
+        Staircase {
+            outline: &[
+                [0.0, 0.0],
+                [30.0, 0.0],
+                [30.0, 10.0],
+                [20.0, 10.0],
+                [20.0, 5.0],
+                [0.0, 5.0],
+            ],
+            feet: &[[20.0, 5.0]],
+        },
+        Staircase {
+            outline: &[
+                [0.0, 0.0],
+                [30.0, 0.0],
+                [30.0, 15.0],
+                [20.0, 15.0],
+                [20.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 5.0],
+                [0.0, 5.0],
+            ],
+            feet: &[[10.0, 5.0], [20.0, 10.0]],
+        },
+    ];
+    for Staircase { outline, feet } in stairs {
+        let point = |&[x, z]: &[f64; 2]| [x, 0.0, z];
+        let profile: Vec<_> = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(a, b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            10.0,
+            0.0,
+            DraftCorner::Tangent,
+            true,
+        )
+        .unwrap();
+        let edges: Vec<_> = feet
+            .iter()
+            .flat_map(|&[x, z]| [[x - 5.0, 0.0, z], [x, 0.0, z + 2.5], [x, 5.0, z]])
+            .map(|p| edge_at(&b, p))
+            .collect();
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &edges,
+            &[1.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                chamfer_corner: ChamferCorner::Facet,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        let (record, _) = b.to_record().unwrap();
+        for &[x, z] in feet {
+            let expected = [
+                [x - 1.0, 1.0, z],
+                [x + 1.0, 0.0, z - 1.0],
+                [x, 1.0, z + 1.0],
+            ];
+            assert!(
+                record.faces.iter().any(|face| {
+                    let [Loop::Edges { edges }] = face.loops.as_slice() else {
+                        return false;
+                    };
+                    matches!(face.surface, Surface::Plane { .. })
+                        && edges.len() == 3
+                        && expected.iter().all(|p| {
+                            edges.iter().any(|edge| {
+                                let [start, end] = record.edges[edge.edge as usize].vertices;
+                                let v = record.vertices
+                                    [if edge.forward { start } else { end } as usize]
+                                    .point;
+                                v.iter().zip(p).all(|(q, p)| (q - p).abs() < 1e-6)
+                            })
+                        })
+                }),
+                "no planar face through {expected:?}"
+            );
+        }
+    }
 }
 
 /// The L block's upright chamfered with the top edges and the bottom edges at both its ends:
@@ -2621,6 +2727,64 @@ fn issue_33634_chamfer_past_narrow_end_face_caps_at_end_edge() {
     }
 }
 
+/// An annular sector with radii 20 and 30, swept up from `bottom`.
+fn annular_sector(start: f64, end: f64, bottom: f64, height: f64) -> Body {
+    let point = |r: f64, a: f64| [r * a.cos(), r * a.sin(), bottom];
+    let arc = |radius, axis_z, start, end| Curve::Arc {
+        center: [0.0, 0.0, bottom],
+        axis: [0.0, 0.0, axis_z],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let profile = [
+        Curve::Line {
+            start: point(20.0, start),
+            end: point(30.0, start),
+        },
+        arc(30.0, 1.0, start, end),
+        Curve::Line {
+            start: point(30.0, end),
+            end: point(20.0, end),
+        },
+        arc(20.0, -1.0, -end, -start),
+    ];
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::Tangent,
+        true,
+    )
+    .unwrap()
+}
+
+const STEP_ARC: [f64; 3] = [19.318_516_525_781_366, 5.176_380_902_050_415, 5.0];
+const STEP_UPRIGHT: [f64; 3] = [17.320_508_075_688_775, 10.0, 7.5];
+
+/// At the head of the same step all three selected edges are convex (#35976).
+#[test]
+fn cylindrical_step_top_three_convex_chamfers_build() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
+
+    all_fixes();
+    let b = boolean(
+        annular_sector(0.0, FRAC_PI_3, 0.0, 10.0),
+        annular_sector(0.0, FRAC_PI_6, 5.0, 5.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let top_arc = [20.0 * FRAC_1_SQRT_2, 20.0 * FRAC_1_SQRT_2, 10.0];
+    let top_riser = [25.0 * FRAC_PI_6.cos(), 25.0 * FRAC_PI_6.sin(), 10.0];
+    let edges = [top_arc, STEP_UPRIGHT, top_riser].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Chamfer, &edges, &[1.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// #35737's part: the quarter cylinder (radius 30, z from -27.5 to 0, x and y positive)
 /// hollowed 2 with its end on the plane y = 0 opened.
 fn hollow_quarter_cylinder() -> Body {
@@ -3789,5 +3953,129 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
             b.to_record().unwrap().0 == before,
             "{chamfer_corner:?} at {d}: changed"
         );
+    }
+}
+
+/// Three chamfers meet at the concave step foot on the inner cylindrical wall (#35976).
+#[test]
+fn three_chamfers_meet_at_a_cylindrical_step_foot() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use std::f64::consts::FRAC_PI_6;
+
+    all_fixes();
+    let sector = annular_sector(0.0, 2.0 * FRAC_PI_6, 0.0, 10.0);
+    let cut = annular_sector(0.0, FRAC_PI_6, 5.0, 5.0);
+    let b = boolean(sector, cut, BooleanOp::Subtract).unwrap().unwrap();
+    let foot = [25.0 * FRAC_PI_6.cos(), 25.0 * FRAC_PI_6.sin(), 5.0];
+    let picks = [STEP_ARC, STEP_UPRIGHT, foot].map(|p| edge_at(&b, p));
+    let result = blend(&b, Blend::Chamfer, &picks, &[1.0], &[], Corners::Filled);
+    assert!(
+        result.is_ok(),
+        "{result:?}: {:?}",
+        session::take_failure_detail()
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+    // In the radial/tangential frame (x, t) of the riser the three chamfers meet on
+    // z = hypot(x, t) - 16 (arc), z = t + 6 (foot), and x = 21 - a*t (upright).
+    // The upright's chamfer joins (21, 0) to the point on the cylinder 1 mm from
+    // (20, 0). The 1 mm chord gives x = 20 - 1/(2·20) and t = sqrt(1 - (x - 20)²).
+    let inset = 1.0_f64 / 40.0;
+    let a = (1.0 + inset) / (1.0 - inset * inset).sqrt();
+    let linear = 42.0 * a + 44.0;
+    let t = -86.0 / (linear + (linear * linear + 172.0 * a * a).sqrt());
+    let x = 21.0 - a * t;
+    let (sin, cos) = FRAC_PI_6.sin_cos();
+    let expected = [x * cos - t * sin, x * sin + t * cos, 6.0 + t];
+    let (record, _) = b.to_record().unwrap();
+    assert!(
+        record.vertices.iter().any(|v| {
+            v.point
+                .into_iter()
+                .zip(expected)
+                .all(|(p, q)| (p - q).abs() < 1e-6)
+        }),
+        "no mitre vertex at {expected:?}"
+    );
+
+    // A fresh kernel must prove the continued chamfers without the writer's proof cache.
+    std::thread::spawn(move || {
+        all_fixes();
+        session::set_thread_certify(true);
+        let (reopened, _) = Body::from_record(&record, true).unwrap();
+        assert!(reopened.check(CheckLevel::All).unwrap().is_valid());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_facet_closes_the_three_chamfers_at_a_cylindrical_step_foot() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::brep::{Loop, Surface};
+    use std::f64::consts::FRAC_PI_6;
+
+    all_fixes();
+    let b = boolean(
+        annular_sector(0.0, 2.0 * FRAC_PI_6, 0.0, 10.0),
+        annular_sector(0.0, FRAC_PI_6, 5.0, 5.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (sin, cos) = FRAC_PI_6.sin_cos();
+    let world = |x, t, z| [x * cos - t * sin, x * sin + t * cos, z];
+    let foot = world(25.0, 0.0, 5.0);
+    // On the shelf the arc's rail has radius 21 and the foot chamfer is one
+    // millimetre from the riser plane. On the cylinder the upright's rail is
+    // a 1 mm chord from (20, 0) and the arc's rail is at z = 4. On the riser
+    // the upright and foot rails are offset to r = 21 and z = 6.
+    let inset = 1.0_f64 / 40.0;
+    let expected = [
+        world(440.0_f64.sqrt(), -1.0, 5.0),
+        world(20.0 - inset, (1.0 - inset * inset).sqrt(), 4.0),
+        world(21.0, 0.0, 6.0),
+    ];
+    for picks in [
+        [STEP_ARC, STEP_UPRIGHT, foot],
+        [foot, STEP_UPRIGHT, STEP_ARC],
+    ] {
+        let b = b.copy().unwrap();
+        let edges = picks.map(|p| edge_at(&b, p));
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &edges,
+            &[1.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                chamfer_corner: ChamferCorner::Facet,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        let (record, _) = b.to_record().unwrap();
+        let has_facet = record.faces.iter().any(|face| {
+            let [Loop::Edges { edges }] = face.loops.as_slice() else {
+                return false;
+            };
+            if !matches!(face.surface, Surface::Plane { .. }) || edges.len() != 3 {
+                return false;
+            }
+            let starts = edges.iter().map(|edge| {
+                let [start, end] = record.edges[edge.edge as usize].vertices;
+                let vertex = if edge.forward { start } else { end };
+                record.vertices[vertex as usize].point
+            });
+            expected.iter().all(|p| {
+                starts
+                    .clone()
+                    .any(|q| q.iter().zip(p).all(|(q, p)| (q - p).abs() < 1e-6))
+            })
+        });
+        assert!(has_facet, "no planar face through {expected:?}");
     }
 }
