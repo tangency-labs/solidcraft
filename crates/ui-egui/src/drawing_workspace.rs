@@ -3137,9 +3137,9 @@ mod tests {
         assert_eq!(flats(&h), 0, "in one undo step");
     }
 
-    /// A new drawing of a design with two sheet metal bodies, `Plate` and then `Lid`, the last with its
-    /// bottom edge rounded where `rounded`.
-    fn drawing_of_two_sheets(rounded: bool) -> Harness {
+    /// A new drawing of a design with two sheet metal bodies, `Plate` and then `Lid`, the last with a
+    /// block joined onto it where `boss`.
+    fn drawing_of_two_sheets(boss: bool) -> Harness {
         use serde_json::json;
         let mut h = Harness::new();
         h.app.home.open = false;
@@ -3149,8 +3149,11 @@ mod tests {
             h.app.run("sketch.finish", json!({})).unwrap();
             h.app.run("sheet.flange", json!({"type": "base", "sketch": body, "body_name": body})).unwrap();
         }
-        if rounded {
-            h.app.run("solid.fillet", json!({"edges": [[250, 0, 0]], "radius": 0.3, "name": "Rounded"})).unwrap();
+        if boss {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Block"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [240, 20], "p1": [260, 40]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "name": "Boss"})).unwrap();
         }
         enter(&mut h.app, true).unwrap();
         h.app.run("drawing.create", json!({})).unwrap();
@@ -3166,7 +3169,7 @@ mod tests {
         drawing.views.iter().filter_map(|view| Some((view.id, body(&view.kind)?))).collect()
     }
 
-    /// Where the last sheet metal body's flat is refused, as after rounding its edge, Flat Pattern View
+    /// Where the last sheet metal body's flat is refused, as after a block joined onto it, Flat Pattern View
     /// shows the other one's, open in Edit View, and the status line says why (#37216).
     #[test]
     fn a_flat_pattern_view_passes_over_a_body_whose_flat_is_refused() {
@@ -3176,7 +3179,7 @@ mod tests {
         let [(view, body)] = &flat_views(&h)[..] else { panic!("one flat pattern view: {:?}", h.app.status) };
         assert_eq!((body.as_str(), h.app.drawing_workspace.options), ("Plate", Some(Tool::Edit(Some(*view)))));
         let status = format!("{:?}", h.app.status);
-        assert!(status.contains("the flat pattern of `Lid` can't include Rounded"), "{status}");
+        assert!(status.contains("the flat pattern of `Lid` can't include Boss"), "{status}");
     }
 
     /// With several sheet metal bodies, Flat Pattern View places the last one's flat with Edit View open on
