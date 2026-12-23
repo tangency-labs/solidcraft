@@ -12453,7 +12453,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
                     places.extend(face_point(x).map(|p| match snapped {
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
-                        None => json!({ "position": kept.unwrap_or(p) }),
+                        None => json!({ "position": kept.or_else(|| curved_face_point(s, x)).unwrap_or(p) }),
                     }));
                 }
                 // Reference edges (#37) place the one hole by its distances from them, from where
@@ -18104,6 +18104,22 @@ fn split_tool_body_point(b: &solidcraft_engine::doc::ModelBody) -> Option<Vec3> 
     let reach = b.body.size().max(1e-6);
     let on_face = solidcraft_engine::doc::face_anchor::face_centroid(b, &[0]).and_then(|c| b.body.point_lies_on_face(0, c, reach).ok().flatten());
     on_face.or_else(|| (0..b.body.vertex_count()).find_map(|v| b.body.vertex_point(v)))
+}
+
+/// A pick on a curved face, moved onto the exact face: a click lands on the display mesh, which
+/// on an outside curved face lies inside the material by more than Hole accepts (#36842).
+fn curved_face_point(s: &Session, x: &Sel) -> Option<Value> {
+    let Sel::Face { body, index, point } = x else { return None };
+    let world = crate::open_meshing::session_world(s);
+    let b = world.body(body)?;
+    if *index >= b.body.face_count() || b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    if matches!(solidcraft_kernel::face_surface(&b.body, *index), Some(solidcraft_kernel::FaceSurface::Plane { .. }) | None) {
+        return None;
+    }
+    let on = b.body.point_lies_on_face(*index, *point, crate::viewport::pick_slack(b.body.size())).ok()??;
+    Some(pt(on))
 }
 
 /// Where a face was picked.
