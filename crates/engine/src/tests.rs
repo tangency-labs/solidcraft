@@ -2262,11 +2262,14 @@ mod barrel_join;
 mod bent_rod_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod chamfer_beside_a_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
+mod coil_touches_rod_saved;
 mod component_frames;
+mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
@@ -2277,10 +2280,12 @@ mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_inside_out_saved;
+mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
+mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod import_loose_edge_saved;
@@ -2318,6 +2323,7 @@ mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
+mod round_under_taller_wall_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod solid_sweep_saved;
@@ -13432,6 +13438,22 @@ fn a_plate_with_touching_holes_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(rel(total_volume(&opened), saved) < 1e-6, "kept as saved: {}", total_volume(&opened));
     run(&mut opened, "edit.undo", json!({}));
     assert!(rel(total_volume(&opened), rebuilt) < 1e-6, "rebuilt: {}", total_volume(&opened));
+}
+
+/// The same saved plate, with a 10 x 10 x 1 block added while it is still being rebuilt: the edit
+/// leaves the plate and its new middle piece as they were, so the plate is kept as saved, without
+/// the piece, beside the block of 100.
+#[test]
+fn a_block_added_while_a_plate_with_touching_holes_rebuilds_leaves_it_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-holes-that-touch-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "solid.box", json!({"length": 10, "width": 10, "height": 1, "corner": [100, 0, 0], "operation": "new", "body_name": "B"}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 2, "the plate as saved and the block");
+    let expected = 2400.0 - 75.0 * PI + 100.0;
+    assert!(rel(total_volume(&opened), expected) < 1e-6, "{} vs {expected}", total_volume(&opened));
 }
 
 /// SolidCraft 0.69.0 saved `plate-with-touching-holes-removed-0.69.0.sc`: the plate of
