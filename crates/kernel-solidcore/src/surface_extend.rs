@@ -139,8 +139,8 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// middle of the side its edge runs along only where it could not be met all along the edge
 /// ([`ExtendNote::MiddleOnly`], one for each such edge); a tangent extension of an edge trimmed
 /// within a curved surface that could not run off flat and grew along the surface
-/// ([`ExtendNote::TangentFollowsSurface`]); and a one-face sheet's extension by a distance that
-/// could not be checked for running back through the face it extends
+/// ([`ExtendNote::TangentFollowsSurface`]); and an extension by a distance of a face (of a sheet
+/// of one face or of several) that could not be checked for running back through the face it extends
 /// ([`ExtendNote::SelfCrossingUnchecked`]). Otherwise the limits stop where they are asked to (a
 /// target, the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
@@ -213,6 +213,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         return Err(two_edges());
     }
     let record = crate::native::brep_record(body)?;
+    let at = &off_seams(&record, body.size(), at)?;
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -246,14 +247,17 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
         }
         // Not returned early: a tangent refusal is taken below.
-        ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
-            crosses_nothing_now(&out, &free)?;
-            if body.face_count() == 1 {
-                notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode)?);
-            }
-            notes.extend(said);
-            Ok(alone(out))
-        }),
+        ExtendLimit::Distance(d) => {
+            continued(body, at, &picked, d, opts.mode, true).map_err(KernelError::from).and_then(|(out, _, free, said, grew)| {
+                crosses_nothing_now(&out, &free)?;
+                if body.face_count() == 1 {
+                    notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode, halts)?);
+                }
+                notes.extend(grown_faces_run_back_through_nothing(&grew, opts.mode)?);
+                notes.extend(said);
+                Ok(alone(out))
+            })
+        }
         ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode).map(alone),
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, opts.mode),
         // Taken above.
@@ -275,7 +279,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             };
             let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
                 ExtendLimit::Distance(d) => {
-                    continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
+                    continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said, _)| {
                         crosses_nothing_now(&out, &free)?;
                         notes.extend(said);
                         Ok(alone(out))
@@ -347,31 +351,70 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
-/// The boundary edges the points pick, each with its face: for each point, the record edge
-/// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
-/// faces share, or one of a hole, is refused.
-fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves: Vec<ExactCurve> = record
+/// The record edge nearest `p` by samples along each edge (`curves`, one per edge), and its
+/// distance: the first of equals.
+fn nearest_edge(record: &brep::Brep, curves: &[ExactCurve], p: Vec3) -> Option<(f64, usize)> {
+    let mut best: Option<(f64, usize)> = None;
+    for (i, (e, c)) in record.edges.iter().zip(curves).enumerate() {
+        let [t0, t1] = e.interval;
+        for k in 0..=PICK_SAMPLES {
+            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
+            let d = q.dist(p);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best
+}
+
+/// Each record edge's curve.
+fn edge_curves(record: &brep::Brep) -> Result<Vec<ExactCurve>> {
+    record
         .edges
         .iter()
         .enumerate()
         .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// Whether `e` is an edge an extension can grow: one face's, on its outer loop (its first).
+fn on_an_outline(e: &brep::Edge) -> bool {
+    matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
+}
+
+/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
+/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
+/// to the middle of that outline edge, so that every later pick from the point finds it.
+fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let on = size * 1e-9 + 1e-9;
+    let curves = edge_curves(record)?;
+    let mut out = at.to_vec();
+    for p in &mut out {
+        let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
+        let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
+        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
+        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        if d > on || !at_its_end {
+            continue;
+        }
+        let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
+        if let Some(rim) = rim {
+            *p = edge_middle(record, rim)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The boundary edges the points pick, each with its face: for each point, the record edge
+/// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
+/// faces share, or one of a hole, is refused.
+fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+    let curves = edge_curves(record)?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
-        let mut best: Option<(f64, usize)> = None;
-        for (i, (e, c)) in record.edges.iter().zip(&curves).enumerate() {
-            let [t0, t1] = e.interval;
-            for k in 0..=PICK_SAMPLES {
-                let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-                let d = q.dist(*p);
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, i));
-                }
-            }
-        }
-        let (index, edge) = match best {
+        let (index, edge) = match nearest_edge(record, &curves, *p) {
             Some((d, i)) if d <= reach => record.edges.get(i).map(|e| (i, e)),
             _ => None,
         }
@@ -417,6 +460,11 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// one new edge. Those faces (of `body`) come third: the caller checks them, as it keeps them
 /// ([`crosses_nothing_now`]). A side run along a face's edge and another run on free past a
 /// corner in one extension are not supported yet.
+///
+/// Fifth, for an extension by its own distance (`exact`) of a body of several faces, each face
+/// grown, alone, as it was and as it is now ([`Grew`]): the caller tests each against itself
+/// ([`runs_back_through_nothing`]), as it does a one-face body (#35119). None for one face, nor
+/// for one built long to be trimmed back (what is kept of it is not known yet).
 fn continued(
     body: &Body,
     at: &[Vec3],
@@ -424,13 +472,13 @@ fn continued(
     distance: f64,
     mode: ExtendMode,
     exact: bool,
-) -> Attempted<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>)> {
+) -> Attempted<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
     if body.face_count() == 1 {
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
         let (out, notes) = one_face(body, at, distance, mode, measure)?;
-        return Ok((out, vec![0], BTreeSet::new(), notes));
+        return Ok((out, vec![0], BTreeSet::new(), notes, Vec::new()));
     }
     let r = body.record();
     let Grown { faces: grow, along, crease: mut first, free } = grown(body, r, picked)?;
@@ -465,6 +513,7 @@ fn continued(
     // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
     // it); every edge the body had stays one edge, each side two faces shared shared again.
     let mut added = 0usize;
+    let mut grew = Vec::new();
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
         for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
@@ -483,6 +532,13 @@ fn continued(
             };
             added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+            // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
+            // sewing below moves no face, so `longer` is the face as the result keeps it. Where
+            // they cannot be picked the face cannot be tested, which the caller says.
+            if exact {
+                let picked = picked_edges(alone.record(), alone.size(), &points);
+                grew.push(Grew { was: alone, now: longer, picked });
+            }
         }
         pieces.extend(kept);
         shells.push(pieces);
@@ -507,7 +563,7 @@ fn continued(
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
             return Err(parted().into());
         }
-        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new()));
+        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
     }
     if along.is_empty() {
         let out = if shells.len() == 1 {
@@ -526,7 +582,7 @@ fn continued(
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
             return Err(parted().into());
         }
-        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()));
+        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
     }
     let (out, splits) = if shells.len() == 1 {
         crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
@@ -544,7 +600,17 @@ fn continued(
         (crate::surfaces::sheet_of(joined, false, &[body])?, splits)
     };
     sewn_along(body, &out, &along, &grow, &splits)?;
-    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()))
+    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew))
+}
+
+/// A face of a body of several, extended alone by [`continued`]: `was`, the face as it was (a
+/// body of that one face), `now`, it extended (one face, as the result keeps it), and `picked`,
+/// the edges of `was` it grew past with its face (0), as [`picked_edges`] gives them, or why
+/// they could not be picked.
+struct Grew {
+    was: Body,
+    now: Body,
+    picked: Result<Vec<(usize, usize)>>,
 }
 
 /// Whether two faces `grow` names meet at a corner: a side one grows along at the end of its
@@ -1113,8 +1179,10 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 
 /// Refuses `out` (`body`, one face, continued past its edges `picked` as `mode` says) where the
 /// extension runs back through the face it continues (#34464). The result is still one face, so
-/// [`crosses_nothing_now`] has no other face to test it against, yet a continuation that curls
-/// (Tangent's on a weighted surface, #34307) can pass through the face as it was. The extended
+/// [`crosses_nothing_now`] has no other face to test it against; on a body of several faces it
+/// tests a face against the others only, so each face grown is tested here too, alone as it was
+/// against itself extended ([`Grew`], #35119). Yet a continuation can pass through the face as
+/// it was: a sheet that hooks back across its own flat Tangent run-off. The extended
 /// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
 /// extension is tested against `body`'s face off the picked edges, along which it continues the
 /// face ([`crosses_the_face`]). A plane's continuation, and an analytic surface's natural one,
@@ -1122,9 +1190,17 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
 /// rulings): those need no check and say nothing. Where the test cannot be made (a split
 /// refused), the result stands as it did, that being no proof of a crossing, and says so
-/// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
-/// inside, still ends the work.
-fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
+/// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or what `halts` says
+/// ends the work, still ends it: on a one-face body [`halts`] (the kernel failing inside too, as
+/// since #34728); on a face of several [`was_stopped`] alone, so a check the kernel failed in
+/// leaves the face built as before #35119, with the note.
+fn runs_back_through_nothing(
+    body: &Body,
+    out: &Body,
+    picked: &[(usize, usize)],
+    mode: ExtendMode,
+    halts: fn(&KernelError) -> bool,
+) -> Result<Option<ExtendNote>> {
     // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
     // torus, and it meets the torus's outer sheet on the axis: it is checked as it was then.
     let was = crate::face_surface(body, 0).filter(|s| !s.is_lemon());
@@ -1150,6 +1226,23 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
         Ok(false)
     };
     crossing_verdict(crosses(), halts)
+}
+
+/// Each face of a body of several that a distance extension grew ([`Grew`]), tested against
+/// itself as it was (#35119), as a one-face body is ([`runs_back_through_nothing`]); a face whose
+/// edges could not be picked alone is not checked, and says so. Main built these faces
+/// unchecked, so only a stop ([`was_stopped`]) ends the work here: any other failure of the check,
+/// the kernel failing inside included, leaves the face built as main built it, with the note
+/// ([`ExtendNote::SelfCrossingUnchecked`]). The check reads copies; the faces are not touched.
+fn grown_faces_run_back_through_nothing(grew: &[Grew], mode: ExtendMode) -> Result<Vec<ExtendNote>> {
+    let mut notes = Vec::new();
+    for g in grew {
+        notes.extend(match &g.picked {
+            Ok(picked) => runs_back_through_nothing(&g.was, &g.now, picked, mode, was_stopped)?,
+            Err(e) => crossing_verdict(Err(e.clone()), was_stopped)?,
+        });
+    }
+    Ok(notes)
 }
 
 /// What [`runs_back_through_nothing`] makes of its read `got`: a crossing found is refused; none
@@ -1789,6 +1882,13 @@ fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()
 }
 
+/// Whether the work on this thread was stopped (cancelled, or its allowance spent), whatever
+/// failure `e` it met: [`halts`] without the kernel's own failures ([`stopped`]). Taken where a
+/// failed check means only "not verified" (the several-face self-crossing check, #35119).
+fn was_stopped(_e: &KernelError) -> bool {
+    stopped()
+}
+
 /// The faces extended past the target and cut back where the target meets them ([`cut_back`]):
 /// of the shells that grew, the pieces the faces themselves lie in; a shell apart kept whole. The
 /// extension is first built a little past the least length that can reach the target
@@ -1811,7 +1911,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let mut shortened = false;
     let attempt = |length: f64| -> Attempted<Option<(Body, BTreeSet<usize>)>> {
         // built long to be cut back to the target: no distance to say anything about
-        let (long, grown, free, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
+        let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         let cut = match cut_back(body, &long, &grown, tool) {
             Ok(cut) => cut,
             Err(e @ KernelError::Invalid(_)) => {
@@ -2011,7 +2111,7 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     // stop it
     let mut longest: Option<(f64, Body, Vec<usize>, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
-        let (long, grown, free, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
+        let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         match crate::surface_trim::stop_extension(&long, body, &inside, target) {
             Ok(cut) => Ok(Some(((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()), free))),
             // a shortened extension, or one short of the longest, that misses part of the body
@@ -3016,6 +3116,23 @@ mod tests {
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
     }
 
+    /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it.
+    #[test]
+    fn a_pick_along_a_seam_stays_where_an_outline_edge_ends_on_it() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        let mid = Vec3::new(5.0, 0.0, 5.0);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+        // Another sheet's outline edge ending at the seam's middle (only its curve and use matter).
+        let mut fin = record.edges.iter().find(|e| on_an_outline(e)).unwrap().clone();
+        fin.curve = brep::Curve::Line { start: [5.0, 0.0, 5.0], end: [8.0, 0.0, 5.0] };
+        fin.nurbs = None;
+        fin.interval = [0.0, 1.0];
+        record.edges.push(fin);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+    }
+
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.
     fn too_far_for(why: ExtendRefusal, distance: f64) -> Refusal {
         Refusal::TooFar { at: Some(Vec3::new(0.0, 0.0, 0.0)), distance, why, largest: None }
@@ -3443,10 +3560,86 @@ mod tests {
         }
     }
 
+    /// #35119's sheet: the strip of [`a_tangent_extension_of_the_issues_strip_runs_off_flat_at_every_distance`]
+    /// and a flat one (y = 0, x from 10 to 20) beside it, one sheet of two faces sharing the
+    /// generator at (10, 0). The quarter cylinder's straight edge at (0, 10), a free edge, grows in
+    /// Tangent mode alone, as the one-face strip does: since #31971 it runs off flat, the plane
+    /// y = 10 out to x = −d, tangent to the cylinder there, so it never comes back to the quarter
+    /// cylinder, and it stays at y = 10, clear of the flat face at y = 0. Each distance builds two
+    /// faces, of area 5π · 20 + 10 · 20 + d · 20, reaching x = −d, and says nothing (the check of
+    /// the grown face against itself is made and finds nothing). Natural, the extension stays on
+    /// the cylinder (90° to 239°, clear of the flat face): 26 · 20 more, no test made. Both far
+    /// edges picked, the flat face's at (20, 0) too, which runs on in its own plane to x = 20 + d:
+    /// d · 20 more on each face, nothing said.
+    #[test]
+    fn a_tangent_extension_of_the_issues_two_face_sheet_runs_off_flat_at_every_distance() {
+        let quarter = vec![
+            Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
+        ];
+        let c = crate::extrude_sheet(&Plane::XY, &[quarter], 0.0, 20.0).unwrap();
+        assert_eq!(c.face_count(), 2);
+        let base = 5.0 * PI * 20.0 + 200.0;
+        let (side, far) = (Vec3::new(0.0, 10.0, 10.0), Vec3::new(20.0, 0.0, 10.0));
+        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
+        for d in [15.0, 26.0, 30.0, 40.0] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &tangent(d)).unwrap();
+            assert_eq!(out.face_count(), 2, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = base + d * 20.0;
+            let m = measure(&out).unwrap();
+            assert!((m.area - want).abs() < want * 1e-6, "{d}: {} vs {want}", m.area);
+            let bb = m.bbox;
+            assert!((bb.min.x + d).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{d}: {bb:?}");
+        }
+        let round = extend_surface(&c, &[side], &natural(26.0)).unwrap();
+        assert_eq!(round.face_count(), 2);
+        assert!(rel(area(&round), base + 520.0) < 1e-3, "{}", area(&round)); // (measured on meshes)
+        for d in [15.0, 26.0] {
+            let (both, notes) = extend_surface_noted(&c, &[side, far], &tangent(d)).unwrap();
+            assert_eq!(both.face_count(), 2, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = base + 2.0 * d * 20.0;
+            let m = measure(&both).unwrap();
+            assert!((m.area - want).abs() < want * 1e-6, "{d}: {} vs {want}", m.area);
+            assert!((m.bbox.min.x + d).abs() < 1e-6 && (m.bbox.max.x - 20.0 - d).abs() < 1e-6, "{d}: {:?}", m.bbox);
+        }
+    }
+
+    /// #35119: the hook of [`a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence`]
+    /// with a flat face before it (y = 0, x from −10 to 0, met tangent at (0, 0)), one sheet of
+    /// two faces. The hook's edge at (4, 6) grows alone, in Tangent mode: its flat run-off is the
+    /// plane x = 4 going down, as on the one-face hook, so it meets the hook along (4, 0.34, z) and
+    /// never comes near the flat face (x ≤ 0). The test of a grown face against the sheet's other
+    /// faces finds nothing there, and the one-face test was made only on a sheet of one face, so
+    /// on #34728 10 mm on built through the hook with nothing said. Now each grown face is tested
+    /// against itself as it was, as a one-face sheet is: 3 mm on, short of the line, it is checked
+    /// and builds two faces saying nothing; 10 mm on, to y = −4, the check finds the crossing and
+    /// the extension is refused, as on one face.
+    #[test]
+    fn a_hooked_face_of_a_two_face_sheet_run_back_through_itself_is_never_passed_in_silence() {
+        let v = Vec2::new;
+        let profile = vec![
+            Seg2::Line { a: v(-10.0, 0.0), b: v(0.0, 0.0) },
+            Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) },
+        ];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[profile], 0.0, 20.0).unwrap();
+        assert_eq!(sheet.face_count(), 2);
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
+        let (short, notes) = extend_surface_noted(&sheet, &[end], &tangent(3.0)).unwrap();
+        assert_eq!(short.face_count(), 2);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!((measure(&short).unwrap().bbox.min.y - 0.0).abs() < 1e-6, "{:?}", measure(&short).unwrap().bbox);
+        let e = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+    }
+
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
     /// without a word, a stop still ends the work, and a read that could not be made at all (a
     /// split refused, the kernel's words kept) leaves the extension built with a note that it was
-    /// not checked, never a silent pass.
+    /// not checked, never a silent pass. The kernel failing inside ends a one-face check
+    /// ([`halts`]) but only leaves the note on a face of several ([`was_stopped`], #35119).
     #[test]
     fn a_self_crossing_check_that_cannot_be_made_says_so() {
         let never = |_: &KernelError| false;
@@ -3456,7 +3649,25 @@ mod tests {
         let stop = KernelError::Stopped("split: cancelled".into());
         assert_eq!(crossing_verdict(Err(stop.clone()), never), Err(stop));
         let halted = KernelError::Internal("panic".into());
-        assert_eq!(crossing_verdict(Err(halted.clone()), |e| matches!(e, KernelError::Internal(_))), Err(halted));
+        assert_eq!(crossing_verdict(Err(halted.clone()), |e| matches!(e, KernelError::Internal(_))), Err(halted.clone()));
+        // A one-face sheet's check (`halts`, as since #34728): the kernel failing inside ends
+        // the work. A face of several (`was_stopped`, #35119): main built it unchecked, so the same
+        // failure builds it with the note, in the kernel's words; a stop still ends the work.
+        assert_eq!(crossing_verdict(Err(halted.clone()), halts), Err(halted.clone()));
+        assert_eq!(
+            crossing_verdict(Err(halted), was_stopped),
+            Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "kernel internal error: panic".into() }))
+        );
+        let stop = KernelError::Stopped("split: cancelled".into());
+        assert_eq!(crossing_verdict(Err(stop.clone()), was_stopped), Err(stop.clone()));
+        // The several-face loop itself: a face whose check the kernel failed in is built with
+        // the note; a stopped one ends the work.
+        let grew = |picked: Result<Vec<(usize, usize)>>| Grew { was: cylinder_strip(FRAC_PI_2), now: cylinder_strip(FRAC_PI_2), picked };
+        assert_eq!(
+            grown_faces_run_back_through_nothing(&[grew(Err(KernelError::Internal("panic".into())))], ExtendMode::Tangent),
+            Ok(vec![ExtendNote::SelfCrossingUnchecked { why: "kernel internal error: panic".into() }])
+        );
+        assert_eq!(grown_faces_run_back_through_nothing(&[grew(Err(stop.clone()))], ExtendMode::Tangent), Err(stop));
         let refused = KernelError::Failed("SMLib extend: a classification found 0 nearest points".into());
         assert_eq!(
             crossing_verdict(Err(refused), never),
@@ -3755,6 +3966,9 @@ mod tests {
     /// share on straight to (-5, 10, 10) and end on that one point, sharing one edge. Each strip
     /// 50π + 5 · 10. (A trimmed plane next to such a face, a quarter disc capping the strip, is
     /// refused at its corner in every mode: the faces carry their side on along different curves.)
+    /// Each grown face is checked against itself as it was, as a one-face sheet is (#35119). Here
+    /// the check cannot split either run-off along its strip's edge (SMLib refuses the face), as
+    /// it cannot for the low strip extended alone, so each says it was not checked, as that does.
     #[test]
     fn tangent_faces_curved_across_their_edges_meet_at_their_corner() {
         let arc = || vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
@@ -3763,8 +3977,11 @@ mod tests {
         let stacked = crate::stitch(&[&low, &high], 0.0).unwrap();
         assert_eq!(stacked.face_count(), 2);
         let picks = [Vec3::new(0.0, 10.0, 5.0), Vec3::new(0.0, 10.0, 15.0)];
-        let (out, note) = extend_surface_noted(&stacked, &picks, &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
-        assert_eq!(note, Vec::new());
+        let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true);
+        let (_, alone) = extend_surface_noted(&low, &picks[..1], &tangent).unwrap();
+        assert!(matches!(alone.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{alone:?}");
+        let (out, note) = extend_surface_noted(&stacked, &picks, &tangent).unwrap();
+        assert!(matches!(note.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }, ExtendNote::SelfCrossingUnchecked { .. }]), "{note:?}");
         assert_eq!(out.face_count(), 2);
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{bb:?}");

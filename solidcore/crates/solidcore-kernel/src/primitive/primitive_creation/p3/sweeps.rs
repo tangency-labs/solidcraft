@@ -1051,7 +1051,8 @@ impl PrimitiveCreation {
             if options.test_continuity {
                 split(a, brep, curves)?;
             }
-            if angle_deg >= 359.99999 {
+            if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+                let axis = if angle_deg < 0.0 { -axis } else { axis };
                 return self.create_rotational_sweep(a, brep, curves, axis_base, axis);
             }
             // Not upstream (#32255): a turn that brings a straight profile edge back within the

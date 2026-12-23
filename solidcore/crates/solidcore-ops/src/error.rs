@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A union of solids whose result leaves the vertex `at` of an operand outside its
+    /// material, though a union holds all of both: the result lost material of that operand,
+    /// and an intersection of the operands was missed (#35905).
+    UnionLostMaterial {
+        /// The operand's vertex the result must hold.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -785,6 +792,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -912,6 +920,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::UnionLostMaterial { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1916,6 +1925,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
             ),
+            Error::UnionLostMaterial { at: [x, y, z] } => write!(
+                f,
+                "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
@@ -2298,6 +2311,11 @@ impl std::fmt::Display for Length {
         };
         f.write_str(s)
     }
+}
+
+/// Whether two lengths read alike to six decimals ([`Length`]): 4.9999999 and 5 do ("5").
+pub(crate) fn reads_alike(a: f64, b: f64) -> bool {
+    Length(a).to_string() == Length(b).to_string()
 }
 
 /// An operation's result.
@@ -2797,6 +2815,22 @@ mod not_one_foot_tests {
             typed.to_string(),
             solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL
         );
+    }
+}
+
+/// tangency-labs/solidcraft#31451: which lengths read alike once written to six decimals.
+#[cfg(test)]
+mod length_tests {
+    use super::reads_alike;
+
+    #[test]
+    fn lengths_read_alike_to_six_decimals() {
+        for alike in [(5.0, 5.0), (4.999_999_9, 5.0), (3_999.999_999_9, 4_000.0)] {
+            assert!(reads_alike(alike.0, alike.1), "{alike:?}");
+        }
+        for apart in [(4.999_999, 5.0), (4.999, 5.0), (3_999.999, 4_000.0)] {
+            assert!(!reads_alike(apart.0, apart.1), "{apart:?}");
+        }
     }
 }
 
@@ -3431,6 +3465,8 @@ mod remedy_tests {
             (Error::Empty, None),
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::UnionLostMaterial { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -4076,7 +4112,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 78 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 79 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -4087,7 +4123,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 78);
+        assert_eq!(variants.len(), 79);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
