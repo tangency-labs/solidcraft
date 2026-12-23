@@ -265,6 +265,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         flat.welds.clear();
         flat.weld_sequence.clear();
     }
+    if !doc.design_notes.entries.is_empty() {
+        left_out.push("the Assistant's saved notes: they are about the history".into());
+    }
+    flat.design_notes = Default::default();
     if !doc.plugin_data.is_empty() {
         let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();
         left_out.push(format!("plugin data ({})", plugins.into_iter().collect::<Vec<_>>().join(", ")));

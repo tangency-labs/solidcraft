@@ -160,6 +160,11 @@ impl DesignNotes {
         id
     }
 
+    /// Delete every entry; recording stays as it is. Returns how many there were.
+    pub fn clear(&mut self) -> usize {
+        std::mem::take(&mut self.entries).len()
+    }
+
     /// Number the entries 1, 2, 3… oldest first.
     fn renumber(&mut self) {
         for (id, e) in (1u64..).zip(self.entries.iter_mut()) {

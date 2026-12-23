@@ -4140,6 +4140,20 @@ fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, tur
     }
 }
 
+/// The row that deletes the design's `count` saved notes, as the panel's menu shows it.
+pub(crate) fn delete_notes_label(count: usize) -> String {
+    tr!("ui.agent_chat_delete_notes", count = &count.to_string())
+}
+
+/// Delete the notes the open design keeps (`design_notes.clear`: one undo step, so nothing is asked
+/// first), and say that its file holds them until it is saved.
+pub(crate) fn delete_saved_notes(app: &mut SolveApp) {
+    match app.run("design_notes.clear", json!({})) {
+        Ok(_) => app.set_localized_status(tr!("ui.agent_chat_notes_deleted").to_string(), false),
+        Err(e) => app.agent_chat.notice(e, true),
+    }
+}
+
 /// Collect only the features written by this request. Human edits that happened while the
 /// command computed are already part of `before`, taken on the window thread at commit time.
 fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {

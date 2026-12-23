@@ -755,6 +755,130 @@ fn a_design_note_leaves_out_what_the_user_changed_by_hand_during_the_turn() {
     assert!(entries[0].parameters.is_empty(), "not the user's parameter: {:?}", entries[0].parameters);
 }
 
+/// Give the open design `count` saved notes, with recording on.
+fn save_notes(app: &mut SolveApp, count: usize) {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    for n in 1..=count {
+        app.session.doc_mut().design_notes.push(DesignNote { request: format!("request {n}"), added: vec![1], ..DesignNote::default() });
+    }
+}
+
+/// #33142 (review): the Assistant's ⋯ menu deletes the saved notes. The row is there only while the
+/// design has some and says how many; it is no button in the header. One undo step brings them back.
+#[test]
+fn the_assistant_menu_deletes_the_saved_notes() {
+    use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+    use solidcraft_engine::panels::{ControlId, InstanceId};
+    crate::i18n::install();
+    let (mut h, script) = shared_assistant_harness();
+    let instance = InstanceId::new("assistant").unwrap();
+    let action = ControlId::new("delete-notes").unwrap();
+    let find = |h: &crate::scenario::Harness, target: HostControlTarget| {
+        let control = h.app.universal_panel_frame()?.controls.iter().find(|control| control.target == target)?.clone();
+        let at = control.bounds.origin;
+        Some((egui::pos2(at.x + control.bounds.size.width / 2.0, at.y + control.bounds.size.height / 2.0), control.accessible_name))
+    };
+    let menu = HostControlTarget::Pointer(HostPointerTarget::Menu { instance: instance.clone() });
+    let row = HostControlTarget::Content { instance: instance.clone(), action: action.clone() };
+    let header = HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: instance.clone(), action: action.clone() });
+    let toggle_menu = |h: &mut crate::scenario::Harness| {
+        let (at, _) = find(h, menu.clone()).expect("the panel's menu");
+        click_at(h, at, egui::PointerButton::Primary);
+        h.frames(3);
+    };
+
+    // Recording alone is nothing to delete.
+    h.app.run("design_notes.record", json!({"on": true})).unwrap();
+    h.frames(3);
+    toggle_menu(&mut h);
+    let close = HostControlTarget::Shared { instance: instance.clone(), action: crate::panel_runtime::HostSharedAction::Close };
+    assert!(find(&h, close).is_some(), "the menu is open");
+    assert!(find(&h, row.clone()).is_none(), "no row without notes");
+    toggle_menu(&mut h);
+
+    save_notes(&mut h.app, 3);
+    h.frames(3);
+    assert!(find(&h, header.clone()).is_none(), "not a header button");
+    toggle_menu(&mut h);
+    let (at, name) = find(&h, row.clone()).expect("the row");
+    assert_eq!(name, "Delete saved notes (3)");
+    let undo = h.app.session.undo.len();
+    click_at(&mut h, at, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(h.app.session.doc.design_notes.entries.is_empty() && h.app.session.doc.design_notes.record, "deleted, and still recording");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step, with no question first");
+    assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((tr!("ui.agent_chat_notes_deleted"), false)));
+    toggle_menu(&mut h);
+    assert!(find(&h, row).is_none(), "nothing left to delete");
+    toggle_menu(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.design_notes.entries.len(), 3, "undo brings them back");
+    assert!(script.calls().is_empty(), "the agent hears nothing of it");
+}
+
+/// The Assistant's own window has the same row, in a menu that is there only while there are notes.
+#[test]
+fn the_popped_out_assistant_deletes_the_saved_notes() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let (mut h, _script) = shared_assistant_harness();
+    h.call("ui.agent_chat", json!({"popped": true}));
+    h.frames(4);
+    let window = rect_of("agent_chat:window").expect("the popped-out Assistant");
+    assert!(handle_at("agent_chat:more").is_none(), "no menu without notes");
+    save_notes(&mut h.app, 1);
+    h.frames(3);
+    let more = handle_at("agent_chat:more").expect("the header's menu");
+    assert!(window.contains(more));
+    click_at(&mut h, more, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(any_drawn_contains(&h, "Delete saved notes (1)"));
+    click_handle(&mut h, "agent_chat:delete_notes");
+    assert!(h.app.session.doc.design_notes.entries.is_empty());
+    assert!(handle_at("agent_chat:more").is_none());
+}
+
+/// #33142 (review): the notes deleted while the agent works stay deleted: the turn's own note is
+/// the only one after it. The turn undoes as one step with what the user did meanwhile, so
+/// undoing it brings the deleted notes back too, as it does any other edit made then.
+#[test]
+fn notes_deleted_during_a_turn_do_not_come_back_with_its_note() {
+    let (mut app, tx) = app_in_a_turn();
+    save_notes(&mut app, 3);
+    // The turn starts with the notes there.
+    app.agent_chat.turn = None;
+    start_turn(&mut app, "one box".into(), false, None, Vec::new());
+    let ask_for = |app: &mut SolveApp, x: f64| {
+        let reply = ask(&tx, "engine.execute", boxed(x));
+        frame(app);
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    };
+    ask_for(&mut app, 0.0);
+    panel::run(&mut app, &crate::fonts::test_context(), panel::PanelAction::DeleteSavedNotes);
+    assert!(app.session.doc.design_notes.entries.is_empty());
+    ask_for(&mut app, 20.0);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let requests = |app: &SolveApp| app.session.doc.design_notes.entries.iter().map(|e| e.request.clone()).collect::<Vec<_>>();
+    assert_eq!(requests(&app), ["one box"], "the turn's note alone");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(requests(&app), ["request 1", "request 2", "request 3"], "undoing the turn undoes the deletion made during it");
+}
+
+/// #33142 (review): the checkbox says that the notes are in the design file and go with it.
+#[test]
+fn the_save_notes_tooltip_says_the_notes_go_with_the_file() {
+    crate::i18n::install();
+    let (mut h, _script) = shared_assistant_harness();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    resize_chat(&mut h, 500.0);
+    h.frames(3);
+    let at = solidcraft_ui_registry::handle_at("agent_chat:save_notes").expect("the checkbox");
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "saved in the design file and go with it when you share it"));
+}
+
 fn hole_proposal(diameter: f64) -> Value {
     json!({
         "command": HOLE_REVIEW_COMMAND,

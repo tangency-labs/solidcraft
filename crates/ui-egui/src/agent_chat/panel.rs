@@ -124,6 +124,8 @@ pub enum PanelAction {
     SetFollowOpenedTabs(bool),
     /// Turn the design's notes on or off (`design_notes.record`, #33142).
     SetSaveNotes(bool),
+    /// Delete the notes the open design keeps (`design_notes.clear`, #33142).
+    DeleteSavedNotes,
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -207,6 +209,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
                 app.agent_chat.notice(e, true);
             }
         }
+        PanelAction::DeleteSavedNotes => super::delete_saved_notes(app),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -297,6 +300,8 @@ pub struct PanelView {
     pub follow_opened_tabs: bool,
     /// The open design records what each turn changed in its notes (`design_notes.record`).
     pub save_notes: bool,
+    /// How many notes the open design keeps: with none there is nothing to delete.
+    pub saved_notes: usize,
     /// Allowed model IDs configured in Preferences → Assistant for this agent (empty: show all).
     pub visible_models: Vec<String>,
 }
@@ -339,6 +344,7 @@ impl PanelView {
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
             save_notes: app.session.doc.design_notes.record,
+            saved_notes: app.session.doc.design_notes.entries.len(),
             visible_models,
         }
     }
@@ -1228,6 +1234,16 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                 solidcraft_ui_registry::publish_handle("agent_chat:follow-opened-tabs", follow.rect.center());
                 if follow.clicked() {
                     chat.actions.push(PanelAction::SetFollowOpenedTabs(!view.follow_opened_tabs));
+                }
+                // The side panel has this row in the menu of its shared header (`Product::Assistant`).
+                if view.saved_notes > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                    let more = ui_kit::icon_button_at(ui, rect, "dots", tr!("ui.panel_host.menu"));
+                    solidcraft_ui_registry::publish_target("agent_chat:more", more.rect);
+                    let row = ui_kit::Item::action("delete_notes", &super::delete_notes_label(view.saved_notes), "delete");
+                    if ui_kit::Menu::button_items(&more, &[row.alias("agent_chat:delete_notes")]).is_some() {
+                        chat.actions.push(PanelAction::DeleteSavedNotes);
+                    }
                 }
             });
         });
@@ -4559,6 +4575,7 @@ mod tests {
             entity_index: Default::default(),
             follow_opened_tabs: true,
             save_notes: false,
+            saved_notes: 0,
             visible_models: Vec::new(),
         }
     }
