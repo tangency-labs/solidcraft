@@ -39,8 +39,8 @@
 //! Where a contact lies past a crease steeper than the roll-over's angle, that session takes that
 //! crease, and only it, as tangent up to its turn, measured as the roll-over's tangency test
 //! measures it ([`SeamSplit::rolled_creases`], `Kernel::rolled_creases`): every other crease of
-//! the round's faces (a wall's own crease at a corner of the round) stays a crease, and the
-//! corners' tests keep their tolerance.
+//! the round's faces (a wall's own crease at a corner of the round) stays a crease. The
+//! corners at the rolled rails' ends ask the same test, and take the same creases as tangent.
 //!
 //! | Rust                       | What                                                         |
 //! |----------------------------|--------------------------------------------------------------|
@@ -58,6 +58,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::query::api_queries::{face_normal_at_uv, face_reach_box};
+use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
@@ -82,7 +83,7 @@ struct Side {
     faces: Vec<FaceId>,
     /// For each of `faces`, how many edges it was reached across (0 the edge's own face).
     steps: Vec<u32>,
-    /// For each of `faces`, the box no point of it is outside ([`face_reach_box`]), `None` where
+    /// For each of `faces`, the box no point of it is outside ([`whole_face_box`]), `None` where
     /// it is not found; empty until [`Side::find_boxes`].
     boxes: Vec<Option<Extent3d>>,
     seams: Vec<(EdgeId, [FaceId; 2])>,
@@ -100,7 +101,7 @@ impl Side {
     fn find_boxes(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
         self.boxes.clear();
         for &f in &self.faces {
-            self.boxes.push(match face_reach_box(k, b, f) {
+            self.boxes.push(match whole_face_box(k, b, f) {
                 Ok(x) => Some(x),
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => None,
@@ -108,6 +109,23 @@ impl Side {
         }
         Ok(())
     }
+}
+
+/// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
+/// own box where the surface is linear in one direction ([`linear_face_surface_box`]). The reach
+/// box holds such a face by its edges alone, and misses it where it bulges between interior knots.
+///
+/// # Errors
+/// Those of the two boxes.
+fn whole_face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
+    let reach = face_reach_box(k, b, f)?;
+    Ok(match linear_face_surface_box(k, b, f)? {
+        Some(mut surface) => {
+            surface.expand_absolute(crate::geom::tol::ZONE_TOL_3D);
+            reach.union(&surface)
+        }
+        None => reach,
+    })
 }
 
 /// Takes from each side the faces the other reaches across fewer edges ([`Side::steps`]; its own
@@ -748,8 +766,7 @@ fn ball_at(
 /// The contact of the ball of radius `radius` about `centre` on `side`, and its face's normal
 /// there: of the feet of `centre` on the side's faces that hold them, the one whose distance
 /// misses the radius least (the first of equals); `None` where no face holds its foot. The faces
-/// are taken nearest box first, and one is passed over once its box
-/// ([`crate::query::api_queries::face_reach_box`]) is further from `centre` than the radius by
+/// are taken nearest box first, and one is passed over once its box ([`whole_face_box`]) is further from `centre` than the radius by
 /// more than the least miss found: every foot it holds is within the body's tolerance of the
 /// face, so none of them misses by less.
 ///
@@ -918,4 +935,74 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Point3> {
     let x = (b.cross(c) * r0 + c.cross(a) * r1 + a.cross(b) * r2) * (1.0 / det);
     let p = Point3::default() + x;
     (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
+    /// at z = 0 but for the middle point at z = 2: it reaches z = 1 at (0.5, 0.5) (the quadratic
+    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its reach box stops
+    /// short of it. The box a side rules faces out by holds that point: a ball touching the
+    /// bulge does not pass the face over.
+    #[test]
+    fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
+        let reach = face_reach_box(&k, &b, face).unwrap();
+        assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
+        let mut side = Side {
+            faces: vec![face],
+            steps: vec![0],
+            boxes: Vec::new(),
+            seams: Vec::new(),
+            creases: Vec::new(),
+        };
+        side.find_boxes(&k, &b).unwrap();
+        let held = side.boxes[0].as_ref().unwrap();
+        assert!(held.min_distance(&top) <= 0.0, "{held:?}");
+    }
 }

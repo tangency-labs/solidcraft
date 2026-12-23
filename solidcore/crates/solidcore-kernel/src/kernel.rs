@@ -2454,8 +2454,9 @@ pub struct Kernel {
     /// creases of the round's faces that the ball's contacts lie past, each edge with its turn
     /// (radians) as the roll-over's tangency test measures it. That test takes such an edge as
     /// tangent where the faces turn by no more than that ([`crate::blend::fillet_solver::p1`]);
-    /// every other edge, and the corners' own tests, keep their tolerance. Empty (the default)
-    /// changes nothing.
+    /// the corners at the rolled rails' ends ask the same test, so they take these creases as
+    /// tangent too, as the rails that end there do. Every other edge keeps its tolerance. Empty
+    /// (the default) changes nothing.
     pub rolled_creases: Vec<(crate::topology::EdgeId, f64)>,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
