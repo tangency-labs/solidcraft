@@ -33,8 +33,9 @@ pub fn opposed(
 /// The unit normal of a planar spline surface, on the side of its natural normal
 /// `∂S/∂u × ∂S/∂v` (the side its offsets go): the kernel's [`PlanarTensor`]
 /// (`solidcore::eval::planar_tensor`), which takes the plane only when the whole control hull
-/// lies on it within rounding. `None` for a surface that is not a planar, positive-weight spline
-/// over a bounded domain.
+/// lies on it within rounding, and whose natural normal keeps that side over the whole patch
+/// ([`PlanarTensor::one_sided`]). `None` for a surface that is not a planar, positive-weight
+/// spline over a bounded domain, for a folded one, and for one of unequal weights.
 ///
 /// # Errors
 /// [`Error::Argument`] for a surface the record conversion or the evaluator refuses.
@@ -46,6 +47,7 @@ pub fn planar_spline_normal(surface: &Surface) -> Result<Option<[f64; 3]>> {
         return Ok(None);
     };
     Ok(PlanarTensor::of(&evaluator, [[u0, u1], [v0, v1]])
+        .filter(|plane| plane.one_sided(&evaluator))
         .and_then(|plane| plane.normal())
         .map(|n| [n.x, n.y, n.z]))
 }
@@ -679,5 +681,12 @@ mod tests {
             [[20.0, 0.0, 0.0], [20.0, 20.0, 5.0]],
         ]);
         assert_eq!(planar_spline_normal(&twisted).unwrap(), None);
+        // Flat, but folded: ∂S/∂u × ∂S/∂v is +200 z at the middle and -200 z at (1, 1), so
+        // no one normal moves it to its offset.
+        let folded = patch([
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            [[20.0, 0.0, 0.0], [-10.0, 20.0, 0.0]],
+        ]);
+        assert_eq!(planar_spline_normal(&folded).unwrap(), None);
     }
 }

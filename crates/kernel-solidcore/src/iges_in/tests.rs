@@ -1196,6 +1196,14 @@ fn separate_named_surfaces_keep_their_names() {
     ];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Sheer"]);
+    // An offset surface named by a property after its indicator, distance and base.
+    let ents = vec![
+        bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]),
+        (140, 0, "0,0,1,2.,1,0,1,5".into()),
+        (406, 15, "1,4HSkin".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Skin"]);
     // The same two named alike take that name.
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
@@ -1518,17 +1526,33 @@ fn a_trimmed_offset_uses_its_curves_and_a_bare_curved_offset_is_refused() {
     assert!(warnings.iter().any(|w| w.contains("DE 3 (type 140 form 0)") && w.contains("planar base")), "{warnings:?}");
 }
 
-/// An offset surface that is its own base, the offset of another offset, or a base that is
-/// missing is refused with a warning, never a panic or an unbounded recursion.
+/// An offset surface that is its own base, the offset of another offset (two that are each
+/// other's base included), over a base that is missing, or by a distance that puts it out of
+/// range is refused with a warning that names it, never a panic or an unbounded recursion. With
+/// nothing read, the import's error names the first warning.
 #[test]
 fn an_offset_surface_with_a_bad_base_is_refused() {
-    for ents in [
-        vec![(140, 0, "0,0,1,2.,1".to_string())],
-        vec![(140, 0, "0,0,1,2.,3".to_string()), (140, 0, "0,0,1,2.,1".to_string())],
-        vec![(140, 0, "0,0,1,2.,999".to_string())],
-        vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,1e308,1".to_string())],
-    ] {
-        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)).map(|i| i.bodies.len()));
-        assert!(r.is_ok(), "panicked on {ents:?}");
+    let patch = || bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]);
+    let cases: [(Vec<(i64, i64, String)>, &[&str]); 5] = [
+        (vec![(140, 0, "0,0,1,2.,1".to_string())], &["DE 1 (type 140 form 0)"]),
+        (vec![(140, 0, "0,0,1,2.,3".to_string()), (140, 0, "0,0,1,2.,1".to_string())], &["DE 1 (type 140 form 0)"]),
+        (vec![patch(), (140, 0, "0,0,1,2.,1".to_string()), (140, 0, "0,0,1,2.,3".to_string())], &["DE 5 (type 140 form 0)"]),
+        (vec![(140, 0, "0,0,1,2.,999".to_string())], &["DE 1 (type 140 form 0)"]),
+        // Read as written, then refused where its face is made: its points are out of range.
+        (vec![patch(), (140, 0, "0,0,1,1e308,1".to_string())], &["out of range"]),
+    ];
+    for (ents, named) in cases {
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)));
+        let Ok(r) = r else { panic!("panicked on {ents:?}") };
+        let warnings = match r {
+            Ok(imp) => {
+                assert!(imp.bodies.is_empty(), "{ents:?}: {:?}", imp.warnings);
+                imp.warnings
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        for name in named {
+            assert!(warnings.iter().any(|w| w.contains(name)), "{ents:?}: {name} not in {warnings:?}");
+        }
     }
 }

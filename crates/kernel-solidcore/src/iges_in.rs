@@ -1418,7 +1418,7 @@ impl<'a> Tr<'a> {
         let mut net = self.net(base, &x)?;
         let normal = solidcore_ops::face_surface::planar_spline_normal(&net.record())
             .map_err(|e| format!("entity {seq}: offset surface not read: {e}"))?
-            .ok_or_else(|| format!("entity {seq}: an untrimmed offset surface is read over a planar base only"))?;
+            .ok_or_else(|| format!("entity {seq}: an untrimmed offset surface is read over a planar base only, one that does not fold over"))?;
         let shift = Xf([[1.0, 0.0, 0.0, d * normal[0]], [0.0, 1.0, 0.0, d * normal[1]], [0.0, 0.0, 1.0, d * normal[2]]]);
         for row in &mut net.pts {
             for p in row.iter_mut() {

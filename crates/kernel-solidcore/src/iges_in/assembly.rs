@@ -191,6 +191,11 @@ impl Assembly {
                 match d.typ {
                     143 | 144 => surfaces.push(s),
                     128 | 118 | 140 if !self.surface_references.contains(&s) => surfaces.push(s),
+                    // Offset surfaces that are each other's base (or a longer ring of them)
+                    // are all used as surfaces, so no root reads them: each is reported here.
+                    140 if t.i(s as i64, 5).and_then(|b| t.de(b)).is_ok_and(|b| b.typ == 140) => {
+                        t.warn(format!("{}: not imported: an offset of an offset surface is not read", t.describe(s)));
+                    }
                     // Used as another entity's surface: it is imported through that entity.
                     128 | 118 | 140 => {}
                     typ if UNREAD_SURFACES.contains(&typ) && !self.surface_references.contains(&s) => {
@@ -286,6 +291,8 @@ pub(super) fn entity_name(f: &Iges, seq: usize) -> Option<&str> {
         }
         // A ruled surface: its two curves, DIRFLG and DEVFLG.
         118 => 5,
+        // An offset surface: its indicator (three numbers), its distance and its base.
+        140 => 6,
         // A bounded surface: its type, surface and N boundaries.
         143 => count(3)?.checked_add(4)?,
         // A trimmed surface: its surface, N1, N2 inner boundaries and its outer one.
