@@ -743,8 +743,9 @@ pub fn plan_past_overlapping_strips(
 }
 
 /// Whether two of `edges` rounded at one radius overlap on a strip between them whose corner has
-/// room for one round instead: the faces beyond the strip reach as far as its contact lines. Round
-/// a prism whose every upright is rounded so, no face beyond is left to roll onto.
+/// room for one round instead: the faces beyond the strip reach as far as its contact lines, clear
+/// of the round of their other edge where that is asked too. In a prism whose uprights are all
+/// rounded wider than any ball fits between its sides, there is no such room.
 fn rolls_off_one(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Result<bool> {
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
@@ -773,6 +774,16 @@ fn rolls_off_one(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Re
                 for e in face_edges(b, face)? {
                     for p in edge_hull(k, b, e, tolerance)? {
                         far = far.max((p - corner.corner).dot(into));
+                    }
+                }
+                // less what the round of the face's other edge takes, where that is asked too
+                for (m, w, reach) in &wedges {
+                    if m != i
+                        && m != j
+                        && w.faces.contains(&face)
+                        && w.along.cross(a.along).length() <= ONE_PRISM_ANGLE
+                    {
+                        far = far.min((w.start - corner.corner).dot(into) - reach);
                     }
                 }
                 room = room && far >= round.reach - tolerance;
