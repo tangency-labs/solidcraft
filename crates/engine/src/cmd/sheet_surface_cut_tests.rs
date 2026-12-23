@@ -223,6 +223,28 @@ fn an_edge_flange_is_as_long_as_the_edge_a_cut_across_a_bend_beside_it_left() {
     }
 }
 
+/// `sheet-flange-edge-shortened-by-cut-0.70.0.sc` was saved by the released SolidCraft 0.70.0
+/// (`solidcraft-cli run --save`): an 80 x 50 base with a flange along y = 0, everything past x = 60
+/// cut off with a box, and a flange on the edge at y = 50, which that release built 80 long on the
+/// 60 that are left. It opens as saved, the rebuild says the plate came out differently, and Undo
+/// shows the flange as long as its edge.
+#[test]
+fn an_edge_flange_past_a_cut_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-edge-shortened-by-cut-0.70.0.sc");
+    let far = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][0].as_f64().unwrap_or(f64::NAN);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((far(&mut opened) - 80.0).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((far(&mut opened) - 60.0).abs() < 1e-6, "rebuilt: {}", far(&mut opened));
+    let bends = flat(&mut opened)["bends"].as_array().cloned().unwrap_or_default();
+    assert!(bends.len() == 2 && bends.iter().all(|b| b["length"].as_f64().is_some_and(|l| (l - 60.0).abs() < 1e-9)), "{bends:?}");
+}
+
 /// 30 high, the flange lies flat from its bend's start at y = 80 - 4 out past its allowance
 /// π/2 (R + K T) and its leg, 30 - 4, to y = 106.5, across the wall's bend, which starts at
 /// y = 100 - 4 = 96: where the cut took the wall's material, which would come back. It is refused.
