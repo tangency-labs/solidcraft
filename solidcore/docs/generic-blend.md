@@ -729,6 +729,12 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
   own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
   `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
+  Two rounds that meet at a turn of a fraction of a degree, just where their common face bends (a
+  flat top running on into a round), are tangent to it and to each other where their shared edge
+  starts, and two curves of their intersection cross there. Where the intersector finds no curve
+  through both ends of that edge, the edge is the line on one round between them, taken only where
+  it is proved to lie on the other within the tolerance (`line_on_both_fillets`). Test:
+  `blend_crossing.rs` `rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
