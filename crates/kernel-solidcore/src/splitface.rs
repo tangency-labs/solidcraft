@@ -1057,7 +1057,26 @@ pub(crate) fn misses_the_faces() -> KernelError {
 
 /// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
 /// would end inside the listed faces when `continued` ([`face_form`]), else as it stands.
+///
+/// Where the check refuses a cut by sketch curves whose spans were joined into one edge
+/// ([`curve_runs`]), the cut is made span by span instead, if that one builds.
 fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    let joined = split_as_given(body, faces, tool, continued);
+    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return joined };
+    let refused = matches!(&joined, Err(e) if crate::validation::is_result_only_check_refusal(e));
+    if !refused || !one_curve.iter().flatten().any(|one| *one) {
+        return joined;
+    }
+    let spans = SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along, one_curve: Vec::new() };
+    match split_as_given(body, faces, &spans, continued) {
+        Ok(made) => Ok(made),
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        Err(_) => joined,
+    }
+}
+
+/// [`split_or_none`] with the tool as it is given.
+fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();

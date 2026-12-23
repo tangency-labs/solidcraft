@@ -1129,7 +1129,7 @@ pub fn split_edges_at(
 /// [`split_edges_at`]'s edit: each edge of `cuts` cut at its point, on the piece of it the point
 /// lies on, strictly inside that piece (its ends' points more than the piece's tolerance away).
 /// Whether any cut was made.
-fn cut_edges(
+pub(crate) fn cut_edges(
     k: &mut Kernel,
     b: &mut Brep,
     cuts: &[(EdgeId, solidcore::math::Point3)],

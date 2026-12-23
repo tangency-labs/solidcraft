@@ -217,6 +217,8 @@ const ANSWERING: &[&str] = &[
     "transform_face",
     "thicken",
     "thicken_closed",
+    "thicken_by_joints",
+    "has_rim_joints",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -408,6 +410,8 @@ fn every_entry_point_answers() {
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
+    says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("has_rim_joints", a.has_rim_joints());
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));

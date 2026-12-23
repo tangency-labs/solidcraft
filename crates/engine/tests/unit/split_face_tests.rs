@@ -121,6 +121,42 @@ fn a_sheet_trimmed_by_a_spline_thickens_to_six_faces() {
     assert_eq!(faces_volume(&mut s, "P").0, 6);
 }
 
+/// A wavy trim whose one side wall the check refuses: the wall is ruled between the cut's edge
+/// and its offset, and turns sharply at a span's end. It thickens with a wall per span. The
+/// sheet is flat, so the slab's volume is exactly its area, measured before Thicken, times the
+/// thickness.
+#[test]
+fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-25.35, 0], [25.35, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 44.9, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-11.224999999999998, 4.8150494446801195], [-6.7349999999999985, -5.072239710585022],
+            [-2.244999999999999, 5.302064123846322], [2.245000000000001, -9.896183117545023],
+            [6.734999999999999, 8.139828502227772], [11.225000000000001, -7.720101262163249],
+            [15.715, 12.586114728440714], [20.205, -3.6549983376162443],
+            [24.694999999999997, 3.1583327365652827], [29.185, 8.785120374597309],
+            [33.675, 11.722034371926052], [38.16499999999999, 6.156078375356027],
+            [42.655, 0.19846467884392938], [47.144999999999996, 2.272594533283052],
+            [51.63499999999999, -5.258687418167569], [56.125, 10.552899768392383]
+        ]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [22.45, -22.815, 0]}));
+    let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+    run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.47, "body_name": "P"}));
+    let (faces, volume) = faces_volume(&mut s, "P");
+    // Two caps and the sheet's three straight sides are five faces; the cut has a wall per span.
+    assert!(faces > 6, "{faces}");
+    assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
+}
+
 /// A triangle of three lines on the top: by default each side is extended across the face; with
 /// `loops` the sides are joined first and the closed loop cuts out the triangle only. Open curves
 /// are extended either way.

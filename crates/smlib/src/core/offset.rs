@@ -209,6 +209,25 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     Ok(w)
 }
 
+/// [`thicken`] with the sheet's rim edges cut at their joints first
+/// ([`solidcore_ops::offset::thicken_by_joints`]).
+pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_by_joints";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_by_joints(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
+pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_has_rim_joints";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::has_rim_joints(body))
+}
+
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
 /// faces' normals (negative: against them), or half each way when `symmetric`.
 pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
