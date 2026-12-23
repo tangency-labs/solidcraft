@@ -36,6 +36,35 @@ fn a_two_distance_rim_chamfer_saved_by_0_67_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #37260: `chamfer-small-angle-on-cone-0.69.0.sc`, saved by SolidCraft 0.69.0, is a frustum of
+/// radius 6 falling to 3 over 4 up (84 pi), its top rim chamfered 1 along the top at 0.1 degrees.
+/// 0.69.0 cut too far down the cone, and saved 263.8586330721433 mm3.
+///
+/// The faces meet at `w` with `cos w = -0.6`, `sin w = 0.8`, so the other setback is
+/// `t = sin a / sin(w + a) = sin a / (0.8 cos a - 0.6 sin a)`. The chamfer takes the triangle
+/// (3, 4), (2, 4), (3 + 0.6 t, 4 - 0.8 t) of radius and height turned about the axis: its area is
+/// 0.4 t and its centre's radius (8 + 0.6 t) / 3, which leaves 263.8791397 mm3. The design opens
+/// as saved, the note says P came out differently, and Undo shows the right chamfer.
+#[test]
+fn a_small_angle_chamfer_on_a_cone_saved_by_0_69_0_says_it_came_out_differently() {
+    let a = 0.1_f64.to_radians();
+    let (sin, cos) = (cad_geom::det::sin(a), cad_geom::det::cos(a));
+    let t = sin / (0.8 * cos - 0.6 * sin);
+    let rebuilt = 84.0 * std::f64::consts::PI - 2.0 * std::f64::consts::PI * (8.0 + 0.6 * t) / 3.0 * 0.4 * t;
+    let saved = 263.8586330721433;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-small-angle-on-cone-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-5, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// The design of `variable-round-on-an-arc-0.67.1.sc`: a cylinder of radius 5 and height 6 cut
 /// by a box to the part with x >= 2.5, whose top rim is then an arc of 120 degrees (a rational
 /// curve, whose parameter does not run with its angle), rounded with a variable radius from 0.5
@@ -75,6 +104,34 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// `chamfers-run-on-past-a-step-refused-0.69.0.sc`, saved by the 0.69.0 release CLI (#12979): an
+/// upright of height 10 on the outline (0, 0), (10, 0), (10, 20), (0, 10), and a 10 x 10 block of
+/// height 10 under it, their body chamfered 2 (`Bevels`) along the upright edge of each at x = 0.
+/// The block was made 14 deep, where the chamfers build, and then 10, where the two edges run on
+/// into each other at (0, 10, 0). The chamfers end there in a step on the upright's underside, and
+/// 0.69.0 refused them.
+///
+/// The body is 10 * 10 * 10 and (10 + 20) / 2 * 10 * 10, together 2500. A chamfer of distance d
+/// between faces whose normals are a apart takes d^2 sin(a) / 2 off each unit of length: here 10 at
+/// a = pi/2 and 10 at a = pi/4. The design opens as saved, the note says that it came out
+/// differently, and Undo shows it with both chamfers.
+#[test]
+fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
+    let whole = 2500.0;
+    let bevelled = whole - 10.0 * 4.0 * (0.5 + 2.0_f64.sqrt() / 4.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfers-run-on-past-a-step-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Bevels" && r.error.is_some()), "0.69.0 refused the chamfers");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Blocks came out differently"), "{said}");
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - bevelled).abs() < 1e-6, "rebuilt: {} vs {bevelled}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// The design of `chamfered-hole-cones-0.67.1.sc`: a 40 x 40 x 10 plate with an upright hole of
 /// radius 5, its top rim chamfered 1 (a cone), then the edge between that cone and the hole's
 /// wall chamfered 0.3 (a second cone).
@@ -108,6 +165,30 @@ fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "kept: {}", volume(&mut opened));
+}
+
+/// A radius-100, height-20 cylinder, a separate 20 x 20 x 0.01 plate, and a 2 x 1
+/// rectangle extruded radially from radius 90. The unnamed To point is at radius 100.4,
+/// angle 0.4, z=10; the plate's top is 0.4000001 below it. In 0.67.1 the display
+/// cylinder is farther away than the plate, so the parallel plate supplies no ray hit
+/// and the extrusion ends at the point's radial level: volume 2 * (100.4 - 90).
+/// The exact wall is only 0.4 away and wins here. Integrating its radial coordinate
+/// across the rectangle gives sqrt(10000-1) + 10000*asin(1/100) - 180.
+#[test]
+fn an_unnamed_cylinder_limit_saved_by_0_67_1_says_it_came_out_differently() {
+    let cylinder = std::f64::consts::PI * 100.0 * 100.0 * 20.0;
+    let plate = 20.0 * 20.0 * 0.01;
+    let saved = cylinder + plate + 2.0 * (100.4 - 90.0);
+    let rebuilt = cylinder + plate + 9999.0_f64.sqrt() + 10000.0 * cad_geom::det::asin(0.01) - 180.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-unnamed-cylinder-limit-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.67.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "exact cylinder limit: {} vs {rebuilt}", volume(&mut opened));
 }
 
 /// The design of `root-round-conic-outline-run-out-0.67.1.sc` (#7794): a 60 x 60 x 4 plate with an

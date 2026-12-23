@@ -355,6 +355,58 @@ fn face_extrude_of_a_split_face_in_another_component_refuses_an_uncaptured_sourc
     assert_eq!(s.pending_moves, pending);
 }
 
+/// The same split face, its component placed 30 mm out by an exploded view alone: the extrude
+/// is refused because the view shows the face elsewhere than the design has it, which hiding the
+/// view clears, not because of a position to capture, which Capture Position cannot (#31065).
+#[test]
+fn a_face_extrude_on_an_exploded_part_is_refused() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name":"Source","grounded":false}));
+    let occurrence = component["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Stock"}));
+    run(&mut s, "solid.box", json!({"length":24,"width":10,"height":5,"corner":[16,10,15],"operation":"cut","targets":["Stock"]}));
+    run(&mut s, "solid.split_face", json!({"faces":[[5,15,20]],"plane":{"origin":[28,0,0],"normal":[1,0,0]}}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Other"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[-30,0,0],"body_name":"Other1"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "explode.create", json!({"name":"Out","moves":[{"occurrence":occurrence,"translate":[30,0,0]}]}));
+    run(&mut s, "explode.show", json!({"view":"Out"}));
+    let name = s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
+    let before = s.doc.to_json();
+    let pending = s.pending_moves.clone();
+    let error = s.execute("solid.extrude", &json!({"face":[64,5,20],"distance":5,"operation":"new"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("`{name}` is shown in the exploded view `Out`: show it assembled (explode.show with no view) first")), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.pending_moves, pending);
+    run(&mut s, "explode.show", json!({"view":null}));
+    let r = run(&mut s, "solid.extrude", json!({"face":[34,5,20],"distance":5,"operation":"new"}));
+    assert!(r["created_bodies"].as_array().is_some_and(|made| made.len() == 1), "assembled, the face extrudes: {r}");
+}
+
+/// A view that lists the split face's component with no move leaves it where the design has it:
+/// the extrude is made, and the view's entry is not taken for a position to capture (#31065).
+#[test]
+fn a_face_extrude_on_a_part_an_exploded_view_leaves_in_place_is_made() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name":"Source","grounded":false}));
+    let occurrence = component["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Stock"}));
+    run(&mut s, "solid.box", json!({"length":24,"width":10,"height":5,"corner":[16,10,15],"operation":"cut","targets":["Stock"]}));
+    run(&mut s, "solid.split_face", json!({"faces":[[5,15,20]],"plane":{"origin":[28,0,0],"normal":[1,0,0]}}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let other = run(&mut s, "component.create", json!({"name":"Other"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[-30,0,0],"body_name":"Other1"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let moves = json!([{"occurrence":occurrence,"translate":[0,0,0]},{"occurrence":other,"translate":[-20,0,0]}]);
+    run(&mut s, "explode.create", json!({"name":"Out","moves":moves}));
+    run(&mut s, "explode.show", json!({"view":"Out"}));
+    let placed = s.doc.occurrences.clone();
+    let r = run(&mut s, "solid.extrude", json!({"face":[34,5,20],"distance":5,"operation":"new"}));
+    assert!(r["created_bodies"].as_array().is_some_and(|made| made.len() == 1), "{r}");
+    assert_eq!(s.doc.occurrences, placed);
+}
+
 #[test]
 fn repeated_source_face_profile_requires_and_uses_the_exact_active_occurrence() {
     let mut s = Session::default();
@@ -591,6 +643,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
         "{:?}",
         certificate_of(&s, floor)
     );
+}
+
+/// `shelled-cylinder-inner-steps-0.69.0.sc`, saved by SolidCraft 0.69.0: a cylinder r 10, 40 high,
+/// shelled 2 with its top open, a boss r 3, 5 high on the inner floor, and the inner wall offset 1
+/// into the cavity (#33075, which names a shell's moved faces anew on open). Both later steps pick
+/// a face by the name the shell gave it. It opens and rebuilds as saved, and still finds both
+/// faces when the cylinder grows.
+///
+/// By hand: the cylinder less a cavity of radius r = 10 - 2 - 1 = 7 over the h - 2 above the floor,
+/// plus the boss: `pi (100 h - 49 (h - 2) + 9 5)`. That is `2183 pi` at h = 40 and `2438 pi` at 45.
+#[test]
+fn steps_on_a_shelled_cylinders_inner_faces_saved_by_0_69_0_still_find_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shelled-cylinder-inner-steps-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let near = |s: &mut Session, when: &str, want: f64| {
+        let got = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{when}: {got} against {want}");
+    };
+    let clean = |s: &Session| {
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{:?}", s.model.results);
+    };
+    near(&mut s, "shown as saved", 2183.0 * PI);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same shape: {said:?}");
+    clean(&s);
+    near(&mut s, "rebuilt on open", 2183.0 * PI);
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"45"}}));
+    s.refresh();
+    clean(&s);
+    near(&mut s, "taller", 2438.0 * PI);
 }
 
 /// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
@@ -1205,6 +1288,66 @@ fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
         assert_eq!(state.bodies.len(), 1, "{face:?}");
         let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
         assert!((v - 648.0).abs() < 648.0 * 1e-9, "{face:?}: {v} vs 648");
+    }
+}
+
+/// Offset Face on a cone's top that carries two bosses side by side: the bosses' walls are
+/// cylinders whose axes, read back from the body, differ in their last bits, and where the
+/// walls meet beside the top their radical plane was not certified and the move was refused.
+/// A cone r 25 to 10 over 50 with two Ø2.4 x 2.4 bosses at (8, ±y); the top moved up 1.2 is
+/// the frustum to 51.2 (r 9.64 there) plus the two bosses now 1.2 tall:
+/// pi 51.2 / 3 (25² + 25 x 9.64 + 9.64²) + 2 x 1.2 x pi 1.2², whether the bosses stand a little
+/// over the modelling tolerance apart, at it, closer, touch, or overlap by it.
+/// #29695's own rows on a cylinder: r 20 and 60 high with two Ø4.8 x 4.8 bosses at (8, ±y), 0.00001
+/// apart or overlapping by 0.00001, the top moved up 2.4 (the bosses now 2.4 tall): pi 400 x 62.4 +
+/// 2 pi 2.4² x 2.4 = 78501.01138728768 mm³.
+/// Where the bosses overlap by 0.00001 they share a lens (5.5e-8 mm³ on the cone, 1.57e-7 on the
+/// cylinder: about 1e-12 and 2e-12 of the volume), far under the 1e-9 relative bound, so these
+/// rows assert that the part builds at its volume, not the lens.
+#[test]
+fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
+    let r = 1.2_f64;
+    let top = 25.0 - 0.3 * 51.2;
+    let want = PI * 51.2 / 3.0 * (625.0 + 25.0 * top + top * top) + 2.0 * 1.2 * PI * r * r;
+    let bosses = |y: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 10, "height": 50, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": 2.4, "base": [8, -y, 50], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 2.4, "base": [8, y, 50], "axis": "Z", "operation": "join", "targets": ["Part"]}));
+        s
+    };
+    for y in [1.200006, 1.200005, 1.200004, 1.2, 1.199995] {
+        let mut s = bosses(y);
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 50]], "distance": 1.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{y}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{y}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "{y}: {v} vs {want}");
+    }
+    for y in [2.400005, 2.399995] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+        for side in [-y, y] {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 2.4, "height": 4.8, "base": [8, side, 60], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+            );
+        }
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 60]], "distance": 2.4}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "cylinder {y}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "cylinder {y}");
+        let want = PI * 400.0 * 62.4 + 2.0 * PI * 2.4 * 2.4 * 2.4;
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "cylinder {y}: {v} vs {want}");
     }
 }
 
@@ -1996,6 +2139,76 @@ fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
         assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6);
         assert!(s.model.state().body(name).unwrap().body.validity().is_empty());
     }
+}
+
+#[test]
+fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"body_name":"Pin"}));
+    s.refresh();
+    // The old wall piece was bounded by a blend that is absent from the rebuilt
+    // whole cylinder. F1:top still bounds it and would give an exact piece match.
+    let saved = "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]";
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let original = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side", Vec3::new(5., 0., 0.)).unwrap();
+    let recovered = solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 0.)).unwrap();
+    assert_eq!(original.edge, recovered.edge);
+    // A surviving qualifier still identifies the edge even when the pick moved.
+    let supported = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F1:top]", Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
+    // The bottom qualifier survives while the blend does not: context must take
+    // priority over whole-round recovery. The bottom rim is at z = 0, so the
+    // saved pick at z = 5 is off that edge on this radius-5, height-10 cylinder.
+    let partial = "F1:bottom|F1:side#[F1:bottom,F2:blend(F1:side|F1:top)]";
+    let supported = solidcraft_doc::naming::locate_edge(body, partial, Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
+    // With the qualifying blend gone, the saved point must lie on the exact curve.
+    assert!(solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 5.)).is_err());
+    assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]@F9.1", Vec3::new(5., 0., 0.)).is_err());
+    run(&mut s, "solid.chamfer", json!({"edges":[[5,0,0]],"distance":1}));
+    let mut stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    stored["features"][1]["edge_names"][0] = json!(saved);
+    let mut reopened = Session::new(Document::from_json(&stored.to_string()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let state = reopened.model.state();
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+    // Cylinder: pi*5^2*10. A 1 mm bottom chamfer removes the rotated
+    // triangle: integral_0^1 pi*(25 - (4+z)^2) dz = 14*pi/3.
+    let expected = (250. - 14. / 3.) * PI;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+}
+
+/// #9267: the wall of a patterned hole was split after it was copied, so its saved name has the copy
+/// before the piece (`F2:side@F3.1#[...]`). It finds the whole wall of that copy, and no other.
+#[test]
+fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 60, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-15, 0, 0], "radius": 5, "height": 10, "operation": "cut", "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    // The rim of the copy at x = 15, away from where its circle starts and ends.
+    let rim = Vec3::new(15., 5., 0.);
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 0]], "distance": 1}));
+    let stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let whole = stored["features"][3]["edge_names"][0].as_str().unwrap().to_string();
+    let wall = whole.split('|').find(|f| f.contains('@')).unwrap().to_string();
+    let saved = whole.replace(&wall, &format!("{wall}#[F9:blend(F2:side|F1:top)]"));
+
+    run(&mut s, "edit.undo", json!({}));
+    s.refresh();
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let locate = |name: &str, at: Vec3| solidcraft_doc::naming::locate_edge(body, name, at);
+    assert_eq!(locate(&saved, rim).unwrap().edge, locate(&whole, rim).unwrap().edge);
+    // Off that rim, on the other hole's rim, or for a copy there isn't: lost, as before.
+    assert!(locate(&saved, Vec3::new(15., 5., 5.)).is_err());
+    assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
+    let (hole, _) = wall.rsplit_once('.').unwrap();
+    assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.

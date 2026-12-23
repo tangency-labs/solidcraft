@@ -53,7 +53,8 @@ pub enum AnalyticSurface {
         center: [f64; 3],
         /// Unit ring axis.
         axis: [f64; 3],
-        /// Major (ring) radius.
+        /// Major (ring) radius; negative on a lemon, whose tube circles are about the ring point
+        /// across the axis, as `FaceSurface::Torus` gives it.
         major: f64,
         /// Minor (tube) radius.
         minor: f64,
@@ -492,7 +493,11 @@ fn cone_entry_rise(
 }
 
 fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3, face_n: Vec3, n: Vec3, r_reach: f64) -> f64 {
-    if !(major > 0.0 && minor > 0.0 && major.is_finite() && minor.is_finite() && r_reach > 0.0 && r_reach.is_finite()) {
+    // A negative ring radius is a lemon (a turned barrel's side, #34092): the same formulas, with
+    // each tube circle about the ring point across the axis. Its size bounds the search.
+    let ring = major.abs();
+    if !(ring > 0.0 && minor > 0.0 && ring.is_finite() && minor.is_finite() && (major > 0.0 || ring < minor) && r_reach > 0.0 && r_reach.is_finite())
+    {
         return 0.0;
     }
     let rel = foot - center;
@@ -610,8 +615,8 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
         (best_h >= 0.0).then_some((best_h, best_phi))
     };
 
-    let delta_lin = (2.0 * (r_reach + minor) / major).min(core::f64::consts::PI);
-    let delta_sqrt = ((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).det_acos().max(delta_lin);
+    let delta_lin = (2.0 * (r_reach + minor) / ring).min(core::f64::consts::PI);
+    let delta_sqrt = ((1.0 - 2.0 * (r_reach + minor) / ring).clamp(-1.0, 1.0)).det_acos().max(delta_lin);
     let mut best_val = 0.0_f64;
     let mut best_theta = 0.0_f64;
     let mut best_phi = sn0.dot(axis).det_atan2(sn0.dot(u0));
