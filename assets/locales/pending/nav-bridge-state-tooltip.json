@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.nav_bridge_tip_state": "If the program asks, SolidCraft also tells it which tab is open and which of the commands on its keys can't start now. This too stays on this computer."
+  },
+  "ar": {
+    "ui.nav_bridge_tip_state": "إذا طلب البرنامج ذلك، يخبره SolidCraft أيضًا بعلامة التبويب المفتوحة وبالأوامر الموجودة على مفاتيحه التي لا يمكن بدؤها الآن. وهذا أيضًا يبقى على هذا الحاسوب."
+  },
+  "de": {
+    "ui.nav_bridge_tip_state": "Wenn das Programm danach fragt, teilt SolidCraft ihm auch mit, welcher Tab geöffnet ist und welche Befehle auf seinen Tasten gerade nicht starten können. Auch das bleibt auf diesem Computer."
+  },
+  "fr": {
+    "ui.nav_bridge_tip_state": "Si le programme le demande, SolidCraft lui indique aussi l’onglet ouvert et les commandes de ses touches qui ne peuvent pas démarrer maintenant. Cela aussi reste sur cet ordinateur."
+  },
+  "he": {
+    "ui.nav_bridge_tip_state": "אם התוכנה מבקשת, SolidCraft גם מודיע לה איזו לשונית פתוחה ואילו מהפקודות שעל המקשים שלה אינן יכולות להתחיל כעת. גם המידע הזה נשאר במחשב הזה."
+  },
+  "ja": {
+    "ui.nav_bridge_tip_state": "プログラムが求めた場合、SolidCraft は開いているタブと、そのキーに割り当てたコマンドのうち今は開始できないものも知らせます。この情報もこのコンピューターの外には出ません。"
+  },
+  "nl": {
+    "ui.nav_bridge_tip_state": "Als het programma erom vraagt, vertelt SolidCraft het ook welk tabblad open is en welke opdrachten op zijn toetsen nu niet kunnen starten. Ook dat blijft op deze computer."
+  },
+  "vi": {
+    "ui.nav_bridge_tip_state": "Nếu chương trình yêu cầu, SolidCraft cũng cho chương trình biết thẻ nào đang mở và lệnh nào trên các phím của nó hiện chưa thể bắt đầu. Thông tin này cũng chỉ ở trên máy tính này."
+  },
+  "zh": {
+    "ui.nav_bridge_tip_state": "如果该程序请求，SolidCraft 还会告诉它当前打开的选项卡，以及其按键上的哪些命令现在无法启动。这些信息同样只留在本机。"
+  }
+}
