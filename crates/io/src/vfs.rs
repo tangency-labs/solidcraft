@@ -1650,6 +1650,9 @@ mod tests {
             .args(["-c", "trap '' XFSZ; ulimit -f 4; exec \"$0\" --exact vfs::tests::a_write_that_fails_part_way_leaves_the_file_that_was_there --test-threads=1"])
             .arg(&exe)
             .env("SC_VFS_PART_WAY_TARGET", &target)
+            // The limit holds for the child's output too, were it a file.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
         assert!(status.success(), "the child's write did not fail cleanly: {status}");
