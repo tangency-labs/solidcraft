@@ -138,10 +138,12 @@ fn solid_angle(facets: &[[Vec3; 3]]) -> f64 {
 pub fn facet_gap(corners: [[f64; 3]; 3], normals: [[f64; 3]; 3], off: f64) -> f64 {
     let ([a, b, c], [m, n, o]) = (corners.map(Vec3::from), normals.map(Vec3::from));
     let across = (b - a).cross(c - a);
-    let area = 0.5 * across.len();
-    let Some(flat) = across.normalized() else {
+    let twice = across.len();
+    // (not `normalized`, which takes a small facet's area for no length)
+    if twice.is_nan() || twice <= f64::MIN_POSITIVE {
         return 0.0;
-    };
+    }
+    let (area, flat) = (0.5 * twice, across * (1.0 / twice));
     // How far the surface with the normal `n` at a side's end rises along the whole side.
     let rise = |side: Vec3, n: Vec3| side.dot(n).abs() / flat.dot(n).abs().max(0.1);
     let arc = [(b - a, m, n), (c - b, n, o), (a - c, o, m)]
@@ -231,5 +233,8 @@ mod tests {
         let up = [[0.0, 0.0, 1.0]; 3];
         let flat = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         assert!((facet_gap(flat, up, 0.25) - 0.25).abs() < 1e-12);
+        // However small the facet: legs of 1e-5 have an area of 5e-11.
+        let small = [[0.0, 0.0, 0.0], [1e-5, 0.0, 0.0], [0.0, 1e-5, 0.0]];
+        assert!((facet_gap(small, up, 0.25) / (5e-11 * 0.25) - 1.0).abs() < 1e-9);
     }
 }
