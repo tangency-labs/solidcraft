@@ -1822,6 +1822,14 @@ impl FilletBrep {
                             solvers,
                         )?;
 
+                        // At reversed seams the neighbouring strip owns the
+                        // end section. Lift its arc onto the transferred strip.
+                        for (geom, solver) in [g1, g2].into_iter().zip(solvers) {
+                            if solver.is_some_and(|s| s.crossed_seams.is_some()) {
+                                crossed = Some(geom);
+                            }
+                        }
+
                         // Upstream's `pSurface1` / `pSurface2` point at the fillet
                         // geometries' own surfaces, which the fix edits in place (a
                         // closed corner's end row becomes its start row); re-read them.
