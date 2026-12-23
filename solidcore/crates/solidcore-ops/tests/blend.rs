@@ -34885,6 +34885,218 @@ fn issue_34107_round_cut_rim_through_sphere_past_seam() {
     }
 }
 
+/// tangency-labs/solidcraft#37447: a chamfer of the rim of a ball (`R = 25`) bored by a cylinder
+/// (`r = 15`, `z = 10.1`), the cylinder's seam 60 degrees round, is read back from its record by
+/// another kernel, which proves its faces again, where it was made and turned elsewhere. The two
+/// faces meet at 4 degrees at the rim's top (`x = 2.71`, `y = 0`): the angle between the normals
+/// `(2.71, 24.85) / 25` and `(2.71, 14.75) / 15`.
+///
+/// The faces are the ball's, the bore's in the pieces its seam leaves, and the chamfer's, and
+/// every one has its area; they add up to the body's, and the volume is the body's.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact intersection-curve coordinates for edge picking
+fn a_bored_ball_s_chamfer_is_read_back_wherever_it_lies() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let seam = 60.0_f64.to_radians();
+    let bore = extrude(
+        &[Curve::Arc {
+            center: [0.0, -50.0, 10.1],
+            axis: [0.0, 1.0, 0.0],
+            reference: [seam.cos(), 0.0, -seam.sin()],
+            radius: 15.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [0.0, 1.0, 0.0],
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let ball = make_sphere([0.0; 3], 25.0).unwrap();
+    let bored = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+    // as an app holds it: made again from its record
+    let (record, _) = bored.to_record().unwrap();
+    let (body, _) = Body::from_record(&record, true).unwrap();
+    let picks: Vec<[f64; 3]> = (0..18)
+        .flat_map(|i| {
+            let at = f64::from(20 * i + 7).to_radians();
+            let (x, z) = (15.0 * at.cos(), 10.1 + 15.0 * at.sin());
+            let y = (625.0 - x * x - z * z).max(0.0).sqrt();
+            [[x, y, z], [x, -y, z]]
+        })
+        .filter(|p| p[1].abs() > 1.0)
+        .collect();
+    let mut edges = solidcore_ops::pick::edges(&body, &picks, 1e-3)
+        .unwrap()
+        .unwrap();
+    edges.sort_unstable();
+    edges.dedup();
+    blend(&body, Blend::Chamfer, &edges, &[4.0], &[], Corners::Filled).unwrap();
+    let want = body.volume(1e-6).unwrap();
+    let mut placed = Vec::new();
+    for (place, by) in [
+        ("as made", None),
+        (
+            "turned",
+            Some(rotation([100.0, 37.0, -12.0], [0.36, 0.48, 0.8], 0.5).unwrap()),
+        ),
+    ] {
+        if let Some(by) = by {
+            body.transform(&by).unwrap();
+        }
+        placed.push((place, body.to_record().unwrap().0));
+    }
+    // a thread has a kernel of its own, which remembers no proof
+    std::thread::scope(|s| {
+        for (place, record) in &placed {
+            s.spawn(move || {
+                all_fixes();
+                let (read, order) = Body::from_record(record, true)
+                    .unwrap_or_else(|e| panic!("{place}: not read back: {e:?}"));
+                let faces: f64 = (0..record.faces.len())
+                    .map(|f| {
+                        let area = read.face_area(&order, f, 1e-5).unwrap();
+                        assert!(area > 1.0, "{place}: face {f} has area {area}");
+                        area
+                    })
+                    .sum();
+                let whole = read.area(1e-5).unwrap();
+                assert!(
+                    (faces - whole).abs() < 1e-4 * whole,
+                    "{place}: the faces' areas add up to {faces}, the body's is {whole}"
+                );
+                let got = read.volume(1e-6).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-5 * want,
+                    "{place}: volume {got}, made {want}"
+                );
+            });
+        }
+    });
+}
+
+/// tangency-labs/solidcraft#37447: a pocket of radius `R` and depth `h` under half a turn of a
+/// plate, its rim rounded by `t` and then its floor's edge by `f`, the ball rolling on past what is
+/// left of the wall (`h - t < f`) onto the rim's round. The wall's seam lies inside the floor
+/// round's band, and no contact line crosses it; the round builds with the seam left where it is,
+/// and wherever it lies.
+///
+/// The volume is the plate's less half a turn of the pocket's section (Pappus): over the floor
+/// the section's radius is `q + sqrt(f^2 - (z - f)^2)` up to the height `zt` where the two rounds
+/// touch, then `a - sqrt(t^2 - (z - zc)^2)`, with `zc = h - t`, `a = R + t`, `q` from the ball's
+/// centre at `t + f` from the rim round's, and `zt` on the line between the two centres.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form reference
+fn a_half_pocket_s_floor_rounds_past_its_wall_onto_the_rim_round_wherever_the_seam_is() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::{PI, TAU};
+
+    all_fixes();
+    let block = |x: [f64; 2], y: [f64; 2], z: [f64; 2]| {
+        let corners = [
+            [x[0], y[0], z[0]],
+            [x[1], y[0], z[0]],
+            [x[1], y[1], z[0]],
+            [x[0], y[1], z[0]],
+        ];
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        extrude(
+            &lines,
+            [0.0, 0.0, 1.0],
+            z[1] - z[0],
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    // the integral of (c + side * sqrt(r^2 - (z - z0)^2))^2 over z from lo to hi
+    let squared = |c: f64, side: f64, r: f64, z0: f64, lo: f64, hi: f64| {
+        let root = |z: f64| {
+            let u: f64 = (z - z0).clamp(-r, r);
+            (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
+        };
+        let cube = |z: f64| (z - z0).powi(3) / 3.0;
+        (c * c + r * r) * (hi - lo) + 2.0 * c * side * (root(hi) - root(lo)) - (cube(hi) - cube(lo))
+    };
+    for (r, h, t, f) in [
+        (10.0, 1.0, 0.8, 0.5),
+        (10.0, 3.0, 2.7, 1.8),
+        (20.0, 2.0, 0.8372, 2.1883),
+    ] {
+        let (zc, a): (f64, f64) = (h - t, r + t);
+        let q = a - ((t + f) * (t + f) - (f - zc) * (f - zc)).sqrt();
+        let zt = zc + (f - zc) * t / (t + f);
+        let pocket = PI / 2.0 * (squared(q, 1.0, f, f, 0.0, zt) + squared(a, -1.0, t, zc, zt, h));
+        let w = r + 4.0;
+        let want = 4.0 * w * w * 8.0 - pocket;
+        for seam in [0.0_f64, 40.0, 90.0] {
+            let label = format!("R {r} h {h} t {t} f {f}, seam at {seam} degrees");
+            let turn = seam.to_radians();
+            let floor = 8.0 - h;
+            let tool = extrude(
+                &[Curve::Arc {
+                    center: [0.0, 0.0, floor],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [turn.cos(), turn.sin(), 0.0],
+                    radius: r,
+                    start: 0.0,
+                    end: TAU,
+                }],
+                [0.0, 0.0, 1.0],
+                h + 1.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let plate = block([-w, w], [-w, w], [0.0, 8.0]);
+            let cut = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let fill = block([-w, w], [-w, 0.0], [floor, 8.0]);
+            let body = boolean(cut, fill, BooleanOp::Union).unwrap().unwrap();
+            // the whole arc, in as many edges as the seam leaves it
+            for (z, size) in [(8.0, t), (floor, f)] {
+                let on = |deg: f64| {
+                    let at = deg.to_radians();
+                    [r * at.cos(), r * at.sin(), z]
+                };
+                let mut edges = solidcore_ops::pick::edges(
+                    &body,
+                    &[on(10.0), on(60.0), on(120.0), on(170.0)],
+                    1e-4,
+                )
+                .unwrap()
+                .unwrap();
+                edges.sort_unstable();
+                edges.dedup();
+                blend(&body, Blend::Round, &edges, &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label}: round {size} refused: {e:?}"));
+            }
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {}", report.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "{label}");
+            let got = volume(&body);
+            assert!(
+                (got - want).abs() < 3e-7 * want,
+                "{label}: volume {got}, closed form {want}"
+            );
+        }
+    }
+}
+
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
 /// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
 /// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and
@@ -37381,6 +37593,90 @@ fn a_concave_round_ending_on_curved_barrel_rims_builds_past_its_edge_span() {
         assert!(
             (dv_got - dv_want).abs() < 1e-5,
             "multi-edge: dv_got={dv_got}, dv_want={dv_want}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#38100: a round of a B-spline radius law on the straight edge at the
+/// foot of a slot boss, blended alone. The slot's end arcs carry the edge on smoothly. They were
+/// taken for curved rims that the round ends on. The law, run on past the edge's ends, grows to
+/// a radius of 513 there, so the trace ran far past the ends and the round was refused.
+///
+/// Every section square to the edge is a fillet of the law's radius there, so the boss gains
+/// about (1 - pi / 4) ∫ r² over the 36 long edge. A ball of changing radius touches the walls a
+/// little off its own section, by an amount of the order of r'²: the gain is held to within 5 %.
+#[test]
+fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
+    use solidcore_ops::affine::translation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let part = || {
+        // the slot 36 long between its arcs' centres, radius 10, 12 high on the plate
+        let slot = swept(
+            &[
+                segment((22.0, 15.0), (58.0, 15.0)),
+                arc_deg((58.0, 25.0), 10.0, -90.0, 90.0),
+                segment((58.0, 35.0), (22.0, 35.0)),
+                arc_deg((22.0, 25.0), 10.0, 90.0, 270.0),
+            ],
+            12.0,
+        );
+        let up = translation([0.0, 0.0, 10.0]).unwrap();
+        slot.transform(&up).unwrap();
+        let plate = make_box([0.0; 3], [80.0, 50.0, 10.0]).unwrap();
+        boolean(plate, slot, BooleanOp::Union).unwrap().unwrap()
+    };
+    let third = 1.0 / 3.0;
+    // (the edge's y, the law's degree, its knots, its radii)
+    for (y, degree, knots, radii) in [
+        (
+            15.0,
+            3,
+            [0.0, 0.0, 0.0, 0.0, third, 2.0 * third, 1.0, 1.0, 1.0, 1.0].as_slice(),
+            [0.478, 0.512, 0.91, 1.88, 0.963, 1.087].as_slice(),
+        ),
+        (
+            35.0,
+            2,
+            [0.0, 0.0, 0.0, third, 2.0 * third, 1.0, 1.0, 1.0].as_slice(),
+            [1.897, 2.312, 0.674, 0.955, 3.918].as_slice(),
+        ),
+    ] {
+        let body = part();
+        let before = volume(&body);
+        let e = edge_at(&body, [40.0, y, 10.0]);
+        fillet_variable_from(&body, e, [22.0, y, 10.0], degree, knots, radii)
+            .unwrap_or_else(|e| panic!("degree {degree}: {e:?}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "degree {degree}"
+        );
+        // the law by de Boor's recurrence, at the middles of 3000 equal steps
+        let law = |t: f64| {
+            let span = (degree..radii.len())
+                .rev()
+                .find(|&i| knots[i] <= t)
+                .unwrap();
+            let mut d = radii[span - degree..=span].to_vec();
+            for r in 1..=degree {
+                for j in (r..=degree).rev() {
+                    let (lo, hi) = (knots[j + span - degree], knots[j + 1 + span - r]);
+                    let a = (t - lo) / (hi - lo);
+                    d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+                }
+            }
+            d[degree]
+        };
+        let squares: f64 = (0..3000)
+            .map(|i| law((f64::from(i) + 0.5) / 3000.0))
+            .map(|r| r * r)
+            .sum();
+        let want = (1.0 - PI / 4.0) * 36.0 * squares / 3000.0;
+        let gain = volume(&body) - before;
+        assert!(
+            rel(gain, want) < 0.05,
+            "degree {degree}: {gain} against {want}"
         );
     }
 }
