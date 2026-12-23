@@ -10085,3 +10085,69 @@ fn an_arc_wall_beside_a_cap_round_saved_by_0_69_0_is_a_cylinder_again() {
     assert_eq!(measured["bodies"][0]["face_types"], json!({"cylinder": 2, "plane": 7}), "{measured}");
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "{} saved, {} rebuilt", saved_volume, volume(&mut opened));
 }
+
+/// #31632: an arc wall that turns in at its corner stays a cylinder under the bottom edge's round,
+/// and the upright edge beside it still rounds.
+///
+/// The arc has radius 8 about a centre `a` = 8 sin 45 to the left of and below the corner (30, 0),
+/// so it leaves the line at 45 degrees, turning into the part, and ends 40 degrees further round.
+/// The end written in the sketch then runs east to x = 44 and the outline closes by (44, 25) and
+/// (0, 25). The area is that polygon, with the arc as its chord, less the circular segment
+/// 32 (t - sin t), t = 40 degrees.
+///
+/// The bottom round, radius 1, takes from the prism the section between the edge's two faces and
+/// the circle: at depth y it is 1 - sqrt(1 - (1 - y)^2) high, and it runs from x = 0 to the arc
+/// wall, continued past the corner, at x = 30 - a + sqrt(64 - (y + a)^2).
+///
+/// The round on the upright edge, radius 0.5, adds material: the corner turns in. The ball's
+/// centre is 0.5 below the line y = 0 and 7.5 from the arc's centre, so `b` =
+/// sqrt(56.25 - (a - 0.5)^2) to the right of it, at the angle phi = atan2(a - 0.5, b) from it.
+/// Its section, between the line, the arc and the ball, is by Green's theorem over those three
+/// sides 32 (45 degrees - phi) - (90 degrees - phi) / 8 + a (a - b) / 2 - b / 4. It runs from
+/// z = 1, where the bottom round ends the edge, to 10. Below that the round runs on down the curve
+/// where the bottom round meets the arc wall (the edge's tangent chain). That has no closed form:
+/// it adds something, and as its curve is under 2 long and its crease closes from 45 degrees to
+/// nothing, less than the 9 long upright run does.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_upright_edge_rounds_beside_an_arc_wall_that_stays_a_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    let (center, end) = (json!([24.34314575050762, -5.656854249492381]), json!([32.312703335, -4.959608308]));
+    run(&mut s, "sketch.arc.center_point", json!({"center": center, "start": [30, 0], "end": end, "clockwise": true}));
+    run(&mut s, "sketch.line", json!({"points": [end, [44, -4.959608308], [44, 25], [0, 25], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": 1, "body": "P"}));
+
+    let a = 4.0 * std::f64::consts::SQRT_2;
+    let (ex, ey) = (32.312_703_335, -4.959_608_308);
+    // The shoelace sum over (0, 0), (30, 0), (ex, ey), (44, ey), (44, 25), (0, 25).
+    let polygon = 0.5 * (30.0 * ey + (ex * ey - 44.0 * ey) + (44.0 * 25.0 - 44.0 * ey) + 44.0 * 25.0);
+    let t = 40.0_f64.to_radians();
+    let area = polygon - 32.0 * (t - cad_geom::det::sin(t));
+    // Composite midpoint rule; both factors fall with y, and the error is far below 1e-4.
+    let n = 20_000;
+    let step = 1.0 / f64::from(n);
+    let removed: f64 = (0..n)
+        .map(|i| {
+            let y = (f64::from(i) + 0.5) * step;
+            let high = 1.0 - (1.0 - (1.0 - y) * (1.0 - y)).sqrt();
+            (30.0 - a + (64.0 - (y + a) * (y + a)).sqrt()) * high * step
+        })
+        .sum();
+    let rounded = 10.0 * area - removed;
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["face_types"], json!({"cylinder": 2, "plane": 7}), "{measured}");
+    assert!((volume(&mut s) - rounded).abs() < 1e-4, "{} vs {rounded}", volume(&mut s));
+
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 5]], "radius": 0.5, "body": "P"}));
+    let b = (56.25 - (a - 0.5) * (a - 0.5)).sqrt();
+    let phi = cad_geom::det::atan2(a - 0.5, b);
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let section = 32.0 * (quarter - phi) - (2.0 * quarter - phi) / 8.0 + a * (a - b) / 2.0 - b / 4.0;
+    let upright = 9.0 * section;
+    let added = volume(&mut s) - rounded;
+    assert!(added > upright + 1e-3 && added < 2.0 * upright, "added {added}, upright {upright}");
+}

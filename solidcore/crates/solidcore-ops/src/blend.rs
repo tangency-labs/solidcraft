@@ -1424,8 +1424,8 @@ impl ConcaveTrim {
     }
 }
 
-/// (not upstream, #31632) `build`, and where an End in it opened an arc wall's cylinder to a
-/// full turn and it left no closed solid, `build` once more with every wall continued as a
+/// (not upstream, #31632) `build`, and where an End in it widened an arc wall's cylinder
+/// and it left no closed solid, `build` once more with every wall continued as a
 /// spline copy: that result or refusal is then the answer. `build` leaves its body as it was
 /// where it refuses.
 fn or_spline_end_walls<T>(build: impl FnMut() -> Result<T>) -> Result<T> {

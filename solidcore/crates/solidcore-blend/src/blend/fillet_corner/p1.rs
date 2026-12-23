@@ -1283,9 +1283,9 @@ fn analytic_surface_of_face(target: &Brep, face: FaceId) -> Result<Option<Surfac
 /// What an End may do with an arc wall's cylinder, on the thread building a blend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EndWalls {
-    /// Open it to a full turn.
+    /// Widen it to hold what the End continues it over.
     Open,
-    /// As [`EndWalls::Open`], and an End has found a wall to open it for.
+    /// As [`EndWalls::Open`], and an End has found a wall to widen it for.
     Opened,
     /// Leave it: the wall is continued as a spline copy.
     Spline,
@@ -1368,10 +1368,12 @@ const END_PATCH_SAMPLES: usize = 8;
 /// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
 /// (on its continuation) keeps the copy unless the face is a cylinder wall (`is_wall`,
 /// [`meets_neighbours_at_an_angle`]) and the copy is its certified continuation. That
-/// cylinder is opened to a full turn, its seam opposite the face, or, where the patch reaches
-/// past that, in the middle of the widest turn neither takes ([`seam_clear_of`]), before the
-/// boundary checks and the trim construction. An earlier round, tangent to its supports, keeps
-/// the copy, as does every face in a build that fell back to the copies
+/// cylinder's turn is widened to the least one that holds both the face and the patch
+/// ([`turn_holding`]), as the copy's own domain is, before the boundary checks and the trim
+/// construction. Not to a full turn: a later blend solves on the whole of the domain, and
+/// finds other solutions on the part of a turn that neither takes (#31632). An earlier round,
+/// tangent to its supports, keeps the copy, as does every face in a build that fell back to
+/// the copies
 /// ([`with_spline_end_walls_fallback`]). Anything else is `copy` as it came.
 ///
 /// # Errors
@@ -1397,8 +1399,8 @@ fn end_patch_surface(
 
 /// The face's analytic `analytic`, a copy of it free of the face, where its own domain holds
 /// every sampled point of `boundary` within `tol`, each also within `tol` of `copy`; a
-/// cylinder wall's certified continuation may use a full angular turn. `None` where a point
-/// is not held ([`end_patch_surface`]).
+/// cylinder wall's certified continuation may widen its angular turn to hold them. `None`
+/// where a point is not held ([`end_patch_surface`]).
 ///
 /// # Errors
 ///
@@ -1439,9 +1441,9 @@ fn analytic_holding_patch(
         let u = own.u_interval();
         let v = own.v_interval();
         if let (true, SurfaceKind::Cone(c)) = (u.max() - u.min() < 360.0, analytic.kind()) {
-            // Neither the face nor the patch beside its end may cross the seam once the two
-            // are one face again. The patch may reach more than half way round from the
-            // face's middle, so the boundary says where the seam can go.
+            // The face and the patch beside its end are one face again afterwards, so the
+            // turn holds both. The patch may lie before the face or past it, and reach more
+            // than half way round from the face's middle, so the boundary says where it ends.
             let frame = c.rev().position();
             let (origin, x, y) = (frame.origin(), frame.x_axis(), frame.y_axis());
             let mut arcs = vec![(u.min(), u.max())];
@@ -1456,11 +1458,10 @@ fn analytic_holding_patch(
                 arcs.extend(turned_arc(&angles));
             }
             // No turn left free: the face's own domain holds what it holds.
-            let Some(start) = seam_clear_of(&arcs, 0.5 * (u.min() + u.max()) - 180.0, u.min())
-            else {
+            let Some((low, high)) = turn_holding(&arcs, u.min()) else {
                 return Ok(None);
             };
-            let domain = Extent2d::from_bounds(start, v.min(), start + 360.0, v.max());
+            let domain = Extent2d::from_bounds(low, v.min(), high, v.max());
             analytic.adjust_step_uv_domain(k, &domain)?;
         }
     }
@@ -1495,14 +1496,12 @@ fn turned_arc(angles: &[f64]) -> Option<(f64, f64)> {
     Some((low, high))
 }
 
-/// Where the seam of a full turn starting at or before `face_start` goes, clear of `arcs`
-/// (degrees, each from its first to its second, not wrapped): `preferred` where no arc holds
-/// it, else the middle of the widest turn no arc holds. `None` where the arcs leave none.
-fn seam_clear_of(arcs: &[(f64, f64)], preferred: f64, face_start: f64) -> Option<f64> {
-    let holds = |&(low, high): &(f64, f64), at: f64| (at - low).rem_euclid(360.0) <= high - low;
-    if !arcs.iter().any(|arc| holds(arc, preferred)) {
-        return Some(preferred);
-    }
+/// The least turn that holds every one of `arcs` (degrees, each from its first to its second,
+/// not wrapped), which is all but the widest turn none of them holds, as its two ends; the
+/// first at or before `face_start`, the start of one of them, by less than a turn. `None`
+/// where the arcs leave no turn free.
+fn turn_holding(arcs: &[(f64, f64)], face_start: f64) -> Option<(f64, f64)> {
+    // the widest free turn so far: its width, and the arc's start that ends it
     let mut widest: Option<(f64, f64)> = None;
     for &(low, high) in arcs {
         // A free turn starts where an arc ends, unless another arc goes on from there.
@@ -1512,17 +1511,19 @@ fn seam_clear_of(arcs: &[(f64, f64)], preferred: f64, face_start: f64) -> Option
         if goes_on || high - low >= 360.0 {
             continue;
         }
-        let free = arcs
+        let gap = arcs
             .iter()
-            .map(|&(next, _)| (next - high).rem_euclid(360.0))
-            .fold(360.0, f64::min);
-        if widest.is_none_or(|(_, most)| free > most) {
-            widest = Some((high, free));
+            .map(|&(next, _)| ((next - high).rem_euclid(360.0), next))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((free, next)) = gap {
+            if widest.is_none_or(|(most, _)| free > most) {
+                widest = Some((free, next));
+            }
         }
     }
-    let (from, free) = widest?;
-    let seam = from + 0.5 * free;
-    Some(face_start - (face_start - seam).rem_euclid(360.0))
+    let (free, next) = widest?;
+    let low = face_start - (face_start - next).rem_euclid(360.0);
+    Some((low, low + (360.0 - free)))
 }
 
 /// Whether `face` of `target` meets every face across its edges at an angle, read at the
@@ -4388,22 +4389,28 @@ pub enum EndRibDrop {
 mod tests {
     use super::*;
 
-    /// #31632 beside #33590: a wall from 67.5 to 292.5 degrees has its seam opposite its
-    /// middle, at 0. A patch from 292.5 on to 382.5 holds that, so the seam goes to the middle
-    /// of what is left free, 22.5 to 67.5: 45, taken a turn back to start before the face.
+    /// #31632 beside #33590: a wall's turn is widened to hold its face and the patch beside
+    /// its end, and no more. A face from 67.5 to 292.5 degrees with a patch from 292.5 on to
+    /// 337.5 takes 67.5 to 337.5; with one on to 382.5, past the opposite of its middle, 67.5
+    /// to 382.5. A patch before a face from 0 to 40, from -10, takes -10 to 40.
     #[test]
-    fn a_seam_moves_off_a_patch_that_reaches_past_the_opposite_of_its_face() {
+    fn a_walls_turn_holds_its_face_and_the_patch_beside_its_end() {
         let face = (67.5, 292.5);
         let near = turned_arc(&[-67.5, -45.0, -22.5]).unwrap();
-        assert_eq!(seam_clear_of(&[face, near], 0.0, 67.5), Some(0.0));
+        assert_eq!(turn_holding(&[face, near], 67.5), Some((67.5, 337.5)));
         let past = turned_arc(&[-67.5, 0.0, 22.5]).unwrap();
         assert_eq!(past, (-67.5, 22.5));
-        assert_eq!(seam_clear_of(&[face, past], 0.0, 67.5), Some(45.0));
+        assert_eq!(turn_holding(&[face, past], 67.5), Some((67.5, 382.5)));
+        let before = turned_arc(&[-10.0, 0.0]).unwrap();
+        assert_eq!(
+            turn_holding(&[(0.0, 40.0), before], 0.0),
+            Some((-10.0, 40.0))
+        );
         // angles either side of the half turn are read the short way round
         assert_eq!(turned_arc(&[170.0, -170.0]), Some((170.0, 190.0)));
         // a second arc on to the face's start leaves no turn free
         let rest = (20.0, 70.0);
-        assert_eq!(seam_clear_of(&[face, past, rest], 0.0, 67.5), None);
+        assert_eq!(turn_holding(&[face, past, rest], 67.5), None);
     }
 
     /// #31632 beside #33590: a blend whose opened wall leaves no sound body is built once more
