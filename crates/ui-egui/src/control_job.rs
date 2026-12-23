@@ -171,7 +171,9 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
 /// assembly, #20484): they run on a copy too, whatever the preference, since an answer from the
-/// design as it was when asked has no order to keep.
+/// design as it was when asked has no order to keep. A reading
+/// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
+/// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
     "drawing.scene",
     "drawing.view.snapshot",
@@ -209,6 +211,20 @@ const READ_ON_A_COPY: &[&str] = &[
     // Reads the links of every design under a folder, never the design open here: 14 to 21 s
     // on a large folder.
     "inspect.where_used",
+    // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
+    // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
+    "inspect.compare",
+    // Exact point classification against a body, called again and again for many points.
+    "inspect.classify_points",
+    // The same classification, then the closest point on every face, for each point asked.
+    "inspect.distance_to_body",
+    // Every hole of every body, and the screws fitted in them.
+    "inspect.hole_stacks",
+    "inspect.fastener_rationalize",
+    // Every face of every shown body, by default.
+    "inspect.minimum_radius",
+    // Every triangle of the shown bodies, projected.
+    "inspect.silhouette",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -298,8 +314,8 @@ fn compute_validation(
     input: Option<Arc<FormInput>>,
 ) -> Value {
     let result = solidcraft_engine::schema::run_read_query_checked(level, params, FORM_VALIDATION, || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read(FORM_VALIDATION, params)?;
         let input = input.ok_or_else(|| solidcraft_engine::EngineError::Other("create a Form first".into()))?;
         Ok(json!(input.check(&args)?))
     });
@@ -353,11 +369,19 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+fn colours_faces(id: &str, params: &Value) -> bool {
+    id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false)))
+}
+
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
 /// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
 pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
     let (id, params) = reading(req)?;
     if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
+        return None;
+    }
+    // Colouring the regions' faces is an undo step: it must land in the window's design.
+    if colours_faces(id, &params) {
         return None;
     }
     Some((id, params))
@@ -381,8 +405,21 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
-    if matches!(id, "model.edges" | "model.faces" | "model.select" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties")
-    {
+    if matches!(
+        id,
+        "model.edges"
+            | "model.faces"
+            | "model.select"
+            | "inspect.machinability"
+            | "inspect.center_of_mass"
+            | "assembly.mass_properties"
+            | "inspect.compare"
+            | "inspect.classify_points"
+            | "inspect.hole_stacks"
+            | "inspect.fastener_rationalize"
+            | "inspect.minimum_radius"
+            | "inspect.silhouette"
+    ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -402,6 +439,54 @@ pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<Cont
     answered
 }
 
+/// Whether a batch step runs on a copy as it runs here: a design change computed ahead
+/// ([`computes_ahead`]) other than a history step (a copy has none), a sketch step (the window
+/// picks its view) or playback, or a reading answered on a copy when sent alone
+/// ([`READ_ON_A_COPY`]) other than those that read the history, a drawing's live sheet or a
+/// plugin package. Nothing that writes a file, names one or follows the design's links: a copy
+/// has no file of its own, so it would resolve them elsewhere.
+fn runs_on_a_copy(command: &str, params: &Value) -> bool {
+    let Some(id) = spec_id(command) else { return false };
+    if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
+        return false;
+    }
+    let changes = computes_ahead(command, params) && !id.starts_with("edit.") && !id.starts_with("sketch.") && id != "timeline.play";
+    let reads = READ_ON_A_COPY.contains(&id)
+        && !matches!(id, "document.inspect" | "drawing.scene" | "drawing.view.snapshot" | "plugin.inspect" | "plugin.check");
+    (changes || reads)
+        && !ANSWERED_ON_A_COPY.contains(&id)
+        && solidcraft_engine::control_pending::command_effect(id, params) != solidcraft_control::Effect::WritesFile
+}
+
+/// The batch of a request whose client throws away what it changes (`discard: true`, a dry run),
+/// when every step runs on a copy as it runs here ([`runs_on_a_copy`]) and no run of consecutive
+/// `timeline.edit` steps defers its refreshes on the window (`defers_to_next_edit`): it is
+/// answered whole from a copy, so the window's design is never changed, restored or evaluated
+/// again for it. `None`: it runs here, as before.
+fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<crate::control_params::Batch> {
+    if req.method != "engine.batch" || req.params.get("discard").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    // Parts shown where they do not stand, an open sketch, a Form or a design still rebuilding:
+    // the window's run reads them, a copy does not.
+    if session.pending_poses.is_some()
+        || session.drag_preview.is_some()
+        || session.active_sketch.is_some()
+        || session.forms_prototype.is_some()
+        || session.provisional
+    {
+        return None;
+    }
+    let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
+    let defers_edits =
+        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let copied = !defers_edits
+        && q.commands.len() <= crate::control::MAX_BATCH
+        && crate::control::batch_refusal(&q.commands).is_none()
+        && batch_runs(&req.params).into_iter().all(|run| run.is_some_and(|(command, params)| runs_on_a_copy(&command, &params)));
+    copied.then_some(q)
+}
+
 fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
     req.ticket.computing(false);
     if req.ticket.wait_again() {
@@ -413,6 +498,11 @@ fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: Cont
 }
 
 /// Engine commands that only read the design or the open documents.
+/// Commands that mutate session/view state (`inspect.interference` via `exclude_pairs`,
+/// `inspect.thickness`, `inspect.draft`, `inspect.curvature_comb`, `inspect.curvature_map`,
+/// `inspect.compare` with `color`), write files (`inspect.compare_picture`), scan disk
+/// (`inspect.where_used`), or run heavy geometry checks with caches (`inspect.clearance`) are
+/// intentionally excluded.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.inspect",
     "document.list",
@@ -423,20 +513,26 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "engine.describe",
     "body.list",
     "body.topology",
+    "browser.find",
     "component.list",
     "component.links",
     "feature.list",
     "timeline.list",
+    "timeline.inspect",
     "parameter.list",
+    "parameters.list",
     "material.list",
+    "material.inspect",
     "joint.list",
     "joint.inspect",
     "configuration.list",
     "view.list",
     "inspect.measure",
+    "model.body_features",
     "model.edges",
     "model.faces",
     "model.select",
+    "model.threads",
     "sketch.inspect",
 ];
 
@@ -479,8 +575,8 @@ pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
 }
 
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
-/// designs are open, so it answers while a file loads or a save is written.
-#[cfg(test)]
+/// designs are open, so it answers while a file loads or a save is written, and while the checks
+/// of the user's last edit run (`SolveApp::control_checks_wait`).
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
@@ -1254,16 +1350,17 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
         return Vec::new();
     }
     let reads: Vec<(String, Value)> = batch_runs(p).into_iter().map_while(|run| run.filter(|(c, params)| steady(c, params))).collect();
-    if reads.iter().any(|(c, _)| spec_id(c).is_some_and(answered_ahead)) { reads } else { Vec::new() }
+    if reads.iter().any(|(c, params)| spec_id(c).is_some_and(|id| answered_ahead(id, params))) { reads } else { Vec::new() }
 }
 
 /// Whether a batch step leaves the session as the steps after it find it: a reading (one that
 /// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
-        id == "edit.checkpoint"
-            || READ_ON_A_COPY.contains(&id)
-            || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly
+        !colours_faces(id, params)
+            && (id == "edit.checkpoint"
+                || READ_ON_A_COPY.contains(&id)
+                || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
     })
 }
 
@@ -1272,9 +1369,11 @@ fn steady(command: &str, params: &Value) -> bool {
 /// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
 /// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
 /// they read on the window's session, and the parts' edges and faces are read where they show
-/// now.
-fn answered_ahead(id: &str) -> bool {
+/// now. A coloured `inspect.compare` writes face appearances (an undo step), so only uncoloured
+/// compares answer ahead.
+fn answered_ahead(id: &str, params: &Value) -> bool {
     READ_ON_A_COPY.contains(&id)
+        && !colours_faces(id, params)
         && !matches!(
             id,
             "inspect.measure"
@@ -1320,7 +1419,7 @@ impl ReadAnswers {
     fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) -> bool {
         for (i, (command, params)) in reads.iter().enumerate() {
             step.store(i + 1, Ordering::Relaxed);
-            let answered = spec_id(command).filter(|id| answered_ahead(id));
+            let answered = spec_id(command).filter(|id| answered_ahead(id, params));
             if self.timed && answered.is_none() {
                 continue;
             }
@@ -1345,7 +1444,7 @@ impl ReadAnswers {
     /// stand. Any other reading answered ahead, or another design, drops the answers left: the
     /// window computes it, and the readings after it.
     pub(crate) fn take(&self, session: &solidcraft_engine::Session, id: &str, params: &Value) -> Option<Value> {
-        if !answered_ahead(id) {
+        if !answered_ahead(id, params) {
             return None;
         }
         let mut answers = self.answers.lock().ok()?;
@@ -1473,7 +1572,9 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
             solidcraft_engine::batch_params::BatchRun::Step(i) => {
                 let step = steps.get(i)?;
                 let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
-                Some((command.to_string(), step.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
+                // A script's step as the script runs it (`timeline.add` with the script's format, #34235).
+                let params = solidcraft_engine::script_step_params(p, step).ok().filter(|v| !v.is_null()).unwrap_or(json!({}));
+                Some((command.to_string(), params))
             }
             solidcraft_engine::batch_params::BatchRun::Params { changes, .. } => {
                 Some(("parameters.change".to_string(), solidcraft_engine::batch_params::combined_params(&changes)))
@@ -1617,9 +1718,10 @@ impl SolveApp {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
 
-    /// Whether `req` should run on a copy off-thread (a reading, or an export with
-    /// `agent_off_thread`), and `target`'s concurrent answering slots are all busy, so it must
-    /// wait in `held` instead of falling back onto the window thread.
+    /// Whether `req` should run on a copy off-thread (a reading, an export with
+    /// `agent_off_thread`, or a dry run's batch, see `discarded_batch`), and `target`'s concurrent
+    /// answering slots are all busy, so it must wait in `held` instead of falling back onto the
+    /// window thread.
     pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
         if self.apply_off_thread.is_none() {
             return false;
@@ -1628,7 +1730,8 @@ impl SolveApp {
             JobTarget::App => self.control_answering.len(),
             JobTarget::Chat => self.chat_jobs.answering.len(),
         };
-        answering_len >= MAX_ANSWERING && answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread)
+        answering_len >= MAX_ANSWERING
+            && (answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread) || discarded_batch(&self.session, req).is_some())
     }
 
     pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
@@ -1737,6 +1840,19 @@ impl SolveApp {
         if let Some((id, params)) = copy_read_for(&self.session, &req) {
             if answering_len < MAX_ANSWERING {
                 return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
+        }
+        // A dry run's batch: whole on a copy, answered from there, preference or not. Its client
+        // throws away what it changes, so the window's design is never touched for it.
+        if let Some(q) = discarded_batch(&self.session, &req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_batch_on_a_copy_into(req, q, target);
             }
             let held = match target {
                 JobTarget::App => &mut self.control_held,
@@ -1874,6 +1990,51 @@ impl SolveApp {
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
                 job.req.ticket.computing(writes_file);
+                match target {
+                    JobTarget::App => self.control_answering.push(job),
+                    JobTarget::Chat => self.chat_jobs.answering.push(job),
+                }
+            }
+        }
+        None
+    }
+
+    /// Run a dry run's batch ([`discarded_batch`]) whole on a copy of the session, off the window
+    /// thread, and answer `req` from there with what its run here would reply, plus
+    /// `discarded: true`. `Some`: it runs here (no threads).
+    fn answer_batch_on_a_copy_into(&mut self, req: ControlRequest, q: crate::control_params::Batch, target: JobTarget) -> Option<ControlRequest> {
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
+        let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let mut copy = self.session.scratch();
+        if let Some(level) = level {
+            copy.param_check = level;
+        }
+        let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
+        let rx = spawn(scope, progress_of(&req.ticket), move || {
+            let mut result =
+                crate::control::batch_on(&mut copy, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
+            if let Some(o) = result.as_object_mut() {
+                o.insert("discarded".into(), json!(true));
+            }
+            let mut reply = json!({"ok": true, "result": result});
+            if let Some(level) = level {
+                reply["param_check"] = json!(level.name());
+            }
+            Some(reply)
+        });
+        let Some(rx) = rx else { return Some(req) };
+        let job = ControlJob {
+            label: label(self, &first),
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
+        match within_wait(self, &job.done) {
+            Some(reply) => self.answered(job, reply),
+            None => {
+                job.req.ticket.computing(false);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -3199,6 +3360,140 @@ mod tests {
         }
     }
 
+    /// A dry run's batch that drives a joint and then sweeps a clearance, timed: sent with
+    /// `discard: true` it runs whole on a copy, beside the window, and the window's design is not
+    /// touched (no checkpoint, no drive, no restore). Its reply is that of the same batch run on
+    /// the window thread, plus `discarded: true`. Without `discard` it runs on the window thread.
+    #[test]
+    fn a_dry_run_batch_is_answered_whole_on_a_copy() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let request = |arm: u64| {
+            json!({"commands": [
+                step("joint.drive", json!({"joint": arm, "value": 30})),
+                step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30})),
+            ], "rollback": true, "timings": true})
+        };
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (here, _) = offload(&mut h, &request(arm));
+        assert!(here.is_some(), "without `discard` it runs on the window thread");
+        let mut dry = request(arm);
+        dry["discard"] = json!(true);
+        let s = &h.app.session;
+        let (doc, revision, generation, undo) = (s.doc.clone(), s.revision, s.doc_revision(), s.undo.len());
+        let (left, reply) = offload(&mut h, &dry);
+        assert!(left.is_none(), "answered beside the window");
+        assert!(h.app.control_job.is_none(), "nothing computed ahead for the window");
+        let job = h.app.control_answering.last_mut().expect("answered on a copy");
+        let answer = job.done.recv().expect("the copy answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(answer).unwrap();
+        job.done = done;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once the copy is done");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["discarded"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 2, "{beside}");
+        assert!(beside["result"]["results"][1]["pairs"].is_array(), "the sweep's result: {beside}");
+        assert_eq!(beside["result"]["timings"].as_array().map(Vec::len), Some(2), "{beside}");
+        let s = &h.app.session;
+        assert!(Arc::ptr_eq(&doc, &s.doc), "the window's design is the one it was");
+        assert_eq!((s.revision, s.doc_revision(), s.undo.len()), (revision, generation, undo), "nothing ran on the window");
+
+        // The same batch run on the window thread of a twin replies the same.
+        let (mut twin, twin_arm, _) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = offload(&mut twin, &request(twin_arm));
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let window = at_once.try_recv().expect("answered at once");
+        let mut copied = untimed(&beside);
+        copied["result"].as_object_mut().unwrap().remove("discarded");
+        assert_eq!(copied, untimed(&window));
+    }
+
+    /// A dry run's batch with a step that only the window answers as it should (the view, the
+    /// history, the views of the tab, the design's links) runs on the window thread, as before,
+    /// with `discard` or not.
+    /// One whose extra step is a reading runs on a copy.
+    #[test]
+    fn a_dry_run_batch_with_a_window_step_runs_here() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let drive = step("joint.drive", json!({"joint": arm, "value": 30}));
+        let sweep = step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30}));
+        let dry = |middle: Value| json!({"commands": [drive.clone(), middle, sweep.clone()], "timings": true, "discard": true});
+        let doc = h.app.session.doc.clone();
+        let window_steps = ["view.fit", "edit.undo", "tab.view.list", "component.update_links"];
+        for middle in window_steps.map(|command| step(command, json!({}))) {
+            let (left, _reply) = offload(&mut h, &dry(middle.clone()));
+            assert!(left.is_some(), "runs on the window thread: {middle}");
+            assert!(h.app.control_answering.is_empty(), "{middle}");
+        }
+        let mut kept = dry(step("inspect.clearance", json!({})));
+        kept["discard"] = json!(false);
+        let (left, _reply) = offload(&mut h, &kept);
+        assert!(left.is_some(), "without `discard` it runs on the window thread");
+        let (left, _reply) = offload(&mut h, &dry(step("inspect.clearance", json!({}))));
+        assert!(left.is_none(), "a reading runs on the copy with the rest");
+        assert_eq!(h.app.control_answering.len(), 1);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc), "nothing ran on the window");
+    }
+
+    /// A dry run's batch with consecutive `timeline.edit` steps stays on the window path so it
+    /// defers refreshes like the window and answers `completed: 2` without `failed` when an
+    /// intermediate edit (`height: "0"`) is repaired by the next (`height: "20"`).
+    #[test]
+    fn a_dry_run_batch_of_edits_stays_on_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        let doc = h.app.session.doc.clone();
+        let request = |id: u64| {
+            json!({
+                "commands": [
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "0"}}},
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "20"}}},
+                ],
+                "rollback": true,
+                "timings": true,
+            })
+        };
+        let mut dry = request(box_id);
+        dry["discard"] = json!(true);
+        let (left, reply) = offload(&mut h, &dry);
+        let req = left.expect("consecutive timeline.edit steps stay on the window thread");
+        assert!(h.app.control_answering.is_empty(), "not run on a copy");
+        h.app.run_control(&h.ctx, req);
+        let here = reply.try_recv().expect("answered on the window thread");
+        assert_eq!(here["ok"], true, "{here}");
+        assert_eq!(here["result"]["completed"], 2, "{here}");
+        assert!(here["result"].get("failed").is_none(), "{here}");
+        assert!(here["result"].get("discarded").is_none(), "{here}");
+
+        // The same batch on a twin's window thread replies the same.
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        twin.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let twin_id = twin.app.session.doc.features[0].id;
+        assert_eq!(twin_id, box_id);
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req_twin, reply_twin) = offload(&mut twin, &request(twin_id));
+        twin.app.run_control(&twin.ctx, req_twin.expect("runs at once"));
+        let window = reply_twin.try_recv().expect("answered at once");
+        assert_eq!(untimed(&here), untimed(&window));
+    }
+
     #[test]
     fn model_edges_and_model_faces_are_read_on_a_copy() {
         let mut h = crate::scenario::Harness::new();
@@ -3535,6 +3830,179 @@ mod tests {
             panic!("a revision is answered at once")
         };
         assert_eq!(read_got, direct, "the read came after the change and read it");
+    }
+
+    /// While a request waits held for the checks of the user's last edit, requests that do not
+    /// read the design being checked are still taken off the control channel and answered: a read
+    /// of the design in another tab, and `document.list`. A newer request on the active design
+    /// still waits behind the held one, and both run once the checks end.
+    #[test]
+    fn requests_for_other_designs_answer_while_one_waits_for_the_checks() {
+        let mut h = desktop_window_with_a_box();
+        let doc_a = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let doc_b = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        h.frames(1);
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (held, held_reply) = ControlRequest::new("document.revision", json!({}));
+        let (other_tab, other_reply) =
+            ControlRequest::new("engine.execute", json!({"document": doc_b, "command": "model.faces", "params": {"body": "Body1"}}));
+        let (list, list_reply) = ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+        let (behind, behind_reply) = ControlRequest::new("document.selection", json!({}));
+        for req in [held, other_tab, list, behind] {
+            tx.send(req).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (mut other_got, mut list_got) = (None, None);
+        while other_got.is_none() || list_got.is_none() {
+            h.frames(1);
+            other_got = other_got.or_else(|| other_reply.try_recv().ok());
+            list_got = list_got.or_else(|| list_reply.try_recv().ok());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the other tab's read and document.list wait for the active design's checks (answered: {}, {})",
+                other_got.is_some(),
+                list_got.is_some()
+            );
+            std::thread::yield_now();
+        }
+        assert!(h.app.session.model.checking_features(), "answered while the check runs");
+        let other_got = other_got.unwrap_or_default();
+        assert_eq!(other_got["ok"], true, "{other_got}");
+        assert_eq!(other_got["result"]["faces"].as_array().map(Vec::len), Some(6), "{other_got}");
+        let list_got = list_got.unwrap_or_default();
+        assert_eq!(list_got["ok"], true, "{list_got}");
+        assert_eq!(list_got["result"]["documents"].as_array().map(Vec::len), Some(2), "{list_got}");
+        assert_eq!(list_got["result"]["active_document_id"], json!(doc_a), "{list_got}");
+        // The requests on the active design still wait for the check, in the order they came.
+        assert!(held_reply.try_recv().is_err() && behind_reply.try_recv().is_err(), "the active design's requests wait for the check");
+        assert_eq!(h.app.control_held.len(), 2, "the newer request waits held behind the first");
+        end();
+        let held_got = frames_until(&mut h, &held_reply);
+        let behind_got = frames_until(&mut h, &behind_reply);
+        assert!(!h.app.session.model.checking_features());
+        assert!(h.app.control_held.is_empty());
+        assert_eq!(held_got["ok"], true, "{held_got}");
+        assert_eq!(behind_got["ok"], true, "{behind_got}");
+    }
+
+    #[test]
+    fn background_close_with_then_activate_waits_behind_held_active_edits_while_plain_close_answers() {
+        let mut h = desktop_window_with_a_box();
+        let doc_a = h.app.session.document_id.clone();
+        let docs_a_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_b = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        let doc_c = h.app.session.document_id.clone();
+        let docs_c_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_d = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        h.frames(1);
+
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let (held_read, held_read_reply) = ControlRequest::new("document.revision", json!({}));
+        let (held_box, held_box_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 3, "width": 3, "height": 3}}));
+        let (close_activate, close_activate_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_b, "command": "document.close", "params": {"document_id": doc_b, "then_activate": doc_c}}),
+        );
+        for req in [held_read, held_box, close_activate] {
+            tx.send(req).unwrap();
+        }
+        h.frames(1);
+
+        assert_eq!(h.app.session.document_id, doc_a, "close with then_activate must not switch active tab while held requests wait");
+        assert!(h.app.session.model.checking_features(), "check still runs");
+        assert_eq!(h.app.docs.count(), 4, "tab B must remain open behind held requests");
+        assert!(held_read_reply.try_recv().is_err());
+        assert!(held_box_reply.try_recv().is_err());
+        assert!(close_activate_reply.try_recv().is_err());
+
+        // Plain background close without `then_activate` still answers right away during checks.
+        let (plain_close, plain_close_reply) = ControlRequest::new("document.close", json!({"document": doc_d}));
+        tx.send(plain_close).unwrap();
+        let plain_got = frames_until(&mut h, &plain_close_reply);
+        assert_eq!(plain_got["ok"], true, "{plain_got}");
+        assert!(h.app.session.model.checking_features(), "check still runs after plain background close");
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.docs.count(), 3);
+
+        end();
+        let held_got = frames_until(&mut h, &held_read_reply);
+        let box_got = frames_until(&mut h, &held_box_reply);
+        let close_got = frames_until(&mut h, &close_activate_reply);
+        assert_eq!(held_got["ok"], true, "{held_got}");
+        assert_eq!(box_got["ok"], true, "{box_got}");
+        assert_eq!(close_got["ok"], true, "{close_got}");
+        assert_eq!(h.app.session.document_id, doc_c, "C becomes active after A's edits finish");
+        assert_eq!(h.app.session.doc.features.len(), docs_c_before, "C must remain untouched");
+        assert_eq!(h.app.docs.count(), 2, "B closed cleanly");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.session.doc.features.len(), docs_a_before + 1, "box landed in A, not C");
+    }
+
+    #[test]
+    fn control_checks_barrier_stays_up_when_held_loop_hits_frame_budget() {
+        let mut h = desktop_window_with_a_box();
+        let before = h.app.session.design_revision();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let mut read_replies = Vec::with_capacity(70);
+        for _ in 0..70 {
+            let (req, rep) = ControlRequest::new("document.revision", json!({}));
+            tx.send(req).unwrap();
+            read_replies.push(rep);
+        }
+        let (edit_req, edit_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4}}));
+        tx.send(edit_req).unwrap();
+
+        // Drain all 71 requests into `control_held` over 2 frames (`PER_FRAME = 64`) while checks hold.
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 71, "all 71 requests queued in control_held");
+        assert!(h.app.control_checks_waiting);
+
+        // End the checks, then stop on the first frame that runs held requests: the frames before
+        // it only settle the checks. It runs 64 reads; 6 reads + solid.box remain held.
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.control_held.len() == 71 {
+            assert!(std::time::Instant::now() < deadline, "the held requests run once the check ended");
+            h.frames(1);
+        }
+        assert_eq!(h.app.control_held.len(), 7, "budget of 64 left remaining requests held");
+        assert!(edit_reply.try_recv().is_err(), "box still waits in control_held");
+
+        // Send a newer read while `solid.box` is still waiting in `control_held`.
+        let (late_read, late_reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(late_read).unwrap();
+        let late_got = frames_until(&mut h, &late_reply);
+        let edit_got = frames_until(&mut h, &edit_reply);
+        assert_eq!(edit_got["ok"], true, "{edit_got}");
+        assert_eq!(late_got["ok"], true, "{late_got}");
+        // What `document.revision` answers now: the read answered with it, so it ran after the edit.
+        let after = h.app.session.design_revision();
+        assert_ne!(after, before, "the edit changed the design");
+        assert_eq!(
+            late_got["result"]["revision"], after,
+            "late read must observe the edit ahead of it (before={before}, after={after}, got={late_got})"
+        );
     }
 
     /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read
@@ -3957,7 +4425,7 @@ mod tests {
     fn a_batch_passes_over_every_read_only_command() {
         let none = json!({});
         let mut engine = 0;
-        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+        for command in READ_ONLY_COMMANDS.iter().copied() {
             let Some(id) = spec_id(command) else { continue };
             engine += 1;
             assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");
@@ -4185,5 +4653,54 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    #[test]
+    fn uncoloured_compare_runs_ahead_in_a_batch_while_coloured_compare_stays_on_window() {
+        let two_boxes = || {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"body_name": "Before", "length": 20, "width": 10, "height": 5})).unwrap();
+            h.app
+                .run("solid.box", json!({"body_name": "After", "corner": [0, 0, 1], "length": 20, "width": 10, "height": 5, "operation": "new_body"}))
+                .unwrap();
+            h
+        };
+        let mut h = two_boxes();
+
+        // A coloured compare adds face appearances (an undo step), so steady/reads_ahead stop before it.
+        let classify = json!({"command": "inspect.classify_points", "params": {"body": "Before", "points": [[1, 1, 1]]}});
+        let coloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "color": true}});
+        let coloured_batch = json!({"commands": [classify.clone(), coloured.clone()]});
+        assert!(!steady("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})));
+        assert_eq!(reads_ahead("engine.batch", &coloured_batch).len(), 1);
+        assert_eq!(
+            solidcraft_engine::control_pending::command_effect("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})),
+            solidcraft_control::Effect::Changes
+        );
+
+        // An uncoloured compare in a batch is answered ahead on a copy and matches running inline.
+        let uncoloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "measure_regions": false}});
+        let uncoloured_batch = json!({"commands": [uncoloured]});
+        assert_eq!(reads_ahead("engine.batch", &uncoloured_batch).len(), 1);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (left, reply) = offload(&mut h, &uncoloured_batch);
+        assert!(left.is_none(), "uncoloured compare batch leaves the window thread");
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its reading is in");
+        assert_eq!(beside["result"]["completed"], 1, "{beside}");
+        let undo_len = h.app.session.undo.len();
+
+        // The same two boxes, with the batch run at once on the window thread.
+        let mut twin = two_boxes();
+        twin.app.apply_off_thread = None;
+        let (req, here) = offload(&mut twin, &uncoloured_batch);
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let here = here.try_recv().expect("answered at once");
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*h.app.session.doc == *twin.app.session.doc);
+        assert_eq!(undo_len, twin.app.session.undo.len());
     }
 }

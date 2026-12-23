@@ -223,6 +223,13 @@ impl OpenSteps {
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
+        // A model taken as saved that holds a body in another component than the design records
+        // (#33535) is evaluated now: these steps run outside `Session::execute`, so no refresh
+        // after a command would evaluate it before the first edit. Every result before the first
+        // stale state is reused.
+        if !evaluated && !self.model.stamps_hold(&self.doc) {
+            self.model.evaluate_shared(&self.doc);
+        }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));

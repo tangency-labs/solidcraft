@@ -25,7 +25,8 @@
 //! in the convex hull of its control points (positive weights), and a hull that lies in a
 //! half-plane through the axis (its points' angles within less than half a turn) covers no
 //! more angles than its points. A loop whose points' angles span half a turn or more is not
-//! enclosed this way and leaves its face as it is.
+//! enclosed this way: [`Clearance::Holes`] leaves its face as it is, [`Clearance::Features`]
+//! encloses it edge by edge, each edge piece by piece.
 //!
 //! The faces turned ([`Placement::Turn`]): a face on a cone or cylinder that closes round its
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
@@ -170,7 +171,8 @@ pub enum Leave {
     /// edge, an edge with no trimmed B-spline or a weight that is not positive, or a vertex
     /// or control point on the axis.
     LoopNotEnclosed,
-    /// An inner loop, or an edge of a rim's feature, whose angles span half a turn or more.
+    /// An inner loop ([`Clearance::Holes`]), or a piece of an edge, whose angles span half a
+    /// turn or more.
     LoopSpansHalfTurn,
     /// No hole or rim feature eligible for this clearance.
     NoHole,
@@ -591,9 +593,18 @@ fn placement_with(
     let now = if let Some(seam) = seam {
         for (edges, seams) in loop_edges {
             if seams.is_empty() {
-                // an inner loop: the angles it covers
+                // an inner loop: the angles it covers, edge by edge where they span half a
+                // turn or more (a ball through more than half a pin's side)
                 match covered(k, b, &position, &edges)? {
                     Ok(w) => windows.push(w),
+                    Err(Leave::LoopSpansHalfTurn) if clearance == Clearance::Features => {
+                        for &e in &edges {
+                            match covered_in_pieces(k, b, &position, e)? {
+                                Ok(w) => windows.extend(w),
+                                Err(why) => return leave(why),
+                            }
+                        }
+                    }
                     Err(why) => return leave(why),
                 }
                 continue;
@@ -800,11 +811,9 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
     if surface.procedural_definition().is_some() {
         return leave(Leave::NotAClosedCone);
     }
+    let sphere = sphere.clone();
     let position = *sphere.base.position();
     let (centre, radius) = (position.origin(), sphere.radius());
-    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
-    // canonical sphere does not swap
-    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
     let Some(fu) = face2::upward_faceuse(b, f)? else {
         return leave(Leave::NotABand);
     };
@@ -851,9 +860,50 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
             }
         }
     }
+    Ok(Placement::Turn(Box::new(sphere_placed(k, &sphere, x, y)?)))
+}
+
+/// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
+/// same centre and facing the same way: the same point set.
+fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surface> {
+    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
+    // canonical sphere does not swap
+    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
+    let radius = sphere.radius();
     let signed = if inside_out { -radius } else { radius };
-    let placed = Sphere::create_canonical(k, &Axis2Placement::new(centre, x, y), signed)?;
-    Ok(Placement::Turn(Box::new(Surface::from(placed))))
+    let at = Axis2Placement::new(sphere.base.position().origin(), x, y);
+    Ok(Surface::from(Sphere::create_canonical(k, &at, signed)?))
+}
+
+/// The surface of `face`, a sphere, placed about the axis through its centre along `axis`;
+/// `None` where it is no sphere, where it has a procedural definition, which it keeps, or where
+/// its axis is along `axis` already (within the kernel's angular tolerance).
+///
+/// # Errors
+///
+/// Those of the face and of the sphere's construction.
+pub(super) fn sphere_about(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    axis: Vec3,
+) -> Result<Option<Surface>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let Ok([axis, x, y]) = axis.make_unit_ortho_vectors(None) else {
+        return Ok(None);
+    };
+    let sine = det::sin(k.tolerances.ang_tol_deg.to_radians());
+    if surface.procedural_definition().is_some()
+        || axis.cross(sphere.base.position().z_axis()).length() <= sine
+    {
+        return Ok(None);
+    }
+    sphere_placed(k, sphere, x, y).map(Some)
 }
 
 /// Whether restoring this chart by surface equality could also turn another toroidal

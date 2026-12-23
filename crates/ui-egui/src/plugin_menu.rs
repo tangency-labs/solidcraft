@@ -284,6 +284,10 @@ pub(crate) const CATEGORIES: &[(&str, Accept)] = &[
     ("body", crate::selection::BODIES),
     ("sketch_point", crate::selection::EXTERNAL_POINTS),
     ("sketch_curve", crate::selection::SKETCH_LINES),
+    // A point clicked on the model: a body vertex, a snap point woken by hovering an edge or a
+    // face (a hole's centre, an edge's middle and ends, a face's centre), or a point on no body
+    // (the design's origin, a sketch curve's snap points), sent as a vertex.
+    ("vertex", crate::selection::VERTICES | crate::selection::SNAP_POINTS),
 ];
 
 /// A field's current value.
@@ -1532,6 +1536,13 @@ pub(crate) fn forget_options(app: &mut SolveApp, plugin: &str) {
     app.plugin_menu.dialogs.retain(|dialog| dialog.plugin.id != plugin);
 }
 
+/// A paused dialog cannot be cancelled from its window. Release it and its
+/// picks when the owning tab closes, even if another design is active.
+pub(crate) fn document_closing(menu: &mut State, session: u64) {
+    // Only a paused picker belongs to this cleanup. Other dialogs keep their runs and replies.
+    menu.dialogs.retain(|dialog| dialog.session != session || dialog.sketch_faces.is_none());
+}
+
 /// The dialog of one plugin entry.
 pub(crate) struct EntryDialog {
     /// Names this dialog's window and its runs; no other open dialog has it.
@@ -1583,6 +1594,8 @@ pub(crate) struct EntryDialog {
     /// The design the selection fields' picks were made on. A change to it (an edit, an undo, an
     /// update) clears them: a reference into an older model never stands for another item.
     pub(crate) picked_on: Option<Arc<solidcraft_engine::doc::Document>>,
+    /// While drawing a new sketch, this dialog waits for its picked faces to be checked.
+    sketch_faces: Option<SketchFaces>,
     /// The picks were cleared because the design changed: the dialog says so until the next pick.
     pub(crate) picks_cleared: bool,
     /// The dialog's Preview box: the host draws what Run would change while the fields are filled.
@@ -1597,6 +1610,10 @@ pub(crate) struct EntryDialog {
     revalidated: bool,
     /// Field keys in the current viewport picker, independent of changes to raw inputs.
     picker_fields: Vec<String>,
+    /// Usable selection fields at the last draw, so only a new availability starts picking.
+    available_pick_fields: Vec<String>,
+    /// The viewport selection already filled a field, or an explicit form supplied its values.
+    selection_used: bool,
     prefill_extra: Option<Value>,
     validation: std::sync::Mutex<Validation>,
     preview_validation: std::sync::Mutex<Validation>,
@@ -1696,6 +1713,9 @@ fn apply_hook_reply(dialog: &mut EntryDialog, generation: u64, update: solidcraf
 fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
     let now = crate::now_ms();
     for dialog in &mut app.plugin_menu.dialogs {
+        if dialog.sketch_faces.is_some() {
+            continue;
+        }
         let Some(hook) = &mut dialog.hook else { continue };
         let Some(fields) = &mut dialog.fields else { continue };
         let values: Vec<Input> = fields.iter().map(|(_, i)| i.clone()).collect();
@@ -1929,12 +1949,12 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
     // What is selected fills the first selection field, as far as that field takes it; the
     // other fields start empty, so one selection never fills two fields.
     let mut prefilled = false;
-    if let Some((Field { kind: Kind::Selection { accept, max, .. }, .. }, Input::Selection(picks))) =
+    if let Some((field, Input::Selection(picks))) =
         fields.as_mut().and_then(|f| f.iter_mut().find(|(field, _)| field.visible && field.enabled && matches!(field.kind, Kind::Selection { .. })))
     {
-        picks.extend(app.session.selection.iter().filter(|s| crate::dialogs::fits(*accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
-        prefilled = !picks.is_empty();
+        prefilled = prefill_selection(field, picks, &app.session.selection);
     }
+    let available_pick_fields = available_pick_keys(fields.as_deref().unwrap_or_default());
     let hook = entry.dialog_hook.then(|| HookState {
         schema: entry.input_schema.clone(),
         generation: 0,
@@ -1978,6 +1998,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         zip_target: false,
         replace_existing: false,
         picked_on: prefilled.then(|| app.session.doc.clone()),
+        sketch_faces: None,
         picks_cleared: false,
         preview: !no_preview && !quiet,
         quiet,
@@ -1985,6 +2006,8 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         changed: false,
         revalidated: false,
         picker_fields: Vec::new(),
+        available_pick_fields,
+        selection_used: prefilled,
         prefill_extra: None,
         validation: Default::default(),
         preview_validation: Default::default(),
@@ -2091,6 +2114,7 @@ fn open_form_with_guard(
         refresh_conditions(fields);
     }
     dialog.picked_on = Some(app.session.doc.clone());
+    dialog.selection_used = true;
     // Replace the normal form's initial picker with the stored picks as well.
     if let Some(picker) = app.dialog.as_mut()
         && matches!(picker.kind, crate::dialogs::Kind::PluginPick { dialog: owner } if owner == dialog.id)
@@ -2492,8 +2516,26 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let mut input = SelInput::new(static_label(&label), accept, max != Some(1));
     input.tip = field.tip.as_deref().map(static_label);
+    input.vertices_only = accept & crate::selection::VERTICES != 0;
     input.items = picks.to_vec();
     input
+}
+
+/// The same accepted, bounded selection used when a form first opens.
+fn prefill_selection(field: &Field, picks: &mut Vec<Sel>, selected: &[Sel]) -> bool {
+    let Kind::Selection { accept, max, .. } = field.kind else { return false };
+    // A point on another copy of a part fits snap points, but no plugin category takes it.
+    let takes = |s: &&Sel| crate::dialogs::fits(accept, s) && !matches!(s, Sel::PlacedSketchPoint { .. });
+    picks.extend(selected.iter().filter(takes).take(max.unwrap_or(usize::MAX)).cloned());
+    !picks.is_empty()
+}
+
+fn available_pick_keys(fields: &[(Field, Input)]) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|(field, input)| field.visible && field.enabled && matches!(input, Input::Selection(_)))
+        .map(|(field, _)| field.key.clone())
+        .collect()
 }
 
 /// Copy `picker`'s picks into `dialog`'s selection fields. When they changed, they date from the
@@ -2513,6 +2555,7 @@ fn take_picks(dialog: &mut EntryDialog, picker: &crate::dialogs::Dialog, doc: &A
     }
     if changed {
         dialog.picked_on = Some(doc.clone());
+        dialog.selection_used = true;
         dialog.picks_cleared = false;
     }
 }
@@ -2542,7 +2585,7 @@ fn start_picking_listed(app: &mut SolveApp, id: u64, field: usize, listed: bool)
         keep_picks(app, &d);
     }
     let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) else { return false };
-    if dialog.session != app.session.uid || dialog.running.is_some() {
+    if dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
         return false;
     }
     let mut picker = crate::dialogs::Dialog::new(crate::dialogs::Kind::PluginPick { dialog: id }, dialog.selection_inputs());
@@ -2593,6 +2636,55 @@ fn keep_picks(app: &mut SolveApp, picker: &crate::dialogs::Dialog) {
     }
 }
 
+/// A face pick needs both its original geometry and its placement in the world.
+/// Weak identities do not keep an old model alive while a sketch is open.
+pub(crate) type SketchFaces = std::collections::BTreeMap<String, (solidcraft_kernel::WeakBodyIdentity, solidcraft_engine::doc::SharedMat)>;
+
+/// Only pause dialogs whose picks are all faces on this revision. Other
+/// selection kinds still follow the usual invalidation rule on a design edit.
+pub(crate) fn before_sketch(app: &mut SolveApp) -> Vec<(u64, SketchFaces)> {
+    if app.plugin_menu.dialogs.is_empty() {
+        return Vec::new();
+    }
+    sync_picks(app);
+    let world = std::cell::LazyCell::new(|| app.session.world_state().ok());
+    app.plugin_menu
+        .dialogs
+        .iter()
+        .filter_map(|dialog| {
+            if dialog.session != app.session.uid
+                || dialog.running.is_some()
+                || dialog.form_guard.is_some()
+                || dialog.picked_on.as_ref().is_none_or(|doc| !Arc::ptr_eq(doc, &app.session.doc))
+            {
+                return None;
+            }
+            let mut faces = SketchFaces::new();
+            for (_, input) in dialog.fields.iter().flatten() {
+                let Input::Selection(picks) = input else { continue };
+                for pick in picks {
+                    let Sel::Face { body, .. } = pick else { return None };
+                    let placed = world.as_ref()?.body(body)?;
+                    faces.insert(body.clone(), (placed.body.weak_identity(), placed.source_transform.clone()));
+                }
+            }
+            (!faces.is_empty()).then_some((dialog.id, faces))
+        })
+        .collect()
+}
+
+/// Only a successful sketch start takes the viewport away from the picker.
+pub(crate) fn pause_for_sketch(app: &mut SolveApp, saved: Vec<(u64, SketchFaces)>) {
+    for (id, faces) in saved {
+        if picking(app) == Some(id) {
+            app.dialog = None;
+        }
+        if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+            dialog.sketch_faces = Some(faces);
+        }
+    }
+}
+
 /// Keep the picking and the picks true to the design: take the viewport's picks into their
 /// dialog, stop picking for a dialog that closed, ran or belongs to another design, and clear
 /// picks made on a design that has changed since.
@@ -2624,7 +2716,24 @@ fn sync_picks(app: &mut SolveApp) {
     let (session, doc) = (app.session.uid, app.session.doc.clone());
     let picker = picking(app);
     for dialog in &mut app.plugin_menu.dialogs {
-        if dialog.session != session || dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
+        if dialog.session != session {
+            continue;
+        }
+        if dialog.sketch_faces.is_some() && app.session.active_sketch.is_some() {
+            continue;
+        }
+        if let Some(faces) = dialog.sketch_faces.take() {
+            // Cancelling a sketch restores the old document, but a pending move
+            // can still place its bodies elsewhere. Check the displayed model.
+            if let Ok(world) = app.session.world_state()
+                && faces
+                    .iter()
+                    .all(|(name, (old, placement))| world.body(name).is_some_and(|now| old.matches(&now.body) && &now.source_transform == placement))
+            {
+                dialog.picked_on = Some(doc.clone());
+                continue;
+            }
+        } else if dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
             continue;
         }
         if dialog.form_guard.is_some() {
@@ -2646,6 +2755,39 @@ fn sync_picks(app: &mut SolveApp) {
             }
             d.list_hover = None;
         }
+    }
+}
+
+/// A field newly made usable follows the opening rule, without taking another picker or
+/// restarting one the user stopped. A busy viewport consumes this transition, as at opening.
+fn start_newly_available_picking(app: &mut SolveApp) {
+    let idle = app.tool.is_none() && app.dialog.is_none();
+    let mut start = None;
+    for dialog in &mut app.plugin_menu.dialogs {
+        let available = available_pick_keys(dialog.fields.as_deref().unwrap_or_default());
+        let next = available.iter().find(|key| !dialog.available_pick_fields.contains(key)).cloned();
+        dialog.available_pick_fields = available;
+        if !idle || start.is_some() || dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
+            continue;
+        }
+        let Some(key) = next else { continue };
+        let Some(index) = dialog.selection_keys().iter().position(|field| field == &key) else { continue };
+        // Picks already supplied by the viewport, a hook or an edit form belong to their field.
+        let prefill =
+            !dialog.selection_used && dialog.fields.iter().flatten().all(|(_, input)| !matches!(input, Input::Selection(picks) if !picks.is_empty()));
+        if prefill
+            && let Some((field, Input::Selection(picks))) = dialog.fields.iter_mut().flatten().find(|(field, _)| field.key == key)
+            && !field.edited
+            && prefill_selection(field, picks, &app.session.selection)
+        {
+            dialog.picked_on = Some(app.session.doc.clone());
+            dialog.selection_used = true;
+            dialog.picks_cleared = false;
+        }
+        start = Some((dialog.id, index));
+    }
+    if let Some((id, field)) = start {
+        start_picking(app, id, field);
     }
 }
 
@@ -2690,6 +2832,9 @@ impl EntryDialog {
     }
 
     fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
+        if self.sketch_faces.is_some() {
+            return Err(tr!(app, "ui.plugin_dialog_finish_tool").into());
+        }
         if self.session != app.session.uid {
             return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
@@ -2804,9 +2949,13 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     let dialog = match picking(app) {
         Some(id) => app.plugin_menu.dialogs.iter().find(|d| d.id == id),
         // An unseen run of an entry that skips its dialog leaves the preview to the form shown.
-        None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid && !d.quiet),
+        None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid && !d.quiet && d.sketch_faces.is_none()),
     }?;
     if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
+        return None;
+    }
+    // Wait for the reset/edit hook before previewing its suggested values.
+    if dialog.hook.as_ref().is_some_and(|hook| hook.pending.is_some() || hook.submitted != Some(hook.generation)) {
         return None;
     }
     let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
@@ -2965,8 +3114,35 @@ fn queue(app: &mut SolveApp, id: u64, request: Value, consent: Option<solidcraft
     }
 }
 
+/// Give a panel field's newer change to the run still waiting for its last one (#33497): the
+/// latest value wins, so quick changes do not line up a run each. Only when that run is the last
+/// thing queued, so nothing queued after it, such as a button press, sees a value set later.
+fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> bool {
+    let is_change = |params: &Value| params["ui_event"]["event"] == "change";
+    let field = |params: &Value| {
+        let event = &params["ui_event"];
+        [&params["approval"], &event["panel"], &event["path"], &event["row"]].map(Value::clone)
+    };
+    let SolveApp { control_held, chat_jobs, plugin_menu, session, .. } = app;
+    let Some(waiting) = control_held.back_mut() else { return false };
+    let same = plugin_menu.panel_runs.iter().any(|run| run.serial == waiting.serial && run.session == session.uid)
+        && !waiting.ticket.is_cancelled()
+        && chat_jobs.held.iter().all(|held| held.serial < waiting.serial)
+        && waiting.params["command"] == command
+        && is_change(params)
+        && is_change(&waiting.params["params"])
+        && field(&waiting.params["params"]) == field(params);
+    if same {
+        waiting.params["params"] = params.clone();
+    }
+    same
+}
+
 /// Panel actions enter the same namespaced command queue as the control channel.
 pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> Result<(), String> {
+    if replace_waiting_change(app, &command, &params) {
+        return Ok(());
+    }
     if app.plugin_menu.panel_runs.len() >= 16 {
         return Err(tr!(app, "prefs.plugin_busy").into());
     }
@@ -2975,6 +3151,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
     app.control_held.push_back(request);
     Ok(())
+}
+
+/// Whether a request is a run the user started from the Plugins menu, not an agent's.
+pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
 }
 
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if
@@ -3239,7 +3420,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         // An entry that left its dialog out runs unseen and takes no room.
-        if dialog.quiet {
+        if dialog.quiet || dialog.sketch_faces.is_some() {
             app.plugin_menu.dialogs.push(dialog);
             continue;
         }
@@ -3264,6 +3445,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     sync_picks(app);
+    start_newly_available_picking(app);
 }
 
 /// A selection field clicked while another one has the viewport: its index among the dialog's
@@ -3434,20 +3616,26 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     .target("plugin_dialog:replace")],
             );
         }
-        if dialog.opens.is_some() && dialog.fields.is_some() {
+        if dialog.fields.is_some() {
             let mut reset = false;
             render(
                 ui,
-                [
-                    ToolField::action("restore_defaults", tr!(app, "ui.plugin_importer_restore_defaults"), !running, &mut reset)
-                        .target("plugin_dialog:defaults"),
-                    ToolField::toggle("remember_settings", tr!(app, "ui.plugin_importer_remember"), &mut dialog.remember)
-                        .enabled(!running)
-                        .target("plugin_dialog:remember"),
-                ],
+                [ToolField::action("restore_defaults", tr!(app, "ui.plugin_importer_restore_defaults"), !running, &mut reset)
+                    .target("plugin_dialog:defaults")],
             );
+            if dialog.opens.is_some() {
+                render(
+                    ui,
+                    [ToolField::toggle("remember_settings", tr!(app, "ui.plugin_importer_remember"), &mut dialog.remember)
+                        .enabled(!running)
+                        .target("plugin_dialog:remember")],
+                );
+            }
             if reset {
                 restore_defaults(dialog);
+                if let Some(picker) = &mut picker {
+                    picker.inputs = dialog.selection_inputs();
+                }
             }
         }
     };
@@ -3518,8 +3706,22 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
 /// dialog that has chosen its file reads that file's defaults again.
 fn restore_defaults(dialog: &mut EntryDialog) {
     let Some(entry) = dialog.plugin.entries.iter().find(|entry| entry.name == dialog.entry) else { return };
-    dialog.fields = form(&entry.input_schema);
+    let mut defaults = form(&entry.input_schema);
+    // Keep declared order and the active picker's field indices stable.
+    if let (Some(fields), Some(defaults)) = (&dialog.fields, &mut defaults) {
+        defaults.sort_by_key(|(field, _)| fields.iter().position(|(old, _)| old.key == field.key).unwrap_or(usize::MAX));
+    }
+    dialog.fields = defaults;
     dialog.error = None;
+    dialog.prefill_extra = None;
+    if let Some(hook) = &mut dialog.hook {
+        hook.generation = hook.generation.wrapping_add(1);
+        hook.submitted = None;
+        // Keep an older worker until it completes; its generation is now stale.
+        hook.note = false;
+        hook.observed = dialog.fields.iter().flatten().map(|(_, input)| input.clone()).collect();
+        hook.changed_at = crate::now_ms() - 120.0;
+    }
     if dialog.source.is_some() {
         dialog.file_generation = dialog.file_generation.saturating_add(1);
         dialog.file = None;
@@ -3527,11 +3729,6 @@ fn restore_defaults(dialog: &mut EntryDialog) {
         dialog.file_failed = false;
         dialog.has_hook = false;
         dialog.hook_values = None;
-        if let Some(hook) = &mut dialog.hook {
-            hook.generation = hook.generation.wrapping_add(1);
-            hook.submitted = None;
-            hook.note = false;
-        }
     }
 }
 

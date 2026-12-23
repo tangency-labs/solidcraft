@@ -181,7 +181,7 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
     // Turning about the section's centre keeps its area: V = 100 * 40, the caps and the four
     // walls named.
-    let ctl = crate::SweepControl { twist: PI / 2.0, ..Default::default() };
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
     let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &up, &ctl).unwrap();
     close(volume(&b), 4000.0, 1e-3, "twisted square");
     let o = origins(&b);
@@ -190,13 +190,49 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     let disc = region(Loop2::circle(Vec2::ZERO, 5.0));
     let frustum = |h: f64| h / 3.0 * PI * (25.0 + 100.0 + 50.0);
     let short = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 30.0) }];
-    let ctl = crate::SweepControl { scale: 2.0, ..Default::default() };
+    let ctl = crate::SweepOptions { scale: 2.0, ..Default::default() };
     close(volume(&smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&disc), &short, &ctl).unwrap()), frustum(30.0), 1e-3, "end scale");
     let rails = [vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0)], vec![Vec3::new(-5.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 30.0)]];
     for n in 1..=2 {
-        let ctl = crate::SweepControl { rails: rails[..n].to_vec(), ..Default::default() };
+        let ctl = crate::SweepOptions { rails: rails[..n].to_vec(), ..Default::default() };
         close(volume(&smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&disc), &short, &ctl).unwrap()), frustum(30.0), 1e-3, "rails");
     }
+}
+
+/// A half turn carries the square's smooth knot across the side of the stock.
+#[test]
+fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
+    use solidcore_ops::sweep::{
+        Curve,
+        controlled::{ControlledSweep, Piece, sweep_controlled},
+    };
+
+    let stock = crate::box_solid(Vec3::new(-3.0, -3.0, 1.0), Vec3::new(0.0, 3.0, 9.0)).unwrap();
+    let profile = [
+        Curve::Nurbs {
+            degree: 1,
+            points: vec![[-1.0, -1.0, 0.0, 1.0], [-0.25, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]],
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        },
+        Curve::Line { start: [1.0, -1.0, 0.0], end: [1.0, 1.0, 0.0] },
+        Curve::Line { start: [1.0, 1.0, 0.0], end: [-1.0, 1.0, 0.0] },
+        Curve::Line { start: [-1.0, 1.0, 0.0], end: [-1.0, -1.0, 0.0] },
+    ];
+    let path = [Piece::Line { a: [0.0; 3], b: [0.0, 0.0, 10.0] }];
+    let (tool, _) = sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &ControlledSweep { twist: PI, ..Default::default() }).unwrap();
+    let tool = Body::from_record(tool.to_record().unwrap().0).unwrap();
+
+    let (cut, _) = crate::validating(crate::Validation::EachStep, || crate::boolean(&stock, &tool, crate::BoolOp::Cut));
+    let cut = cut.unwrap().expect("the sweep leaves part of the stock");
+    match crate::validation::check_decoded("twisted sweep cut", cut.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("{detail}"),
+    }
+    assert_eq!(cut.shell_count(), 1);
+    // At every z of the stock, its side x = 0 bisects the square by symmetry.
+    let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
+    let measured = volume(&cut);
+    assert!((measured - expected).abs() <= 1e-5, "volume {measured}, expected {expected}");
 }
 
 /// An 8 x 5 rectangle on the xy plane, centred on the path's start.
@@ -409,6 +445,117 @@ fn a_drafted_extrusion_with_a_hole_names_each_side_on_its_foot_and_its_slope() {
     }
 }
 
+/// A half disc: the arc of radius 10 round the origin over the top, closed by the diameter.
+fn half_disc() -> Loop2 {
+    Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+        ],
+    }
+}
+
+/// The section of a loop whose arc meets a line at a corner (#32786) has its corner where the
+/// moved circle crosses the moved line: moved 1 out, the half disc's arc of radius 11 meets the
+/// line y = -1 at x = -sqrt(11^2 - 1) and x = sqrt(11^2 - 1), and both pieces end there. The
+/// walls themselves are still refused at such a corner (their meeting is a conic).
+#[test]
+fn a_section_of_an_arc_meeting_a_line_at_a_corner_meets_where_circle_and_line_cross() {
+    let segs = crate::build::section_loop(&half_disc(), 1.0, crate::DraftCorner::PreserveCurvature).unwrap();
+    let x = (121.0f64 - 1.0).sqrt();
+    let (left, right) = (Vec2::new(-x, -1.0), Vec2::new(x, -1.0));
+    let [arc, line] = segs.as_slice() else { panic!("{segs:?}") };
+    assert!(arc.start().dist(right) < 1e-12 && arc.end().dist(left) < 1e-12, "{arc:?}");
+    assert!(line.start().dist(left) < 1e-12 && line.end().dist(right) < 1e-12, "{line:?}");
+    assert!(matches!(arc, Seg2::Arc { radius, .. } if (radius - 11.0).abs() < 1e-12), "{arc:?}");
+    let refused = crate::offset_loop(&half_disc(), 1.0).unwrap_err();
+    assert!(refused.to_string().contains("an arc meets another edge at a corner"), "{refused}");
+}
+
+/// A face with a hole whose outline has arc-line corners tapers (#32786): the half disc round a
+/// 4 x 4 square hole, sloping 4 degrees up to 10. The hole's walls are planes apart from the
+/// outer ones, so the body is the half disc tapered on its own less the hole's frustum
+/// (4 - 2 x 10 tan 4 at the top): the outer wall comes from the same builder either way, and
+/// the hole's from the frustum formula.
+#[test]
+fn a_tapered_face_with_a_hole_and_arc_line_corners_is_the_outline_less_the_hole() {
+    let taper = 4f64.to_radians();
+    let build = |holes: Vec<Loop2>| {
+        crate::extrude_tapered_between(&Plane::XY, &Region2 { outer: half_disc(), holes }, 0.0, 10.0, 0.0, 1.0, taper, crate::DraftCorner::default())
+    };
+    let plain = volume(&build(Vec::new()).unwrap());
+    let hole = Loop2::polygon(&[Vec2::new(-2.0, 3.0), Vec2::new(-2.0, 7.0), Vec2::new(2.0, 7.0), Vec2::new(2.0, 3.0)]);
+    let holed = volume(&build(vec![hole]).unwrap());
+    let (s1, s2) = (4.0, 4.0 - 2.0 * 10.0 * taper.det_tan());
+    let frustum = 10.0 / 3.0 * (s1 * s1 + s2 * s2 + s1 * s2);
+    close(holed, plain - frustum, 1e-9, "half disc less the hole");
+}
+
+/// The section follows the draft's corner mode where the walls open out (#32786, CodeRabbit's
+/// finding on the hole check): moved 1 out, the half disc's two arc-line corners get an arc of
+/// radius 1 about the old corner with Round, two tangent runs to the tangents' crossing with
+/// Tangent, and the circle-line crossing with PreserveCurvature. Each section's farthest point
+/// along the corner's bisector at (10, 0) tells the three apart: 10 + 1 (Round), 11 along x with
+/// the tangent run down to y = -1 (Tangent), and sqrt(120) at y = -1 (PreserveCurvature).
+#[test]
+fn a_sections_open_corners_follow_the_drafts_corner_mode() {
+    let section = |corner| crate::build::section_loop(&half_disc(), 1.0, corner).unwrap();
+    let pts = |segs: &[Seg2]| segs.iter().flat_map(|s| s.polyline(1e-4)).collect::<Vec<Vec2>>();
+    // The farthest point towards the lower right corner (1, -1)/sqrt 2.
+    let reach = |segs: &[Seg2]| pts(segs).iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(f64::MIN, f64::max);
+    let round = section(crate::DraftCorner::Round);
+    let tangent = section(crate::DraftCorner::Tangent);
+    let carrier = section(crate::DraftCorner::PreserveCurvature);
+    assert_eq!(round.len(), 4, "{round:?}");
+    assert!(round.iter().filter(|s| matches!(s, Seg2::Arc { radius, center, .. } if (radius - 1.0).abs() < 1e-12 && center.y.abs() < 1e-12 && (center.x.abs() - 10.0).abs() < 1e-12)).count() == 2, "{round:?}");
+    assert_eq!(tangent.len(), 6, "{tangent:?}");
+    // Round: the arc about (10, 0) of radius 1 reaches 10/sqrt 2 + 1; Tangent: the corner (11, -1)
+    // reaches 12/sqrt 2; PreserveCurvature: (sqrt 120, -1) reaches (sqrt 120 + 1)/sqrt 2.
+    close(reach(&round), 10.0 / 2f64.sqrt() + 1.0, 1e-6, "round reach");
+    close(reach(&tangent), 12.0 / 2f64.sqrt(), 1e-9, "tangent reach");
+    close(reach(&carrier), (120f64.sqrt() + 1.0) / 2f64.sqrt(), 1e-9, "carrier reach");
+    // Each is a closed loop.
+    for segs in [&round, &tangent, &carrier] {
+        for (a, b) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+            assert!(a.end().dist(b.start()) < 1e-9, "{segs:?}");
+        }
+    }
+}
+
+/// A circle is one arc and has no corner, so its section is the moved circle in every corner
+/// mode (#32789 review): Round and Tangent sent it through the per-corner path, whose single kept
+/// segment read as "the taper closes the profile", so a tapered profile with a round hole was
+/// refused in those modes.
+#[test]
+fn a_circles_section_is_the_moved_circle_in_every_corner_mode() {
+    let hole = Loop2::circle(Vec2::new(5.0, 5.0), 2.0);
+    let carrier = crate::build::section_loop(&hole, 0.5, crate::DraftCorner::PreserveCurvature).unwrap();
+    for corner in [crate::DraftCorner::Round, crate::DraftCorner::Tangent] {
+        let section = crate::build::section_loop(&hole, 0.5, corner).unwrap_or_else(|e| panic!("{corner:?}: {e}"));
+        assert_eq!(section, carrier, "{corner:?}");
+    }
+    assert!(matches!(carrier.as_slice(), [Seg2::Arc { radius, .. }] if (radius - 2.5).abs() < 1e-12), "{carrier:?}");
+}
+
+/// A notched square with a short chamfer at one corner, its walls moved 0.75 in (#32789 review):
+/// the chamfer is taken away in the first round, so a second round works the corners out again.
+/// Each of the notch's two inner corners gets one arc of radius 0.75, and the section closes.
+/// Before, the first round's arcs were kept beside the second's: four arcs and a gap of 1.06.
+#[test]
+fn a_round_section_keeps_only_the_last_rounds_corner_arcs() {
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.8), (9.8, 10.0), (6.0, 10.0), (6.0, 6.0), (4.0, 6.0), (4.0, 10.0), (0.0, 10.0)];
+    let notched = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+    let section = crate::build::section_loop(&notched, -0.75, crate::DraftCorner::Round).unwrap();
+    let arcs: Vec<&Seg2> = section.iter().filter(|s| matches!(s, Seg2::Arc { .. })).collect();
+    assert_eq!(arcs.len(), 2, "{section:?}");
+    for (centre, arc) in [Vec2::new(6.0, 6.0), Vec2::new(4.0, 6.0)].into_iter().zip(&arcs) {
+        assert!(matches!(arc, Seg2::Arc { center, radius, .. } if center.dist(centre) < 1e-12 && (radius - 0.75).abs() < 1e-12), "{arc:?}");
+    }
+    for (a, b) in section.iter().zip(section.iter().cycle().skip(1)) {
+        assert!(a.end().dist(b.start()) < 1e-9, "{section:?}");
+    }
+}
+
 #[test]
 fn a_twisted_sweep_round_a_closed_path_joins_its_ends() {
     // An 8 x 8 square round a circle of radius 30, a quarter turn of twist (onto itself): Pappus.
@@ -419,12 +566,12 @@ fn a_twisted_sweep_round_a_closed_path_joins_its_ends() {
         crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
         crate::PathSeg::Arc { a: -a, center: Vec3::ZERO, axis: Vec3::Z, angle: PI },
     ];
-    let ctl = crate::SweepControl { twist: PI / 2.0, ..Default::default() };
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
     let b = smlib_sweeps::sweep_controlled(&xz, &numbered(&square), &round, &ctl).unwrap();
     close(volume(&b), 64.0 * TAU * 30.0, 1e-3, "twisted ring");
     assert!(origins(&b).iter().all(|o| o.contains("Profile")), "{:?}", origins(&b));
     // A twist that does not bring the square back onto itself cannot close.
-    let ctl = crate::SweepControl { twist: PI / 3.0, ..Default::default() };
+    let ctl = crate::SweepOptions { twist: PI / 3.0, ..Default::default() };
     assert!(smlib_sweeps::sweep_controlled(&xz, &numbered(&square), &round, &ctl).is_err());
 }
 
@@ -444,7 +591,7 @@ fn a_profile_lying_along_the_path_is_refused_when_it_turns_with_it() {
     ];
     let along = |e: crate::KernelError| assert!(e.to_string().contains("the profile lies along the path"), "{e}");
     along(smlib_sweeps::sweep(&xz, &pieces_of(&square), &flat, false).unwrap_err());
-    let ctl = crate::SweepControl { twist: PI / 2.0, ..Default::default() };
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
     along(smlib_sweeps::sweep_controlled(&xz, &numbered(&square), &flat, &ctl).unwrap_err());
     // Round the Z axis the path crosses the square's plane square to it.
     let round = [
@@ -507,7 +654,7 @@ fn a_sweep_follows_a_free_form_path_as_a_curve() {
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "square along a Bézier");
     assert_eq!(b.face_count(), 6, "four smooth walls and two caps");
     // Twisted along it, through stations placed by length along the curve: the area is kept.
-    let ctl = crate::SweepControl { twist: PI / 2.0, ..Default::default() };
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
     let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&sq), &path, &ctl).unwrap();
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "twisted square along a Bézier");
 }
@@ -540,7 +687,7 @@ fn a_twisted_sweep_builds_circles_about_its_path_as_exact_cylinders() {
     let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 1.25) }];
     let want = PI * (1.75 * 5.0 + 4.0 * 1.25 - 1.75 * 1.25);
     for deg in [10.0f64, 16.0, 18.0, 20.0, 30.0] {
-        let ctl = crate::SweepControl { twist: deg.to_radians(), ..Default::default() };
+        let ctl = crate::SweepOptions { twist: deg.to_radians(), ..Default::default() };
         let b = crate::sweep_with(&Plane::XY, &ring(2.5, 1.5), &up, &ctl).unwrap();
         assert_eq!((z_cylinders(&b, 1.5), z_cylinders(&b, 2.5)), (1, 1), "{deg} deg: the walls are cylinders");
         let mut want_b = vec![cap(false), cap(true), profile(0), profile(1)];
@@ -558,7 +705,7 @@ fn a_twisted_sweep_builds_circles_about_its_path_as_exact_cylinders() {
         &(0..6).map(|i| Vec2::new(2.5 * (f64::from(i) * PI / 3.0).det_cos(), 2.5 * (f64::from(i) * PI / 3.0).det_sin())).collect::<Vec<_>>(),
     );
     let hexed = Region2 { outer: hex, holes: vec![Loop2::circle(Vec2::ZERO, 1.5)] };
-    let ctl = crate::SweepControl { twist: 30f64.to_radians(), ..Default::default() };
+    let ctl = crate::SweepOptions { twist: 30f64.to_radians(), ..Default::default() };
     let b = crate::sweep_with(&Plane::XY, &hexed, &up, &ctl).unwrap();
     let hex_area = 1.5 * 3f64.sqrt() * 6.25;
     close(volume(&b), (hex_area - PI * 2.25) * 1.25, 1e-5, "twisted hexagon");
@@ -626,8 +773,8 @@ fn a_controlled_sweep_takes_a_profile_drawn_part_way_along_its_path_as_its_start
     let line = crate::PathSeg::Line { a: Vec3::new(-20.0, -15.0, 0.0), b: Vec3::new(-20.0, 15.0, 0.0) };
     let smooth = [line, crate::PathSeg::Arc { a: Vec3::new(-20.0, 15.0, 0.0), center: Vec3::new(-15.0, 15.0, 0.0), axis: -Vec3::Z, angle: PI / 2.0 }];
     let cornered = [line, crate::PathSeg::Line { a: Vec3::new(-20.0, 15.0, 0.0), b: Vec3::new(10.0, 15.0, 0.0) }];
-    let twist = crate::SweepControl { twist: PI / 3.0, ..Default::default() };
-    let scale = crate::SweepControl { scale: 1.5, ..Default::default() };
+    let twist = crate::SweepOptions { twist: PI / 3.0, ..Default::default() };
+    let scale = crate::SweepOptions { scale: 1.5, ..Default::default() };
     for (what, path, ctl) in [("twisted", &smooth[..], &twist), ("scaled", &smooth[..], &scale), ("scaled round a corner", &cornered[..], &scale)] {
         let want = smlib_sweeps::sweep_controlled(&at(-15.0), &tri, path, ctl).unwrap();
         let got = smlib_sweeps::sweep_controlled(&at(0.0), &tri, path, ctl).unwrap();
@@ -655,7 +802,7 @@ fn a_sweep_run_that_curls_back_behind_its_mitre_keeps_its_end() {
     let want = 2.25 * (30.0 + 10.0 * PI);
     let (min, max) = (Vec3::new(-8.75, 0.0, -0.75), Vec3::new(12.75, 28.75, 0.75));
     let plain = smlib_sweeps::sweep(&start_plane, &pieces_of(&square), &path, false).unwrap();
-    let ctl = crate::SweepControl::default();
+    let ctl = crate::SweepOptions::default();
     let controlled = smlib_sweeps::sweep_controlled(&start_plane, &numbered(&square), &path, &ctl).unwrap();
     // The controlled sweep runs through stations along the path: within 1e-3, as elsewhere.
     for (what, b, tol) in [("plain", &plain, 1e-6), ("controlled", &controlled, 1e-3)] {
@@ -1019,7 +1166,7 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -1028,6 +1175,47 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
             assert!(a.centroid.dist(b.centroid) < 1e-9 * 30.0, "{what}: {:?} against {:?}", a.centroid, b.centroid);
         }
     }
+}
+
+/// (#34991 review) A loft through sections to a point places its rows by its drawn curves, not
+/// by how they are split. Three sections of the arch above (a cubic arch closed by a line, at
+/// 1, 0.8 and 0.6 of its size, 30 mm apart) lofted to the point (0, 5, 100), once with each arch
+/// one cubic and once split at a quarter into two pieces joined as the one curve they are
+/// drawn as, give one body: the same faces, volume, area and centroid. Each row is the same
+/// curve either way, so only where the rows lie along the loft could tell the two apart; before,
+/// every piece's start counted towards its row's centre, so the split moved each centre about
+/// 7 mm (at full size) towards the arch, and the rows' places along the loft with it.
+#[test]
+fn a_loft_to_a_point_places_its_rows_by_the_drawn_curves() {
+    let section = |k: usize, split: bool| {
+        let p = |x: f64, y: f64| Vec2::new(x, y) * (1.0 - 0.2 * k as f64);
+        let (p0, p1, p2, p3) = (p(20.0, 0.0), p(20.0, 30.0), p(-20.0, 30.0), p(-20.0, 0.0));
+        let cubic = Seg2::Cubic { p0, p1, p2, p3 };
+        let mut segs = if split {
+            let (head, tail) = cubic.split_at(0.25);
+            vec![head, tail]
+        } else {
+            vec![cubic]
+        };
+        segs.push(Seg2::Line { a: p3, b: p0 });
+        let pieces = pieces_of(&region(Loop2 { segs }));
+        let cubic: Vec<bool> = pieces.iter().map(|x| matches!(x.seg, Seg2::Cubic { .. })).collect();
+        let joins = |i: usize| i > 0 && cubic[i] && cubic[i - 1];
+        let pieces: Vec<Piece> = pieces.iter().enumerate().map(|(i, x)| Piece { joins_previous: joins(i), ..x.clone() }).collect();
+        (Plane::XY.offset(30.0 * k as f64), pieces)
+    };
+    let apex = Vec3::new(0.0, 5.0, 100.0);
+    let loft = |split: bool| {
+        let sections: Vec<(Plane, Vec<Piece>)> = (0..3).map(|k| section(k, split)).collect();
+        assert_eq!(sections[0].1.iter().filter(|x| x.joins_previous).count(), usize::from(split), "the split arch is one drawn curve");
+        smlib_sweeps::loft_sections_to_point(&sections, apex).unwrap()
+    };
+    let (whole, split) = (loft(false), loft(true));
+    assert_eq!(whole.face_count(), split.face_count());
+    let (a, b) = (crate::measure(&whole).unwrap(), crate::measure(&split).unwrap());
+    close(a.volume, b.volume, 1e-9, "volume");
+    close(a.area, b.area, 1e-9, "area");
+    assert!(a.centroid.dist(b.centroid) < 1e-9 * 100.0, "{:?} against {:?}", a.centroid, b.centroid);
 }
 
 /// A piece that goes to SMLib in halves keeps them where its tangent joint is matched. Each
@@ -1055,7 +1243,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());
@@ -1154,7 +1342,7 @@ fn closed_path_with_arcs_and_corners_and_out_of_plane_profile_keeps_whole_body()
     let want_vol = area * straight_len + PI * (4.5 * area + first_moment) + 4.0 * first_moment;
 
     let plain = smlib_sweeps::sweep(&profile_plane, &pieces_of(&profile), &path, false).unwrap();
-    let ctl = crate::SweepControl::default();
+    let ctl = crate::SweepOptions::default();
     let controlled = smlib_sweeps::sweep_controlled(&profile_plane, &numbered(&profile), &path, &ctl).unwrap();
 
     for (what, body, vol_tol, sym_tol, bb_tol) in [("plain", &plain, 1e-3, 1e-5, 1e-2), ("controlled", &controlled, 5e-2, 5e-2, 0.25)] {
@@ -1603,7 +1791,7 @@ fn a_sweep_with_whole_sides_makes_one_wall_over_the_spans_of_one_curve() {
     let (second, third) = rest.split_at(0.5);
     let r = region(Loop2 { segs: vec![first, second, third, Seg2::Line { a: Vec2::new(30.0, 0.0), b: Vec2::new(0.0, 0.0) }] });
     let path = [crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 20.0) }];
-    let ctl = crate::SweepControl::default();
+    let ctl = crate::SweepOptions::default();
     let apart = crate::build::sweep_with(&Plane::XY, &r, &path, &ctl).unwrap();
     let whole = crate::build::sweep_whole_sides(&Plane::XY, &r, &path, &ctl, &|_, _| true).unwrap();
     assert_eq!((apart.face_count(), whole.face_count()), (3 + 1 + 2, 1 + 1 + 2));
@@ -1618,4 +1806,79 @@ fn a_sweep_with_whole_sides_makes_one_wall_over_the_spans_of_one_curve() {
         .filter(|w| !w.is_empty())
         .collect();
     assert!(walls.iter().any(|w| w.len() == 3), "one wall named by the three spans: {walls:?}");
+}
+
+/// An `a` x `b` rectangle with corners of radius `r`, centred on the origin.
+fn rounded_rectangle(a: f64, b: f64, r: f64) -> Loop2 {
+    let (x, y) = (a / 2.0, b / 2.0);
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let arc = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: Vec2::new(cx, cy), radius: r, start, sweep: PI / 2.0 };
+    Loop2 {
+        segs: vec![
+            line([-x + r, -y], [x - r, -y]),
+            arc(x - r, -y + r, -PI / 2.0),
+            line([x, -y + r], [x, y - r]),
+            arc(x - r, y - r, 0.0),
+            line([x - r, y], [-x + r, y]),
+            arc(-x + r, y - r, PI / 2.0),
+            line([-x, y - r], [-x, -y + r]),
+            arc(-x + r, -y + r, PI),
+        ],
+    }
+}
+
+/// The kinds of a body's face surfaces, sorted ("plane", "cone", ...).
+fn surface_kinds(b: &Body) -> Vec<String> {
+    let mut k: Vec<String> = b
+        .record()
+        .faces
+        .iter()
+        .map(|f| serde_json::to_value(&f.surface).ok().and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned)).unwrap_or_default())
+        .collect();
+    k.sort();
+    k
+}
+
+/// A rounded rectangle drafted 2 deg on a sketch plane a hair off XY, as a plane fitted to a
+/// scan is: its walls are the planes and cones they are on XY, it measures the same, and it
+/// shells. SMLib's draft extrusion fitted B-splines to the walls of a profile not square to z:
+/// 1e-6 to 1e-5 rad off, the shell's trims stalled (SMLib's check refused it), and from 1e-4 rad
+/// the extrusion itself failed the check (vertex gaps of 8.4e-5 against 2e-5).
+#[test]
+fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
+    let r = region(rounded_rectangle(80.0, 60.0, 6.0));
+    let taper = -2f64.to_radians();
+    let corner = crate::DraftCorner::PreserveCurvature;
+    let xy = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let square = crate::extrude_tapered(&xy, &r, 30.0, 1.0, taper, corner).unwrap();
+    let kinds = surface_kinds(&square);
+    assert_eq!(kinds.iter().filter(|k| *k == "cone").count(), 4, "{kinds:?}");
+    let shelled = volume(&crate::shell(&square, &[Vec3::ZERO], 2.0).unwrap());
+    for eps in [1e-6, 1e-5, 1e-4, 1e-2] {
+        // Turned eps about x and moved off the origin.
+        let (c, s) = (eps.det_cos(), eps.det_sin());
+        let plane = Plane { origin: Vec3::new(5.0, -3.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, c, s) };
+        let b = crate::extrude_tapered(&plane, &r, 30.0, 1.0, taper, corner).unwrap();
+        assert_eq!(surface_kinds(&b), kinds, "eps {eps}");
+        close(volume(&b), volume(&square), 1e-9, "drafted housing");
+        // Standing on the sketch plane, 30 up its normal, within the 40 x 30 of the profile.
+        let n = plane.x.cross(plane.y);
+        for v in &b.record().vertices {
+            let d = Vec3::new(v.point[0], v.point[1], v.point[2]) - plane.origin;
+            let (along, x, y) = (d.dot(n), d.dot(plane.x), d.dot(plane.y));
+            assert!((-1e-6..=30.0 + 1e-6).contains(&along) && x.abs() <= 40.0 + 1e-6 && y.abs() <= 30.0 + 1e-6, "eps {eps}: {v:?}");
+        }
+        close(volume(&crate::shell(&b, &[Vec3::new(5.0, -3.0, 2.0)], 2.0).unwrap()), shelled, 1e-6, "shelled housing");
+    }
+    // With a straight foot, and with a hole drafted the other way, on a plane 1e-5 off XY.
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1e-5.det_cos(), 1e-5.det_sin()) };
+    let footed = crate::extrude_tapered_between(&plane, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
+    let footed_xy = crate::extrude_tapered_between(&xy, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
+    assert_eq!(surface_kinds(&footed), surface_kinds(&footed_xy));
+    close(volume(&footed), volume(&footed_xy), 1e-9, "footed housing");
+    let holed = Region2 { outer: rounded_rectangle(80.0, 60.0, 6.0), holes: vec![Loop2::circle(Vec2::ZERO, 8.0)] };
+    let b = crate::extrude_tapered(&plane, &holed, 30.0, 1.0, taper, corner).unwrap();
+    let b_xy = crate::extrude_tapered(&xy, &holed, 30.0, 1.0, taper, corner).unwrap();
+    assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
+    close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
 }
