@@ -1039,6 +1039,7 @@ pub struct Dialog {
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
     pub extra: serde_json::Map<String, Value>,
+    pub(crate) align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
     split_trim: split_trim::Draft,
     /// Picks retained by the inactive Geometry or Bodies mode of Project and Intersect.
     projection_alternate: Option<Box<SelInput>>,
@@ -1277,6 +1278,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if d.align_matches.is_some() {
+        // Each selected occurrence gets its own placement in the same Align transaction.
+        prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     }
@@ -1578,6 +1582,7 @@ impl Dialog {
             sheet_corners: false,
             missing_edges: Vec::new(),
             chain_applied,
+            align_matches: None,
             other_objects: Default::default(),
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
@@ -11094,6 +11099,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if let Some(matches) = &d.align_matches {
+        return matches.commands(app, d, preview);
+    }
     // Remove Tube on every tube of an edited Frame Member: OK deletes it, as `frame.remove_member`
     // does with its last tube. (All Lines with nothing loaded is a sketch that lost its lines,
     // not tubes taken out.)

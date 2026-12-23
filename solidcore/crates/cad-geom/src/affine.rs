@@ -510,6 +510,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rigid_matches_retain_axis_roll_and_height_and_refuse_incompatible_pairs() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        let axis = (Line(origin, z), Line([30., 0., 6.], z));
+        let flat = (Plane(x, x), Plane([30., 1., 0.], y));
+        let seat = (Plane(origin, z), Plane([0., 0., 6.], z));
+        let p = fit(&[axis], 1e-7).unwrap();
+        assert_eq!((p.slides, p.turns), (1, 1));
+        assert_eq!(apply_point(&p.matrix, origin), [30., 0., 0.]);
+        let p = fit(&[axis, flat, seat], 1e-7).unwrap();
+        assert_eq!((p.slides, p.turns), (0, 0));
+        assert_eq!(apply_point(&p.matrix, x), [30., 1., 6.]);
+        let wrong = (Point(origin), Point([40., 0., 6.]));
+        assert!(fit(&[axis, flat, seat, wrong], 1e-7).is_none());
+        assert!(fit(&[seat, axis, flat, seat], 1e-7).is_some());
+        assert!(fit(&[axis, (seat.0, seat.1.reversed())], 1e-7).is_none());
+        assert!(fit(&[(Point(origin), Line(x, z))], 1e-7).is_none());
+        assert!(fit(&[(Point(origin), Point([f64::NAN; 3]))], 1e-7).is_none());
+        assert!(fit(&[(Line(x, origin), Line(y, z))], 1e-7).is_none());
+    }
+
+    #[test]
+    fn rigid_matches_infer_roll_from_distinct_points_and_parallel_lines() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        for pairs in [
+            vec![
+                (Point(origin), Point(origin)),
+                (Point(x), Point(y)),
+                (Point(z), Point(z)),
+            ],
+            vec![(Point(x), Point(y)), (Line(origin, z), Line(origin, z))],
+            vec![(Line(origin, z), Line(origin, z)), (Line(x, z), Line(y, z))],
+        ] {
+            let p = fit(&pairs, 1e-7).unwrap();
+            assert_eq!(p.turns, 0);
+            assert_eq!(apply_point(&p.matrix, x), y);
+            assert_eq!(apply_point(&p.matrix, z), z);
+        }
+        let p = fit(
+            &[(Point(origin), Point(x)), (Point(x), Point(origin))],
+            1e-7,
+        )
+        .unwrap();
+        assert_eq!((p.slides, p.turns), (0, 1));
+        assert!(vector::length(apply_point(&p.matrix, x)) < 1e-12);
+        assert!(fit(&[(Point(origin), Point(x)), (Point(x), Point(x))], 1e-7).is_none());
+    }
+
+    #[test]
     fn recentring_encloses_a_displacement_smaller_than_one_ulp() {
         let far = 9e11;
         let small = 2.5e-5;
