@@ -164,18 +164,20 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
         let v = |k: &str| p.get(k).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(Vec3::from);
         return v("normal").and_then(|n| Plane::from_normal(v("origin").unwrap_or(Vec3::ZERO), n)).ok_or_else(|| tr!("section.refs_tip").into());
     }
-    let frame = resolve(s, items, placement)?;
     // Only the viewport can reuse the previous cut. Save and Apply require complete picks.
     let previous = if preview && placement.replace.is_some() && !items.is_empty() { placement.last } else { None };
-    frame.or(previous).ok_or_else(|| {
-        if items.is_empty() {
+    match (resolve(s, items, placement), previous) {
+        (Ok(Some(frame)), _) => Ok(frame),
+        (_, Some(last)) => Ok(last),
+        (Err(why), None) => Err(why),
+        (Ok(None), None) => Err(if items.is_empty() {
             tr!("section.refs_tip").into()
         } else if items.iter().any(|i| matches!(reference(s, i), Some(Reference::Axis(_)))) {
             tr!("section.refs_line").into()
         } else {
             tr!("section.refs_points").into()
-        }
-    })
+        }),
+    }
 }
 
 pub(super) fn remove(d: &mut Dialog, row: usize) {
@@ -200,7 +202,12 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
     let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
     let mut items = sels(d, 0).to_vec();
     if let Some(i) = items.iter().position(|x| selection::same_item(x, &sel)) {
-        items.remove(i);
+        // A lone plane or flat face still takes the latest pick, including its position.
+        if items.len() == 1 && matches!(reference(s, &sel), Some(Reference::Support(_))) {
+            items[i] = sel;
+        } else {
+            items.remove(i);
+        }
     } else {
         if matches!(reference(s, &sel), Some(Reference::Support(_)))
             && let Some(i) = items.iter().position(|x| matches!(reference(s, x), Some(Reference::Support(_))))
