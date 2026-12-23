@@ -329,8 +329,8 @@ pub(crate) fn section_law(
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::station_setbacks)
-            .map(GnLaw::EqualSetback)
+            .and_then(ChamferDefinition::station_size)
+            .map(GnLaw::from)
             .or_else(|| shared.map(GnLaw::SharedProfile))),
     }
 }
@@ -2230,11 +2230,7 @@ impl GnSectionFsg {
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
         // A chamfer held at every station is proved either way (T-7073): its stations are
         // solved from the feet's normals, which sampling the rails does not check
-        if k.uncertified()
-            && chamfer
-                .and_then(ChamferDefinition::station_setbacks)
-                .is_none()
-        {
+        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2266,7 +2262,8 @@ impl GnSectionFsg {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
+        let uncertified =
+            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,

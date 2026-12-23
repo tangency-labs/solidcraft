@@ -178,6 +178,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Direction as NurbDirection;
 use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::procedural_blend::chamfer::StationSize;
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabled};
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
@@ -1436,12 +1437,21 @@ impl ConstantDistanceFs {
         // Not upstream (T-7073): two different setbacks held at every station. The radius is
         // rail 0's offset, `r1(p)`, and rail 1's is `rho(p)` times it, `p = nF . nG`; `rho` and
         // its derivative `drho` enter the centre's rows (`(1, 0)` otherwise).
-        let unequal = match self.solver.station_setbacks() {
-            Some([a, b]) if a != b => Some([a, b]),
-            _ => None,
+        let unequal = self.solver.station_size().filter(|size| !size.one_offset());
+        let tangent = |_| {
+            SolidError::blend_trace(
+                OP_CD_JAC,
+                TraceFailure::EdgeFacesTangent {
+                    dot: Some(n_f.dot(n_g)),
+                },
+            )
         };
         let (rho, drho) = match unequal {
-            Some([a, b]) => {
+            Some(StationSize::Angle(held)) => {
+                let ([r0, r1], [d0, d1]) = held.station_offsets(n_f.dot(n_g)).map_err(tangent)?;
+                (r1 / r0, (d1 * r0 - r1 * d0) / (r0 * r0))
+            }
+            Some(StationSize::Setbacks([a, b])) => {
                 let p = n_f.dot(n_g);
                 let den = b + p * a;
                 ((a + p * b) / den, (b * b - a * a) / (den * den))
@@ -1452,20 +1462,13 @@ impl ConstantDistanceFs {
         // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
         let diff2 = diff1 + radius * (n_f - rho * n_g);
 
-        let (value, row, diverged) = if let Some([a, b]) = unequal {
-            let ([target, _], [dr_dp, _]) =
-                crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                    [a, b],
-                    n_f.dot(n_g),
-                )
-                .map_err(|_| {
-                    SolidError::blend_trace(
-                        OP_CD_JAC,
-                        TraceFailure::EdgeFacesTangent {
-                            dot: Some(n_f.dot(n_g)),
-                        },
-                    )
-                })?;
+        let (value, row, diverged) = if let Some(size) = unequal {
+            let ([target, other], [dr_dp, _]) = size.offsets(n_f.dot(n_g)).map_err(tangent)?;
+            let widest = match size {
+                StationSize::Setbacks([a, b]) => a.max(b),
+                // the chord is no longer than the ball's two radii together
+                StationSize::Angle(held) => held.distance.max(target + other),
+            };
             (
                 radius - target,
                 (
@@ -1475,7 +1478,7 @@ impl ConstantDistanceFs {
                     -dr_dp * n_f.dot(unit_n_g_dv),
                     1.0,
                 ),
-                diff1.length() > 20.0 * a.max(b),
+                diff1.length() > 20.0 * widest,
             )
         } else if let Some(setback) = self.solver.station_setback() {
             let (target, dr_dp) = equal_setback_radius(setback, [n_f, n_g])?;
@@ -1640,7 +1643,7 @@ impl ConstantDistanceFs {
         // For equal setbacks the radius is d cot(phi / 2), unbounded as the
         // normal separation phi decreases to zero. The reference wedge only
         // seeds the solve, so retain the whole nonnegative finite range.
-        let upper = if self.solver.station_setbacks().is_some() {
+        let upper = if self.solver.station_size().is_some() {
             f64::MAX
         } else {
             self.distance * 10.0

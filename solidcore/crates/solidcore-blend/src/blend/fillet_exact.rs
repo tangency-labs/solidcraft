@@ -2213,12 +2213,12 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.station_setbacks().is_some() => {
+        Some(c) if c.station_size().is_some() => {
             // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
-            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            let local = c.at_wedge(feet_wedge()?)?;
             if !local.holds(offsets) {
                 let own = local.offsets()?;
                 if own.iter().zip(offsets).any(|(a, b)| {

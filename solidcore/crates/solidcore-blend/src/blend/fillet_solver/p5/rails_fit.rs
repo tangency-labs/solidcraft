@@ -1431,7 +1431,7 @@ impl FilletSolver {
                                 },
                                 _ => None,
                             };
-                            let one_side_edge = solver.solver().station_setbacks().is_some()
+                            let one_side_edge = solver.solver().station_size().is_some()
                                 && !left.is_empty()
                                 && left_edge.is_some()
                                 && left_edge == came_edge;

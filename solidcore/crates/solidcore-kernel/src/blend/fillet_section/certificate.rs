@@ -201,6 +201,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 pub use crate::nurbs::curve_enclosure::{
     curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
 };
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -432,9 +433,21 @@ pub enum GnLaw<'a> {
     /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
     /// wedge of the two current feet.
     EqualSetback([f64; 2]),
+    /// A distance along one face and the angle to it, measured at the wedge of the two current
+    /// feet.
+    HeldAngle(HeldAngle),
     /// A constant ball on supports of one height profile: the stations close on the
     /// profiles' parameters ([`super::shared_profile`]).
     SharedProfile(SharedProfile),
+}
+
+impl From<StationSize> for GnLaw<'_> {
+    fn from(size: StationSize) -> Self {
+        match size {
+            StationSize::Setbacks(d) => Self::EqualSetback(d),
+            StationSize::Angle(held) => Self::HeldAngle(held),
+        }
+    }
 }
 
 impl<'a> GnLaw<'a> {
@@ -456,6 +469,7 @@ impl<'a> GnLaw<'a> {
         match *self {
             Self::Curve { .. } => None,
             Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::HeldAngle(held) => Some(StationRule::HeldAngle(held)),
             Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }

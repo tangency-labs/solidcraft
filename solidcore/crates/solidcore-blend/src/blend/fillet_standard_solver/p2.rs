@@ -4176,7 +4176,9 @@ impl super::p1::LinearCrossSectionFsg {
         use crate::blend::fillet_standard_solver::touch_circle::{
             corner_angle, fillet_curve_corners,
         };
-        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+        use crate::surface::procedural_blend::chamfer::{
+            ChamferDefinition, ChamferSize, StationSize,
+        };
         use crate::surface::surface::SurfaceKind;
         let [rail1, rail2] = rails;
         // a centre line or a rail of no length: the stations along it are one, built as
@@ -4203,11 +4205,11 @@ impl super::p1::LinearCrossSectionFsg {
         // within the tolerance of the round (the certificate encloses no chord on a round by its
         // definition). There is no other way to build that chamfer (`NetNotCertified`), and one of
         // one offset beside a round is built as before
-        let held = ball
-            .chamfer
-            .and_then(ChamferDefinition::station_setbacks)
-            .is_some();
-        let mut on_net = false;
+        let held = ball.chamfer.and_then(ChamferDefinition::station_size);
+        // a distance and an angle held at every station have no record: that chamfer's face is
+        // its net wherever it lies
+        let mut on_net = matches!(held, Some(StationSize::Angle(_)));
+        let held = held.is_some();
         let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
             SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
                 on_net = true;
@@ -4286,10 +4288,11 @@ impl super::p1::LinearCrossSectionFsg {
                 let Some(c) = ball.chamfer else {
                     return Ok(None);
                 };
-                let sizes = if planes {
-                    ChamferDefinition::new(c.size, wedge)?
-                } else {
-                    c.at_every_station()?
+                let sizes = match c.station_size() {
+                    Some(StationSize::Angle(_)) if planes => c.at_wedge(wedge)?,
+                    _ if planes => ChamferDefinition::new(c.size, wedge)?,
+                    Some(_) => c,
+                    None => c.at_every_station()?,
                 };
                 (sizes.offsets()?, sizes)
             }

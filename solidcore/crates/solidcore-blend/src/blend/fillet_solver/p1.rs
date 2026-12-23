@@ -516,7 +516,7 @@ impl FilletSurfaceGenerator {
             if ball
                 .chamfer
                 .and_then(
-                    crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks,
+                    crate::surface::procedural_blend::chamfer::ChamferDefinition::station_size,
                 )
                 .is_some()
             {
@@ -826,6 +826,15 @@ impl FilletSolver {
         )
     }
 
+    /// What a constant-distance solver traces a chamfer by at every station: its setbacks, or
+    /// its distance and angle.
+    pub(crate) fn station_size(
+        &self,
+    ) -> Option<crate::surface::procedural_blend::chamfer::StationSize> {
+        self.chamfer
+            .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_size)
+    }
+
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station,
     /// the station's offset ratio at the point `tsect` (rail 1's offset over rail 0's, from the
     /// dot of the rails' surfaces' inward normals at its two (u, v)), kept in its second user
@@ -839,12 +848,9 @@ impl FilletSolver {
     /// Those of the normals' evaluations.
     pub(crate) fn stamp_station_ratio(&mut self, k: &Kernel, tsect: &mut TsectPnt) -> Result<()> {
         use crate::intersect::surface_intersector::p1::SrfIndex;
-        let Some(setbacks @ [a, b]) = self.station_setbacks() else {
+        let Some(size) = self.station_size().filter(|size| !size.one_offset()) else {
             return Ok(());
         };
-        if a == b {
-            return Ok(());
-        }
         let mut inward = [Vec3::ZERO; 2];
         for (rail, (normal, at)) in inward
             .iter_mut()
@@ -864,10 +870,7 @@ impl FilletSolver {
                 orientation * surface.evaluate_normal_extending(k, at, Side::Left, Side::Left)?;
         }
         let p = inward[0].dot(inward[1]);
-        let ([r1, r2], _) =
-            crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                setbacks, p,
-            )?;
+        let ([r1, r2], _) = size.offsets(p)?;
         self.station_ratio = r2 / r1;
         if let Some(slot) = tsect.user_doubles.get_mut(1) {
             *slot = self.station_ratio;
@@ -878,7 +881,7 @@ impl FilletSolver {
     /// The station's offset ratio a point found by the solve carries
     /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
     pub(crate) fn station_ratio_of(&self, tsect: &TsectPnt) -> Option<f64> {
-        if !self.station_setbacks().is_some_and(|[a, b]| a != b) {
+        if !self.station_size().is_some_and(|size| !size.one_offset()) {
             return None;
         }
         tsect
@@ -890,7 +893,7 @@ impl FilletSolver {
 
     /// Reject a Newton trial outside the equal-setback radius domain.
     pub(crate) fn check_station_radius(&self, radius: f64, op: &'static str) -> Result<()> {
-        if self.station_setbacks().is_some() && !(radius.is_finite() && radius >= 0.0) {
+        if self.station_size().is_some() && !(radius.is_finite() && radius >= 0.0) {
             return Err(SolidError::invalid_input(
                 op,
                 "the equal-setback radius must be finite and nonnegative",
@@ -3499,7 +3502,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
     }
 
     fn constraint(&mut self, k: &Kernel, radius: f64, uv: Point2, other_uv: Point2) -> Result<f64> {
-        if let Some(setbacks) = self.solver.station_setbacks() {
+        if let Some(size) = self.solver.station_size() {
             let mut inward = [Vec3::ZERO; 2];
             for ((normal, rail), (uv, orientation)) in inward
                 .iter_mut()
@@ -3518,16 +3521,12 @@ impl<'a> FindClippedRadiusEfo<'a> {
             // the radius is rail 0's offset (T-7073): its target at these normals, and rail 1's
             // ratio to it for the next offsets
             let p = inward[0].dot(inward[1]);
-            let ([r1, r2], _) =
-                crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                    setbacks, p,
+            let ([r1, r2], _) = size.offsets(p).map_err(|_| {
+                SolidError::blend_trace(
+                    "blend::fillet_solver::p1::FindClippedRadiusEfo::constraint",
+                    crate::error::blend::TraceFailure::EdgeFacesTangent { dot: Some(p) },
                 )
-                .map_err(|_| {
-                    SolidError::blend_trace(
-                        "blend::fillet_solver::p1::FindClippedRadiusEfo::constraint",
-                        crate::error::blend::TraceFailure::EdgeFacesTangent { dot: Some(p) },
-                    )
-                })?;
+            })?;
             self.solver.station_ratio = r2 / r1;
             Ok(radius - r1)
         } else {

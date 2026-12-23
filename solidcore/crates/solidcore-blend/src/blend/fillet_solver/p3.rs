@@ -463,7 +463,7 @@ impl FilletSolver {
             if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
-                let stationwise = ops.solver().station_setbacks().is_some();
+                let stationwise = ops.solver().station_size().is_some();
                 let target_distance = ops.constant_distance()?;
                 let mut efo = FindClippedRadiusEfo::new(
                     ops.solver_mut(),
