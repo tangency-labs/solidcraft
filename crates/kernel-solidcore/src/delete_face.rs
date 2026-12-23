@@ -157,10 +157,41 @@ fn curved_neighbour(rec: &Brep, del: &BTreeSet<usize>, takes: impl Fn(usize) -> 
     found.into_iter().next()
 }
 
+/// The radius a face rounds with: a cylinder's, a ball's, or a torus's tube.
+fn round_radius(rec: &Brep, f: usize) -> Option<f64> {
+    match surf_of(rec, f)? {
+        Surf::Cylinder { r, .. } | Surf::Sphere { r, .. } | Surf::Torus { r, .. } => Some(r),
+        _ => None,
+    }
+}
+
+/// A curved face left out of a picked chain that carries it on: it meets a picked face tangentially
+/// along their edge, and is no wider a round than the picked ones (a curved wall a round is
+/// tangent to is not one of them). As `(f, by)`, the lowest first.
+fn next_in_chain(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<(usize, usize)> {
+    // A free-form round has no radius to compare by, so the picked ones that have one decide.
+    let picked: Vec<f64> = del.iter().filter_map(|&d| round_radius(rec, d)).collect();
+    let alike = |f: usize| round_radius(rec, f).is_none_or(|a| picked.is_empty() || picked.iter().any(|b| (a - b).abs() <= 1e-6 * a.max(1.0)));
+    let mut found: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+    for (e, edge) in rec.edges.iter().enumerate() {
+        let faces = faces_of(edge);
+        for &f in faces.iter().filter(|&&f| !del.contains(&f) && !matches!(surf_of(rec, f), Some(Surf::Plane { .. }))) {
+            found.extend(faces.iter().filter(|&&d| del.contains(&d) && alike(f)).map(|&d| (f, d, e)));
+        }
+    }
+    found.into_iter().find(|&(_, _, e)| crate::blend::smooth_joins(body, &[e]).is_ok_and(|s| s.first() == Some(&true))).map(|(f, d, _)| (f, d))
+}
+
 /// The refusal for a gap that a curved neighbour `f` of face `by` cannot close.
-fn curved_refusal(rec: &Brep, del: &BTreeSet<usize>, by: usize, f: usize) -> KernelError {
+fn curved_refusal(body: &Body, rec: &Brep, del: &BTreeSet<usize>, by: usize, f: usize) -> KernelError {
+    let next = (round_chain(rec, del)).then(|| next_in_chain(body, rec, del)).flatten();
+    let (f, by) = next.unwrap_or((f, by));
     let reason = if matches!(surf_of(rec, by), Some(Surf::Plane { .. })) {
         "healing this selection requires planar neighbours to close the gap. If a feature created the selected face, edit that feature in the timeline".to_owned()
+    } else if next.is_some() {
+        format!(
+            "face {f} may be a round or chamfer of this chain too: include it, or take off the feature that made the selected faces in the timeline"
+        )
     } else if round_chain(rec, del) {
         // Several curved faces are already picked: asking for "all the round faces" would be a
         // guess (they may be all there are), so say what is known: nothing could be removed.
@@ -823,7 +854,7 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     }
     let takes = |f: usize| gap.as_ref().is_ok_and(|g| g.takes(f));
     if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
-        let refused = curved_refusal(&rec, &del, by, f);
+        let refused = curved_refusal(body, &rec, &del, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
@@ -2927,6 +2958,26 @@ mod tests {
         assert!(e.contains("no round or chamfer could be taken off"), "{e}");
         assert!(!e.contains("worth adding") && !e.contains("select all the round faces"), "{e}");
         assert!(!e.contains("is only") && !e.contains("Include face"), "no face is offered as a round: {e}");
+    }
+
+    /// Two of the three tangent rounds round a corner picked: the refusal names the third.
+    #[test]
+    fn deleting_two_of_three_tangent_rounds_names_the_third() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let cornered = fillet(&plate, &[Vec3::new(40.0, 0.0, 5.0)], 8.0).unwrap();
+        let top = [Vec3::new(20.0, 0.0, 10.0), Vec3::new(37.657, 2.343, 10.0), Vec3::new(40.0, 20.0, 10.0)];
+        let rounded = fillet(&cornered, &top, 2.0).unwrap();
+        let record = crate::brep_record(&rounded).unwrap();
+        // The corner's round is a free-form face (no `Surf`), the two straight ones cylinders.
+        let rounds: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| crate::offset::surf_of(&record, i).is_none() || super::round_radius(&record, i).is_some_and(|r| (r - 2.0).abs() < 1e-6))
+            .collect();
+        assert_eq!(rounds.len(), 3, "{rounds:?}");
+        for left_out in &rounds {
+            let picked: Vec<usize> = rounds.iter().copied().filter(|f| f != left_out).collect();
+            let e = delete_faces(&rounded, &picked).unwrap_err().to_string();
+            assert!(e.contains(&format!("face {left_out} may be a round or chamfer of this chain too")), "{picked:?}: {e}");
+        }
     }
 
     /// The body of the profile `(r, z)` turned about the z axis.
