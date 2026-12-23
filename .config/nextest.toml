@@ -28,6 +28,7 @@ not (
     | (package(solidcraft-kernel-solidcore) & test(=tests::boolean_identity_on_tangent_primitives))
     | (package(solidcraft-kernel-solidcore) & test(=tspline::tests::hostile_tsplines_never_panic))
     | (package(solidcraft-kernel-solidcore) & binary(boolean_props))
+    | (package(solidcraft-kernel-solidcore) & binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     | (package(solidcraft-engine) & binary(atomic_commands))
     | (package(solidcraft-ui-egui) & binary(scenarios) & test(=acceptance_sensor_enclosure))
     | (package(solidcraft-engine) & (
@@ -64,7 +65,6 @@ not (
         | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
         | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
-        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
@@ -111,7 +111,6 @@ not (
         | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
         | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
-        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
