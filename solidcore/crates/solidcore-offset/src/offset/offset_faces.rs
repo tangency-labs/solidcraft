@@ -481,6 +481,58 @@ fn joined_without_splits(k: &mut Kernel, b: &mut Brep, keep: &[EdgeId]) -> Resul
     Ok(crate::error::ignored(joined)?.unwrap_or(false))
 }
 
+/// Removes non-kept dangling slit edges (same face and same loopuse on both sides, with a
+/// degree-1 dead-end vertex inside the face) left behind when a single pass of
+/// [`remove_topological_edges_and_vertices`] or [`remove_splits_of_one_surface`] merged two
+/// extension patches into the same wall after already visiting the split edge between them.
+///
+/// # Errors
+///
+/// A cancellation or an unported call; those of the topology queries and edge removal.
+fn remove_exposed_slit_edges(k: &mut Kernel, b: &mut Brep, keep: &[EdgeId]) -> Result<()> {
+    use crate::topology::edgeuse::p1 as eu1;
+
+    loop {
+        k.check_cancelled(OP)?;
+        let mut has_slit = false;
+        for &e in b.edge_list() {
+            if keep.contains(&e) {
+                continue;
+            }
+            let Some(primary) = primary_edgeuse(b, e)? else {
+                continue;
+            };
+            let Some(radial) = eu1::radial(b, primary)? else {
+                continue;
+            };
+            if eu1::face(b, primary)? != eu1::face(b, radial)?
+                || eu1::loopuse(b, primary)? != eu1::loopuse(b, radial)?
+            {
+                continue;
+            }
+            let (va, vb) = edge::start_end_vertices(b, e)?;
+            let dead_end = |v: Option<VertexId>| -> Result<bool> {
+                match v {
+                    Some(v) => Ok(vertex::edges(b, v, None)?.len() == 1),
+                    None => Ok(false),
+                }
+            };
+            if dead_end(va)? || dead_end(vb)? {
+                has_slit = true;
+                break;
+            }
+        }
+        if !has_slit {
+            return Ok(());
+        }
+        let before = b.edge_list().len();
+        remove_topological_edges_and_vertices(k, b, Some(keep), None)?;
+        if b.edge_list().len() >= before {
+            return Ok(());
+        }
+    }
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -4450,6 +4502,7 @@ impl OffsetFacesExecutive {
             } else {
                 remove_splits_of_one_surface(k, b, Some(&keep), None)?;
             }
+            remove_exposed_slit_edges(k, b, &keep)?;
             b.refresh_cached_topology();
             // as SmApiRemoveFillet's defeature: the rebuilt body valid, and taken in afresh
             let valid = {

@@ -17979,3 +17979,114 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }
+
+/// #13802 / PR #35173 review (`offset.json`): a tall cone revolved around `-Z` (as `solid.cone`
+/// builds it) cut by a slightly tilted box grazing its `+X` seam, rounded along the top rim, and
+/// then extended outward by offsetting its cone wall (`+0.1 mm`). Relocating the seam into the cut
+/// wedge keeps the single `[5, 9, 6]` cut cone and single `[6, 12, 8]` round, and removing
+/// newly-exposed slit edges after `take_off` lets `Offset Face` rebuild cleanly at the relocated
+/// seam angle as well as turned seam angles inside the cut wedge (matching the `+Z`-revolved
+/// geometry's volume and face count).
+#[test]
+fn cut_cone_near_seam_round_and_offset_face() {
+    use solidcore_ops::offset::offset_faces_with;
+    use solidcore_ops::sweep::{revolve, Curve};
+
+    all_fixes();
+
+    let run = |axis_z: f64, pre_rot_rad: Option<f64>| -> ([usize; 3], f64) {
+        let profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [2.5, 0.0, 120.0],
+            },
+            Curve::Line {
+                start: [2.5, 0.0, 120.0],
+                end: [0.0, 0.0, 120.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 120.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let cone = revolve(
+            &profile,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, axis_z],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        if let Some(ang) = pre_rot_rad {
+            cone.transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], ang).unwrap(),
+            )
+            .unwrap();
+        }
+        let cone = round_tripped(&cone);
+        let cutter = round_tripped(&make_box([2.0, 0.001, -5.0], [98.0, 100.0, 130.0]).unwrap());
+        cutter
+            .transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 120.0], [1.0, 0.0, 0.0], -1e-4)
+                    .unwrap(),
+            )
+            .unwrap();
+        let cutter = round_tripped(&cutter);
+
+        let cut = boolean(cone, cutter, BooleanOp::Subtract)
+            .expect("cut cone near seam must succeed")
+            .expect("cut cone leaves a solid");
+        assert_eq!(cut.counts().unwrap(), [5, 9, 6]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "cut invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let top_edge = common::edge_at(&cut, [0.0, -2.5, 120.0]);
+        blend(
+            &cut,
+            Blend::Round,
+            &[top_edge],
+            &[0.25],
+            &[],
+            Corners::Filled,
+        )
+        .expect("rounding top edge must succeed");
+        assert_eq!(cut.counts().unwrap(), [6, 12, 8]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "round invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let (_, order) = cut.to_record().unwrap();
+        let wall = cut
+            .face_at(&order, [0.0, -3.75, 60.0], 0.1)
+            .unwrap()
+            .expect("pick cone wall");
+        offset_faces_with(&cut, &order, &[wall], 0.1, Contract::Closed)
+            .expect("offsetting cut+rounded cone wall must succeed");
+        let counts = cut.counts().unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "offset invalid: {}", report.text);
+        (counts, cut.volume(1e-7).unwrap())
+    };
+
+    let (counts_pos, v_pos) = run(1.0, Some(PI / 16.0));
+    let (counts_neg_default, v_neg_default) = run(-1.0, None);
+    let (counts_neg_turned, v_neg_turned) = run(-1.0, Some(PI / 8.0));
+    for (label, counts, v) in [
+        ("negZ_default", counts_neg_default, v_neg_default),
+        ("negZ_turned", counts_neg_turned, v_neg_turned),
+    ] {
+        assert_eq!(
+            counts, counts_pos,
+            "{label}: counts {counts:?} differ from +Z reference {counts_pos:?}"
+        );
+        assert!(
+            (v - v_pos).abs() < 1e-3,
+            "{label}: volume {v} differs from +Z reference {v_pos}"
+        );
+    }
+}
