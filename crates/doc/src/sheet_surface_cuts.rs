@@ -1293,8 +1293,7 @@ fn across_laps(sk: &SurfaceSheet, p: usize, g: Region2, rips: &[(usize, Seg2)], 
                 continue;
             }
             for (lo, hi) in crate::sheet_surface_features::reaches(&g, &band) {
-                let corners = [band.start + band.way * lo, band.start + band.way * hi, band.inner(hi), band.inner(lo)];
-                laps.push(Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() });
+                laps.push(band.stretch(lo, hi));
             }
         }
     }
@@ -1365,15 +1364,11 @@ pub(crate) fn cuts_overlap(sk: &SurfaceSheet, p: usize, material: &[Region2], g:
                 }
                 continue;
             };
-            let across = |lo: f64, hi: f64| {
-                let corners = [band.start + band.way * lo, band.start + band.way * hi, band.inner(hi), band.inner(lo)];
-                Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() }
-            };
-            let overlap = both(&[across(0.0, band.length)], material, BoolOp::Intersect)?;
+            let overlap = both(&[band.stretch(0.0, band.length)], material, BoolOp::Intersect)?;
             let taken = both(&overlap, cut, BoolOp::Intersect)?;
             // What the overlap loses beside the stretches of the rip's edge the outline loses.
             let edge = crate::sheet_surface_features::LapBand { cut: 0.0, ..band };
-            let beside: Vec<Region2> = crate::sheet_surface_features::reaches(g, &edge).into_iter().map(|(lo, hi)| across(lo, hi)).collect();
+            let beside: Vec<Region2> = crate::sheet_surface_features::reaches(g, &edge).into_iter().map(|(lo, hi)| band.stretch(lo, hi)).collect();
             let lost = if beside.is_empty() { Vec::new() } else { both(&overlap, &beside, BoolOp::Intersect)? };
             let differ = |a: &[Region2], b: &[Region2]| -> std::result::Result<bool, String> {
                 Ok(!a.is_empty() && if b.is_empty() { area(a) > slack } else { area(&both(a, b, BoolOp::Cut)?) > slack })
@@ -2480,7 +2475,7 @@ fn onto_panels(
             o.near.iter().chain(&o.far).cloned().chain(o.near_floors.iter().chain(&o.far_floors).map(|x| x.1.clone())).collect::<Vec<_>>()
         };
         let mut before_parts = all(&before);
-        before_parts.extend(double_countersink_footprint(&before.countersinks, std::slice::from_ref(&panel.region), t, tol)?);
+        before_parts.extend(double_countersink_footprint(&before.countersinks, std::slice::from_ref(&sight), t, tol)?);
         let footprint = union(before_parts, tol).map_err(|e| e.to_string())?;
         // What the cuts across joints took here is theirs, read with them, not here: a region
         // that lies within theirs, by the planar booleans (none of its area left outside them).

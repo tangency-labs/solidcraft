@@ -1639,6 +1639,28 @@ fn two_cuts_in_one_overlap_each_take_what_they_cover() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "folded again: {} vs {want}", exact_volume(&s));
 }
 
+/// Two countersinks from either side of the wall that meet in the same overlap, or across the end of
+/// the wall's outline, leave metal between them that neither face shows. A cut 2 mm by 10 mm over
+/// both takes it too: all it takes is the holes' and 2 · 10 · 2.5 = 50 mm³ of the sheet as it was.
+#[test]
+fn a_cut_over_opposing_countersinks_in_an_overlap_takes_the_metal_between_them() {
+    let v0 = exact_volume(&overlapping_tray());
+    for (y, cs) in [(83.9, 1.2), (82.4, 1.6)] {
+        let mut s = overlapping_tray();
+        for (x, way, z) in [(105.0, -1.0, 24.6), (102.5, 1.0, 25.4)] {
+            let hole = json!({"position": [x, y, z], "direction": [way, 0, 0], "type": "countersink", "diameter": 0.4,
+                "cs_diameter": cs, "cs_angle": "90 deg", "depth": 2.5});
+            run(&mut s, "solid.hole", hole);
+        }
+        run(&mut s, "sketch.create", json!({"name": "Cut", "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y - 1.0, 20], "p1": [y + 1.0, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        let lost = v0 - exact_volume(&s);
+        assert!((lost - 50.0).abs() < 1e-6 * v0, "countersinks at y {y}: the sheet lost {lost} of 50");
+    }
+}
+
 /// A cut in the same overlap drawn on the unfolded sheet, x 120..130 by y 83..85, square through
 /// T = 2.5: flat, the sheet loses 2.5 · 20 = 50 mm³, and the wall's flat part keeps its thickness,
 /// so folded again it has lost the same.
