@@ -1268,14 +1268,21 @@ fn each_pcurve(
     Ok(out)
 }
 
-/// A producer's own pcurve on the use's interval (within 10⁻⁹ of its magnitude, the schema's
-/// slack for a linear remap's rounding). Its structure is checked by the caller, as a record.
+/// Whether a pcurve on `[a, b]` is on its edge's interval `[t0, t1]`: within 10⁻⁹ of its
+/// magnitude, the schema's slack for a linear remap's rounding.
+#[must_use]
+pub fn on_edge_interval([a, b]: [f64; 2], [t0, t1]: [f64; 2]) -> bool {
+    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
+    (a - t0).abs() <= slack && (b - t1).abs() <= slack
+}
+
+/// A producer's own pcurve on the use's interval ([`on_edge_interval`]). Its structure is checked by
+/// the caller, as a record.
 fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     let [a, b] = c
         .interval()
         .ok_or_else(|| Error::Invalid("given pcurve: no interval".into()))?;
-    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
-    if (a - t0).abs() > slack || (b - t1).abs() > slack {
+    if !on_edge_interval([a, b], [t0, t1]) {
         return Err(Error::Invalid(format!(
             "given pcurve on [{a}, {b}], its edge on [{t0}, {t1}]"
         )));
