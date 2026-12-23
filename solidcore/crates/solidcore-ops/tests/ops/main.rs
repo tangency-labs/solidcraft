@@ -29,6 +29,8 @@ mod blend_crossing;
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
+#[path = "../blend_pinched_chamfer_rail.rs"]
+mod blend_pinched_chamfer_rail;
 #[path = "../blend_room.rs"]
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
@@ -129,6 +131,8 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_over_features.rs"]
+mod offset_over_features;
 #[path = "../offset_split_step.rs"]
 mod offset_split_step;
 #[path = "../offset_surface.rs"]
@@ -153,8 +157,12 @@ mod proof_reuse;
 mod railed;
 #[path = "../rebuild_within.rs"]
 mod rebuild_within;
+#[path = "../relief.rs"]
+mod relief;
 #[path = "../rib_tip_rounds.rs"]
 mod rib_tip_rounds;
+#[path = "../round_end_across_a_smooth_run.rs"]
+mod round_end_across_a_smooth_run;
 #[path = "../round_ending_at_a_slight_bend.rs"]
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]

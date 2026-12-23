@@ -528,6 +528,21 @@ makes is a *group*.
 - **Elsewhere:** folder, node.
 - **For translators:** not a group and not a folder on disk.
 
+### Form Extrude
+
+A command that starts a Form from one closed, flat profile by moving the profile along the normal
+of its plane.
+
+The Form's cage follows the profile until it is sculpted, as a Form Pipe follows its path. Compare
+Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage to sculpt.
+
+- **In SolidCraft:** `form.extrude` with `distance`, `symmetric`, `segments`, `layers`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {extrude: …}` beside
+  its source.
+- **Don't use:** Form sweep, cage extrude (for this command).
+- **Elsewhere:** extrude in a freeform or subdivision workspace.
+- **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.
@@ -544,6 +559,14 @@ along, and so does a support that Match or a Form Surface follows.
 - **Elsewhere:** freeze, pin.
 - **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
   by Unfreeze.
+
+### full round
+
+A fillet that replaces a whole end face with a round tangent to the original end and both sides.
+On a bar with parallel sides, the radius is half the distance between the sides.
+
+In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
+The three face picks are a side, the end to round and the opposite side, in that order.
 
 ### gather radius
 
@@ -792,7 +815,10 @@ A record of a *material*'s engineering values, each with its source and the cond
 measured under.
 
 A card is checked when it is read and never changes the density used for mass. Schema 2 adds a
-*value basis*, a direction and a test method to each value, and more kinds of value.
+*value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
+adds the design values of wrought metal: grain directions across the rolling direction,
+compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
+range a value holds for.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
