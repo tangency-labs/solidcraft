@@ -997,7 +997,16 @@ pub enum CornerPick {
     Intersection { a: LinePick, b: LinePick },
     /// The middle of a straight edge: the edge (#32542).
     Midpoint(EdgePick),
+    /// The outermost point of a circle or an arc along the dimension's direction, or against it:
+    /// the edge and the side (#35223). A point there may also be another body's corner, or lie on
+    /// two arcs; this keeps the one picked. Named by [`Document::corner_reference_along`] only,
+    /// which has the direction.
+    Extreme { edge: EdgePick, side: Extreme },
 }
+
+/// Why an outermost point can't be named where the pick is.
+const EXTREME_NEEDS_DIRECTION: &str = "a circle's or an arc's outermost point is named only by drawing.dimension.add or a set's new \
+                                       targets, on a dimension measured horizontally, vertically or along a direction";
 
 impl Document {
     /// The edge `pick` names on `model` (this design's), on a body placed through the occurrences
@@ -1106,10 +1115,16 @@ impl Document {
     /// edge is no circle or arc, or neither it nor an edge that runs on from it round the same
     /// circle reaches that point.
     pub fn edge_extreme_point(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Option<Vec3> {
+        let point = self.extreme_of(model, pick, path, along, side).ok()?;
+        Lookup::new(self, model).extreme(&point, side, Some(along)).ok().map(|(at, _)| at)
+    }
+
+    /// The record of the outermost point, on `side` along `along`, of the edge `pick` names.
+    fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
-        let (body, edge) = picker.edge(pick).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
-        let point = BodyPoint {
+        let (body, edge) = picker.edge(pick)?;
+        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        Ok(BodyPoint {
             body,
             origin_feature,
             edges,
@@ -1118,8 +1133,7 @@ impl Document {
             extreme: Some(side),
             extreme_along: Some([along.x, along.y, along.z]),
             path: path.to_vec(),
-        };
-        Lookup::new(self, model).extreme(&point, side, Some(along)).ok().map(|(at, _)| at)
+        })
     }
 
     /// The flat face beside edge `pick` (on a body placed through `path`) that is square to the unit
@@ -1743,6 +1757,7 @@ impl Document {
                 (body, vec![edge])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
+            CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let midpoint = matches!(pick, CornerPick::Midpoint(_));
@@ -1786,6 +1801,8 @@ impl Document {
     /// against it: it is saved as that edge with `extreme` (#28247), never as the point. A corner
     /// at the point comes first, and otherwise the corner's refusal stands. A section's view, or a
     /// detail of one, names where its cut crosses an edge instead, so it finds no outermost point.
+    /// A pick that names the edge and the side ([`CornerPick::Extreme`]) is that edge's outermost
+    /// point, whatever else is there.
     pub fn corner_reference_along(
         &self,
         model: &Model,
@@ -1795,6 +1812,21 @@ impl Document {
         drawn: impl Fn(&str) -> bool,
         along: Option<Vec3>,
     ) -> Result<ModelPoint> {
+        if let CornerPick::Extreme { edge, side } = pick {
+            require(view.is_none_or(|v| v.cut.is_none()), || {
+                "a section view, or a detail of one, takes no outermost point: pick it on another view".into()
+            })?;
+            let along = along.ok_or_else(|| DocError::Invalid(EXTREME_NEEDS_DIRECTION.into()))?;
+            let point = self.extreme_of(model, edge, path, along, *side)?;
+            // It is found as it will be read, so an arc that stops short of that side is refused.
+            if let Err(status) = Lookup::new(self, model).extreme(&point, *side, Some(along)) {
+                return Err(DocError::Invalid(match status {
+                    Status::Lost(why, _) | Status::Unmeasurable(why) | Status::Failed(why) => why,
+                    _ => "its edge isn't found as one circle or arc".into(),
+                }));
+            }
+            return Ok(ModelPoint::Body(point));
+        }
         match (self.corner_reference_on(model, pick, path, view, &drawn), pick, along) {
             (Err(why), CornerPick::Point(at), Some(along)) if view.is_none_or(|v| v.cut.is_none()) => {
                 self.extreme_at(model, *at, path, &drawn, along).ok_or(why)

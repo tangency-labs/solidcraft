@@ -8656,6 +8656,68 @@ fn a_split_arcs_far_side_is_dimensioned_to_from_either_piece() {
     }
 }
 
+/// A side named by its edge keeps the arc picked where a point can't (#35223). A Ø10 pin in the
+/// doorstop's Ø10 hole puts two arcs at each side of the hole, about (20, 30): from the bottom edge
+/// the near side reads 30 - 5 = 25 and the far side 30 + 5 = 35, and with `R` at 8 they read 22 and
+/// 38. A section view takes no outermost point.
+#[test]
+fn a_holes_side_is_dimensioned_to_with_a_pin_in_it() {
+    let (mut s, front) = doorstop();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let pin = json!({"radius": "R", "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "new", "body_name": "Pin"});
+    run(&mut s, "solid.cylinder", pin);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let hole = stop_edge(&s, |p| (p.dist(Vec3::new(20.0, 0.0, 30.0)) - 5.0).abs() < 1e-6);
+    let side = |side: &str| json!({"extreme": {"body": "Stop", "index": hole}, "side": side});
+    let kind = |a: Value| json!({"linear": {"a": a, "b": [0, 0, 0], "direction": "vertical"}});
+    let near = add(&mut s, front, kind(side("low")));
+    reads_about(&near, 25.0);
+    let far = add(&mut s, front, kind(side("high")));
+    reads_about(&far, 35.0);
+    assert_eq!(far["record"]["kind"]["linear"]["a"]["body"], json!("Stop"), "{far}");
+    assert_eq!(far["record"]["kind"]["linear"]["a"]["extreme"], json!("high"), "{far}");
+
+    let line = json!({"kind": "full", "points": [[-5, 30], [45, 30]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [200, 60]}}));
+    let refused = s.execute(ADD, &json!({"view": section["view"], "kind": kind(side("high"))})).unwrap_err().to_string();
+    assert!(refused.contains("section view"), "{refused}");
+
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "8"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    for (added, value) in [(&near, 22.0), (&far, 38.0)] {
+        reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), value);
+    }
+}
+
+/// The arc picked keeps its dimension where another body's corner is exactly at its highest point
+/// (#35223): a block 40 wide and 30 high with a round top of radius `T` = 20, and a small block of
+/// its own with a corner at (20, 0, 50). The far side of the arc reads 30 + 20 = 50, and with `T`
+/// at 22 it reads 30 + 22 = 52, where the other body's corner stays at 50.
+#[test]
+fn an_arcs_far_side_isnt_taken_for_another_bodys_corner_there() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "T", "expression": "20", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "2*T", "width": 10, "height": 30, "body_name": "Stop"}));
+    let top = json!({"radius": "T", "height": 10, "base": ["T", 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", top);
+    let tag = json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 50], "operation": "new", "body_name": "Tag"});
+    run(&mut s, "solid.box", tag);
+    let (mut s, front) = drawn_from_the_front(s);
+    let arc = top_arcs(&s).into_iter().find(|&e| x_range(&s, e)[0] < 20.0 + 1e-6 && x_range(&s, e)[1] > 20.0 - 1e-6).unwrap();
+    let a = json!({"extreme": {"body": "Stop", "index": arc}, "side": "high"});
+    let added = add(&mut s, front, json!({"linear": {"a": a, "b": [0, 0, 0], "direction": "vertical"}}));
+    reads_about(&added, 50.0);
+    assert_eq!(added["record"]["kind"]["linear"]["a"]["body"], json!("Stop"), "{added}");
+
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "22"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), 52.0);
+}
+
 /// An arc of the same circle across a gap isn't the arc picked (#35223): a slot 4 wide from x = 26
 /// to 30, cut down through the doorstop's round top, leaves an arc on its right from x = 30, where
 /// the circle is 30 + sqrt(400 - 100) = 47.3 high, down to x = 40. It doesn't reach the top at

@@ -113,8 +113,13 @@ impl Draft {
     }
 
     /// Whether the picks are a circle or an arc with a centre and a straight edge or another such,
-    /// which is what the choice between its centre and its sides is offered for.
+    /// which is what the choice between its centre and its sides is offered for. Not on a section
+    /// view or a detail of one, where the command takes no outermost point.
     fn offers_round_end(&self, app: &SolveApp) -> bool {
+        let drawing = app.session.drawing(COMMAND).ok();
+        if drawing.and_then(|d| d.resolve_view(self.view).ok()).is_some_and(|view| view.cut.is_some()) {
+            return false;
+        }
         let round = |one: &Picked| matches!(one.on_view(), Shape::Round(_));
         let takes = |one: &Picked| {
             matches!(one.of, Of::Edge(_))
