@@ -3697,7 +3697,7 @@ pub fn reentrant_corner_turn(
         normal: a(t.normal),
         from: a(t.from),
         to: a(t.to),
-        toward: a(t.from.cross(t.normal)),
+        toward: a(t.toward),
         sweep: t.sweep,
     })
 }

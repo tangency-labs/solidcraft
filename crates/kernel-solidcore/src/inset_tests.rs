@@ -368,6 +368,39 @@ fn a_notch_beside_an_edge_is_rounded_where_its_sides_offsets_lie_off_the_face() 
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A 40 x 20 plate with a notch `h` deep in its top edge, its floor from x = 8 to `right`, one side
+/// leaning back over it so that the side's whole offset lies off the plate; and its mirror image, so
+/// the corner is met from both ways round. Inset d: (40 - 2d)(20 - 2d) less the band under the
+/// floor, h deep, and under each floor corner what its circle of radius d dips below y = 20 - d:
+/// over u from 0 to m, sqrt(d^2 - u^2) - (d - h), with m = sqrt(d^2 - (d - h)^2), or 8 - d at the
+/// left where the plate's own side comes first. The lean lies in the band: a straight side gives
+/// the same.
+#[test]
+fn a_notch_with_a_leaning_side_is_rounded_at_both_its_corners() {
+    let dip = |d: f64, h: f64, m: f64| 0.5 * (m * (d * d - m * m).sqrt() + d * d * (m / d).det_asin()) - (d - h) * m;
+    let mut wrong = Vec::new();
+    for (right, h, top, d) in [
+        (22.0, 2.0, 19.0, 5.0),
+        (22.0, 2.0, 19.0, 4.0),
+        (22.0, 2.0, 19.0, 3.0),
+        (18.0, 2.0, 14.0, 5.0),
+        (18.0, 1.0, 16.0, 4.0),
+        (22.0, 2.0, 22.0, 5.0),
+    ] {
+        let m = f64::sqrt(d * d - (d - h) * (d - h));
+        let want = (40.0 - 2.0 * d) * (20.0 - 2.0 * d) - (right - 8.0) * h - dip(d, h, m) - dip(d, h, m.min(8.0 - d));
+        let outline = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (top, 20.0), (right, 20.0 - h), (8.0, 20.0 - h), (8.0, 20.0), (0.0, 20.0)];
+        let mirrored: Vec<(f64, f64)> = outline.iter().rev().map(|&(x, y)| (40.0 - x, y)).collect();
+        for (outline, keep) in [(outline.to_vec(), 15.0), (mirrored, 25.0)] {
+            match inset_face(&sheet(&outline, vec![]), 0, d, &[Vec3::new(keep, 9.0, 0.0)], TOL).map(|c| area(&c)) {
+                Ok(got) if (got - want).abs() < 1e-3 => {}
+                got => wrong.push(format!("{outline:?} at {d}: {got:?} vs {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Past half the width nothing is left that far from the edges: refused, not a band kept.
 /// A point picked within the distance of an edge is refused too. So are a sheet of several
 /// faces, a distance that is not positive and no point to keep.

@@ -135,7 +135,11 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
     let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
     s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
-    offset_sources(&on, &sheet, vec![s], distance, tolerance)
+    // On a plane the whole edge is offset on a sheet no geodesic leaves: one whose geodesics run off
+    // this face's own box would stop a little short of the boundary there, and leave a cut line
+    // hanging.
+    let wide = wider_plane(&sheet, distance)?;
+    offset_sources(&on, wide.as_ref().unwrap_or(&sheet), vec![s], distance, tolerance)
 }
 
 /// The parts of `curve` over `range`, a curve on the surface of face `face` of `body` within
