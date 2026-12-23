@@ -95,6 +95,12 @@ pub trait RailClassificationContext {
     fn trims_concave_overflow(&self) -> bool {
         true
     }
+    /// Not upstream: whether a round whose rail crosses a gap in its face, out over the edge past
+    /// the side edge at an end and back over it, runs on past the gap instead of ending there
+    /// (`FilletSession::set_run_on_past_gaps`); off everywhere else.
+    fn runs_on_past_gaps(&self) -> bool {
+        false
+    }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
         &self,

@@ -1356,12 +1356,14 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     if sk.curves.len() > MAX_GAP_CURVES {
         return vec![false; profiles.len()];
     }
-    every_enclosed_gap(sk, profiles)
+    every_enclosed_gap(sk, profiles, true)
 }
 
 /// [`enclosed_gaps`] for a sketch of any size: what a feature that saved a default pick needs on
 /// every rebuild, so that a sketch growing past the limit never fills a gap it kept (#33362).
-pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
+/// With `fill_twice_covered` a loop holds what it winds round a nonzero number of times (#31336);
+/// without it, what it goes round an odd number of times, as designs saved before that did.
+pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered: bool) -> Vec<bool> {
     let none = vec![false; profiles.len()];
     let loops = drawn_loops(sk);
     if loops.is_empty() {
@@ -1403,7 +1405,8 @@ pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     // Each loop's polyline (as `Loop2::contains` builds it) and box, once.
     let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
     let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains(probe));
+    let inside = |pl: &Ring<Vec2>, probe: Vec2| if fill_twice_covered { pl.contains_nonzero(probe) } else { pl.contains(probe) };
+    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| inside(pl, probe));
     profiles
         .iter()
         .zip(&arounds)

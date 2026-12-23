@@ -1560,3 +1560,53 @@ fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
     let r = measure(&mut s, json!({"type": "vertex", "body": "Above", "point": [40, 50, 15]}), plane("XY"));
     assert!((max(&r) - 15.0).abs() < 1e-9, "{r}");
 }
+
+/// An axis, and a sketch line along it, measure to the exact wall, rim and body (#37732). The
+/// cylinder's centre line is sqrt(6² + 8²) = 10 from the Z axis. At radius 10 the axis touches the
+/// wall along z = 2..12, the lower rim at (0, 0, 2) and so the body. At radius 2 each gap is
+/// 10 - 2 = 8, at (6, 8) × 8/10 = (4.8, 6.4). A line along the axis from z = 20 up is
+/// 20 - 2 = 18 above the radius-10 lower rim, and 20 - 12 = 8 above its wall.
+#[test]
+fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
+    for radius in [10.0, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": radius, "body_name": "Roll"}));
+        let rim = json!({"type": "edge", "body": "Roll", "point": [6.0, 8.0 + radius, 2.0]});
+        let wall = json!({"type": "face", "body": "Roll", "point": [6.0, 8.0 + radius, 5.0]});
+        let body = json!({"type": "body", "name": "Roll"});
+        let gap = 10.0 - radius;
+        let axis = json!({"type": "axis", "name": "Z"});
+        for (other, on_rim) in [(&rim, true), (&wall, false), (&body, false)] {
+            for swapped in [false, true] {
+                let items = if swapped { vec![other.clone(), axis.clone()] } else { vec![axis.clone(), other.clone()] };
+                let r = measure(&mut s, items);
+                assert!(close(&r["min"], gap, 1e-7) && close(&r["distance_mm"], gap, 1e-7), "{r}");
+                assert!(r["closest_exact"].is_null(), "{r}");
+                let (from, to): (Vec3, Vec3) = (serde_json::from_value(r["from"].clone()).unwrap(), serde_json::from_value(r["to"].clone()).unwrap());
+                let (on_axis, on_body) = if swapped { (to, from) } else { (from, to) };
+                assert!(on_axis.x.abs() < 1e-7 && on_axis.y.abs() < 1e-7, "{r}");
+                // At radius 2 the body's nearest points run all the way up its wall.
+                if on_rim {
+                    assert!((on_body.z - 2.0).abs() < 1e-7, "{r}");
+                }
+                let k = gap / 10.0;
+                assert!((on_body.x - 6.0 * k).abs() < 1e-6 && (on_body.y - 8.0 * k).abs() < 1e-6, "{r}");
+            }
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": 10, "body_name": "Roll"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 20], [0, 0, 30]]}));
+    let line = json!({"type": "sketch_curve", "id": "w1"});
+    let rim = json!({"type": "edge", "body": "Roll", "point": [6, 18, 2]});
+    let body = json!({"type": "body", "name": "Roll"});
+    for (other, gap) in [(rim, 18.0), (body, 8.0)] {
+        for swapped in [false, true] {
+            let items = if swapped { vec![other.clone(), line.clone()] } else { vec![line.clone(), other.clone()] };
+            let r = measure(&mut s, items);
+            assert!(close(&r["min"], gap, 1e-7), "{r}");
+        }
+    }
+}
