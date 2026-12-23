@@ -1860,6 +1860,36 @@ mod tests {
         }
     }
 
+    /// #37398: `extend-seam-instead-of-rim-0.70.0.sc`, a closed spline's tube 58.9626 high extended by
+    /// 7.13725 where its seam meets the top rim, was saved by 0.70.0 with the seam carried on sideways
+    /// (7.13725 × 58.9626 more). It opens as it was saved, says that it came out differently, and Undo
+    /// shows it rebuilt: the rim moves up, and the area of its straight walls grows as their height.
+    #[test]
+    fn an_extend_saved_by_0_70_0_that_took_the_seam_says_it_came_out_differently() {
+        let (h, d) = (58.9626, 7.13725);
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        let points = json!([[30.273, 0], [0, 21.1911], [-30.273, 0], [0, -21.1911]]);
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": h, "body_name": "Tube"}));
+        let wall = area(&s, "Tube");
+        let (saved, right) = (wall + d * h, wall * (h + d) / h);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-seam-instead-of-rim-0.70.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Tube");
+            assert!((got - want).abs() < 1e-6 * want, "{when}: {got}, not {want}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&opened, saved, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Tube came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&opened, saved, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        is(&opened, right, "rebuilt");
+    }
+
     #[test]
     fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
         let mut s = Session::default();
