@@ -27279,8 +27279,7 @@ fn migrated_copy_placement(doc: &Document, mb: &ModelBody, path: &[u64], at: u64
         let component = doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component);
         doc.occurrences.iter().filter(|o| Some(o.component) == component).count() == 1
     };
-    let floor = placement_copy_floor(doc, src.component, path);
-    let once = floor + path[floor..].iter().take_while(|id| placed_once(id)).count();
+    let once = path.iter().take_while(|id| placed_once(id)).count();
     if once < path.len()
         && let Some(prefix) = path.get(..once)
         && doc.path_placement(prefix).is_some_and(|(comp, _)| comp == owner)
@@ -27323,32 +27322,17 @@ fn component_within(doc: &Document, mut c: u64, ancestor: u64) -> bool {
     false
 }
 
-/// Prefix length in `path` where `own`'s first placement ends when `path` lies at or beneath it,
-/// else `0` (root). A pattern or mirror authored inside component `own` never lifts its copies
-/// above `own` just because `own` (or an ancestor of `own`) is placed more than once.
-fn placement_copy_floor(doc: &Document, own: u64, path: &[u64]) -> usize {
-    if own == 0 {
-        return 0;
-    }
-    match first_placement_path(doc, own) {
-        Some(own_path) if path.starts_with(&own_path) => own_path.len(),
-        _ => 0,
-    }
-}
-
 /// For a body mirrored at placement `path` (which, not the body's name, says where it is: a later
 /// insert can reuse the name) by a mirror in component `own`: the component its copy joins, that
 /// component's frame, and the placement's frame, both in `own`'s frame ([`frame_in_own`]). The copy
 /// joins the body's component, or, when that component is placed more than once (a copy there
-/// would show at every placement), the innermost component around it (and at or beneath `own` when
-/// `path` lies at or beneath `own`'s first placement) that is placed once.
+/// would show at every placement), the innermost component around it that is placed once.
 fn mirror_copy_frame(doc: &Document, own: u64, path: &[u64]) -> Option<(u64, Mat, Mat)> {
     let placed_once = |id: &u64| {
         let component = doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component);
         doc.occurrences.iter().filter(|o| Some(o.component) == component).count() == 1
     };
-    let floor = placement_copy_floor(doc, own, path);
-    let once = floor + path[floor..].iter().take_while(|id| placed_once(id)).count();
+    let once = path.iter().take_while(|id| placed_once(id)).count();
     let (component, _) = doc.path_placement(path.get(..once)?)?;
     Some((component, frame_in_own(doc, own, path.get(..once)?)?, frame_in_own(doc, own, path)?))
 }
