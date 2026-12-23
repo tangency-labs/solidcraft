@@ -6386,9 +6386,10 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        // (not upstream) the radial edge use runs opposite the base use, so
+                        // its CCW neighbour at the base vertex is its own end's neighbour:
+                        // the base edge and that neighbour share `base_vertex`, where the
+                        // tangency test belongs.
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6397,7 +6398,7 @@ impl OffsetGeometryCreation {
                             brep,
                             executive,
                             base_vertex,
-                            other_base_vertex,
+                            base_vertex,
                             other_base_edge,
                             obccw,
                             uv_curve_other_base,
@@ -6450,9 +6451,9 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        // (not upstream) as at the start vertex: the radial edge use's CW
+                        // neighbour at this base vertex shares it, so the tangency test
+                        // uses `base_vertex`, not the edge's other end.
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6461,7 +6462,7 @@ impl OffsetGeometryCreation {
                             brep,
                             executive,
                             base_vertex,
-                            other_base_vertex,
+                            base_vertex,
                             other_base_edge,
                             obcw,
                             uv_curve_other_base,

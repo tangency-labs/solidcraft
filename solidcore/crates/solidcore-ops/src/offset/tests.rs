@@ -19559,18 +19559,95 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
     }
 }
 
-/// A 50 × 25 × 10 box with a cylinder of radius `r` and height 15 joined under it, axis at
-/// (`ax`, `ay`) on z = −15..0. `turn` matches SolidCraft's `solid.cylinder` seam.
+/// A 50 × 25 × 10 box made by extrusion, as `solid.box` does, with a cylinder of radius
+/// `r` and height 15 joined under it, axis at (`ax`, `ay`) on z = −15..0. `turn` matches
+/// SolidCraft's `solid.cylinder` seam.
 fn box_with_cylinder_under(ax: f64, ay: f64, r: f64, turn: bool) -> Body {
-    let blk = make_box([0.0, 0.0, 0.0], [50.0, 25.0, 10.0]).unwrap();
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let blk = extrude(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [50.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [50.0, 0.0, 0.0],
+                end: [50.0, 25.0, 0.0],
+            },
+            Curve::Line {
+                start: [50.0, 25.0, 0.0],
+                end: [0.0, 25.0, 0.0],
+            },
+            Curve::Line {
+                start: [0.0, 25.0, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ],
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
     let cyl = if turn {
         turned_cylinder([ax, ay, -15.0], r, 15.0)
     } else {
         make_cylinder([ax, ay, -15.0], r, 15.0).unwrap()
     };
-    crate::boolean::boolean(blk, cyl, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap()
+    crate::boolean::union_copies(&blk, &cyl).unwrap().unwrap()
+}
+
+/// Area of the disc of radius `r` about (`cx`, `cy`) inside the rectangle
+/// `[x0, x1] × [y0, y1]`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn disc_in_rectangle(cx: f64, cy: f64, r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    let primitive = |u: f64| {
+        let h = (r * r - u * u).max(0.0).sqrt();
+        0.5 * (u * h + r * r * (u / r).clamp(-1.0, 1.0).asin())
+    };
+    let lo = (x0 - cx).max(-r);
+    let hi = (x1 - cx).min(r);
+    if hi <= lo {
+        return 0.0;
+    }
+    let mut cuts = vec![lo, hi];
+    for d in [y1 - cy, cy - y0] {
+        if d > 0.0 && d < r {
+            let u = (r * r - d * d).sqrt();
+            for c in [-u, u] {
+                if c > lo && c < hi {
+                    cuts.push(c);
+                }
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let mut area = 0.0;
+    for span in cuts.windows(2) {
+        let (a, b) = (span[0], span[1]);
+        if b <= a {
+            continue;
+        }
+        let u = 0.5 * (a + b);
+        let h = (r * r - u * u).max(0.0).sqrt();
+        if (cy + h).min(y1) <= (cy - h).max(y0) {
+            continue;
+        }
+        let top_integral = if cy + h > y1 {
+            y1 * (b - a)
+        } else {
+            cy * (b - a) + primitive(b) - primitive(a)
+        };
+        let bottom_integral = if cy - h < y0 {
+            y0 * (b - a)
+        } else {
+            cy * (b - a) - (primitive(b) - primitive(a))
+        };
+        area += top_integral - bottom_integral;
+    }
+    area
 }
 
 /// solidcraft#35747: a box 50 × 25 × 10 with a cylinder r 10, 15 tall, joined under it with
@@ -19579,7 +19656,11 @@ fn box_with_cylinder_under(ax: f64, ay: f64, r: f64, turn: bool) -> Body {
 /// side's offset plane on the same generator as the side and the cylinder (a spine), so the
 /// inset was no manifold solid. The same cylinder centred on that side, missing the corner,
 /// already shells. The part before the shell is the box plus the whole cylinder (they meet
-/// in a face).
+/// in a face); it goes to the shell through its record, as SolidCraft hands it over. With
+/// wall `t` the hollow is `π (10 - t)² (15 - 2t)` in the cylinder, `2t A` along the box
+/// walls that cross it, where `A` is the part of the disc of radius `10 - t` about
+/// (50, `ay`) inside `[t, 50 - t] × [t, 25 - t]`, and `(50 - 2t)(25 - 2t)(10 - t)` in the
+/// box: 3797.4664 mm³ at `t = 1` around the corner.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_box_with_a_cylinder_joined_around_a_corner_shells() {
@@ -19589,7 +19670,8 @@ fn a_box_with_a_cylinder_joined_around_a_corner_shells() {
         let b = box_with_cylinder_under(50.0, ay, 10.0, true);
         assert!(rel(volume(&b), outer) < 1e-9, "{label}: {}", volume(&b));
         assert!(b.is_manifold_solid().unwrap(), "{label} input");
-        let o = order(&b);
+        let (record, _) = b.to_record().unwrap();
+        let (b, o) = Body::from_record(&record, true).unwrap();
         let top = face(&b, &o, |bx| {
             (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9
         });
@@ -19600,7 +19682,17 @@ fn a_box_with_a_cylinder_joined_around_a_corner_shells() {
             0,
             "{label}"
         );
+        let t = 1.0;
+        let inner = 10.0 - t;
+        let a = disc_in_rectangle(50.0, ay, inner, t, 50.0 - t, t, 25.0 - t);
+        let hollow = PI * inner * inner * (15.0 - 2.0 * t)
+            + 2.0 * t * a
+            + (50.0 - 2.0 * t) * (25.0 - 2.0 * t) * (10.0 - t);
+        let want = outer - hollow;
         let got = volume(&b);
-        assert!(got > 0.0 && got < outer, "{label}: shelled volume {got}");
+        assert!(
+            rel(got, want) < 1e-9,
+            "{label}: shelled volume {got} for {want}"
+        );
     }
 }
