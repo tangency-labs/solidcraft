@@ -2634,6 +2634,9 @@ fn onto_panels(
             keep_as_cut(&mut out, &dev, pieces, region)?;
         }
     }
+    if strict {
+        keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
+    }
     Ok((out, taken))
 }
 
@@ -2724,6 +2727,32 @@ fn on_panels(
 fn region_boxes_meet(a: &Region2, b: &Region2) -> bool {
     let (p, q) = (loop_box(&a.outer), loop_box(&b.outer));
     !(q.max.x < p.min.x || p.max.x < q.min.x || q.max.y < p.min.y || p.max.y < q.min.y)
+}
+
+/// Marks where the cut that made `out` of `sk` left material past a bend's
+/// end with nothing of the panel beyond the bend's band: the panel keeps it, where the layout
+/// would trim it as a corner the bend itself parts from the panel (#37295). An end whose overhang
+/// was already trimmed before the cut stays trimmed.
+pub(crate) fn keep_overhangs(sk: &SurfaceSheet, out: &mut SurfaceSheet) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
+    let bends = out.sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Bend(_)));
+    if !bends || out.sheet.panels.iter().map(|p| &p.region.outer).eq(sk.sheet.panels.iter().map(|p| &p.region.outer)) {
+        return Ok(());
+    }
+    let left = out.develop()?.overhangs;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let before = sk.develop()?.overhangs;
+    for (joint, side, end) in left {
+        if before.contains(&(joint, side, end)) {
+            continue;
+        }
+        let Some(JointKind::Bend(bend)) = out.sheet.joints.get_mut(joint).map(|j| &mut j.kind) else { continue };
+        if let Some(keeps) = bend.keeps_overhang.get_mut(side).and_then(|ends| ends.get_mut(end)) {
+            *keeps = true;
+        }
+    }
+    Ok(())
 }
 
 /// Panel `p` of `sk` grown by what `now` has of it within its holes, when that is what the
