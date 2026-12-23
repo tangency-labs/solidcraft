@@ -265,7 +265,7 @@ fn face_points(s: &Session, sel: &Sel, placement: bool) -> Vec<Found> {
         && extent.within_tolerance
     {
         let [lo, hi] = extent.range;
-        let (a, b) = (origin + axis * lo, origin + axis * hi);
+        let [a, b] = extent.range.map(|distance| solidcraft_kernel::form_maths::translate(origin, axis.vec(), distance));
         let middle = a.lerp(b, 0.5);
         if a.is_finite() && b.is_finite() && middle.is_finite() && hi > lo {
             let mut found = ends_out(vec![(a, SnapKind::Centre), (b, SnapKind::Centre)], axis, &on);

@@ -41,6 +41,8 @@ pub struct Woken {
     pub rims: Vec<(Vec3, Vec3)>,
     /// The design's revision the points were found in: an edit, undo or redo sleeps them.
     pub revision: u64,
+    /// Whether this offer included placement-only points. No offer yet in a fresh cache.
+    pub(crate) placement: Option<bool>,
 }
 
 impl Woken {
@@ -127,17 +129,30 @@ pub(crate) fn holding(app: &SolveApp, keep: bool) -> bool {
 /// Move also uses Shift to add a body. The body in front is not what the
 /// user picked when a held marker reaches through it. Keep Shift-click on a
 /// face's own center available for body selection (#14205).
-pub(crate) fn held_through(app: &SolveApp, hit: &Hit, hits: &[Hit]) -> bool {
+pub(crate) fn held_through(app: &SolveApp, hit: &Hit, hits: &[Hit], ray: Vec3) -> bool {
     let Hit::Vertex { body, point } = hit else { return false };
     if !app.viewport.holding_points {
         return false;
     }
     let in_front = hits.iter().find_map(|h| match h {
-        Hit::Face { body, index, .. } => Some((body, index)),
+        Hit::Face { body, index, point } => Some((body, index, point)),
         _ => None,
     });
-    let crossed =
-        in_front.is_some_and(|(front, face)| front != body || matches!(&app.viewport.woken.item, Some(Sel::Face { index, .. }) if index != face));
+    let crossed = in_front.is_some_and(|(front, face, surface)| {
+        if front != body {
+            return true;
+        }
+        match &app.viewport.woken.item {
+            Some(Sel::Face { index, .. }) => index != face,
+            // A rim can offer its centre through the wall of its own body. Use the
+            // same depth tolerance as picking so a centre on the near cap stays visible.
+            Some(Sel::Edge { .. }) => {
+                let depth = cad_geom::vector::distance_along((*point).into(), (*surface).into(), ray.into());
+                crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| depth > crate::viewport::pick_slack(b.body.size()))
+            }
+            _ => false,
+        }
+    });
     shown(app).iter().any(|(at, p)| at == point && &p.body == body && (crossed || p.kind == SnapKind::AxisMiddle))
 }
 
@@ -204,10 +219,12 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         app.viewport.woken = Woken::default();
         return;
     }
-    // An edit, undo or redo sleeps the woken points, whatever is under the pointer now.
-    if app.viewport.woken.revision != app.session.revision {
+    // A tool switch can change what the same face offers without a model edit.
+    let placement = app.dialog.as_ref().is_some_and(placement);
+    if app.viewport.woken.revision != app.session.revision || app.viewport.woken.placement.is_some_and(|before| before != placement) {
         app.viewport.woken = Woken { revision: app.session.revision, ..Woken::default() };
     }
+    app.viewport.woken.placement = Some(placement);
     if let Some(face) = pivot_face(app) {
         if app.viewport.woken.only_item(face, app.session.revision) {
             return;
@@ -215,6 +232,7 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         app.viewport.woken = Woken {
             points: solidcraft_engine::snap::snap_points(&app.session, face),
             item: Some(face.clone()),
+            placement: Some(placement),
             revision: app.session.revision,
             ..Woken::default()
         };
@@ -222,8 +240,7 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     }
     // A filter can hide every marker on a face. Keep searching in that case:
     // locking an empty set would make the next face's markers unreachable.
-    if keep && app.viewport.woken.item.is_some() && app.dialog.as_ref().is_some_and(|d| if placement(d) { holding(app, keep) } else { takes(app, d) })
-    {
+    if keep && app.viewport.woken.item.is_some() && app.dialog.as_ref().is_some_and(|d| if placement { holding(app, keep) } else { takes(app, d) }) {
         return;
     }
     if let Some(Hit::Vertex { body, .. }) = app.viewport.hover.as_ref()
@@ -284,7 +301,8 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         return;
     }
     remember(app, &item, &points);
-    app.viewport.woken = Woken { item: Some(item), face: None, points, kept_over: None, rims, revision: app.session.revision };
+    app.viewport.woken =
+        Woken { item: Some(item), face: None, points, kept_over: None, rims, revision: app.session.revision, placement: Some(placement) };
 }
 
 /// The points an item offers, found where the design keeps it ([`in_model`]), and the holes'

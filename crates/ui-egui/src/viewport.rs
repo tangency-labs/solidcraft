@@ -13214,6 +13214,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
 
     if !picking_pivot {
         crate::snap_wake::update(app, &hits, keep, hover.filter(|_| inside).map(|p| (&proj, p)));
+        // Shift may already be down when the first marker wakes. Show the held
+        // state immediately and pick again with the updated cache key.
+        let holding = crate::snap_wake::holding(app, keep);
+        if app.viewport.holding_points != holding {
+            app.viewport.holding_points = holding;
+            ui.ctx().request_repaint();
+        }
     }
     // Select Other: a press held still opens the list of everything under it; while the list is
     // open its row under the pointer is what lights up. A mode lit in the navigation bar or a
@@ -14034,7 +14041,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
                 if add
-                    && !cand.as_ref().is_some_and(|(hit, _)| crate::snap_wake::held_through(app, hit, &hits))
+                    && !cand.as_ref().is_some_and(|(hit, _)| crate::snap_wake::held_through(app, hit, &hits, proj.ray(p).1))
                     && crate::dialogs_move::add_body_click(app, &hits, allow_toggle)
                 {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.

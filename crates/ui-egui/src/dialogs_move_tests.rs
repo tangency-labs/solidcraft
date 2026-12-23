@@ -4852,10 +4852,7 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
 
-/// All three centreline locations can be reached from one hover, even when the
-/// cylindrical wall is in front of its own axis.
-#[test]
-fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
+fn cylinder_picking_from() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.cylinder", json!({"radius": 8, "height": 40})).unwrap();
     h.app.cam.distance = 115.;
@@ -4866,6 +4863,71 @@ fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
     d.inputs = inputs(POINT_TO_POINT);
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.active = 1;
+    h
+}
+
+/// Both points come from a circular edge. A hold reaches the far centre through the wall.
+/// On the near cap, a Shift-click still toggles the body just like a visible flat face.
+#[test]
+fn held_rim_center_only_takes_priority_through_the_cylinder_wall() {
+    for z in [0., 40.] {
+        let mut h = cylinder_picking_from();
+        h.app.fit_view();
+        h.settle();
+        let Some(Sel::Edge { body, index, point }) = crate::dialogs::edge_sel(&h.app.session, Vec3::new(8., 0., z)) else { panic!("no rim at {z}") };
+        h.app.viewport.hover = Some(crate::viewport::Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        let centre = Vec3::new(0., 0., z);
+        assert!(woken_has(&h, centre));
+        h.step(&json!({"click":{"world":[0,0,z]},"shift":true})).unwrap();
+        let inputs = &h.app.dialog.as_ref().unwrap().inputs;
+        let from = &inputs[1].items;
+        if z == 0. {
+            assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(centre) < 1e-9), "{from:?}");
+            assert_eq!(inputs[0].items.len(), 1);
+        } else {
+            assert!(from.is_empty(), "{from:?}");
+            assert!(inputs[0].items.is_empty(), "Shift-click should toggle off the body on its visible cap");
+        }
+    }
+}
+
+/// Pressing Shift before moving onto a face must lock the markers on the very
+/// first frame, even when the pointer never moves again.
+#[test]
+fn first_wake_with_shift_updates_the_hold_state_immediately() {
+    let mut h = cylinder_picking_from();
+    let [x, y] = h.at(&json!({"world":[8.,0.,20.]})).unwrap();
+    assert!(h.app.viewport.woken.points.is_empty());
+    let at = egui::pos2(x as f32, y as f32);
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], egui::Modifiers::SHIFT);
+    assert!(!h.app.viewport.woken.points.is_empty());
+    assert!(h.app.viewport.holding_points);
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::NONE);
+    assert!(!h.app.viewport.holding_points);
+}
+
+/// A construction uses end centres, a placement also offers the midpoint.
+/// The face and design revision stay unchanged throughout.
+#[test]
+fn placement_switches_rebuild_the_same_cylinders_markers() {
+    let mut h = cylinder_picking_from();
+    let mut moving = h.app.dialog.take().unwrap();
+    h.app.start("construct.plane.offset");
+    h.app.dialog.as_mut().unwrap().active = 1;
+    h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
+    for count in [2, 3, 2] {
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        assert_eq!(h.app.viewport.woken.points.len(), count);
+        std::mem::swap(&mut moving, h.app.dialog.as_mut().unwrap());
+    }
+}
+
+/// All three centreline locations can be reached from one hover, even when the
+/// cylindrical wall is in front of its own axis.
+#[test]
+fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
+    let mut h = cylinder_picking_from();
     h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
     crate::snap_wake::update(&mut h.app, &[], false, None);
     assert_eq!(crate::snap_wake::shown(&h.app).len(), 3);
