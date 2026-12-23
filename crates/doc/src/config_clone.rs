@@ -34,12 +34,12 @@ pub(super) fn remap_expression(source: &str, parameters: &BTreeMap<String, Strin
 }
 
 /// `column` for the copies `maps` names; `None` when its target has none there (`maps` has no
-/// joints, placements or folders).
+/// joints, placements, welds or folders).
 fn mapped_column(column: &Column, maps: &ConfigCloneMaps) -> Option<Column> {
     match column {
         Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
         Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
-        Column::SuppressJoint(_) | Column::SuppressOccurrence(_) => None,
+        Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressWeld(_) => None,
         Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
         Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
         Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),

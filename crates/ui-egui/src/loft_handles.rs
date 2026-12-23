@@ -37,6 +37,8 @@ use std::sync::Arc;
 const CONNECTORS: &str = "connectors";
 /// The dialog parameter that holds the first and the last section's `{angle, strength}` (or null).
 const LEAVE: &str = "leave";
+/// Each end's crown, which an edited Surface Loft keeps and its dialog does not show.
+const CROWN: &str = "crown";
 /// The most connectors a loft takes (the engine's `MAX_LOFT_CONNECTORS`).
 const MAX_CONNECTORS: usize = 64;
 /// How long the strength arrow is at strength 1, in screen points.
@@ -111,6 +113,8 @@ struct Dropped {
 struct Asked {
     command: String,
     params: Value,
+    /// The loft being edited, if one is.
+    edited: Option<String>,
     revision: u64,
     component: u64,
     sketch: Option<u64>,
@@ -296,6 +300,20 @@ pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut 
     }
 }
 
+/// The command's parameters `p` for a loft along a centerline, which takes no connectors or end
+/// leaves: where the dialog holds some, none are sent in so many words, since an edit that names
+/// none keeps the feature's stored ones. The dialog still holds them, for when the type is set
+/// back.
+pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
+    let Value::Object(m) = p else { return };
+    if extra.contains_key(CONNECTORS) {
+        m.insert(CONNECTORS.into(), json!([]));
+    }
+    if extra.contains_key(LEAVE) {
+        m.insert(LEAVE.into(), json!([null, null]));
+    }
+}
+
 /// Keep an edited loft's stored connectors and end leaves in its dialog's `extra`.
 pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2]) {
     if !connectors.is_empty() {
@@ -308,6 +326,55 @@ pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnecto
         && let Ok(v) = serde_json::to_value(leave)
     {
         extra.insert(LEAVE.into(), v);
+    }
+}
+
+/// What is set for each end of a loft, `[first, last]`, after its sections are put in the order `order` names: it
+/// stays with its section while that is still an end, and an end whose section wasn't one before has `none`.
+pub(crate) fn ends_reordered<T: Clone>(ends: [T; 2], order: &[usize], none: &T) -> [T; 2] {
+    let [first, last] = ends;
+    let end_of = |old: Option<&usize>| match old {
+        Some(0) => first.clone(),
+        Some(k) if k + 1 == order.len() => last.clone(),
+        _ => none.clone(),
+    };
+    [end_of(order.first()), end_of(order.last())]
+}
+
+/// The dialog's sections put in the order `order` names (new section k is old section
+/// `order[k]`, #34781): each stored connector's points go with their sections, and an end's
+/// leave and crown as [`ends_reordered`] says.
+pub(crate) fn reordered(extra: &mut Map<String, Value>, order: &[usize]) {
+    let n = order.len();
+    if let Some(Value::Array(list)) = extra.get_mut(CONNECTORS) {
+        for connector in list.iter_mut() {
+            if let Value::Array(points) = connector
+                && points.len() == n
+            {
+                let moved: Vec<Value> = order.iter().filter_map(|&k| points.get(k).cloned()).collect();
+                if moved.len() == n {
+                    *points = moved;
+                }
+            }
+        }
+    }
+    for (key, none) in [(LEAVE, Value::Null), (CROWN, json!(0.0))] {
+        if let Some(Value::Array(list)) = extra.get(key) {
+            let end = |k: usize| list.get(k).cloned().unwrap_or_else(|| none.clone());
+            let ends = ends_reordered([end(0), end(1)], order, &none);
+            extra.insert(key.into(), json!(ends));
+        }
+    }
+}
+
+/// Drop the dialog's stored connectors, end leaves and crowns: its sections changed so that they no
+/// longer have a section each. They stay as none, not left out: an edit that names none keeps the
+/// feature's own, which the changed sections are then refused for.
+pub(crate) fn forget(extra: &mut Map<String, Value>) {
+    for (key, none) in [(CONNECTORS, json!([])), (LEAVE, json!([null, null])), (CROWN, json!([0.0, 0.0]))] {
+        if let Some(held) = extra.get_mut(key) {
+            *held = none;
+        }
     }
 }
 
@@ -356,7 +423,7 @@ fn menu_point(d: &Dialog) -> Option<LoftHandleAt> {
 pub(crate) fn add_from_menu(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| applies(d)) else { return };
     let (Some(at), Some(asked)) = (menu_point(d), d.loft_shape.asked.clone()) else { return };
-    let reply = app.session.loft_handles_at(&asked.command, &asked.params, Some(&at));
+    let reply = app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, Some(&at));
     let Some(d) = app.dialog.as_mut() else { return };
     d.loft_shape.menu_at = None;
     let count = d.loft_shape.shown.as_ref().map_or(0, |s| s.outlines.len());
@@ -537,11 +604,13 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
 /// The loft command and parameters the dialog would run now (the edited feature's, unwrapped).
 fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     let (cmd, p) = crate::dialogs::preview_commands(app, d).ok()?.into_iter().next()?;
+    let edited = (cmd == "timeline.redefine").then(|| p.get("feature")).flatten().map(|f| f.as_str().map_or_else(|| f.to_string(), str::to_owned));
     let (cmd, p) = if cmd == "timeline.redefine" { (p.get("command")?.as_str()?.to_string(), p.get("params")?.clone()) } else { (cmd, p) };
     let s = &app.session;
     matches!(cmd.as_str(), "solid.loft" | "surface.loft").then_some(Asked {
         command: cmd,
         params: p,
+        edited,
         revision: s.revision,
         component: s.active_component,
         sketch: s.active_sketch,
@@ -557,7 +626,7 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> 
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
         // What the last Add Connector could not do belongs to the dialog as it was.
         state.notice = None;
-        match app.session.loft_handles(&asked.command, &asked.params) {
+        match app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, None) {
             Ok(handles) => {
                 state.shown = Some(Arc::new(Shown::new(handles)));
                 state.fresh = true;
@@ -616,6 +685,14 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
+    // A loft along a centerline has no handles: the ones drawn for the loft before the type was
+    // set to Centerline go, so none is left on the canvas that the loft would not take.
+    if asked.params.get("centerline").is_some_and(|c| !c.is_null()) {
+        d.loft_shape.drag = None;
+        d.loft_shape.shown = None;
+        d.loft_shape.asked = None;
+        return;
+    }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
     // shows with the values put back.
     let refused = settle_drop(app, d, &asked);

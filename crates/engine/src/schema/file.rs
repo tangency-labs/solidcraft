@@ -92,7 +92,7 @@ pub enum UsdPurpose {
 pub(crate) fn usd_purpose(value: Option<&Value>, format: Format) -> Result<Option<UsdPurpose>, String> {
     let purpose = match value {
         None | Some(Value::Null) => return Ok(None),
-        Some(_) if format != Format::Usd => {
+        Some(_) if !format.takes("purpose") => {
             return Err("`purpose` is for OpenUSD: other formats written here have one form".into());
         }
         Some(Value::String(s)) if s == "interchange" => UsdPurpose::Interchange,
@@ -114,7 +114,7 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
         },
         Some(v) => return Err(format!("`writer` must be solidcraft or cadmpeg, not {v}")),
     };
-    if !matches!(format, Format::Step | Format::Iges) {
+    if !format.takes("writer") {
         return Err(format!("`writer` is for STEP and IGES only: {format:?} has one writer"));
     }
     Ok(Some(writer))
@@ -124,6 +124,8 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStructureParam {
+    /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
+    Component,
     /// One product per placed body under a single assembly.
     Products,
 }
@@ -163,7 +165,11 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
-    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    /// `component` exports the only top-level occurrence as the root. It must have no rotation
+    /// or translation, the design must have no root bodies, no bodies may be selected, and with
+    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
+    /// export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
     /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
@@ -567,7 +573,7 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
     /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
@@ -751,7 +757,7 @@ pub(crate) fn model_threads(value: Option<&Value>, format: Option<Format>) -> Re
         }
         Some(v) => return Err(format!("`model_threads` must be none, all or a list of thread feature names, not {v}")),
     };
-    if format == Some(Format::Design) {
+    if format == Some(Format::DESIGN) {
         return Err("`model_threads` writes threads into a mesh or shape file; design JSON keeps the design as it is".into());
     }
     Ok(Some(which))
@@ -783,7 +789,7 @@ pub(crate) const VISIBLE_ONLY_NOT_AVAILABLE: &str = "`visible_only` is not avail
 /// The formats `file.export` refuses `visible_only` for: design JSON, URDF and MJCF write the
 /// complete design, and SDF its own model folder.
 pub(crate) fn refuses_visible_only(format: Format) -> bool {
-    matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf)
+    !format.takes("visible_only")
 }
 
 fn export_required(schema: &mut Schema) {
@@ -795,8 +801,8 @@ pub(crate) fn step_stamp(value: Option<&Value>, format: Format, writer: Option<E
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(false)) => Ok(Some(false)),
-        Some(Value::Bool(true)) if format == Format::Step && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
-        Some(Value::Bool(true)) if format == Format::Step => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
+        Some(Value::Bool(true)) if format.takes("stamp") && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
+        Some(Value::Bool(true)) if format.takes("stamp") => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
         Some(Value::Bool(true)) => Err("`stamp` is for STEP here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
         Some(_) => Err("`stamp` must be true or false".into()),
     }
@@ -966,7 +972,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "body" => Some(SolidsParam::Body),
-            Some(Value::String(v)) if v == "face" && format == Format::StlAscii => Some(SolidsParam::Face),
+            Some(Value::String(v)) if v == "face" && format.takes("solids") => Some(SolidsParam::Face),
             Some(Value::String(v)) if v == "face" => {
                 return Err(refuse(
                     "`solids: face` needs ASCII STL (format stla, or ascii: true): binary STL and other formats have no named solids",
@@ -978,7 +984,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.physics = match m.get("physics") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(false)) => Some(false),
-            Some(Value::Bool(true)) if format == Format::Usd => Some(true),
+            Some(Value::Bool(true)) if format.takes("physics") => Some(true),
             Some(Value::Bool(true)) => {
                 return Err(refuse("`physics` is for OpenUSD: URDF and SDF always write their joints and masses, and the other formats hold none"));
             }
@@ -986,8 +992,8 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.render_setup = match m.get("render_setup") {
             None | Some(Value::Null) => None,
-            Some(Value::String(n)) if format == Format::Usd && !n.trim().is_empty() => Some(n.clone()),
-            Some(Value::String(_)) if format == Format::Usd => return Err(refuse("`render_setup` must name a render setup")),
+            Some(Value::String(n)) if format.takes("render_setup") && !n.trim().is_empty() => Some(n.clone()),
+            Some(Value::String(_)) if format.takes("render_setup") => return Err(refuse("`render_setup` must name a render setup")),
             Some(Value::String(_)) => return Err(refuse("`render_setup` is for OpenUSD: other formats written here hold no image textures")),
             Some(_) => return Err(refuse("`render_setup` must be the name of a render setup")),
         };
@@ -995,7 +1001,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.purpose = usd_purpose(m.get("purpose"), format).map_err(refuse::<D::Error>)?;
         out.exact_brep = match m.get("exact_brep") {
             None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) if format == Format::Usd => Some(*b),
+            Some(Value::Bool(b)) if format.takes("exact_brep") => Some(*b),
             Some(Value::Bool(_)) => return Err(refuse("`exact_brep` is for OpenUSD: other formats written here choose their own")),
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
@@ -1006,23 +1012,19 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.curved_faces = match m.get("curved_faces") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "shaped" => Some(CurvedFacesParam::Shaped),
-            Some(Value::String(v))
-                if v == "chord" && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
-            {
-                Some(CurvedFacesParam::Chord)
-            }
+            Some(Value::String(v)) if v == "chord" && format.takes("flat_faces") => Some(CurvedFacesParam::Chord),
             Some(Value::String(v)) if v == "chord" => {
                 return Err(refuse("`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
             }
             Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
         };
-        if format == Format::Mjcf {
+        if format == Format::MJCF {
             // MJCF reads the robot keys and `tendons` alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             out.tendons = m.get("tendons").filter(|v| !v.is_null()).cloned();
             return Ok(out);
         }
-        if format == Format::Urdf {
+        if format == Format::URDF {
             // URDF reads its own keys and `quality` or `chord`; `objects` is not read.
             (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
             out.mesh_prefix = text::<D::Error>(&m, "mesh_prefix")?;
@@ -1056,7 +1058,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         }
         (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
-        if format == Format::Sdf {
+        if format == Format::SDF {
             // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
@@ -1071,12 +1073,12 @@ impl<'de> Deserialize<'de> for ExportParams {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_str() {
                 Some("body") => Some(ObjectsParam::Body),
-                Some("component") if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) => Some(ObjectsParam::Component),
+                Some("component") if format.takes("objects") => Some(ObjectsParam::Component),
                 Some("component") => return Err(refuse("`objects: component` is for 3MF: other formats have no parts")),
                 _ => return Err(refuse(format!("`objects` must be body or component, not {v}"))),
             },
         };
-        if format == Format::Usd {
+        if format.takes("images") {
             out.images = match m.get("images") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(v.as_bool().ok_or_else(|| refuse::<D::Error>("`images` must be true or false"))?),
@@ -1085,32 +1087,27 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.lay_on_print_faces = match m.get("lay_on_print_faces") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(false)) => Some(false),
-            Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Some(true),
+            Some(Value::Bool(true)) if format.takes("lay_on_print_faces") => Some(true),
             Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
             Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
         };
         out.flat_faces = match m.get("flat_faces") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
-            Some(Value::String(v))
-                if v == "compact"
-                    && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
-            {
-                Some(FlatFacesParam::Compact)
-            }
+            Some(Value::String(v)) if v == "compact" && format.takes("flat_faces") => Some(FlatFacesParam::Compact),
             Some(Value::String(v)) if v == "compact" => {
                 return Err(refuse("`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
             }
             Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
         out.hierarchy = match m.get("hierarchy") {
-            _ if format != Format::Glb => None,
+            _ if !format.takes("hierarchy") => None,
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
         };
         out.instance_suffix = match m.get("instance_suffix") {
-            _ if format != Format::Step => None,
+            _ if !format.takes("instance_suffix") => None,
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
@@ -1421,7 +1418,7 @@ impl JsonSchema for ReaderParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. Matching ignores case and surrounding spaces.",
+            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. A Creo file is always read by cadmpeg straight into B-rep records. Matching ignores case and surrounding spaces.",
             "type": "string",
             "enum": ["solidcraft", "cadmpeg"]
         })
@@ -1508,7 +1505,7 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// Open a file as the design: a SolidCraft design (`.sc`, or a `.solidcraft` design from an
 /// earlier release), a `.dxf` or `.svg` drawing (a new, unsaved design with an XY sketch, with
 /// the units and defaults of `sketch.insert_dxf` and `sketch.insert_svg`), a STEP, IGES,
-/// FreeCAD, Rhino, 3MF, STL, OBJ or glTF file (a new design holding the file as a component
+/// FreeCAD, Rhino, 3MF, STL, OBJ, SprutCAM OSD or glTF file (a new design holding the file as a component
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
@@ -1559,6 +1556,11 @@ pub struct OpenParams {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader (ignored for other files):
+    /// true brings in its semantic PMI, datums and geometric tolerances, as model annotations on a
+    /// new annotation plane, as `file.insert_step` does. Default: false.
+    #[serde(default)]
+    pub pmi: Option<bool>,
     /// For an OpenUSD file only (refused for any other): what it brings in, `meshes` (its meshes
     /// as mesh bodies) or `exact` (its exact B-rep where it has one as B-rep bodies of an Import
     /// feature, its other meshes as mesh bodies). Default: meshes.
@@ -1718,6 +1720,10 @@ pub struct ReusedDesign {
     /// True when the tab is read-only. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
 }
 
 /// What `doc.open` returns when it loads a design from its file.
@@ -1731,9 +1737,13 @@ pub struct OpenedDesign {
     pub errors: usize,
     /// The design's name.
     pub name: String,
-    /// Only with `read_only`: true.
+    /// Only with `read_only`, or when the file is read-only on disk: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Only when the design opened read-only because its file is read-only on disk (a file a PDM
+    /// checked in, mode 444, or the read-only attribute on Windows): true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_on_disk: Option<bool>,
     /// Only when another SolidCraft has the design open (its lock file is fresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_elsewhere: Option<OpenElsewhere>,
@@ -1964,6 +1974,9 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<super::insert_step::PmiRead>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.
