@@ -1082,6 +1082,7 @@ mod tests {
     /// - One of the source's own gone, w2 goes, and the curve of a new piece L gets a new id.
     /// - Nothing left of the source's own, or nothing of any piece the link had: refused, and the
     ///   sketch is as it was.
+    ///
     /// A link saved before has no pieces: every curve is the source's own, kept by its place.
     #[test]
     fn a_links_wires_keep_their_ids_with_the_piece_they_come_from() {

@@ -26,9 +26,9 @@
 //! an edge source runs on along the tangent chain of edges bounding those faces
 //! (`solidcore_ops::tangent::across::boundary_chain`), each piece into its own face, and the
 //! boundary that cuts the offset is the joined faces' outline. Where the chain or the offset
-//! stops (a crease, a corner, the outline) is reported. A piece cut no longer than the reading of
-//! a point as on a face only touches the faces and is left out ([`Region::touches`]). A face with
-//! no smooth neighbour is offset exactly as before.
+//! stops (a crease, a corner, the outline) is reported. A piece cut no longer than [`TOUCH`] times
+//! the reading of a point as on a face only touches the faces and is left out
+//! ([`Region::touches`]). A face with no smooth neighbour is offset exactly as before.
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -45,6 +45,12 @@ const SAMPLES: usize = 128;
 const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
+/// The longest part of a curve that only touches a face, in readings of a point as on it. A curve
+/// that runs out over the face's boundary reads as on it until it is one reading past, so what it
+/// has there is one reading long where it meets the boundary square (to a rounding either way, so
+/// one reading is no limit), and one over the sine of the angle where it does not: less than twice
+/// above 30°.
+const TOUCH: f64 = 2.0;
 
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
@@ -217,12 +223,13 @@ impl<'a> Region<'a> {
     }
 
     /// Whether `r`, a part cut from the offset `curve` of `s` (its other geodesics left the faces,
-    /// or the outline cut it), only touches the faces: it is no longer than `reach`, how far past a
-    /// face a point still reads as on it, so that reading alone may have kept it. Beside the end of
-    /// a smooth edge a geodesic that runs out over the outline reads as crossing the edge, though
-    /// the offset has nothing there. A part the source's face alone has too is no such touch,
-    /// however short: main makes it (the offset just short of a corner of the face). The offset is
-    /// on its source's own parameters, so the middle of `r` is that of the source it is of.
+    /// or the outline cut it), only touches the faces: it is no longer than `reach`, [`TOUCH`] times
+    /// how far past a face a point still reads as on it, so that reading alone may have kept it.
+    /// Beside the end of a smooth edge a geodesic that runs out over the outline reads as crossing
+    /// the edge, though the offset has nothing there. A part the source's face alone has too is no
+    /// such touch, however short: main makes it (the offset just short of a corner of the face).
+    /// The offset is on its source's own parameters, so the middle of `r` is that of the source it
+    /// is of.
     fn touches(&self, s: &Source, curve: &brep::Curve, r: [f64; 2], distance: f64, tolerance: f64, reach: f64) -> Result<bool> {
         if longer(curve, r, reach)? {
             return Ok(false);
@@ -346,8 +353,10 @@ pub fn offset_on_face_to(
     }
     let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7) }).collect();
     let near = on_face_reading(alone, tolerance, size);
-    // how far past a face a point still reads as on it: a part no longer than this only touches it
-    let reach = accept.max(near);
+    // a point reads as on a face up to the larger of these past it: a part no longer than `TOUCH`
+    // times that may only touch it
+    let reading = accept.max(near);
+    let reach = TOUCH * reading;
     let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons, near };
     let on_face = |f: usize| region.faces.iter().position(|&g| g == f).and_then(|i| ons.get(i));
     let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
@@ -418,15 +427,23 @@ pub fn offset_on_face_to(
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
                 let mut taken: Vec<[f64; 2]> = Vec::new();
-                for (on_part, f) in ons.iter().zip(region.faces.iter().copied()) {
+                for (i, (on_part, f)) in ons.iter().zip(region.faces.iter().copied()).enumerate() {
                     if taken.contains(range) {
                         break;
                     }
                     let (runs, _) = cut(&|p: Vec3| on_part.inside_near(p, near), curve, *range)?;
+                    // whether a face still to come reads the whole of a part this short
+                    let later = ons.get(i + 1..).unwrap_or_default();
+                    let elsewhere = |[a, b]: [f64; 2]| {
+                        let reads = |c: &ExactCurve, o: &OnFace<'_>| {
+                            [a, 0.5 * (a + b), b].iter().all(|&t| c.point(t).is_some_and(|p| o.inside_near(p, near)))
+                        };
+                        ExactCurve::read(curve).is_ok_and(|c| later.iter().any(|o| reads(&c, o)))
+                    };
                     for run in without(&runs, &taken) {
-                        // a part no longer than the reading only touches this face: it is left to
-                        // the face the curve runs on along there
-                        if run != *range && !longer(curve, run, reach)? {
+                        // a part no longer than the reading only touches this face, and so does one
+                        // no longer than `reach` that a face still to come takes whole
+                        if run != *range && (!longer(curve, run, reading)? || (!longer(curve, run, reach)? && elsewhere(run))) {
                             continue;
                         }
                         taken.push(run);
@@ -475,7 +492,7 @@ pub fn offset_on_face_to(
         let Runs { left, offsets } = match region.built(&s, distance, tolerance, &mut stayed) {
             Ok(made) => made,
             Err(e) if s.chained && !matches!(e, KernelError::Stopped(_)) => {
-                if longer(&s.curve, s.range, reach)? {
+                if longer(&s.curve, s.range, reading)? {
                     warnings.push(left_out(&e));
                 }
                 continue;

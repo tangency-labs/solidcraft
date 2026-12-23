@@ -721,6 +721,88 @@ fn a_source_that_only_touches_the_picked_face_is_offset_whole_from_its_own() {
     assert!(same_ends(ends(&o.curves[0]), Vec3::new(20.0, 5.0, 0.0), Vec3::new(40.0, 5.0, 0.0), 1e-6), "{o:?}");
 }
 
+/// Tolerances whose reading past x = 20, 20 - (20 - t), rounds to either side of t.
+const ROUNDED: [f64; 5] = [9e-5, 1e-4, 1.1e-4, 1.5e-4, 2e-4];
+
+/// A touch as long as the reading itself is left out, whichever way its length rounds. A solid 20
+/// tall whose front, corner and right side are smooth: the profile (0, 0)-(20, 0), the quarter
+/// circle R10 about (20, 10), (30, 10)-(30, 30), (0, 30). Its front is notched from the top down to
+/// z = 5, from x = 8 to 20, where the corner starts. The front's bottom edge offset 8 up, over the
+/// notch, is the front's own from x = 0 to 8, 8 long, and has nothing at x = 20, though it reads as
+/// on the corner for one reading before it. The corner's and the side's edges give 5 π and 20.
+/// Notched from x = -1 the front has nothing of its own left: refused.
+#[test]
+fn a_touch_as_long_as_the_reading_is_left_out_however_it_rounds() {
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let segs = vec![
+        line([0.0, 0.0], [20.0, 0.0]),
+        Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 },
+        line([30.0, 10.0], [30.0, 30.0]),
+        line([30.0, 30.0], [0.0, 30.0]),
+        line([0.0, 30.0], [0.0, 0.0]),
+    ];
+    let block = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 20.0).unwrap().remove(0);
+    let notched = |from: f64| {
+        let notch = box_solid(Vec3::new(from, -5.0, 5.0), Vec3::new(20.0, 5.0, 25.0)).unwrap();
+        boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap()
+    };
+    let on = Vec3::new(4.0, 0.0, 2.0);
+    let offset =
+        |body: &Body, tolerance: f64| offset_on_face(body, face_at(body, on), OffsetFrom::Edge(Vec3::new(4.0, 0.0, 0.0)), 8.0, on, tolerance);
+    let (some, none) = (notched(8.0), notched(-1.0));
+    for tolerance in ROUNDED {
+        let o = offset(&some, tolerance).unwrap();
+        assert_eq!(o.pieces.iter().filter(|p| **p == OffsetPiece::Picked).count(), 1, "{tolerance}: {o:?}");
+        assert_eq!(o.pieces[0], OffsetPiece::Picked, "{tolerance}: {o:?}");
+        assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 8.0), Vec3::new(8.0, 0.0, 8.0), 1e-3), "{tolerance}: {o:?}");
+        let onward: f64 = o.curves[1..].iter().map(length).sum();
+        assert!((onward - (5.0 * PI + 20.0)).abs() < 1e-3, "{tolerance}: {onward} {o:?}");
+        // it stops where the notch cuts it and at the chain's two ends, not beside the corner
+        assert!(o.stopped_at.iter().all(|p| p.dist(Vec3::new(20.0, 0.0, 8.0)) > 1.0), "{tolerance}: {o:?}");
+        let e = offset(&none, tolerance).unwrap_err().to_string();
+        assert!(e.contains("runs off the face everywhere"), "{tolerance}: {e}");
+    }
+}
+
+/// The same of a source curve. The issue's sheet (#34046) 20 tall, the plane x in [0, 20] and the
+/// quarter cylinder R10 tangent to it. The line z = 3 over the plane ends on the seam, where it
+/// reads as on the cylinder for one reading; picked on the cylinder and offset 2 up it is the one
+/// line z = 5 from x = 0 to 20, the plane's, with no piece of the cylinder's.
+#[test]
+fn a_source_that_touches_a_curved_face_for_the_reading_is_offset_whole() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 20.0).unwrap();
+    let toward = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 12.0);
+    let (picked, plane) = (face_at(&body, toward), face_at(&body, Vec3::new(10.0, 0.0, 10.0)));
+    let source = [(brep::Curve::Line { start: [0.0, 0.0, 3.0], end: [20.0, 0.0, 3.0] }, [0.0, 1.0])];
+    for tolerance in ROUNDED {
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, tolerance).unwrap();
+        assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{tolerance}: {o:?}");
+        assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 5.0), Vec3::new(20.0, 0.0, 5.0), 1e-6), "{tolerance}: {o:?}");
+    }
+}
+
+/// A short part of a source that no other face has is offset, not taken for a touch. Two coplanar
+/// squares sewn along x = 20, 20 wide each, and the line y = 3 from x = 19.985 to 40, picked on the
+/// second and offset 2 up at the tolerance 0.01: 0.015 of it is on the first, longer than the
+/// reading there (0.01) and shorter than twice that. The offset is y = 5 over all of it, 20.015
+/// long, the second's part first, with nothing cut.
+#[test]
+fn a_short_part_of_a_source_on_a_joined_face_is_offset_too() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+    let b = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let (first, second) = (face_at(&body, Vec3::new(10.0, 10.0, 0.0)), face_at(&body, Vec3::new(30.0, 10.0, 0.0)));
+    let source = [(brep::Curve::Line { start: [19.985, 3.0, 0.0], end: [40.0, 3.0, 0.0] }, [0.0, 1.0])];
+    let o = offset_on_face(&body, second, OffsetFrom::Curves(&source), 2.0, Vec3::new(30.0, 10.0, 0.0), 0.01).unwrap();
+    assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(first)], "{o:?}");
+    assert!(!o.clipped && o.warnings.is_empty(), "{o:?}");
+    let total: f64 = o.curves.iter().map(length).sum();
+    assert!((total - 20.015).abs() < 1e-6, "{total} {o:?}");
+    assert!(o.curves.iter().all(|c| points(c, 4).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{o:?}");
+}
+
 /// Where the whole body cannot be read for the faces that carry on, the offset stays on the face
 /// picked and says why; a body of one face has none, and says nothing. On the issue's sheet
 /// (#34046) the plane's bottom edge offset 5 is then the plane's own, z = 5 and 20 long.
