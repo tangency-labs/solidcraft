@@ -5124,7 +5124,8 @@ mod native {
     }
 
     /// #37179: a form an entry asks for after it changed the design opens against the design that
-    /// entry left, so nothing has changed yet and the first Apply runs it.
+    /// entry left, so nothing has changed yet and the first Apply runs it. The entry runs from its
+    /// dialog or from a docked panel.
     #[test]
     fn a_form_asked_for_by_an_entry_that_edits_runs_on_the_first_apply() {
         let root = package("form-after-edit");
@@ -5138,23 +5139,31 @@ mod native {
         manifest["runtime"]["entries"].as_array_mut().unwrap().push(adjust);
         manifest["capabilities"] = json!(["commands@0.2", "forms@0.1"]);
         std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
-        let mut h = crate::scenario::Harness::new();
-        h.app.plugin_menu.listed = list(&h.app, Some(&root));
-        h.app.plugin_menu.loaded = true;
-        let undo = h.app.session.undo.len();
-        open_entry(&mut h.app, 0, 0);
-        run(&mut h.app).unwrap();
-        settle(&mut h);
-        assert_eq!(h.app.session.undo.len(), undo + 1, "the entry's own edit is in");
-        h.frames(3);
-        checked_prefill(&h.app);
-        let form = h.app.plugin_menu.dialog().expect("the requested form opens");
-        assert_eq!(form.entry, "adjust");
-        assert!(!form.changed, "nothing changed since the entry's own edit");
-        run(&mut h.app).unwrap();
-        settle(&mut h);
-        assert!(h.app.plugin_menu.dialog().is_none(), "the first Apply runs the entry");
-        assert_eq!(h.app.session.undo.len(), undo + 2);
+        for panel in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            let undo = h.app.session.undo.len();
+            if panel {
+                let plugin = &h.app.plugin_menu.listed[0];
+                let params = json!({"path":plugin.path,"approval":plugin.approval,"entry":"make","params":{"length":20,"width":10,"height":3}});
+                run_panel(&mut h.app, "plugin.run".into(), params).unwrap();
+            } else {
+                open_entry(&mut h.app, 0, 0);
+                run(&mut h.app).unwrap();
+            }
+            settle(&mut h);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "panel {panel}: the entry's own edit is in");
+            h.frames(3);
+            checked_prefill(&h.app);
+            let form = h.app.plugin_menu.dialog().expect("the requested form opens");
+            assert_eq!(form.entry, "adjust", "panel {panel}");
+            assert!(!form.changed, "panel {panel}: nothing changed since the entry's own edit");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "panel {panel}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 2, "panel {panel}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
