@@ -1578,6 +1578,37 @@ mod tests {
             assert!(!curve_on_surfaces(&k, &l, ivl, [&a, &a], 1e-6).expect("check"));
         }
 
+        /// The circle where a hole's wall meets the flat face round it takes as many segments to
+        /// prove 10 m from the origin as at it, and one of radius 1e-3 more is proved at neither.
+        /// Enclosed from the origin alone, a rational curve's second derivative is wider the
+        /// farther out it stands, and takes more.
+        #[test]
+        fn a_holes_rim_takes_no_more_segments_far_from_the_origin() {
+            let k = Kernel::default();
+            let used = |far: f64, r: f64| {
+                let at = Point3::new(far, -far, 0.0);
+                let wall = Surface::from(
+                    Cone::new_unbounded(&k, at, X, Y, 8.0, 0.0, false, false).expect("cone"),
+                );
+                let ring = plane(at, X, Y);
+                let (c, ivl) = circle(&k, at, r);
+                let path = CheckedPath::of(&c, ivl).expect("path");
+                [&wall, &ring].map(|s| {
+                    let mut budget = MAX_SEGMENTS;
+                    let (proved, _) = path
+                        .on(&k, s, 1e-5, Solve::Seeded, &mut budget)
+                        .expect("check");
+                    (proved, MAX_SEGMENTS - budget)
+                })
+            };
+            let near = used(0.0, 8.0);
+            assert!(near.iter().all(|&(proved, _)| proved), "{near:?}");
+            for far in [300.0, 1000.0, 10_000.0] {
+                assert_eq!(used(far, 8.0), near, "{far} out");
+                assert!(!used(far, 8.001)[0].0, "{far} out");
+            }
+        }
+
         /// A cross-section circle and a ruling of a cylinder are proved on it; a circle of
         /// radius 1e-3 more is not.
         #[test]

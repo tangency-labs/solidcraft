@@ -73,7 +73,9 @@
 //! stack, at most [`super::MAX_DEPTH`] halvings of each piece).
 
 use super::{add, charge, cross, norm_up, scale, sub, FIRST_SEGMENTS, IV3, MAX_DEPTH, OP};
-use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+use crate::blend::fillet_section::certificate::{
+    curve_derivs_over, curve_derivs_over_centred, NurbsCurve,
+};
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::error::Result;
@@ -341,6 +343,24 @@ struct Piece {
     d2: IV3,
 }
 
+/// The box two enclosures of one vector share; the first where they share none in a coordinate
+/// (one of them not a number).
+fn meet(a: IV3, b: IV3) -> IV3 {
+    let one = |a: Ivl, b: Ivl| {
+        let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+        if lo <= hi {
+            Ivl::new(lo, hi)
+        } else {
+            a
+        }
+    };
+    V3 {
+        x: one(a.x, b.x),
+        y: one(a.y, b.y),
+        z: one(a.z, b.z),
+    }
+}
+
 fn enclose(path: &Path<'_>, a: f64, b: f64) -> Option<Piece> {
     match path {
         Path::Nurbs(cn) => {
@@ -349,13 +369,19 @@ fn enclose(path: &Path<'_>, a: f64, b: f64) -> Option<Piece> {
                     .ok()
                     .and_then(|d| d.first().copied())
             };
-            let d = curve_derivs_over(cn, Ivl::new(a, b), 2, None).ok()?;
+            // Both enclose the same derivatives, so what they share does too. A rational
+            // curve's second derivative enclosed from the origin is wider by its distance from
+            // there over its size: a circle a few hundred millimetres out ran out of segments.
+            let s = Ivl::new(a, b);
+            let from_origin = curve_derivs_over(cn, s, 2, None).ok()?;
+            let centred = curve_derivs_over_centred(cn, s, 2, None).ok()?;
+            let shared = |i: usize| Some(meet(*from_origin.get(i)?, *centred.get(i)?));
             Some(Piece {
                 pa: at(a)?,
                 pb: at(b)?,
-                x: *d.first()?,
-                d1: *d.get(1)?,
-                d2: *d.get(2)?,
+                x: shared(0)?,
+                d1: shared(1)?,
+                d2: shared(2)?,
             })
         }
         Path::Segment([p0, p1]) => {
