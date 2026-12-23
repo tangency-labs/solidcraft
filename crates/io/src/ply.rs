@@ -251,8 +251,9 @@ impl<'a> Rows<'a> {
                     continue;
                 }
                 let s = std::str::from_utf8(tok).map_err(|_| invalid("a value is not a number"))?;
-                // Integers written as decimals (`255.0`) are taken too.
-                return s.parse::<f64>().map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>())));
+                // Integers written as decimals (`255.0`) are taken too, and "not a number" however a
+                // C library prints it: programs write it for a normal or a quality they don't have.
+                return crate::pcd::number(tok).map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>())));
             },
         }
     }
@@ -570,6 +571,26 @@ mod tests {
         let (v, _, _) = vertices(points.as_bytes(), 1).unwrap();
         assert_eq!(v, [([1.0, 2.0, 3.0], None)]);
         assert!(read_ply_mesh(points.as_bytes(), "x").is_err(), "a point cloud is not a mesh");
+    }
+
+    /// "Not a number" in a property that is not used, a missing normal say, does not refuse the file,
+    /// however the program's C library prints it. In a position it is still refused.
+    #[test]
+    fn an_unused_value_that_is_not_a_number_does_not_refuse_the_file() {
+        let src = |x: &str, nx: &str| {
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n\
+                 element face 1\nproperty list uchar int vertex_indices\nend_header\n{x} 0 0 {nx}\n1 0 0 0\n0 1 0 0\n3 0 1 2\n"
+            )
+        };
+        for nan in ["nan", "-nan", "-nan(ind)", "1.#QNAN", "-1.#IND"] {
+            let (mesh, warnings) = read_ply_mesh(src("0", nan).as_bytes(), "Tri").unwrap();
+            assert!(warnings.is_empty(), "{nan}: {warnings:?}");
+            assert_eq!((mesh[0].positions.len(), &mesh[0].triangles[..]), (3, &[[0, 1, 2]][..]), "{nan}");
+            assert_eq!(vertices(src("0", nan).as_bytes(), 3).unwrap().0.len(), 3, "{nan}");
+            assert!(read_ply_mesh(src(nan, "0").as_bytes(), "Tri").is_err(), "{nan} as a position");
+        }
+        assert!(read_ply_mesh(src("0", "north").as_bytes(), "Tri").unwrap_err().to_string().contains("`north` is not a number"));
     }
 
     #[test]
