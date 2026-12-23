@@ -2881,7 +2881,9 @@ impl SurfaceIntersector<'_> {
                         SrfIndex::First => on_uvs[0],
                         SrfIndex::Second => on_uvs[1],
                     };
-                    if line.jumps_at(k, self.surface(srf), on_uv)? {
+                    if line.jumps_at(k, self.surface(srf), on_uv)?
+                        && !self.curve_kinks_at(k, srf, line, on_uvs)?
+                    {
                         solved_this_round = Some((on_uvs, on_pos));
                         break;
                     }
@@ -2902,6 +2904,58 @@ impl SurfaceIntersector<'_> {
             pos,
             sides: came_sides,
         }))
+    }
+
+    /// Whether the intersection curve itself turns where it crosses `line` of `cross_srf` at `uvs`,
+    /// by more than the check of a B-spline curve allows at a knot (its test 8): the surface has a
+    /// crease there, not only a jump in speed. A corner on such a line is a curve with a kink, which
+    /// the check refuses, so the trace crosses it with spans held to the tolerance instead. Where a
+    /// side cannot be evaluated, or the surfaces touch, nothing is known to turn.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from the surfaces.
+    fn curve_kinks_at(
+        &self,
+        k: &Kernel,
+        cross_srf: SrfIndex,
+        line: KnotLine,
+        uvs: [Point2; 2],
+    ) -> Result<bool> {
+        use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
+        let (other_srf, on, other_uv) = match cross_srf {
+            SrfIndex::First => (SrfIndex::Second, uvs[0], uvs[1]),
+            SrfIndex::Second => (SrfIndex::First, uvs[1], uvs[0]),
+        };
+        let normal = |s: SrfIndex, uv: Point2, sides: (Side, Side)| -> Result<Option<Vec3>> {
+            let made = ignored(evaluate_1st_derivatives(
+                k,
+                self.surface(s),
+                uv,
+                sides.0,
+                sides.1,
+            ))?;
+            Ok(made.and_then(|(_, du, dv)| du.cross(dv).unitize().ok()))
+        };
+        let before = if line.direction == SurfParamType::U {
+            (Side::Right, Side::Left)
+        } else {
+            (Side::Left, Side::Right)
+        };
+        let after = (Side::Left, Side::Left);
+        let (Some(other), Some(before), Some(after)) = (
+            normal(other_srf, other_uv, after)?,
+            normal(cross_srf, line.put_on(on), before)?,
+            normal(cross_srf, line.put_on(on), after)?,
+        ) else {
+            return Ok(false);
+        };
+        Ok(
+            match (before.cross(other).unitize(), after.cross(other).unitize()) {
+                (Ok(before), Ok(after)) => before.dot(after) <= COSINE_TOL,
+                _ => false,
+            },
+        )
     }
 
     /// Solves `S_cross(knot, w) = S_other(u', v')` by 3x3 Newton starting from linear
@@ -3257,6 +3311,15 @@ impl SurfaceIntersector<'_> {
         let Some(mut corner) = corner_opt else {
             return Ok(None);
         };
+        // where the curve itself turns (a crease of the surface), a corner would be a kink: the
+        // trace goes on as it came ([`Self::curve_kinks_at`])
+        let turn = on
+            .crv_deriv()
+            .unitize()
+            .and_then(|a| Ok(a.dot(corner.crv_deriv().unitize()?)));
+        if turn.is_ok_and(|turn| turn <= crate::nurbs::b_spline_curve::p3::COSINE_TOL) {
+            return Ok(None);
+        }
         // Only re-test the arriving span when `at` was moved or had non-arriving tangents
         // (e.g. snapped by `trace_test` onto a through point on the knot line).
         let changed = on.uv_pos(SrfIndex::First) != at_pt.uv_pos(SrfIndex::First)
