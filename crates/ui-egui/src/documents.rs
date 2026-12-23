@@ -2509,7 +2509,7 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
         return Ok(RequestTab::Active);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
     {
         return Ok(RequestTab::Active);
     }
@@ -3093,7 +3093,7 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
 /// is off: the design stays behind the one shown, and the turn goes on with it there.
 const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
      showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
-     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     need it on screen (inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
      person to show this tab, or to turn that setting on and then send document.activate again, before such a command.";
 
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the

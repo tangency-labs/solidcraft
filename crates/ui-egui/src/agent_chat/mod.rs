@@ -2295,19 +2295,21 @@ pub(crate) fn with_tool_request<T>(
         .turn
         .as_ref()
         .filter(|_| own)
-        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
     app.agent_chat.following_document = previous;
     app.agent_chat.active_tool_turn = previous_turn;
-    if let Some((doc, document, start, start_undo)) = before
+    if let Some((doc, document, start, start_undo, target_tab)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
         if Arc::ptr_eq(&doc, &app.session.doc) {
-            turn.start = start;
-            turn.start_undo = start_undo;
+            if turn.target_tab == target_tab {
+                turn.start = start;
+                turn.start_undo = start_undo;
+            }
         } else if document == app.session.document_id {
             record_feature_changes(turn, &document, &doc, &app.session.doc);
         } else if !turn.start.same(&start)
@@ -3938,7 +3940,7 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
     };
     let id = solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.id);
     match id {
-        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" => true,
+        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" | "file.import" => true,
         "file.new" => req.params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true),
         _ => false,
     }
