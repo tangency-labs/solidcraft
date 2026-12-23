@@ -298,6 +298,34 @@ impl SolveApp {
                 message = format!("{message} {}", tr!(self, "file.picker_recovery_failed"));
             }
         }
+        // Which unsaved designs Save writes with no dialog, and which only a dialog can.
+        let (mut savable, mut unsavable, mut not_kept) = (false, false, None);
+        let mut autosave = self.autosave.as_mut();
+        for session in self.docs.background().chain([&self.session]).filter(|s| s.is_dirty()) {
+            if session.path.is_some() && !session.read_only {
+                savable = true;
+                continue;
+            }
+            unsavable = true;
+            match autosave.as_mut().map(|a| a.keep_copy(session)) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => not_kept = Some(error.to_string()),
+                None => not_kept = Some(String::new()),
+            }
+        }
+        if savable {
+            message = format!("{message} {}", tr!(self, "file.picker_save_first"));
+        }
+        // Quitting is advised only when nothing would be lost by it.
+        message = match not_kept {
+            Some(error) => format!("{message} {} {error}", tr!(self, "file.picker_keep_open")),
+            None => {
+                if unsavable {
+                    message = format!("{message} {}", tr!(self, "file.picker_kept_copy"));
+                }
+                format!("{message} {}", tr!(self, "file.picker_restart"))
+            }
+        };
         self.set_status(message, true);
     }
 
@@ -593,6 +621,62 @@ mod tests {
             assert_eq!(h.app.session.doc.to_json(), before);
             assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
         }
+    }
+
+    /// #37497: a dialog that cannot be made fails again on every retry. The message says to quit
+    /// and reopen, and a design with no file is still there afterwards, even after Don't Save.
+    #[test]
+    fn a_failed_save_panel_keeps_a_never_saved_design_through_quit() {
+        for saved_later in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            let before = h.app.session.doc.to_json();
+            let dir = h.dir.join("panel-kept");
+            crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
+            h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
+            // Two tries make one copy.
+            for _ in 0..2 {
+                crate::toolbar::save(&mut h.app);
+                tick(&mut h.app, &h.ctx);
+            }
+            let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+            assert!(status.contains("choose Don't Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
+            assert!(!status.contains("File > Save"), "a never-saved design has no file to save to: {status}");
+            if saved_later {
+                // The dialog worked after all: the copy goes with the save.
+                let path = h.dir.join("Kept.sc").to_string_lossy().into_owned();
+                h.app.run("file.save", json!({"path": path})).unwrap();
+            } else {
+                crate::documents::request_quit(&mut h.app);
+                crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::DontSave);
+                assert!(h.app.quit_requested);
+            }
+            assert!(crate::recovery_ui::close(&mut h.app).is_empty());
+            let left = solidcraft_engine::recovery::orphans(&dir);
+            if saved_later {
+                assert!(left.is_empty(), "{left:?}");
+            } else {
+                assert_eq!(left.len(), 1, "{left:?}");
+                let (doc, _) = solidcraft_engine::recovery::load(&dir, &left[0].id).unwrap();
+                assert_eq!(doc.to_json(), before);
+            }
+        }
+    }
+
+    /// #37497: a design that has a file is saved by File > Save, with no dialog.
+    #[test]
+    fn a_failed_save_panel_says_to_save_a_design_that_has_a_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join("Filed.sc").to_string_lossy().into_owned();
+        h.app.run("file.save", json!({"path": path})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
+        crate::toolbar::save_as(&mut h.app);
+        tick(&mut h.app, &h.ctx);
+        let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+        assert!(status.contains("File > Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
+        assert!(!status.contains("Don't Save"), "{status}");
     }
 
     #[test]

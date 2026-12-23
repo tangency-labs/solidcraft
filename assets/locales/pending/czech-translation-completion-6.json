@@ -918,7 +918,7 @@
     "ui.loft_tip_pointed": "Do špičky",
     "ui.loft_tip_tangent": "Tečně",
     "cmd.motion_load_case": "Zátěžný stav dílu",
-    "file.picker_unavailable": "Systém nemohl otevřít dialog souborů. Návrh zůstává otevřený. Zkuste to znovu.",
+    "file.picker_unavailable": "Systém nemohl otevřít dialog souborů. Návrh zůstává otevřený.",
     "ui.new_component_one_placement_per_body": "Vyberte od každého tělesa jen jedno umístění.",
     "cmd.solid.cam": "Zdvihová vačka",
     "parts_library.sort": "Řadit podle",
