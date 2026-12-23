@@ -4717,7 +4717,7 @@ mod tests {
             h.bad_vertex_props_coin_vertices
                 .base
                 .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
-            for &i in [v[0], v[1], v[2], v[0], v[3]][..4 + half].iter() {
+            for &i in &[v[0], v[1], v[2], v[0], v[3]][..4 + half] {
                 h.bad_vertex_props_coin_vertices
                     .base
                     .add(&mut h.vertex_props, i, true)
