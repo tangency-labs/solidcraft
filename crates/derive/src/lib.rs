@@ -18,7 +18,8 @@
 //! - `length = label`, `angle = label`, `unitless = label`: an expression input (an `Expr`, an
 //!   optional one, a list or an array of them, or `(f64, Expr)` pairs). The label is any
 //!   expression: a `&'static str`, an array of them (one per element), or a closure
-//!   `|i: usize, n: usize| -> &'static str`; it may read the other fields;
+//!   `|i: usize, n: usize| -> &'static str`; it may read the other fields. With `when = cond`, the field
+//!   supplies inputs only when `cond` holds;
 //! - `pinned`: a face pick that stays where it is when the feature moves;
 //!   `pick_if = cond`: a face pick when `cond` holds, else a position;
 //! - `placement`: a primitive's placement point, or an optional one (its X, Y and Z expressions
@@ -76,6 +77,7 @@ struct Roles {
     geo: Option<Geo>,
     /// The kind (`Length`, `Angle`, `Unitless`) and the label.
     expr: Option<(&'static str, Expr)>,
+    expr_when: Option<Expr>,
     after: Option<Ident>,
     /// The positions inside this (nested) value pick faces here.
     picks_faces: bool,
@@ -113,8 +115,10 @@ fn roles(field: &syn::Field) -> syn::Result<Roles> {
         })?;
         if let Some(sketch) = sketch {
             r.geo = Some(Geo::Profiles { sketch, when });
+        } else if r.expr.is_some() {
+            r.expr_when = when;
         } else if when.is_some() {
-            return Err(syn::Error::new_spanned(attr, "`when` goes with `profiles_of`"));
+            return Err(syn::Error::new_spanned(attr, "`when` goes with `profiles_of` or an expression"));
         }
     }
     Ok(r)
@@ -156,8 +160,14 @@ fn walk_field(b: &Ident, r: &Roles, which: Which, mutable: bool) -> Tokens {
             match (&r.expr, &r.geo) {
                 (Some((kind, _)), _) => {
                     let kind = Ident::new(kind, Span::call_site());
-                    quote! {
+                    let visit = quote! {
                         #w::ExprField::#each(#b, &mut |i, n, e| f((#w::Label::at(&#label, i, n), e, #w::Kind::#kind, #w::ExprRole::Input)));
+                    };
+                    if r.expr_when.is_some() {
+                        let wh = pre(b, "when");
+                        quote! { if #wh { #visit } }
+                    } else {
+                        visit
                     }
                 }
                 (None, Some(Geo::Placement)) => quote! {
@@ -204,7 +214,11 @@ fn pre_values(b: &Ident, r: &Roles, which: Which) -> Tokens {
     match (which, &r.expr, &r.geo) {
         (Which::Exprs, Some((_, label)), _) => {
             let l = pre(b, "label");
-            quote! { let #l = #label; }
+            let guard = r.expr_when.as_ref().map(|cond| {
+                let wh = pre(b, "when");
+                quote! { let #wh: bool = #cond; }
+            });
+            quote! { #guard let #l = #label; }
         }
         (Which::Geometry, _, Some(Geo::PickIf(cond))) => {
             let p = pre(b, "pick");
