@@ -2452,6 +2452,15 @@ fn dialog_hook_pending_rejects_invalid_current_inputs_instead_of_cached_paramete
     set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "width", Input::Number(18.0));
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["width"], 18.0);
     run_dialog(&mut h.app, id).unwrap();
+    assert_eq!(h.app.control_held.len(), queued, "the hook has not seen width 18 yet");
+    // The hook answers for the values shown, without a change of its own.
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    poll_hooks(&mut h.app, &h.ctx);
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
     assert_eq!(h.app.control_held.len(), queued + 1);
     assert_eq!(h.app.control_held.back().unwrap().params["params"]["params"]["width"], 18.0);
     assert!(h.app.plugin_menu.dialog().unwrap().running.is_some());

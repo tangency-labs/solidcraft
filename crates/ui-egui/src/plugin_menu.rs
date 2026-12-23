@@ -2589,7 +2589,7 @@ fn start_picking_listed(app: &mut SolveApp, id: u64, field: usize, listed: bool)
         keep_picks(app, &d);
     }
     let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) else { return false };
-    if dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
+    if dialog.session != app.session.uid || dialog.busy() || dialog.sketch_faces.is_some() {
         return false;
     }
     let mut picker = crate::dialogs::Dialog::new(crate::dialogs::Kind::PluginPick { dialog: id }, dialog.selection_inputs());
@@ -2771,7 +2771,7 @@ fn start_newly_available_picking(app: &mut SolveApp) {
         let available = available_pick_keys(dialog.fields.as_deref().unwrap_or_default());
         let next = available.iter().find(|key| !dialog.available_pick_fields.contains(key)).cloned();
         dialog.available_pick_fields = available;
-        if !idle || start.is_some() || dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
+        if !idle || start.is_some() || dialog.session != app.session.uid || dialog.busy() || dialog.sketch_faces.is_some() {
             continue;
         }
         let Some(key) = next else { continue };
