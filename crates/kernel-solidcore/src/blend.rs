@@ -334,10 +334,12 @@ pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], ra
         return Err(crate::watch::cancelled_error("fillet"));
     }
     or_refused(refused, || {
-        let made = {
+        // Not traced: a problem report's kernel case is the fillet that was refused, the last call
+        // of the trace that failed, and a replay of the case has no setting for the pair.
+        let made = solidcraft_smlib::trace::scoped(None, || {
             let _pair = solidcraft_smlib::paired_riser_scope();
             crate::blend_smlib::fillet_removing(body, edges, radius, turn)
-        };
+        });
         Ok(made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))).ok())
     })
 }
@@ -501,11 +503,10 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
-/// last failure, so `e` would lose its code), and with its call the last of a traced run
-/// ([`solidcraft_smlib::trace::attempt`]). A failure of `instead` itself is its own.
+/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
 fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
-    match solidcraft_smlib::trace::attempt(|made| !matches!(made, Ok(None)), instead)? {
+    match instead()? {
         Some(built) => Ok(built),
         None if cancelled() => Err(crate::watch::cancelled_error("blend")),
         None => Err(crate::failure::remember(e, code)),

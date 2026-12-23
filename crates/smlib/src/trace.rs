@@ -100,27 +100,6 @@ pub fn scoped<R>(run: Option<Run>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `f`, a try at something after a refusal, where `came_to` says of its result whether it
-/// came to anything. Where it did not, the calls it made are no part of the trace: the failure
-/// that stands is the refusal before it, which a kernel case takes as the trace's last call.
-/// The bodies it read in and wrote stay, since later work may use them.
-pub fn attempt<R>(came_to: impl FnOnce(&R) -> bool, f: impl FnOnce() -> R) -> R {
-    let Some(run) = current() else {
-        return f();
-    };
-    // a log of its own, knowing the run's bodies: other threads may be adding to the run's
-    let known = run.0.lock().unwrap_or_else(PoisonError::into_inner).known.clone();
-    let own = Run(Arc::new(Mutex::new(Log { events: Vec::new(), known })));
-    let result = own.within(f);
-    let kept = came_to(&result);
-    for event in own.take() {
-        if kept || !matches!(event, Event::Call { .. }) {
-            run.push(event);
-        }
-    }
-    result
-}
-
 /// One thing a traced run did, in the order it happened.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -354,31 +333,6 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, Event::Export { id, record: r } if *id == round.id && **r == record)));
         assert!(events.iter().any(|e| matches!(e, Event::Import { id, record: r, trusted: true, .. } if *id == again.id && **r == record)));
         assert_ne!(again.id, round.id);
-    }
-
-    /// A try that came to nothing leaves none of its calls, but the bodies it read in; one that
-    /// came to something leaves all of it, after what was traced before.
-    #[test]
-    fn a_try_that_came_to_nothing_leaves_no_calls() {
-        let block = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
-        let record = block.to_native().unwrap();
-        for kept in [false, true] {
-            let run = Run::new();
-            let read = run.within(|| {
-                attempt(
-                    |_| kept,
-                    || {
-                        let read = Brep::from_record(&record, true).unwrap();
-                        read.fillet(&[[10.0, 10.0, 30.0]], 1e-3, 2.0).unwrap();
-                        read
-                    },
-                )
-            });
-            let events = run.take();
-            assert!(events.iter().any(|e| matches!(e, Event::Import { id, .. } if *id == read.id)));
-            let called = events.iter().any(|e| matches!(e, Event::Call { op: "fillet", inputs, .. } if inputs == &vec![read.id]));
-            assert_eq!(called, kept);
-        }
     }
 
     #[test]
