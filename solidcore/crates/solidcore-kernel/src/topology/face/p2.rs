@@ -2183,6 +2183,15 @@ impl StraightPiece {
             [self.du + self.du_change * (along * self.per_v), Vec3::ZERO],
         ]
     }
+
+    /// Whether the normal `S_u x S_v`, linear in v along the piece, keeps its direction from
+    /// one end to the other to within an angle of 1e-10.
+    fn keeps_its_normal(&self) -> bool {
+        let start = self.du.cross(self.dv);
+        let end = (self.du + self.du_change).cross(self.dv);
+        // (each a product of lengths, so a NaN is no answer of yes)
+        start.dot(end) >= 0.0 && start.cross(end).length() <= 1e-10 * start.length() * end.length()
+    }
 }
 
 impl<'a> OdeIsoCurveLength<'a> {
@@ -2250,6 +2259,21 @@ impl<'a> OdeIsoCurveLength<'a> {
             du_change: end[1][0] - start[1][0],
         });
         Ok(self)
+    }
+
+    /// Not upstream: whether this integrand is, to rounding, a polynomial of degree 4 at most
+    /// in v: that of a straight piece ([`Self::with_straight_piece`]) whose normal keeps its
+    /// direction, as up a cylinder or a cone.
+    ///
+    /// The point is linear in v there, and so is the normal `S_u x S_v`. Between two vectors
+    /// an angle `a` apart the length of the vector running linearly from one to the other is
+    /// the lengths' linear blend to a relative `a^2 / 2` (1e-20 here), so the area element is
+    /// linear too. The area's moments are it times a polynomial of the point of degree 2 at
+    /// most; the volume element is the point's z times the normal's z, of degree 2, and its
+    /// moments that times one of degree 2 at most.
+    #[must_use]
+    pub fn is_polynomial(&self) -> bool {
+        self.straight.is_some_and(|piece| piece.keeps_its_normal())
     }
 
     /// `Evaluate`: fills `dydx` (all entries zeroed first) at `v = t`.

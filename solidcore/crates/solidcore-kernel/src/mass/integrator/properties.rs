@@ -1093,7 +1093,8 @@ fn trim_integrand(
     // rational form, a cylinder's quarter turn) takes the 7-point rule's pieces about as
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
     // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
-    // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
+    // most (a plane's, `polynomial_iso_lines`), or of degree 4 up a cylinder or a cone, one
+    // 3-point Gauss piece, exact to degree 5.
     for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
         .into_iter()
         .chain(core::iter::once(hi))
@@ -1106,7 +1107,7 @@ fn trim_integrand(
             }
             Ok(())
         };
-        if iso.polynomial {
+        if iso.polynomial || eval.is_polynomial() {
             gauss3_integrate(k, (v0, v1), dy, &mut integrand)?;
         } else {
             kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
@@ -1727,13 +1728,18 @@ fn integrate_piece(
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
                     let eval = iso.piece(k, u, v0, v1)?;
-                    kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
+                    let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
                             *d = *x;
                         }
                         Ok(())
-                    })?;
+                    };
+                    if eval.is_polynomial() {
+                        gauss3_integrate(k, (v0, v1), dy, integrand)?;
+                    } else {
+                        kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, integrand)?;
+                    }
                     v0 = v1;
                 }
                 Ok(())
@@ -4820,6 +4826,7 @@ mod tests {
         }
         let layout = PrecisePropertyLayout::new(PPF_ALL);
         let mut straight_surfaces = 0;
+        let mut polynomial_pieces = 0;
         for surface in &surfaces {
             let Some((lo, hi)) = straight_iso_lines(&k, surface, 0.0).unwrap() else {
                 continue;
@@ -4848,6 +4855,31 @@ mod tests {
                 for ends in breaks.windows(2) {
                     let (v0, v1) = (ends[0], ends[1]);
                     let line = iso.piece(&k, u, v0, v1).unwrap();
+                    if line.is_polynomial() {
+                        polynomial_pieces += 1;
+                        // one 3-point Gauss piece of it is the surface's own integral
+                        let n = layout.num_components;
+                        let mut one = vec![0.0; n];
+                        let mut many = vec![0.0; n];
+                        let mut row = vec![0.0; n + 1];
+                        gauss3_integrate(&k, (v0, v1), &mut one, |v, g| {
+                            line.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let scale = vec![1.0; n];
+                        kronrod15_integrate(&k, v0, v1, 1e-12, &scale, &mut many, |v, g| {
+                            plain.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let size = many.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+                        for (a, b) in one.iter().zip(&many) {
+                            assert!((a - b).abs() <= 1e-13 * size, "u {u}: {a} vs {b}");
+                        }
+                    }
                     for iv in 1..8 {
                         let v = v0 + (v1 - v0) * f64::from(iv) / 8.0;
                         let mut want = vec![0.0; layout.num_components + 1];
@@ -4879,6 +4911,8 @@ mod tests {
         }
         // the ruled surface, the cylinder's wall and the cone's
         assert_eq!(straight_surfaces, 3);
+        // the last two at each of the nine u, and nowhere on the twisted one
+        assert_eq!(polynomial_pieces, 18);
         // weights that change along v bend the parameter along the ruling
         let uneven = twisted([1.0, 0.6, 1.7], 2.0);
         assert_eq!(straight_iso_lines(&k, &uneven, 0.0).unwrap(), None);
