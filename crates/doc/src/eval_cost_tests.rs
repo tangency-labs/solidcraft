@@ -506,6 +506,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     });
@@ -2687,6 +2688,7 @@ fn a_cams_profile_is_meshed_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let work = counted(|| {
@@ -3072,6 +3074,30 @@ fn placed_bodies_taken_as_before_keep_their_measure() {
     let centroid = before.bodies[0].measure().unwrap().centroid;
     let again = world_state_reusing(&doc, &state, &mut cache).unwrap();
     assert_eq!(counted(|| assert_eq!(again.bodies[0].measure().unwrap().centroid, centroid)).measures, 0);
+}
+
+/// #35999: a closed surface body (a closed shell marked as a sheet) moved by a placement or into
+/// a feature's frame is still a sheet, placed afresh and taken as before.
+#[test]
+fn placed_and_framed_closed_sheets_stay_sheets() {
+    let mut doc = Document::new("placed sheet");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Can".into(), component);
+    let moved = rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences[0].transform = moved;
+    let mut state = ModelState::default();
+    let mut can = ModelBody::new("Can".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap(), 1);
+    can.sheet = true;
+    assert!(can.is_closed_sheet());
+    state.bodies.push(can.clone());
+    let mut cache = PlacedBodies::default();
+    for _ in 0..2 {
+        let world = world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let placed = world.bodies.iter().find(|b| b.source_name.as_deref() == Some("Can")).unwrap();
+        assert!(placed.sheet && placed.is_closed_sheet() && !placed.is_closed());
+    }
+    let framed = state.body_in_frame(&can, &moved).unwrap();
+    assert!(framed.sheet && framed.is_closed_sheet());
 }
 
 /// #7961 review: a placed body taken as before keeps the whole edges' table a hover made, so the
@@ -10750,6 +10776,7 @@ fn saved_model_states_share_origin_frames() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     model.evaluate(&doc);
     let saved = model.saved(&doc).expect("saved model");
@@ -10954,6 +10981,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11182,6 +11210,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
@@ -11257,6 +11286,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: Some(Constraint::Center),
+        center_faces: false,
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
@@ -11356,6 +11386,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11471,6 +11502,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11612,6 +11644,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -12257,6 +12290,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     });
@@ -13074,6 +13108,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -13169,6 +13204,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 sampled_ends: false,
                 sampled_sections: false,
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14313,6 +14349,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14584,6 +14621,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
             value_params: Vec::new(),
         });
@@ -14824,6 +14862,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     });
@@ -17777,8 +17816,9 @@ fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
     assert_eq!(new_shape, old_shape);
 }
 
-/// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
-/// cylindrical face of a body from its mesh before testing it; and how many faces it read.
+/// The full scan [`super::parallel_tapped_wall`] used before #28618, and how many cylinder faces
+/// it reached. These fixtures have square rims, so each rim's centre gives the axial coordinate
+/// every vertex on it had. Retain the old requirement for mesh triangles.
 fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
     let tol = (radius * 1e-6).max(1e-6);
     let (mut walls, mut read): (Vec<(f64, f64, Vec3)>, usize) = (Vec::new(), 0);
@@ -17789,8 +17829,14 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
         }
         let mesh = body.mesh();
         for face in 0..body.body.face_count() {
-            read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
-            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            if !matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })) {
+                continue;
+            }
+            read += 1;
+            if !u32::try_from(face).is_ok_and(|index| mesh.tri_face.contains(&index)) {
+                continue;
+            }
+            let Some(c) = kernel::cylinder_between_rims(&body.body, face) else { continue };
             let offset = entry - c.axis_point;
             if !c.internal
                 || (c.radius - radius).abs() > tol
@@ -17836,9 +17882,9 @@ fn holed_plate_sized(radius: impl Fn(usize) -> f64) -> (Model, Vec<(Vec3, f64)>)
     (model, holes)
 }
 
-/// A tapped hole reads from the mesh only the faces on its own axis and of its own radius: it
-/// read every cylindrical face of the body, each a scan of all the body's triangles, so a part
-/// with many holes took a time growing with the square of their number (#28618).
+/// A tapped hole measures only the faces on its own axis and of its own radius. Before #28618
+/// it read every cylindrical face of the body, each a scan of all the body's triangles, so a
+/// part with many holes took a time growing with the square of their number.
 #[test]
 fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (model, holes) = holed_plate_sized(|_| 2.5);
@@ -17917,9 +17963,8 @@ fn a_tapped_wall_is_found_as_before() {
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
-            // The fixture's rims are planar, so tessellation introduces no axial
-            // approximation. It does round their coordinates and the subsequent
-            // subtract/dot/reconstruct operations. Bound 32 rounded operations by
+            // Both paths read the same square rims. Bound the coordinate and projection
+            // round-off from 32 operations by
             // gamma(32) < 64*EPSILON, allowing another factor two for both paths.
             // Use the fixture's 120 mm span as well as the entry's magnitude to
             // cover cancellation (notably the exact 10 - 7 = 3 mm counterbore).
@@ -20341,6 +20386,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
         });
     }
     let loose_occ = occ(&doc, loose);
@@ -20490,6 +20536,7 @@ fn cam_profile_uses_retained_curves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
@@ -21572,6 +21619,7 @@ fn joint_value_change_recomputes_only_the_reader() {
         b: crate::joints::JointOrigin { occurrence: occ_b, ..origin },
         values: vec![5.0],
         limits: vec![None],
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: vec![Some("slide".into())],
         flip: false,

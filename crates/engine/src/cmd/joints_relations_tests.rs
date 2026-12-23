@@ -264,6 +264,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
                 value_params: Vec::new(),
             };
@@ -473,6 +474,142 @@ fn a_mate_moves_the_part_only_across_the_gap() {
     let r = run(&mut s, "joint.edit", json!({"joint": "Mate1", "offset": 5}));
     assert!(clean(&r), "{r}");
     assert!(near(place(&s, "Block", corners[0]), Vec3::new(30.0, 40.0, 15.0), 1e-6));
+}
+
+/// A 100 x 100 x 10 plate and a 20 mm block standing 30 mm beyond the plate's edge in x and
+/// 40 mm above the plate's top face: two parts whose faces do not overlap, so a mate between
+/// them shows what it does with the gap and with the part's place in the plane.
+fn plate_and_block_beside() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [130, 40, 50]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    s
+}
+
+/// A new mate between two planar faces closes the gap along the faces' normal and keeps the
+/// part's in-plane position: the block drops straight down onto the plate's level, it is not
+/// slid sideways to line the two faces' centres up (#14939).
+#[test]
+fn a_new_mate_closes_the_gap_and_keeps_the_parts_in_plane_position() {
+    let mut s = plate_and_block_beside();
+    let corners = [Vec3::new(130.0, 40.0, 50.0), Vec3::new(150.0, 40.0, 50.0), Vec3::new(130.0, 60.0, 70.0)];
+    let r = constrain(
+        &mut s,
+        "mate",
+        json!({"occurrence": "Plate", "face": [50, 50, 10]}),
+        json!({"occurrence": "Block", "face": [140, 50, 50]}),
+        json!({}),
+    );
+    assert!(clean(&r), "{r}");
+    assert_eq!(dof_of(&r, &s, "Block"), Some(3), "{r}");
+    for c in corners {
+        let got = place(&s, "Block", c);
+        assert!(near(got, c - Vec3::new(0.0, 0.0, 40.0), 1e-6), "{c:?}: {got:?}");
+    }
+}
+
+/// The Mate's centre-to-centre option centres the two faces: the block's bottom face centre
+/// lands on the plate's top face centre, so the block moves sideways as well as down (#14939).
+#[test]
+fn the_mates_centre_option_centres_the_two_faces() {
+    let mut s = plate_and_block_beside();
+    let corners = [Vec3::new(130.0, 40.0, 50.0), Vec3::new(150.0, 40.0, 50.0), Vec3::new(130.0, 60.0, 70.0)];
+    let r = constrain(
+        &mut s,
+        "mate",
+        json!({"occurrence": "Plate", "face": [50, 50, 10]}),
+        json!({"occurrence": "Block", "face": [140, 50, 50]}),
+        json!({"center_faces": true}),
+    );
+    assert!(clean(&r), "{r}");
+    assert_eq!(dof_of(&r, &s, "Block"), Some(3), "{r}");
+    // The faces' centres are 90 mm apart in x and 40 mm in z.
+    for c in corners {
+        let got = place(&s, "Block", c);
+        assert!(near(got, c - Vec3::new(90.0, 0.0, 40.0), 1e-6), "{c:?}: {got:?}");
+    }
+}
+
+/// The centre option belongs to the Mate: another rule is refused rather than quietly ignoring it.
+#[test]
+fn the_centre_option_is_refused_for_another_rule() {
+    let mut s = plate_and_block_beside();
+    let p = json!({
+        "type": "flush",
+        "a": {"occurrence": "Plate", "face": [50, 50, 10]},
+        "b": {"occurrence": "Block", "face": [140, 50, 50]},
+        "center_faces": true,
+    });
+    let e = s.execute("assembly.constraint.create", &p).expect_err(&p.to_string()).to_string();
+    assert!(e.contains("takes a mate"), "{e}");
+    assert!(s.doc.assembly.joints.is_empty(), "nothing was made");
+}
+
+/// The centre option takes a mate between two planar faces and nothing else: a mate to a datum
+/// plane has no second face centre to meet, so it is refused rather than saved to do nothing, in
+/// create and in edit (#14939).
+#[test]
+fn the_centre_option_is_refused_unless_both_sides_are_planar_faces() {
+    let mut s = plate_and_block_beside();
+    let plane = json!({"occurrence": "Plate", "plane": "XY"});
+    let bottom = json!({"occurrence": "Block", "face": [140, 50, 50]});
+    for given in [true, false] {
+        let p = json!({"type": "mate", "a": plane.clone(), "b": bottom.clone(), "center_faces": given});
+        let e = s.execute("assembly.constraint.create", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains("takes a mate between two planar faces"), "{p}: {e}");
+    }
+    assert!(s.doc.assembly.joints.is_empty(), "nothing was made");
+    // The same mate without the option, then the option asked for it: refused again, and the mate
+    // keeps no option.
+    let r = constrain(&mut s, "mate", plane.clone(), bottom.clone(), json!({}));
+    assert!(clean(&r), "{r}");
+    let p = json!({"constraint": "Mate1", "center_faces": true});
+    let e = s.execute("assembly.constraint.edit", &p).expect_err(&p.to_string()).to_string();
+    assert!(e.contains("takes a mate between two planar faces"), "{p}: {e}");
+    assert!(!s.doc.assembly.joints[0].center_faces, "the mate has no option");
+}
+
+/// The design of `plate_and_block_beside` with a mate, saved as an older build saved it: the
+/// format number before this change and no list of the changes it has, so the format steps that
+/// are pending run as it opens.
+fn saved_by_an_older_build(s: &Session) -> solidcraft_doc::Document {
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT - 1));
+    old.as_object_mut().unwrap().remove("format_pending");
+    solidcraft_doc::Document::from_json(&old.to_string()).unwrap()
+}
+
+/// A design saved before the change opens with its parts where they were: the mate's own values
+/// keep the placement it was saved with. Turning the centre option on afterwards is a new choice
+/// for that mate, and centres the two faces (#14939).
+#[test]
+fn a_design_saved_before_the_change_opens_with_its_parts_where_they_were() {
+    let mut s = plate_and_block_beside();
+    let r = constrain(
+        &mut s,
+        "mate",
+        json!({"occurrence": "Plate", "face": [50, 50, 10]}),
+        json!({"occurrence": "Block", "face": [140, 50, 50]}),
+        json!({}),
+    );
+    assert!(clean(&r), "{r}");
+    let corner = Vec3::new(130.0, 40.0, 50.0);
+    let saved = place(&s, "Block", corner);
+    let mut opened = Session::new(saved_by_an_older_build(&s));
+    let r = run(&mut opened, "joint.solve", json!({}));
+    assert!(clean(&r), "{r}");
+    let now = place(&opened, "Block", corner);
+    assert!(near(now, saved, 1e-6), "the block is where it was: {now:?} against {saved:?}");
+    let r = run(&mut opened, "assembly.constraint.edit", json!({"constraint": "Mate1", "center_faces": true}));
+    assert!(clean(&r), "{r}");
+    let centred = place(&opened, "Block", corner);
+    assert!(near(centred, corner - Vec3::new(90.0, 0.0, 40.0), 1e-6), "the faces' centres meet: {centred:?}");
 }
 
 /// A part's own datum plane and axis are references too: a block mated onto the plate's XY plane

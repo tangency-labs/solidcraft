@@ -2580,6 +2580,236 @@ fn variable_fillet_mid_radii_round_trip() {
     assert_eq!(p["params"]["mid"], json!([]), "{p}");
 }
 
+/// #34073: with only a face picked, a variable or spline fillet starts at one end of an edge the
+/// face rounds, Swap Ends moves it to the other end, and the fillet builds.
+#[test]
+fn variable_and_spline_fillets_on_a_picked_face_take_a_start_end() {
+    let mut app = boxed();
+    let top = face(&app, Vec3::new(20.0, 15.0, 20.0));
+    let mut d = start(&mut app, vec![top], "solid.fillet");
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "1 mm".into();
+    }
+    let start_of = |p: &serde_json::Value| -> Vec3 {
+        let c = |i: usize| p["start"][i].as_f64().unwrap_or_else(|| panic!("no `start` sent: {p}"));
+        Vec3::new(c(0), c(1), c(2))
+    };
+    for style in ["variable", "spline"] {
+        d.extra.insert("type".into(), json!(style));
+        if style == "variable" {
+            d.extra.insert("radius2".into(), json!("3 mm"));
+        } else {
+            d.extra.insert("knots".into(), json!([0.0, 0.0, 1.0, 1.0]));
+            d.extra.insert("radii".into(), json!(["2 mm"]));
+        }
+        d.extra.insert("swap_ends".into(), json!(false));
+        let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+        assert!(p["faces"].is_array(), "{style}: {p}");
+        let a = start_of(&p);
+        assert!(app.session.preview(&[(id, p)]).is_ok(), "{style}: the face's fillet builds");
+        d.extra.insert("swap_ends".into(), json!(true));
+        let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+        let b = start_of(&p);
+        assert!(app.session.preview(&[(id, p)]).is_ok(), "{style}: swapped, it builds too");
+        // Both ends are corners of the top face, at either end of one of its edges.
+        for end in [a, b] {
+            assert!((end.z - 20.0).abs() < 1e-9 && [0.0, 40.0].contains(&end.x) && [0.0, 30.0].contains(&end.y), "{style}: {end:?}");
+        }
+        assert!(a.dist(b) > 1.0, "{style}: Swap Ends moves the start to the edge's other end");
+    }
+}
+
+/// #34073: a face-only variable fillet saved with its ends swapped opens with Swap Ends on, so
+/// OK on an unchanged edit keeps its start rather than moving it to the edge's other end.
+#[test]
+fn a_face_only_variable_fillet_keeps_its_swapped_start_when_edited() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let top = face(&h.app, Vec3::new(20.0, 15.0, 20.0));
+    let mut d = start(&mut h.app, vec![top], "solid.fillet");
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "1 mm".into();
+    }
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("3 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["start"].clone();
+    assert!(sent.is_array(), "{sent}");
+    h.app.dialog = None;
+    let id = apply(&mut h.app, &d);
+    // Opened as Edit opens it: rolled back to before the fillet, so the face has its own edges
+    // again (after it, the top face is the one the fillet shrank, and its edges end elsewhere).
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    assert_eq!(e.extra.get("swap_ends"), Some(&json!(true)), "the saved start is the swapped end");
+    let p = apply_commands(&h.app, &e).unwrap().remove(0).1;
+    assert_eq!(p["params"]["start"], sent, "{p}");
+}
+
+/// The saved start of fillet `id`, in the frame it is kept in (the body's own).
+fn saved_fillet_start(h: &crate::scenario::Harness, id: u64) -> Vec3 {
+    use solidcraft_engine::doc::{FeatureKind, FilletStyle};
+    match &h.app.session.doc.feature(id).unwrap().kind {
+        FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } => start.0,
+        other => panic!("not a variable or spline fillet: {other:?}"),
+    }
+}
+
+/// Opens fillet `id` with Edit, presses OK without a change, and applies what the window sends:
+/// whether Swap Ends showed on, the start sent, and the volume after.
+fn edit_fillet_unchanged(h: &mut crate::scenario::Harness, id: u64) -> (bool, serde_json::Value, f64) {
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    let swapped = e.extra.get("swap_ends") == Some(&json!(true));
+    let commands = apply_commands(&h.app, &e).unwrap();
+    let sent = commands.iter().find_map(|(_, p)| p.pointer("/params/start").or_else(|| p.get("start")).cloned()).unwrap_or_default();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    h.app.dialog = None;
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "a feature failed after the edit");
+    (swapped, sent, fillet_volume(h))
+}
+
+fn fillet_volume(h: &mut crate::scenario::Harness) -> f64 {
+    h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// #34073 review: a face-only variable or spline fillet saved (by command) with its start at a
+/// corner that is neither end of the face's first edge, or near a corner, keeps that start on an
+/// unchanged Edit and OK: the window sends it back as saved and the volume stays.
+#[test]
+fn a_face_only_fillet_keeps_a_start_at_another_corner_when_edited() {
+    // Start, and the volume the reviewer measured for it (the near corner builds as 40, 0, 20).
+    for (style, start, expected) in [
+        ("variable", [40.0, 30.0, 20.0], Some(23869.00752)),
+        ("variable", [40.0, 0.0, 20.0], Some(23872.15688)),
+        ("variable", [30.0, 5.0, 20.0], Some(23872.15688)),
+        ("spline", [40.0, 30.0, 20.0], None),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let mut fillet = json!({"faces": [[20, 15, 20]], "radius": 1, "type": style, "start": start});
+        if style == "variable" {
+            fillet["radius2"] = json!(3);
+        } else {
+            fillet["knots"] = json!([0.0, 0.0, 1.0, 1.0]);
+            fillet["radii"] = json!([3]);
+        }
+        let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+        let saved = saved_fillet_start(&h, id);
+        let before = fillet_volume(&mut h);
+        if let Some(v) = expected {
+            assert!((before - v).abs() < 1e-3, "{style} {start:?}: built {before}, expected {v}");
+        }
+        let (swapped, sent, after) = edit_fillet_unchanged(&mut h, id);
+        assert!(!swapped, "{style} {start:?}: Swap Ends shows off");
+        assert_eq!(sent, json!([saved.x, saved.y, saved.z]), "{style} {start:?}: OK sends the saved start");
+        assert!(saved_fillet_start(&h, id).dist(saved) < 1e-9, "{style} {start:?}: the saved start moved");
+        assert!((after - before).abs() < 1e-6 * before, "{style} {start:?}: volume {before} became {after}");
+    }
+}
+
+/// #34073 review: in a component moved 200 mm along x, a face-only variable fillet made with Swap
+/// Ends on opens with it on again, and OK sends the same start: the saved start, in the part's own
+/// frame, is placed where the part is shown before it is compared with the face's edge.
+#[test]
+fn a_face_only_fillet_in_a_moved_part_keeps_its_swapped_start_when_edited() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0]})).unwrap();
+    let top = crate::dialogs::face_sel(&h.app.session, Vec3::new(220.0, 15.0, 20.0)).expect("the moved top face");
+    let mut d = start(&mut h.app, vec![top], "solid.fillet");
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "1 mm".into();
+    }
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("3 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let sent = commands[0].1["start"].clone();
+    assert!(sent[0].as_f64().is_some_and(|x| x >= 199.0), "a new fillet sends its start where the part is shown: {sent}");
+    h.app.dialog = None;
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let saved = saved_fillet_start(&h, id);
+    assert!(saved.x <= 41.0, "the start is kept in the part's own frame: {saved:?}");
+    let before = fillet_volume(&mut h);
+    let (swapped, again, after) = edit_fillet_unchanged(&mut h, id);
+    assert!(swapped, "Swap Ends shows on for the saved swapped start");
+    assert_eq!(again, sent, "OK sends the start the fillet was made with");
+    assert!(saved_fillet_start(&h, id).dist(saved) < 1e-9, "the saved start moved: {saved:?}");
+    assert!((after - before).abs() < 1e-6 * before, "volume {before} became {after}");
+}
+
+/// #34073 review: an edited variable fillet whose start was the edge's last point, until an
+/// earlier edit made the edge longer, keeps that start with Swap Ends off; on, it goes to the end
+/// farther from it, so Swap Ends still turns the round about.
+#[test]
+fn swap_ends_turns_an_edited_fillet_about_after_its_edge_grew() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let block = h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap()["feature"].as_u64().unwrap();
+    // The front top edge, 1 mm to 5 mm, swapped: the start saved at 40, 0, 20.
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 0.0, 20.0)).expect("the front top edge");
+    let mut d = start(&mut h.app, vec![edge], "solid.fillet");
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "1 mm".into();
+    }
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("5 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    h.app.dialog = None;
+    let id = apply(&mut h.app, &d);
+    assert!(saved_fillet_start(&h, id).dist(Vec3::new(40.0, 0.0, 20.0)) < 1e-9, "{:?}", saved_fillet_start(&h, id));
+    h.app.run("timeline.edit", json!({"feature": block, "set": {"length": "60", "width": "50"}})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    let sent = |swap: bool| {
+        let mut e = e.clone();
+        e.extra.insert("swap_ends".into(), json!(swap));
+        let commands = apply_commands(&h.app, &e).unwrap();
+        commands.iter().find_map(|(_, p)| p.pointer("/params/start").or_else(|| p.get("start")).cloned()).unwrap_or_default()
+    };
+    assert_eq!(sent(false), json!([40.0, 0.0, 20.0]), "off: the saved start");
+    assert_eq!(sent(true), json!([0.0, 0.0, 20.0]), "on: the edge's end farther from the saved start");
+}
+
+/// #34073 review: the picked-edge case in a moved part. A variable fillet on an edge of a part
+/// moved 200 mm along x, its start at the edge's end shown at 240, 0, 20 (40, 0, 20 in the part),
+/// keeps that start on an unchanged Edit and OK.
+#[test]
+fn an_edge_fillet_in_a_moved_part_keeps_its_start_when_edited() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0]})).unwrap();
+    let fillet = json!({"edges": [[220, 0, 20]], "radius": 1, "type": "variable", "radius2": 3, "start": [240, 0, 20], "tangent_chain": false});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let saved = saved_fillet_start(&h, id);
+    let before = fillet_volume(&mut h);
+    let (_, sent, after) = edit_fillet_unchanged(&mut h, id);
+    assert_eq!(sent, json!([240.0, 0.0, 20.0]), "OK sends the start where the part is shown");
+    assert!(saved_fillet_start(&h, id).dist(saved) < 1e-9, "the saved start moved: {saved:?}");
+    assert!((after - before).abs() < 1e-6 * before, "volume {before} became {after}");
+}
+
 /// Use an actual mesh point, as a viewport pick does; analytic cylinder points need not lie
 /// on the display mesh's facets.
 pub(crate) fn thread_face(app: &SolveApp, body: &str) -> Sel {
@@ -5493,7 +5723,7 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     h.step(&json!({"click": {"handle": format!("dialog:{label}:Tangent (G1)")}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own }) = &d.kind else { panic!("{:?}", d.kind) };
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own, .. }) = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!(*continuity, solidcraft_engine::kernel::Continuity::G0, "the Continuity row is left as it was");
     assert_eq!(own, &[crate::dialogs_surface::PatchEdge { body: "Cup".into(), point, g: solidcraft_engine::kernel::Continuity::G1 }]);
     let (id, p) = apply_commands(&h.app, d).unwrap().remove(0);

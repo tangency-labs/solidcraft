@@ -127,5 +127,6 @@ pub(super) fn rigid_joint(id: u64, name: String, a: u64, m: &crate::Mat, b: u64)
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     }
 }

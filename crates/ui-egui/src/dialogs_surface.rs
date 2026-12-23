@@ -186,10 +186,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop); `edges`: the edges of the loop that meet theirs with a continuity
-            /// of their own.
+            /// of their own; `loops`: the 3D loops of the patch being edited, each with its sketch and
+            /// the curves that stand for it among the picks (`patch_3d_loops`); `lost`: the picks it opened
+            /// with, when its sketch no longer has one of those loops.
             Patch {
                 continuity: Continuity,
                 edges: Vec<PatchEdge>,
+                loops: Vec<(u64, usize, Vec<String>)>,
+                lost: Option<Vec<Sel>>,
             },
             RefinedWeld,
             Unstitch,
@@ -683,7 +687,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new() },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), loops: Vec::new(), lost: None },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -898,7 +902,11 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Patch { continuity, edges } => {
+        Surf::Patch { continuity, edges, lost, .. } => {
+            // Once the picks change, what is picked is what is wanted, also the same ones again.
+            if lost.as_ref().is_some_and(|opened| opened != items(inputs, 0)) {
+                *lost = None;
+            }
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
             patch_edge_rows(host, *continuity, edges, items(inputs, 0));
         }
@@ -1241,7 +1249,10 @@ fn sheet_sels(app: &SolveApp, sketch: u64, profiles: Option<&ProfileSel>, curves
 /// The planar 3D loops of a sketch that the picked curves bound (#16186). A curve of a 3D sketch
 /// that closes a loop in a plane of its own is the boundary of a patch in that plane, so the loop
 /// is what the patch takes, not the one curve picked. Nothing when the picks are no curves.
-fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usize>)>, String> {
+///
+/// A curve can bound two loops: the edge of a hole bounds the plate and the plug that fits it. A curve that stands
+/// for a loop the edited patch was made on (`kept`) means that loop alone; any other means every loop it bounds.
+fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String>)]) -> Result<Option<(u64, Vec<usize>)>, String> {
     let ids = picks.curve_ids();
     if ids.is_empty() {
         return Ok(None);
@@ -1253,6 +1264,15 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
     // its loops as stored, and confirming it unchanged must store them as they were (#35243).
     let mut loops: Vec<usize> = Vec::new();
     for id in &ids {
+        let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
+        if own.peek().is_some() {
+            for i in own {
+                if !loops.contains(&i) {
+                    loops.push(i);
+                }
+            }
+            continue;
+        }
         for (i, p) in ss.profiles_3d.iter().enumerate() {
             if (p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))) && !loops.contains(&i) {
                 loops.push(i);
@@ -1605,19 +1625,23 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, edges: own } => {
+        Surf::Patch { continuity, edges: own, loops: kept, lost } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
+            // Left as it opened, it would be saved without the loop that is gone.
+            if lost.as_ref().is_some_and(|opened| opened == picks) {
+                return Err("a loop of this patch is no longer in its sketch: pick the boundary again".into());
+            }
             let profiles: Vec<(u64, usize)> = picks.profiles();
             if let Some((sk, _)) = profiles.first() {
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
                 let mut p = json!({"sketch": sk, "profiles": idx});
                 // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
-                if let Some((_, loops)) = patch_3d_loops(app, picks).ok().flatten().filter(|(loops_sketch, _)| loops_sketch == sk) {
+                if let Some((_, loops)) = patch_3d_loops(app, picks, kept).ok().flatten().filter(|(loops_sketch, _)| loops_sketch == sk) {
                     p["profiles_3d"] = json!(loops);
                 }
                 ("surface.patch", p)
-            } else if let Some((sk, loops)) = patch_3d_loops(app, picks)? {
+            } else if let Some((sk, loops)) = patch_3d_loops(app, picks, kept)? {
                 ("surface.patch", json!({"sketch": sk, "profiles_3d": loops}))
             } else {
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
@@ -2255,19 +2279,19 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::Patch { sketch, profiles, profiles_3d, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
+            let mut loops = Vec::new();
+            let mut loop_gone = false;
             if let Some(sk) = sketch {
                 let st = crate::open_meshing::session_world(s);
                 if let Some(ss) = st.sketch(sk.0) {
-                    if profiles_3d.is_empty() {
-                        sels.extend((0..ss.profiles.len()).map(|index| Sel::Profile { sketch: sk.0, index }));
-                    } else {
-                        // A patch on 3D loops shows the curves of those loops (#16186), after the
-                        // sketch-plane profiles it also took, if any (#35243).
-                        sels.extend(crate::dialogs::profile_indices(ss, profiles).into_iter().map(|index| Sel::Profile { sketch: sk.0, index }));
-                        for &i in profiles_3d {
-                            if let Some(p) = ss.profiles_3d.get(i) {
-                                sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
-                            }
+                    // The sketch-plane profiles it took (#35243), then the curves of its 3D loops (#16186).
+                    sels.extend(crate::dialogs::profile_indices(ss, profiles).into_iter().map(|index| Sel::Profile { sketch: sk.0, index }));
+                    for &i in profiles_3d {
+                        if let Some(p) = ss.profiles_3d.get(i) {
+                            sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                            loops.push((sk.0, i, p.outer_curves.clone()));
+                        } else {
+                            loop_gone = true;
                         }
                     }
                 }
@@ -2303,7 +2327,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all, edges: own };
+            let k = Surf::Patch { continuity: continuity.all, edges: own, loops, lost: loop_gone.then(|| sels.clone()) };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;

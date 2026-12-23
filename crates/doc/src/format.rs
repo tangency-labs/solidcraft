@@ -880,12 +880,32 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     legacy
 }
 
+/// Told to the upgrade steps, never saved: the build that saved the design patched 3D sketch loops exactly.
+pub(crate) const PATCH_LOOPS_EXACT: &str = "patch_loops_exact";
+/// Told by an upgrade step, never saved: see [`Document::faces_renumbered`].
+pub(crate) const FACES_RENUMBERED: &str = "faces_renumbered";
+
+/// Upgrade a design's JSON. Returns whether faces that something outside the timeline is on have other names now.
+fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<bool> {
+    // The nightly of 2026-12-22 saved exact patches, and lists this change, which came after them.
+    let exact = applied.is_some_and(|names| names.iter().any(|n| n == "corner-join-miter"));
+    if let Some(design) = v.as_object_mut() {
+        design.remove(FACES_RENUMBERED);
+        design.insert(PATCH_LOOPS_EXACT.into(), Value::Bool(exact));
+    }
+    DESIGN.upgrade(v, version, applied)?;
+    Ok(v.as_object_mut().is_some_and(|design| {
+        design.remove(PATCH_LOOPS_EXACT);
+        design.remove(FACES_RENUMBERED).is_some()
+    }))
+}
+
 /// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     take_drawings(&mut v, None)?;
-    DESIGN.upgrade(&mut v, version, applied)?;
+    upgrade(&mut v, version, applied)?;
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     check_typed_numbers(&d)
@@ -901,11 +921,12 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    DESIGN.upgrade(&mut v, version, applied)?;
+    let faces_renumbered = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
-    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    d.faces_renumbered = faces_renumbered;
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
@@ -3036,6 +3057,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
             value_params: Vec::new(),
         });

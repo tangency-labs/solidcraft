@@ -155,6 +155,7 @@ fn two_flexible() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     };
@@ -339,6 +340,7 @@ fn two_hinges_in_a_unit() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     };
@@ -466,6 +468,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     };
@@ -809,6 +812,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
         value_params: Vec::new(),
     };
