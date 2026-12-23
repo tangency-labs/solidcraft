@@ -133,6 +133,11 @@ fn corners(facets: &[Facet]) -> Vec<Tri> {
     facets.iter().map(|(t, _)| *t).collect()
 }
 
+/// The error for a body the kernel has no volume or area for.
+fn unmeasured(label: &str, name: &str, e: impl std::fmt::Display) -> String {
+    format!("version {label}: body \"{name}\" can't be measured: {e}")
+}
+
 /// The bodies of one version, grouped by name, each measured on its exact faces. `label` names
 /// the side in messages.
 fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool, warnings: &mut Vec<String>) -> Result<Vec<Body<'a>>, String> {
@@ -158,7 +163,7 @@ fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool, warnings
         used += tris.len();
         let (mut volume, mut area, mut weighted, mut bbox) = (0.0, 0.0, Vec3::ZERO, Aabb3::EMPTY);
         for m in &models {
-            let at = solidcraft_kernel::measure_mass(&m.body).map_err(|e| format!("version {label}: body \"{name}\" can't be measured: {e}"))?;
+            let at = solidcraft_kernel::measure_mass(&m.body).map_err(|e| unmeasured(label, name, e))?;
             volume += at.volume;
             area += at.area;
             weighted += at.centroid * at.area;

@@ -31,6 +31,11 @@ macro_rules! unpaged_preferences {
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// Read with ambient occlusion on by default. Missing (false) only in preferences saved
+            /// before that, which all carry `ambient_occlusion: false` unless it was turned on:
+            /// [`migrate`] turns it on once and sets this, so turning it off again stays.
+            #[serde(default)]
+            ambient_occlusion_migrated: bool = true;
             /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
             /// template and the formats it takes. Added and removed in the Send to App window; no
             /// command adds one, so a script can start only what the user chose.
@@ -55,6 +60,11 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -226,6 +236,9 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// Saved custom thread sizes, offered under the Custom series of the Thread and Hole dialogs
+            /// of every design in this profile (#6134). No page reset discards this user-authored library.
+            thread_sizes: crate::thread_sizes::Library = crate::thread_sizes::Library::default();
             /// The user has set touchscreen navigation themselves (in Preferences, or another way
             /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
             /// so fingers move the view on a device with a pen; once they have, their choice stays.

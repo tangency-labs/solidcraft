@@ -19,6 +19,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
+| Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
 | OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up |
@@ -117,7 +118,7 @@ segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
 for projection and tolerance settings.
 
-Opening a STEP, IGES, FreeCAD or Rhino file creates a design with the file's bodies as a base feature, and
+Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file's bodies as a base feature, and
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
 when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
@@ -132,6 +133,18 @@ made from a vendor STEP often holds the solids' own edges a second time) comes i
 when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
 warning naming how many, rather than the whole file being refused. A file that still fails is
 refused with the errors named.
+
+A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
+cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
+and the import says what was not brought over. Many real parts come in incomplete this way: such
+a part is an open surface, not a solid, and the import says so first. Export it as STEP from Creo
+to get all of it. Sizes follow the file's own unit (inches, millimetres or centimetres); when
+the unit is not one of these the import takes millimetres and says so, naming the file when it
+is one of an assembly. An assembly (`.asm`) holds only where its
+components go: each part and subassembly is read from the file of that name in the assembly's
+folder (the latest version when several are saved, `bracket.prt.3` over `bracket.prt.2`), and a
+component whose file is not there is left out with a warning naming the file. Placing a part
+twice brings it in once, placed twice. Creo files are not written.
 
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
@@ -676,6 +689,9 @@ exists is ignored, and the dialog opens in the folder you used last. The web app
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
 
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
+
 ## Design properties
 
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
@@ -733,9 +749,22 @@ none, and is saved exactly as before:
   or nested more than 32 levels deep, and more than 256 keys or 256 KiB in all. Binary data
   belongs in a file next to the design.
 
-Design properties are first saved in format 21. Inserting or linking another design doesn't
-copy its properties; Save As keeps them. A command script of the design
+Design properties are first saved in format 21. A command script of the design
 (`timeline.export_script`) sets them in one step.
+
+Properties go with the design, other tools' keys included, so a PDM or PLM that keeps its link to
+a design under its own key can find it again:
+
+- **Save As** keeps them all.
+- **Inserting a design as a linked component** gives the component the design's properties, and
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
+- **Package** keeps the assembly's properties and each component's, with history and without it.
+
+Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
+As and Package with history keep the assembly's own, Package without history leaves them out and
+says so in its reply, and a linked design's files stay in that design's file.
 
 ## Designs in shared or synced folders
 
@@ -756,13 +785,21 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
+- **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
+  that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
+  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
+  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
+  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
+  to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
-and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`
-over a file that changed on disk fails with an error until it is given `overwrite: true`.
+and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
+read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
+`file.save` over a file that changed on disk fails with an error until it is given
+`overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
