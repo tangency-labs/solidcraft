@@ -32765,14 +32765,21 @@ fn a_round_beside_a_hole_that_nicks_the_wall_keeps_the_hole() {
 /// hole was not picked, so it stays sharp, and the hole stays open, whether the round of the
 /// picked piece is built or refused; refused, the body is left as it was. (The wrong body had
 /// 9 (1 - pi / 4) * 9.93679 = 19.192 mm^3 of round and 0.433 mm^3 of the hole filled below z 0.)
+///
+/// The probes of the two pieces lie 0.3 from the wall and from the floor, in the open before the
+/// round. The round's axis is 3 from both, so a probe is 2.7 sqrt(2) = 3.818 from it, more than
+/// the radius: in the material the round adds. Built, the picked piece's probe is inside.
 #[test]
 fn a_round_of_one_piece_beside_a_hole_that_nicks_the_wall_leaves_the_other_sharp() {
-    use solidcore_ops::PointClass::Outside;
+    use solidcore_ops::PointClass::{Inside, Outside};
     all_fixes();
     for off in [0.998, 0.999] {
         for picked in 0..2 {
             let (b, foot) = wall_with_hole_beside(off, 0.4);
             let before = volume(&b);
+            let probes = [[3.0, -0.3, 0.3], [25.0, -0.3, 0.3]];
+            let (own, other) = (probes[picked], probes[1 - picked]);
+            assert_eq!(b.classify_point(own).unwrap(), Outside, "{off} {picked}");
             match blend(
                 &b,
                 Blend::Round,
@@ -32781,11 +32788,12 @@ fn a_round_of_one_piece_beside_a_hole_that_nicks_the_wall_leaves_the_other_sharp
                 &[],
                 Corners::Filled,
             ) {
-                Ok(_) => b.check_solid().unwrap(),
+                Ok(_) => {
+                    b.check_solid().unwrap();
+                    assert_eq!(b.classify_point(own).unwrap(), Inside, "{off} {picked}");
+                }
                 Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
             }
-            // 0.3 from the wall and the floor: in a round of 3, out of a sharp corner
-            let other = [[25.0, -0.3, 0.3], [3.0, -0.3, 0.3]][picked];
             assert_eq!(b.classify_point(other).unwrap(), Outside, "{off} {picked}");
             for x in [9.6, 10.0, 10.4] {
                 assert_eq!(
