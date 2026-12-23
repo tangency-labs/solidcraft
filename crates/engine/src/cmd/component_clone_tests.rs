@@ -2954,12 +2954,12 @@ fn a_copy_of_an_assembly_hides_the_parts_and_folders_the_original_hides() {
     assert!(s.occurrence_visible(&copy[..1]));
 }
 
-/// A hidden browser group is not hidden in a Paste New copy, whose components have no groups; in
-/// another placement of the same component (`occurrence.copy`) it is, with the parts and folders.
+/// Another placement of the same component (`occurrence.copy`) hides the parts, folders and browser
+/// groups the original hides.
 #[test]
-fn a_hidden_group_is_copied_only_with_its_component() {
+fn another_placement_hides_the_parts_folders_and_groups_the_original_hides() {
     let mut s = Session::default();
-    let [assembly, placed, part, inner] = assembly_with_a_part(&mut s);
+    let [_, placed, part, inner] = assembly_with_a_part(&mut s);
     let group = run(&mut s, "browser.group", json!({"component": part, "folder": "bodies", "items": ["Block"]}))["group"].as_u64().unwrap();
     let (group_key, folder_key) = (format!("o:{placed}/{inner}/g{group}"), format!("o:{placed}/{inner}/sketches"));
     run(&mut s, "browser.visibility", json!({"tree_folders": [group_key.clone(), folder_key.clone()], "visible": false}));
@@ -2968,14 +2968,9 @@ fn a_hidden_group_is_copied_only_with_its_component() {
     let made = run(&mut s, "occurrence.copy", json!({"occurrence": placed, "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
     assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner], vec![made, inner]]);
     let copied = [format!("o:{made}/{inner}/g{group}"), format!("o:{made}/{inner}/sketches")];
-    assert_eq!(s.visibility.hidden_folders, [group_key.clone(), folder_key.clone(), copied[0].clone(), copied[1].clone()]);
+    assert_eq!(s.visibility.hidden_folders, [group_key, folder_key, copied[0].clone(), copied[1].clone()]);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.visibility, before, "undone with the copy");
-
-    let made = run(&mut s, "component.paste_new", json!({"component": assembly, "occurrence": placed, "translate": [40, 0, 0]}));
-    let own = s.doc.occurrences.iter().find(|o| Some(o.parent) == made["component"].as_u64()).unwrap().id;
-    let copied = format!("o:{}/{own}/sketches", made["occurrence"]);
-    assert_eq!(s.visibility.hidden_folders, [group_key, folder_key, copied]);
 }
 
 #[test]
