@@ -77,3 +77,207 @@ fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), 1_758.538_541_355) < 1e-9, "thicker: {}", volume(&mut s));
 }
+
+/// Where the hub and the rim of a spoked wheel are: the name each has and how far up it was moved.
+fn hub_and_rim(s: &Session) -> [(String, f64); 2] {
+    let state = s.model.state();
+    let of = |hub: bool| {
+        let found = state.bodies.iter().find(|b| b.name.starts_with("Wheel") && (b.body.face_count() == 3) == hub).unwrap();
+        (found.name.clone(), found.body.exact_bounds().unwrap().min.y)
+    };
+    [of(true), of(false)]
+}
+
+/// #37253: `spoked-wheel-9-0.69.0.sc`, saved by SolidCraft 0.69.0: a wheel (radius 66 less 63,
+/// 3 thick), a hub of radius 12, a filleted 52 x 2 x 2.5 spoke joined to it and patterned 9 times,
+/// touching the hub only along lines, and a Move of `Wheel` 10 up. 0.69.0 called the rim `Wheel`,
+/// so the rim moved. Built here, the hub is `Wheel`. The design keeps the names it was saved with:
+/// nothing came out differently, nothing is unsaved, nothing is there to undo, and the rim is the
+/// piece that moves after the spokes' height, their number and the hub's radius change, and once
+/// saved and opened again.
+#[test]
+fn a_wheel_saved_by_0_69_0_keeps_the_name_and_the_move_on_the_rim() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+    let as_saved = |s: &Session, when: &str| {
+        let [(hub, low), (rim, up)] = hub_and_rim(s);
+        assert!(
+            hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6,
+            "{when}: hub {hub} at {low}, rim {rim} at {up}"
+        );
+    };
+    let edits = |s: &mut Session, how: &str| {
+        for (feature, set) in [
+            ("SpokeF", json!({"height": 2.4})),
+            ("Pat", json!({"pattern.count": 10})),
+            ("Pat", json!({"pattern.count": 9})),
+            ("Hub", json!({"radius": 11.99})),
+            ("Hub", json!({"radius": 12})),
+        ] {
+            let said = run(s, "timeline.edit", json!({"feature": feature, "set": set}));
+            if feature != "Hub" || set["radius"] == json!(12) {
+                as_saved(s, &format!("{how}, {feature} {set}: {said}"));
+            }
+        }
+    };
+
+    // In a window: shown as saved, then rebuilt beside it.
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut window, "doc.open", json!({"path": path}));
+    let said = window.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    as_saved(&window, "window");
+    assert!(!window.is_dirty() && window.undo.is_empty(), "nothing unsaved and nothing to undo");
+    edits(&mut window, "window");
+    while !window.undo.is_empty() {
+        run(&mut window, "edit.undo", json!({}));
+    }
+    as_saved(&window, "every edit undone");
+
+    // By a command, and as `run --in` reads it.
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    as_saved(&opened, "opened");
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut headless, warnings) = Session::opened_container_at(&bytes, path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    as_saved(&headless, "--in");
+    edits(&mut headless, "--in");
+
+    // Saved by this build, the names stay without the older saved bodies.
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.json");
+    run(&mut opened, "file.save_as", json!({"path": again}));
+    let mut reopened = Session::default();
+    let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    as_saved(&reopened, "saved again");
+    edits(&mut reopened, "saved again");
+
+    // Linked: inserted, and updated from its file.
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": path}));
+    as_saved(&assembly, "linked");
+    run(&mut assembly, "component.update_links", json!({"force": true}));
+    as_saved(&assembly, "updated");
+}
+
+/// #37253: the same design with no saved bodies to compare with (saved as JSON) opens as this
+/// build names the pieces, and the open names the step to check; so does a linked one.
+#[test]
+fn a_wheel_saved_by_0_69_0_without_its_model_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+    let bytes = std::fs::read(path).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("document.json").unwrap(), &mut text).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("wheel.json");
+    std::fs::write(&plain, text).unwrap();
+    let named = |reply: &serde_json::Value| {
+        let said = reply["warnings"].to_string();
+        assert!(said.contains("J and Pat split Wheel into Wheel and Wheel (1)") && said.contains("check that Mv, made on one of them"), "{reply}");
+    };
+    let mut s = Session::default();
+    named(&run(&mut s, "doc.open", json!({"path": plain})));
+    assert!(!s.is_dirty() && s.undo.is_empty());
+    let mut assembly = Session::default();
+    named(&run(&mut assembly, "component.insert_design", json!({"path": plain})));
+}
+
+/// #37253: `spoked-wheel-19-0.69.0.sc`, the same wheel with 19 spokes. 0.69.0 missed that they touch the
+/// hub, kept hub and rim as one body and moved both; here they are two, so no piece has the shape
+/// `Wheel` was saved with. Nothing is guessed: the body is kept as saved, no name is stored, and the
+/// step to check is said. The spokes' height then changes behind the kept body, which is said too.
+#[test]
+fn a_wheel_0_69_0_saved_as_one_body_is_kept_and_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut window, "doc.open", json!({"path": path}));
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Wheel came out differently") && said.contains("check that Mv, made on one of them"), "{said}");
+    // The cut's empty record is the file's own; the join and the pattern still have none.
+    let (saved, _) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
+    for f in &saved.features {
+        assert_eq!(window.doc.feature(f.id).unwrap().name_kept_by, f.name_kept_by, "{}: nothing guessed", f.name);
+    }
+    let wheels: Vec<f64> = window.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect();
+    // Hub and rim as one: pi 12^2 3 and the rim with its 19 spokes.
+    assert!(wheels.len() == 1 && rel(wheels[0], 9641.257) < 1e-6, "{wheels:?}");
+    let reply = run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
+    assert!(reply["warnings"].to_string().contains("Wheel is kept as it was saved"), "{reply}");
+}
+
+/// #37253: a file with no room for the state after the pattern doesn't say which piece had which name
+/// there. Nothing is guessed: both pieces are kept as saved, no name is stored and the step to check is
+/// said. The rebuild calls the hub `Wheel`, so a new spoke height changes its `Wheel (1)`, the rim,
+/// and the rim shown is the one kept as `Wheel`: the edit's reply names both.
+#[test]
+fn a_wheel_whose_file_left_the_step_out_guesses_no_name() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+    let (doc, mut stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(path).unwrap()).unwrap();
+    let at = doc.features.iter().position(|f| f.name == "Pat").unwrap();
+    assert!(stale.records["features"][at].as_object_mut().unwrap().remove("state").is_some());
+    let mut s = Session::opened(doc.clone(), None);
+    let said = crate::cmd::piece_names::settle(&mut s, Some(&stale));
+    assert!(said.len() == 1 && said[0].contains("check that Mv, made on one of them"), "{said:?}");
+    assert_eq!(s.doc.features, doc.features, "no name is stored");
+    assert!(!s.is_dirty() && s.undo.is_empty());
+    let kept = crate::cmd::open_saved_model::keep_saved_model(&mut s, &stale);
+    assert_eq!(kept.iter().filter(|k| k.contains("came out differently")).count(), 2, "{kept:?}");
+    let [(hub, low), (rim, up)] = hub_and_rim(&s);
+    assert!(hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6, "hub {hub} at {low}, rim {rim} at {up}");
+    run(&mut s, "inspect.measure", json!({}));
+    let reply = run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
+    let warned = reply["warnings"].to_string();
+    assert!(warned.contains("Wheel is kept as it was saved") && warned.contains("Wheel (1) is kept as it was saved"), "{reply}");
+}
+
+/// #37253: `spoked-wheel-4-0.70.0.sc`, saved by SolidCraft 0.70.0: the same wheel with 4 spokes,
+/// whose rim it called `Wheel` and moved. It keeps those names here as a design from 0.69.0 does,
+/// with nothing unsaved or to undo, after a size edit and its Undo, and linked.
+#[test]
+fn a_wheel_saved_by_0_70_0_keeps_the_name_and_the_move_on_the_rim() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-4-0.70.0.sc");
+    let as_saved = |s: &Session, when: &str| {
+        let [(hub, low), (rim, up)] = hub_and_rim(s);
+        assert!(
+            hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6,
+            "{when}: hub {hub} at {low}, rim {rim} at {up}"
+        );
+    };
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut window, "doc.open", json!({"path": path}));
+    let said = window.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    as_saved(&window, "opened");
+    assert!(!window.is_dirty() && window.undo.is_empty(), "nothing unsaved and nothing to undo");
+    run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
+    as_saved(&window, "lower spokes");
+    run(&mut window, "edit.undo", json!({}));
+    as_saved(&window, "undone");
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": path}));
+    as_saved(&assembly, "linked");
+}
+
+/// #37253: `spoked-wheel-31-0.69.0.sc`, whose hub 0.69.0 called `Wheel` and moved, as this build does.
+/// The pattern stores that as the design opens, with nothing unsaved, so the hub, not the larger rim,
+/// keeps the name and the move when the spokes' height, then their number changes.
+#[test]
+fn a_wheel_named_as_saved_keeps_its_names_after_a_size_and_a_count_change() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+    let pattern = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().clone();
+    assert_eq!(pattern.name_kept_by.as_ref().map(Vec::len), Some(1), "{:?}", pattern.name_kept_by);
+    for (feature, set) in [("SpokeF", json!({"height": 2.4})), (pattern.name.as_str(), json!({"pattern.count": 21}))] {
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+        let [(hub, up), (rim, low)] = hub_and_rim(&s);
+        assert!(hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6, "{set}: hub {hub} at {up}, rim {rim} at {low}");
+    }
+}

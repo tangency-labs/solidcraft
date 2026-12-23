@@ -1777,6 +1777,16 @@ impl SavedModel {
         }
     }
 
+    /// The state after each feature, by its place in the timeline: `None` for one the file has no
+    /// state of (left out for room, skipped or failed).
+    pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {
+        let states = self.states()?;
+        let features = self.records.get("features").and_then(Json::as_array).ok_or_else(|| bad("saved model: features"))?;
+        let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
+        let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
+        Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
+    }
+
     /// This model with fewer states, for a design file without room for all of them (#3220): the
     /// final state (what the design shows, kept whatever it costs), then the others, the slowest
     /// feature's first (the ones opening would take longest to evaluate again; of equal ones the

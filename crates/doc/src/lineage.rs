@@ -1729,12 +1729,16 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             ),
             (_, had) => had,
         };
+        let exact = match whole {
+            Some(_) => exact_wholes(members.iter().filter_map(|i| bodies.get(*i)?.lineage()), origin),
+            None => Vec::new(),
+        };
         let holds = |i: usize| {
             let Some((b, had)) = bodies.get(i).zip(had.as_ref()) else { return false };
-            face_stems(b, origin).iter().any(|stem| had.contains(stem))
+            face_stems(b, origin, &exact).iter().any(|stem| had.contains(stem))
         };
         let held = keys.iter().enumerate().filter(|(_, (_, i))| !joined || holds(*i)).map(|(at, _)| at).collect();
-        prepared.push(Prepared { members, had, keys, source, held, apart, joined, cuts });
+        prepared.push(Prepared { members, had, keys, source, held, apart, joined, cuts, exact });
     }
     // Which piece of each family takes the body's name: the largest when the cut first splits one
     // body, then the one the record names.
@@ -1767,11 +1771,11 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         }
         _ => false,
     };
-    for (Prepared { members, had, mut keys, source, joined, .. }, at) in prepared.into_iter().zip(chosen) {
+    for (Prepared { members, had, mut keys, source, joined, exact, .. }, at) in prepared.into_iter().zip(chosen) {
         if let Some(ahead) = at.and_then(|at| keys.get_mut(..=at)) {
             ahead.rotate_right(1);
             let key = if joined {
-                had.as_ref().and_then(|had| own_face(bodies, &keys, had, origin))
+                had.as_ref().and_then(|had| own_face(bodies, &keys, had, origin, &exact))
             } else {
                 keys.first().and_then(|((_, made, _), _)| made.clone())
             };
@@ -1863,6 +1867,9 @@ struct Prepared {
     joined: bool,
     /// The feature is a cut or a hole.
     cuts: bool,
+    /// The faces of the whole bodies the pieces were split from, by exact history
+    /// ([`exact_wholes`]), for a join with a record; else none.
+    exact: Vec<ExactWhole>,
 }
 
 impl Prepared {
@@ -1907,9 +1914,48 @@ fn kept_apart(source: &crate::ModelBody, before: &crate::ModelState) -> std::col
     }
 }
 
-/// The names (without piece qualifiers) of the faces piece `b` holds.
-fn face_stems(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>) -> std::collections::BTreeSet<String> {
-    named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect()
+/// A whole body that pieces were split from: the stage it was, and the names of its faces by exact
+/// history alone.
+struct ExactWhole {
+    stage: *const Operand,
+    faces: Vec<Option<String>>,
+}
+
+/// The names (without piece qualifiers) of the faces piece `b` holds: by exact history where the
+/// whole body it was split from is in `exact` ([`exact_wholes`]), so a face the display mesh would
+/// name after another piece's never counts as that piece's (#37253).
+fn face_stems(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>, exact: &[ExactWhole]) -> std::collections::BTreeSet<String> {
+    let known = b.lineage().and_then(|lineage| exact_stems(&lineage, exact));
+    known.unwrap_or_else(|| named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect())
+}
+
+/// The whole bodies that the pieces `lineages` describe were split from, each once. A pattern joins
+/// copy by copy, so pieces of one body can come from different stages of it, each with its own
+/// face numbers.
+fn exact_wholes(lineages: impl Iterator<Item = Arc<Lineage>>, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<ExactWhole> {
+    let mut wholes: Vec<ExactWhole> = Vec::new();
+    for lineage in lineages {
+        let [op] = lineage.operands.as_slice() else { continue };
+        let Operand::Stage(stage) = op.as_ref() else { continue };
+        if !wholes.iter().any(|whole| whole.stage == Arc::as_ptr(op)) {
+            wholes.push(ExactWhole { stage: Arc::as_ptr(op), faces: crate::history_names::exact_faces(origin, &stage.lineage) });
+        }
+    }
+    wholes
+}
+
+/// The stems of the names that the piece `lineage` describes has of the whole body it was split
+/// from. `None` where that is none of `wholes`.
+fn exact_stems(lineage: &Lineage, wholes: &[ExactWhole]) -> Option<std::collections::BTreeSet<String>> {
+    let [op] = lineage.operands.as_slice() else { return None };
+    let whole = &wholes.iter().find(|whole| whole.stage == Arc::as_ptr(op))?.faces;
+    let mut stems = std::collections::BTreeSet::new();
+    for origin in lineage.history.faces.iter().flat_map(|face| &face.origins) {
+        if let FaceOrigin::Face { operand: 0, face } = *origin {
+            stems.extend(whole.get(face)?.as_deref().map(|n| crate::naming::strip_piece(n).to_string()));
+        }
+    }
+    Some(stems)
 }
 
 /// What a join records of the first piece in `keys`: the least face name the body had that only
@@ -1919,16 +1965,78 @@ fn own_face(
     keys: &[(PieceKey, usize)],
     had: &std::collections::BTreeSet<String>,
     origin: &Arc<crate::naming::NamingOrigin>,
+    exact: &[ExactWhole],
 ) -> Option<String> {
     let (first, others) = keys.split_first()?;
-    let mut own = face_stems(bodies.get(first.1)?, origin);
+    let mut own = face_stems(bodies.get(first.1)?, origin, exact);
     own.retain(|stem| had.contains(stem));
     for (_, i) in others {
-        for stem in face_stems(bodies.get(*i)?, origin) {
+        for stem in face_stems(bodies.get(*i)?, origin, exact) {
             own.remove(&stem);
         }
     }
     own.into_iter().next()
+}
+
+/// A body that a join of a feature split into pieces it keeps apart.
+#[derive(Clone, Debug)]
+pub struct SplitBody {
+    /// The feature that made the body.
+    pub source: u64,
+    /// The pieces' names in their order, the body's own first, each with what
+    /// [`crate::Feature::name_kept_by`] records to have it keep the body's name: the least face
+    /// name the body had that only this piece holds, if there is one.
+    pub pieces: Vec<(String, Option<String>)>,
+}
+
+impl crate::ModelState {
+    /// The bodies the joins of `feature` split into pieces, in this state, the one just after it.
+    /// Empty where the state was not evaluated here (a saved model keeps no history).
+    pub fn bodies_split_by_join(&self, feature: u64) -> Vec<SplitBody> {
+        let mut stages: Vec<(*const Operand, Vec<usize>)> = Vec::new();
+        for (i, b) in self.bodies.iter().enumerate() {
+            if b.names.origin.as_ref().is_none_or(|o| o.feature.id != feature) {
+                continue;
+            }
+            let Some(lineage) = b.names.lineage() else { continue };
+            let [whole] = lineage.operands.as_slice() else { continue };
+            if !matches!(whole.as_ref(), Operand::Stage(_)) {
+                continue;
+            }
+            match stages.iter_mut().find(|(k, _)| *k == Arc::as_ptr(whole)) {
+                Some((_, members)) => members.push(i),
+                None => stages.push((Arc::as_ptr(whole), vec![i])),
+            }
+        }
+        let mut families: Vec<Vec<usize>> = stages.into_iter().map(|(_, members)| members).collect();
+        gather_separated(&self.bodies, feature, &mut families);
+        let stems = |b: &crate::ModelBody| -> std::collections::BTreeSet<String> {
+            crate::naming::face_names(b).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect()
+        };
+        let mut out = Vec::new();
+        for members in families {
+            let members: Vec<&crate::ModelBody> = members.iter().filter_map(|i| self.bodies.get(*i)).collect();
+            let Some(origin) = members.iter().find_map(|b| b.names.origin.as_ref().filter(|o| o.feature.id == feature)) else { continue };
+            if members.len() < 2 || !members.iter().any(|b| b.separated_from.as_ref().is_some_and(|(_, join)| *join == feature)) {
+                continue;
+            }
+            let family = || members.iter();
+            let was = family().find_map(|b| b.split_from.as_deref().and_then(|n| origin.before.body(n)));
+            let Some(was) = was.or_else(|| family().find_map(|b| origin.before.body(&b.name))) else { continue };
+            let apart = kept_apart(was, &origin.before);
+            let had: std::collections::BTreeSet<String> =
+                origin.before.bodies.iter().filter(|b| b.feature == was.feature && apart.contains(&b.name)).flat_map(stems).collect();
+            let exact = exact_wholes(members.iter().filter_map(|b| b.names.lineage().cloned()), origin);
+            let held: Vec<_> =
+                members.iter().map(|b| b.names.lineage().and_then(|lineage| exact_stems(lineage, &exact)).unwrap_or_else(|| stems(b))).collect();
+            let own = |at: usize| {
+                let others = || held.iter().enumerate().filter(|(k, _)| *k != at);
+                held.get(at)?.iter().find(|stem| had.contains(*stem) && !others().any(|(_, other)| other.contains(*stem))).cloned()
+            };
+            out.push(SplitBody { source: was.feature, pieces: members.iter().enumerate().map(|(at, b)| (b.name.clone(), own(at))).collect() });
+        }
+        out
+    }
 }
 
 /// The family and the place in its `keys` of the piece a cut's record `entry` names, `None` where it
@@ -1947,11 +2055,10 @@ fn recorded_piece(
         .filter_map(|(f, p)| {
             let at = if p.joined {
                 // A face name the body had, held by one piece only.
-                let mut with = p
-                    .held
-                    .iter()
-                    .copied()
-                    .filter(|at| p.keys.get(*at).and_then(|(_, i)| bodies.get(*i)).is_some_and(|b| face_stems(b, origin).contains(key)));
+                let mut with =
+                    p.held.iter().copied().filter(|at| {
+                        p.keys.get(*at).and_then(|(_, i)| bodies.get(*i)).is_some_and(|b| face_stems(b, origin, &p.exact).contains(key))
+                    });
                 match (with.next(), with.next()) {
                     (Some(at), None) => Some(at),
                     _ => None,

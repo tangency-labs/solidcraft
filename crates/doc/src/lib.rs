@@ -367,6 +367,7 @@ pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use lineage::SplitBody;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;

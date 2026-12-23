@@ -885,18 +885,31 @@ pub(crate) const PATCH_LOOPS_EXACT: &str = "patch_loops_exact";
 /// Told by an upgrade step, never saved: see [`Document::faces_renumbered`].
 pub(crate) const FACES_RENUMBERED: &str = "faces_renumbered";
 
-/// Upgrade a design's JSON. Returns whether faces that something outside the timeline is on have other names now.
-fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<bool> {
+/// Told by an upgrade step, never saved: see [`Document::pieces_named_before`].
+pub(crate) const PIECES_NAMED_BEFORE: &str = "pieces_named_before";
+
+/// What the upgrade steps told of a design, never saved.
+#[derive(Default)]
+struct Told {
+    /// See [`Document::faces_renumbered`].
+    faces_renumbered: bool,
+    /// See [`Document::pieces_named_before`].
+    pieces_named_before: bool,
+}
+
+/// Upgrade a design's JSON. Returns what the steps told of it.
+fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<Told> {
     // The nightly of 2026-12-22 saved exact patches, and lists this change, which came after them.
     let exact = applied.is_some_and(|names| names.iter().any(|n| n == "corner-join-miter"));
     if let Some(design) = v.as_object_mut() {
         design.remove(FACES_RENUMBERED);
+        design.remove(PIECES_NAMED_BEFORE);
         design.insert(PATCH_LOOPS_EXACT.into(), Value::Bool(exact));
     }
     DESIGN.upgrade(v, version, applied)?;
-    Ok(v.as_object_mut().is_some_and(|design| {
+    Ok(v.as_object_mut().map_or_else(Told::default, |design| {
         design.remove(PATCH_LOOPS_EXACT);
-        design.remove(FACES_RENUMBERED).is_some()
+        Told { faces_renumbered: design.remove(FACES_RENUMBERED).is_some(), pieces_named_before: design.remove(PIECES_NAMED_BEFORE).is_some() }
     }))
 }
 
@@ -921,12 +934,13 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    let faces_renumbered = upgrade(&mut v, version, applied)?;
+    let told = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    d.faces_renumbered = faces_renumbered;
+    d.faces_renumbered = told.faces_renumbered;
+    d.pieces_named_before = told.pieces_named_before;
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
