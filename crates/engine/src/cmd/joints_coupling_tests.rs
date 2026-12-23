@@ -628,3 +628,80 @@ fn a_study_keying_the_ends_of_a_gear_chain_moves_the_far_gear() {
     let named: Vec<&str> = r["unmoved"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).collect();
     assert_eq!(named, ["G2", "G3"], "{r}");
 }
+
+/// Two sliders on a grounded base, the follower tied 1:1 to the driver with the offset `Phase`
+/// (10 mm), the driver at 5 mm (#34095).
+fn phased_sliders() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Phase", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for (part, joint) in [("Driver", "DriverSlide"), ("Follower", "FollowerSlide")] {
+        run(&mut s, "component.create", json!({"name": part, "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type": "slider", "name": joint, "a": "Base", "b": part, "at": {"occurrence": "Base", "point": [0, 0, 0], "z": [1, 0, 0]}}),
+        );
+    }
+    run(&mut s, "joint.motion_link", json!({"a": "DriverSlide", "b": "FollowerSlide", "ratio": 1, "offset": "Phase"}));
+    run(&mut s, "joint.drive", json!({"joint": "DriverSlide", "value": 5}));
+    s
+}
+
+/// The listed link's offset and the expression it follows.
+fn listed_offset(s: &mut Session) -> (f64, Value) {
+    let l = run(s, "joint.list", json!({}));
+    (l["links"][0]["offset"].as_f64().unwrap_or(f64::NAN), l["links"][0]["offset_expr"].clone())
+}
+
+/// A motion link's offset typed as an expression follows the parameter: Phase 10 → 20 mm moves
+/// the follower 10 mm further on, `joint.list` shows the new offset and its expression, undo
+/// takes it back, and a saved design keeps the expression (#34095). A link saved before it had
+/// one keeps its number.
+#[test]
+fn a_motion_link_offset_follows_its_parameter() {
+    let mut s = phased_sliders();
+    assert!(close_to(shown(&mut s, "FollowerSlide"), 15.0), "{}", run(&mut s, "joint.list", json!({})));
+    assert_eq!(listed_offset(&mut s).0, 10.0);
+    run(&mut s, "parameters.change", json!({"changes": {"Phase": "20 mm"}}));
+    run(&mut s, "joint.drive", json!({"joint": "DriverSlide", "value": 6}));
+    assert!(close_to(shown(&mut s, "FollowerSlide"), 26.0), "{}", run(&mut s, "joint.list", json!({})));
+    assert_eq!(listed_offset(&mut s), (20.0, json!("Phase")));
+    // Saved and opened again, the link still follows Phase.
+    let text = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&text).unwrap_or_else(|e| panic!("{e}")));
+    assert_eq!(reopened.doc.assembly.links, s.doc.assembly.links);
+    run(&mut reopened, "parameters.change", json!({"changes": {"Phase": "30 mm"}}));
+    run(&mut reopened, "joint.drive", json!({"joint": "DriverSlide", "value": 6}));
+    assert!(close_to(shown(&mut reopened, "FollowerSlide"), 36.0), "{}", run(&mut reopened, "joint.list", json!({})));
+    // Undo of the change (the drive, then the parameter) puts the offset back at 10.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(listed_offset(&mut s), (10.0, json!("Phase")));
+    // A design saved without the expression keeps its offset as a number.
+    let mut file: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
+    let links = file.pointer_mut("/assembly/links").and_then(Value::as_array_mut).unwrap_or_else(|| panic!("no links in {text}"));
+    for l in links.iter_mut() {
+        l.as_object_mut().map(|o| o.remove("offset_expr"));
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{e}")));
+    run(&mut old, "parameters.change", json!({"changes": {"Phase": "30 mm"}}));
+    assert_eq!(listed_offset(&mut old), (20.0, Value::Null));
+}
+
+/// Renaming the parameter a motion link's offset follows carries into the link, which then
+/// follows the new name, and deleting it is refused as in use (#34095).
+#[test]
+fn a_motion_link_offset_follows_a_renamed_parameter() {
+    let mut s = phased_sliders();
+    run(&mut s, "parameters.rename", json!({"name": "Phase", "new_name": "Lead"}));
+    assert_eq!(listed_offset(&mut s), (10.0, json!("Lead")));
+    run(&mut s, "parameters.change", json!({"changes": {"Lead": "20 mm"}}));
+    run(&mut s, "joint.drive", json!({"joint": "DriverSlide", "value": 6}));
+    assert!(close_to(shown(&mut s, "FollowerSlide"), 26.0), "{}", run(&mut s, "joint.list", json!({})));
+    assert_eq!(listed_offset(&mut s), (20.0, json!("Lead")));
+    let err = s.execute("parameters.delete", &json!({"name": "Lead"})).unwrap_err().to_string();
+    assert!(err.contains("joint FollowerSlide (link offset)"), "{err}");
+}
