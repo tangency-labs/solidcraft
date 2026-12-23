@@ -4,10 +4,29 @@ Copies of third-party crates that SolidCraft builds with local fixes, wired in w
 `[patch.crates-io]` in the workspace `Cargo.toml`. They keep their own licence; changed lines
 are marked `SolidCraft:` in the source.
 
-## egui 0.37.0 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
+## gerber_parser 0.5.0 and gerber-types 0.7.0 (MIT OR Apache-2.0, Nemo Andrea, Dominic Clifton, Danilo Bargen)
 
-`vendor/egui` is egui's whole repository at tag 0.37.0 (commit `841a328ba2`, https://github.com/emilk/egui),
-added with `git subtree add --squash`, so SolidCraft can carry its own changes to egui, eframe and
+`vendor/gerber_parser` and `vendor/gerber-types` are the two crates as published on crates.io
+(https://github.com/MakerPnP/gerber-parser, https://github.com/MakerPnP/gerber-types), the Gerber
+reader behind PCB import (`crates/io/src/gerber.rs`). `crates/io` depends on them by path, so they
+are ours to fix; changed lines are marked `SolidCraft:`. Both licence texts are in each folder.
+
+Changes from the published crates:
+- No lazy-regex: the patterns are `std::sync::LazyLock<regex::Regex>` (`src/parser.rs`), and
+  `every_pattern_compiles` builds each one; crates/io's tests call it.
+- No strum or strum_macros: gerber-types writes out the names the derives gave
+  (`variant_names!`, `src/names.rs`), and its `VariantArray` and `VariantNames` traits stand in for
+  strum's in the parser's `build_enum_map!` (`src/macros.rs`).
+- Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
+  crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
+- Left out: the examples, the playground binary, and the tests that read upstream's reference
+  files, which the published crate does not include. `tests/component_tests.rs` runs with
+  `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.
+
+## egui 0.38.1 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
+
+`vendor/egui` is egui's whole repository at tag 0.38.1 (commit `4c9460b644`, https://github.com/emilk/egui),
+first added at 0.37.0 with `git subtree add --squash`, so SolidCraft can carry its own changes to egui, eframe and
 egui-wgpu. Nothing of it is reorganised: SolidCraft's changes, listed below and marked `SolidCraft:`
 in the source, and the images left out (below) are the only difference from upstream, so a
 `git subtree pull` of a newer egui meets nothing but them. It keeps its own licences (both texts are
@@ -40,6 +59,11 @@ git add vendor/egui/.gitattributes
 git commit -m "vendor/egui: leave out the images upstream keeps in Git LFS"
 git grep -l 'git-lfs.github.com/spec' -- vendor/egui   # prints nothing
 ```
+
+The pull request that first added the tree (#17102) was squash-merged, so `git subtree pull` finds no
+import commit to start from and walks the whole history. 0.38.1 came in without it: SolidCraft's
+changes, as one commit on egui's 0.37.0 tag, were rebased onto 0.38.1 in a clone of egui, and that
+tree (`git archive`) replaced `vendor/egui`, with the LFS images left out as above.
 
 `GIT_LFS_SKIP_SMUDGE=1` keeps Git LFS, where it is installed, from fetching the images while the
 pull checks them out.
@@ -140,18 +164,6 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
-- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
-  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
-  module constant, a `deprecated` warning wherever egui is built from this folder.
-- `crates/epaint/src/text/text_layout.rs`: backport of emilk/egui#8804 (merged upstream after
-  0.37). Fallback faces share the family's baseline (`glyph.font_ascent`) instead of centering
-  each face's own `font_face_height` inside `font_height`. A fallback face whose `hhea` table
-  carries a large `line_gap` (such as Windows' Yu Gothic at 0.5 em or Meiryo) or differing
-  ascent/descent otherwise shifted glyphs vertically relative to both the primary Latin face and
-  another CJK fallback on the same line, and broke `Glyph::logical_rect`'s shared vertical bounds
-  for selection highlights and underlines. Tests:
-  `fallback_glyphs_share_the_family_baseline` (`epaint`) and
-  `fallback_faces_with_different_vertical_metrics_share_a_baseline` (`crates/ui-egui`).
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
@@ -171,10 +183,6 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
   painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
   runs there by default.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
-  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
-  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
-  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
@@ -330,6 +338,23 @@ SolidCraft changes:
 - `src/platform_impl/macos/window_delegate.rs` (`set_visible`): a window created hidden with
   `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
   the main window's focus loss cancelled the drag that takes a panel out of it.
+
+- `src/platform_impl/windows/dpi.rs` (`hwnd_dpi`), `src/platform_impl/windows/event_loop.rs`
+  (`WM_DISPLAYCHANGE`, `WM_SIZE`, `sync_scale_factor`): `hwnd_dpi` checks `GetDpiForWindow` and
+  `GetDpiForMonitor` before acquiring a GDI DC, releases any DC with `ReleaseDC`, and falls back to
+  `BASE_DPI` instead of panicking when `GetDC` returns null. `event_loop.rs` reconciles the cached
+  `window_state.scale_factor` against live `hwnd_dpi` on `WM_DISPLAYCHANGE` and non-minimized
+  `WM_SIZE`, emitting `ScaleFactorChanged` when it changed without forcing a `SetWindowPos` resize
+  unless the callback explicitly requests a new non-zero size through `inner_size_writer`.
+  Tests: `reconciled_scale_factor_detects_valid_changes_only`,
+  `hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking`, and
+  `explicit_inner_size_request_applies_only_non_zero_changes`.
+- `src/platform_impl/windows/event_loop.rs` (`WM_NCCALCSIZE`, `maximized_nccalcsize_monitor`): when
+  a maximized undecorated window's `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL)`
+  returns null (for example during transient monitor disconnects or off-screen restores), fall back
+  to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
+  clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
+  `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
