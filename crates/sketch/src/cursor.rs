@@ -6,11 +6,11 @@ use super::{
 };
 use crate::{
     Budget, CurveKind, Sketch,
-    linalg::{Mat, rref},
     union_find::{find, union},
 };
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
+use solidcore_numerics::tangent::{length, null_space, retract};
 use solidcraft_geom::prelude::*;
 
 const MAX_VARIABLES: usize = 400;
@@ -264,7 +264,11 @@ fn move_cursor_towards(
         if hold.is_some() {
             origin.get_or_insert(residual);
         }
-        let Some((z, corrector)) = null_space(j, &mut budget, hold.is_some()) else { break };
+        // Bound both dimensions before requesting an augmented reduction.
+        if hold.is_some() && (j.cols > 64 || j.rows > 96) {
+            break;
+        }
+        let Some((z, corrector)) = null_space(&j, NULL_SPACE_TOL, hold.is_some(), |work| within_budget(&mut budget, work)) else { break };
         if z.is_empty() {
             break;
         }
@@ -339,7 +343,14 @@ fn move_cursor_towards(
                 let quick = corrector.as_ref().and_then(|matrix| {
                     let eval = residual_work(&lay, &sub);
                     let bound = alpha * length(&direction) * 0.25;
-                    retract(&mut spent, matrix, origin.as_deref()?, z.first()?, &vars, &mut trial, bound, trial_tol, &mut budget, eval, |v| {
+                    let charge = |work| {
+                        if spent >= TOTAL_CORRECTION_ITERS || super::cancelled() || !within_budget(&mut budget, eval.saturating_add(work)) {
+                            return false;
+                        }
+                        spent += 1;
+                        true
+                    };
+                    retract(matrix, origin.as_deref()?, z.first()?, &vars, &mut trial, bound, trial_tol, charge, |v| {
                         system(&problem, &lay, &sub, v, false).0
                     })
                 });
@@ -462,175 +473,12 @@ fn move_cursor_towards(
     true
 }
 
-fn length(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
 fn in_range(sk: &Sketch) -> bool {
     sk.points.iter().all(|p| crate::model::in_range(p.pos))
         && sk
             .curves
             .iter()
             .all(|c| !matches!(c.kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if !crate::model::radius_in_range(r)))
-}
-
-fn null_space(j: Mat, budget: &mut Option<&mut Budget>, linkage: bool) -> Option<(Vec<Vec<f64>>, Option<Mat>)> {
-    let n = j.cols;
-    // Bound both dimensions before making the augmented matrix.
-    if linkage && (n > 64 || j.rows > 96 || !j.data.iter().all(|x| x.is_finite())) {
-        return None;
-    }
-    let width = if linkage { n + j.rows } else { n };
-    // A pivot processes at most all rows and columns. A rectangular matrix has at
-    // most as many pivots as its smaller dimension.
-    let reduction_work = j.rows.saturating_mul(width).saturating_mul(j.rows.min(j.cols));
-    if !within_budget(budget, reduction_work) {
-        return None;
-    }
-    // Equilibrate before the rank analysis. A near-zero-length construction line makes its
-    // angle row's entries on that line ~1e7 while the same row's entries on the line it
-    // measures are ~1: per-row scaling alone hides those (physically meaningful) small
-    // entries below the pivot tolerance, and the null space then lets the measured line
-    // rotate freely (#7635). Scaling each column by its largest entry first brings the
-    // row's entries onto one scale; the null vectors are mapped back afterwards.
-    let mut col = vec![0.0_f64; j.cols];
-    for (c, m) in col.iter_mut().enumerate() {
-        for r in 0..j.rows {
-            *m = m.max(j.get(r, c).abs());
-        }
-    }
-    let inv: Vec<f64> = col.iter().map(|m| 1.0 / m.max(1.0)).collect();
-    let mut a = Mat::zeros(j.rows, width);
-    for r in 0..j.rows {
-        let scale = (0..j.cols).map(|c| j.get(r, c).abs() * inv[c]).fold(0.0_f64, f64::max);
-        if scale > 0.0 {
-            if linkage {
-                a.set(r, n + r, 1.0 / scale);
-            }
-            for (c, &ic) in inv.iter().enumerate() {
-                a.set(r, c, j.get(r, c) * ic / scale);
-            }
-        }
-    }
-    let pivots = if linkage { crate::linalg::rref_with_rhs(&mut a, n, NULL_SPACE_TOL)? } else { rref(&mut a, NULL_SPACE_TOL) };
-    if linkage && pivots.len() + 1 != n {
-        return None;
-    }
-    // Only the free directions are orthogonalized. In a nearly determined sketch,
-    // reserving work for a full basis could consume the frame before any motion.
-    let free = n.saturating_sub(pivots.len());
-    let basis_work = n.saturating_mul(free).saturating_mul(free);
-    if !within_budget(budget, basis_work) {
-        return None;
-    }
-    let mut z: Vec<Vec<f64>> = Vec::new();
-    for free in (0..n).filter(|c| !pivots.contains(c)) {
-        let mut v = vec![0.0; n];
-        if let Some(x) = v.get_mut(free) {
-            *x = 1.0;
-        }
-        for (row, &pivot) in pivots.iter().enumerate() {
-            if let Some(x) = v.get_mut(pivot) {
-                *x = -a.get(row, free);
-            }
-        }
-        for (x, &ic) in v.iter_mut().zip(&inv) {
-            *x *= ic;
-        }
-        for _ in 0..2 {
-            for q in &z {
-                let d: f64 = v.iter().zip(q).map(|(a, b)| a * b).sum();
-                for (a, b) in v.iter_mut().zip(q) {
-                    *a -= d * b;
-                }
-            }
-        }
-        let norm = length(&v);
-        if norm.is_finite() && norm > 1e-10 {
-            for x in &mut v {
-                *x /= norm;
-            }
-            z.push(v);
-        }
-    }
-    let corrector = if linkage {
-        if z.len() != 1 || j.rows == 0 || !within_budget(budget, n * j.rows) {
-            return None;
-        }
-        // The right block maps residuals to a particular solution in pivot
-        // coordinates. Undo column scaling before removing tangential motion.
-        let mut map = Mat::zeros(n, j.rows);
-        for (r, &p) in pivots.iter().enumerate() {
-            for c in 0..j.rows {
-                map.set(p, c, -a.get(r, n + c) * inv.get(p)?);
-            }
-        }
-        Some(map)
-    } else {
-        None
-    };
-    Some((z, corrector))
-}
-
-/// Modified Newton steps with the Jacobian of the predictor's starting pose.
-/// Only publish a converged result. Otherwise LM starts from the original trial.
-fn retract(
-    spent: &mut usize,
-    map: &Mat,
-    origin: &[f64],
-    tangent: &[f64],
-    vars: &[usize],
-    trial: &mut [f64],
-    bound: f64,
-    tol: f64,
-    budget: &mut Option<&mut Budget>,
-    eval: usize,
-    residual: impl Fn(&mut [f64]) -> Vec<f64>,
-) -> Option<f64> {
-    let mut x = trial.to_vec();
-    let mut last = f64::INFINITY;
-    let mut distance = 0.0;
-    if map.cols == 0 || map.cols != origin.len() {
-        return None;
-    }
-    for i in 0..=6 {
-        if *spent >= TOTAL_CORRECTION_ITERS || super::cancelled() || !within_budget(budget, eval.saturating_add(map.rows * (map.cols + 6))) {
-            return None;
-        }
-        *spent += 1;
-        let mut r = residual(&mut x);
-        if r.len() != map.cols || !r.iter().all(|a| a.is_finite()) {
-            return None;
-        }
-        let error = max_abs(&r);
-        if error < tol {
-            trial.copy_from_slice(&x);
-            return Some(error);
-        }
-        if error >= last || i == 6 {
-            return None;
-        }
-        last = error;
-        // A redundant system can be solved within tolerance without having
-        // an exact zero once the determined coordinates are held. Correct
-        // only the change since the first pose. Test absolute errors above.
-        for (v, base) in r.iter_mut().zip(origin) {
-            *v -= base;
-        }
-        let mut delta: Vec<f64> = map.data.chunks_exact(map.cols).map(|row| row.iter().zip(&r).map(|(a, b)| a * b).sum()).collect();
-        let along: f64 = delta.iter().zip(tangent).map(|(a, b)| a * b).sum();
-        for (a, b) in delta.iter_mut().zip(tangent) {
-            *a -= along * b;
-        }
-        distance += length(&delta);
-        if !(distance <= bound) {
-            return None;
-        }
-        for (&v, d) in vars.iter().zip(delta) {
-            *x.get_mut(v)? += d;
-        }
-    }
-    None
 }
 
 /// The second weight component multiplies a 90-degree rotation of the endpoint.
@@ -808,12 +656,10 @@ mod tests {
     fn correcting_a_redundant_row_keeps_the_initial_error_distribution() {
         // A tiny angular error already within tolerance on a long side. Driving
         // that angle to exactly zero would violate the opposite side's length.
-        let mut map = Mat::zeros(2, 2);
+        let mut map = crate::linalg::Mat::zeros(2, 2);
         map.set(0, 0, -1000.0);
         let mut trial = [0.001, 1.0];
-        let error = retract(&mut 0, &map, &[3e-11, 0.0], &[0.0, 1.0], &[0, 1], &mut trial, 0.25, TOL, &mut Some(&mut Budget::frame()), 2, |v| {
-            vec![v[0] / 1000.0 + 3e-11, v[0]]
-        });
+        let error = retract(&map, &[3e-11, 0.0], &[0.0, 1.0], &[0, 1], &mut trial, 0.25, TOL, |_| true, |v| vec![v[0] / 1000.0 + 3e-11, v[0]]);
         assert!(error.is_some_and(|e| e < TOL));
         assert!(trial[0].abs() < TOL);
         assert_eq!(trial[1], 1.0);

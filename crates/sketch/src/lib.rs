@@ -27,7 +27,7 @@ mod fonts;
 mod freeform_offset;
 mod group;
 pub mod limits;
-pub mod linalg;
+pub use solidcore_numerics::linalg;
 mod link;
 mod loci;
 mod model;
