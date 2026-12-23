@@ -33,7 +33,7 @@ use serde_json::Value;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
-use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
+use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_engine::kernel::history::Change;
 
 use crate::SolveApp;
@@ -142,6 +142,17 @@ impl Colors {
     }
 }
 
+/// A construction plane the preview makes or moves (see [`Built::planes`]).
+#[derive(Clone, Debug)]
+pub struct PreviewPlane {
+    /// The plane's feature: an edited plane keeps the size it was given.
+    pub feature: u64,
+    pub plane: cad_values::Plane,
+    /// The rectangle, in the plane's own coordinates, that covers the face it is made from.
+    pub face: Option<solidcraft_engine::geom::Aabb2>,
+    pub color: [u8; 4],
+}
+
 pub struct SketchPreview {
     pub sketch: std::sync::Arc<solidcraft_engine::doc::SolvedSketch>,
     pub curves: Vec<usize>,
@@ -195,10 +206,10 @@ pub struct Built {
     /// Construction points the previewed feature makes or moves: the view marks each one, sized
     /// to the view like the model's construction points (#17154).
     pub points: Vec<Vec3>,
-    /// The construction planes the previewed feature makes or moves, each as its origin and the
-    /// way it faces: a plane's dialog draws an arrow for each, so Reverse normal shows which way
-    /// it turns it (#30164).
-    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction planes the previewed feature makes or moves: the view draws each where and
+    /// as large as it will draw the plane once it is made (#35251), and a plane's dialog draws an
+    /// arrow for each, so Reverse normal shows which way it turns it (#30164).
+    pub planes: Vec<PreviewPlane>,
     /// The construction axes the previewed feature makes or moves, each as a point on it and its
     /// direction: the view draws each as an axis is drawn, so an axis's dialog shows where its
     /// axis will run, as a plane's shows its plane, with an arrow at its head (#30164).
@@ -471,8 +482,8 @@ pub struct PreviewState {
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
     pub points: Vec<Vec3>,
-    /// The ways the previewed planes face (see [`Built::directions`]).
-    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction planes the preview shows (see [`Built::planes`]).
+    pub planes: Vec<PreviewPlane>,
     /// The construction axes the preview shows (see [`Built::axes`]).
     pub axes: Vec<(Vec3, Vec3)>,
     /// The bodies and plane ([`mirror_key`]) the Mirror dialog last set its operation for: an
@@ -740,7 +751,7 @@ impl PreviewState {
         self.mirror_decided = None;
         self.mirror_ok_set = None;
         self.points.clear();
-        self.directions.clear();
+        self.planes.clear();
         self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
@@ -868,7 +879,7 @@ impl PreviewState {
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
-                self.directions = b.directions;
+                self.planes = b.planes;
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
@@ -925,7 +936,7 @@ impl PreviewState {
                 self.mirror_decided = None;
                 self.mirror_ok_set = None;
                 self.points.clear();
-                self.directions.clear();
+                self.planes.clear();
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
@@ -1745,6 +1756,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut built = build(&preview.before, &preview.after, colors);
                 built.bounds = state_bounds(&preview.after);
+                cover_plane_faces(&mut built, &preview);
                 built
             }))
             .map_err(|_| "the preview failed".to_string()),
@@ -1848,6 +1860,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         Err(e) => return WorkerResult::settled(Err(e)),
     };
     b.bounds = state_bounds(&p.after);
+    cover_plane_faces(&mut b, &p);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
     // What a feature reports of its result is in its own result's state, as the command's reply
@@ -2164,7 +2177,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
-        directions: Vec::new(),
+        planes: Vec::new(),
         axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
@@ -2267,7 +2280,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
-        directions: Vec::new(),
+        planes: Vec::new(),
         axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
@@ -2509,6 +2522,22 @@ impl PosedStyle {
     }
 }
 
+/// Give each previewed plane made from a face the rectangle that covers that face, as the plane
+/// has once it is made.
+pub(crate) fn cover_plane_faces(b: &mut Built, p: &solidcraft_engine::Preview) {
+    if b.planes.is_empty() {
+        return;
+    }
+    let st = p.model.state();
+    for plane in &mut b.planes {
+        plane.face = p
+            .doc
+            .feature(plane.feature)
+            .and_then(|f| solidcraft_engine::view::construction_plane_face(&p.doc, &st, f))
+            .and_then(|(body, faces)| crate::viewport::face_cover(&plane.plane, &p.after.body(&body)?.mesh(), &faces));
+    }
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
 /// drawn see-through.
@@ -2522,7 +2551,6 @@ fn build_scene(
 ) -> Built {
     let mut sc = GpuScene::default();
     let added_color = sc.color(c.added);
-    let added_plane = sc.color([c.added[0], c.added[1], c.added[2], 64]);
     let body_color = sc.color(c.body);
     let new_body = sc.color(c.new_body);
     let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
@@ -2541,7 +2569,7 @@ fn build_scene(
     let mut changed = std::collections::HashSet::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
-    let mut directions = Vec::new();
+    let mut planes = Vec::new();
     let mut axes = Vec::new();
     for construct in &after.construct {
         if before.construct.iter().any(|old| old == construct) {
@@ -2549,20 +2577,10 @@ fn build_scene(
         }
         match construct.geom {
             solidcraft_engine::doc::construct::ConstructGeom::Point(p) => points.push(p),
-            solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) => directions.push((plane.origin, plane.normal())),
+            solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) => {
+                planes.push(PreviewPlane { feature: construct.feature, plane, face: None, color: c.added });
+            }
             solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => axes.push((origin, dir)),
-        }
-        if let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = construct.geom {
-            let (o, x, y) = (plane.origin, plane.x * 10.0, plane.y * 10.0);
-            let quad = [o - x - y, o + x - y, o + x + y, o - x + y];
-            for triangle in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-                for p in triangle {
-                    sc.xray_tri(p.to_f32(), plane.normal().to_f32(), added_plane);
-                }
-            }
-            for (a, b) in Ring::from(quad).edges() {
-                sc.line(a.to_f32(), b.to_f32(), added_color, 1.3, true);
-            }
         }
     }
     let (was, now) = (by_name(before), by_name(after));
@@ -2787,7 +2805,7 @@ fn build_scene(
         stopped: None,
         mirror_meets: None,
         points,
-        directions,
+        planes,
         axes,
         placed: None,
         flange_corners: Vec::new(),
@@ -3500,7 +3518,7 @@ mod tests {
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
-            directions: Vec::new(),
+            planes: Vec::new(),
             axes: Vec::new(),
             placed: None,
             flange_corners: Vec::new(),

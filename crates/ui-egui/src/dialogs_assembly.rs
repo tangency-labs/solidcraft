@@ -4511,6 +4511,7 @@ fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, s
                 b.scene.ghost.clear();
             }
             b.bounds = crate::preview::state_bounds(after);
+            crate::preview::cover_plane_faces(&mut b, preview);
             // The joints the preview posed: what a reader of the pose sees the preview show.
             b.joints = preview.joints.clone();
             b.routes = preview.routes.take();
