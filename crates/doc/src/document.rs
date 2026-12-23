@@ -8595,6 +8595,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
             .max()
             .unwrap_or(0);
         let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
@@ -8629,6 +8630,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
     }
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.

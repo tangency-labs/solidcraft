@@ -1,0 +1,90 @@
+{
+  "en": {
+    "section.binding": "Position",
+    "section.detach": "Detach",
+    "section.fixed": "Fixed",
+    "section.follow": "Follow reference",
+    "section.instance": "Instance",
+    "section.keep_world": "Keep current world position",
+    "section.pick_support": "Pick a construction plane, axis, face or edge to follow.",
+    "section.reattach": "Reattach",
+    "section.stale": "Reference unavailable. Showing the last cut. Reattach or detach."
+  },
+  "ar": {
+    "section.binding": "الموضع",
+    "section.detach": "فصل",
+    "section.fixed": "ثابت",
+    "section.follow": "اتباع المرجع",
+    "section.instance": "النسخة",
+    "section.keep_world": "إبقاء الموضع العام الحالي",
+    "section.pick_support": "اختر مستوى إنشاء أو محورًا أو وجهًا أو حافة لاتباعه.",
+    "section.reattach": "إعادة الربط",
+    "section.stale": "المرجع غير متاح. يظهر آخر مقطع. أعد الربط أو افصل."
+  },
+  "de": {
+    "section.binding": "Position",
+    "section.detach": "Lösen",
+    "section.fixed": "Fest",
+    "section.follow": "Referenz folgen",
+    "section.instance": "Instanz",
+    "section.keep_world": "Aktuelle Weltposition behalten",
+    "section.pick_support": "Konstruktionsebene, Achse, Fläche oder Kante als Referenz wählen.",
+    "section.reattach": "Neu zuordnen",
+    "section.stale": "Referenz nicht verfügbar. Der letzte Schnitt wird angezeigt. Neu zuordnen oder lösen."
+  },
+  "he": {
+    "section.binding": "מיקום",
+    "section.detach": "ניתוק",
+    "section.fixed": "קבוע",
+    "section.follow": "מעקב אחר הפניה",
+    "section.instance": "מופע",
+    "section.keep_world": "שמירה על המיקום הנוכחי במרחב",
+    "section.pick_support": "יש לבחור מישור עזר, ציר, פאה או קצה למעקב.",
+    "section.reattach": "חיבור מחדש",
+    "section.stale": "ההפניה אינה זמינה. מוצג החתך האחרון. יש לחבר מחדש או לנתק."
+  },
+  "ja": {
+    "section.binding": "位置",
+    "section.detach": "切り離す",
+    "section.fixed": "固定",
+    "section.follow": "参照に追従",
+    "section.instance": "インスタンス",
+    "section.keep_world": "現在のワールド位置を維持",
+    "section.pick_support": "追従する構築平面、軸、面またはエッジを選択してください。",
+    "section.reattach": "再アタッチ",
+    "section.stale": "参照が無効なため、最後の断面を表示しています。再アタッチするか切り離してください。"
+  },
+  "ko": {
+    "section.binding": "위치",
+    "section.detach": "분리",
+    "section.fixed": "고정",
+    "section.follow": "참조 따라가기",
+    "section.instance": "인스턴스",
+    "section.keep_world": "현재 월드 위치 유지",
+    "section.pick_support": "따라갈 구성 평면, 축, 면 또는 모서리를 선택하세요.",
+    "section.reattach": "다시 연결",
+    "section.stale": "참조를 사용할 수 없어 마지막 단면을 표시합니다. 다시 연결하거나 분리하세요."
+  },
+  "vi": {
+    "section.binding": "Vị trí",
+    "section.detach": "Tách",
+    "section.fixed": "Cố định",
+    "section.follow": "Theo tham chiếu",
+    "section.instance": "Bản thể",
+    "section.keep_world": "Giữ vị trí hiện tại trong hệ tọa độ chung",
+    "section.pick_support": "Chọn mặt phẳng dựng, trục, mặt hoặc cạnh để theo dõi.",
+    "section.reattach": "Gắn lại",
+    "section.stale": "Không tìm thấy tham chiếu. Đang hiển thị mặt cắt cuối. Hãy gắn lại hoặc tách."
+  },
+  "zh": {
+    "section.binding": "位置",
+    "section.detach": "分离",
+    "section.fixed": "固定",
+    "section.follow": "跟随参照",
+    "section.instance": "实例",
+    "section.keep_world": "保持当前世界坐标位置",
+    "section.pick_support": "选择要跟随的构造平面、轴、面或边。",
+    "section.reattach": "重新附着",
+    "section.stale": "参照不可用，正在显示最后的剖切位置。请重新附着或分离。"
+  }
+}

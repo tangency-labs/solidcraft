@@ -11,7 +11,7 @@ use crate::params::{bad, bool_, expr, str_};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, Session};
-use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane};
+use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
 const SHOW: TypedContract<contract::SectionShowParams> = TypedContract::new();
@@ -71,6 +71,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          moved shows it again, with them, and so does adding a plane it would bring back, which adds none); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
          section of that name too (one plane; replaces a saved section of that name; saved with the design). Each change is one \
          undo step; the design is untouched unless `save` is given. \
+         follow?: true for a unique named construction plane, {feature,path} for a placed plane or axis, {body,face} or {body,edge} \
+         for an exact indexed pick, or {saved,plane} to reuse a support. Requires save. An explicit world plane, x_direction and pivot \
+         are kept relative to the support. Omit follow to fix a cut in world space. \
          Returns section: the plane made {id, origin, normal, hatch, slice if a slice, and for a named plane axis and at} \
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden, slice?}], every plane \
          of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
@@ -87,13 +90,22 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let before: Vec<u64> = s.section.iter().map(|c| c.id).collect();
-    let made = change(s, p)?;
+    let mut params = std::borrow::Cow::Borrowed(p);
+    let attachment = if p.get("follow").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
+        Some(attachment(s, params.to_mut())?)
+    } else {
+        if p.get("pivot").is_some() || p.get("x_direction").is_some() {
+            return Err(bad(cmd, "pivot and x_direction require a reference to follow"));
+        }
+        None
+    };
+    let made = change(s, &params)?;
     prune_slices(s);
     if let Some(name) = save {
         let id = made.get("id").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`save` keeps the plane made or moved: give it with `plane`"))?;
         let c = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied().ok_or_else(|| bad(cmd, "no plane to save"))?;
         let slice = s.section_slices.get(&c.id).copied();
-        keep(s, name, vec![SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false, slice }]);
+        keep(s, name, vec![SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false, slice, attachment }])?;
     }
     // A plane on show shows the folder again, with the planes it hid.
     if !s.section.is_empty()
@@ -132,6 +144,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
+        s.section_sources.clear();
         s.refresh_display();
         return Ok(Value::Null);
     }
@@ -199,6 +212,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.section.retain(|c| c.id != id);
         s.section_hidden.retain(|c| c.id != id);
+        s.section_sources.remove(&id);
         s.refresh_display();
         return Ok(Value::Null);
     }
@@ -279,6 +293,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = if let Some(id) = replace {
         s.section_hidden.retain(|c| c.id != id);
+        s.section_sources.remove(&id);
         match s.section.iter_mut().find(|c| c.id == id) {
             Some(c) => (c.origin, c.normal) = (origin, normal),
             None => {
@@ -299,6 +314,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
+        s.section_sources.clear();
         s.section.push(SectionPlane { id: 1, origin, normal });
         1
     };
@@ -332,6 +348,7 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
 fn prune_slices(s: &mut Session) {
     let known: Vec<u64> = s.section.iter().chain(&s.section_hidden).map(|c| c.id).collect();
     s.section_slices.retain(|id, _| known.contains(id));
+    s.section_sources.retain(|id, _| known.contains(id));
 }
 
 /// The lowest id no plane of the section has (a section with room for one more always has one):
@@ -444,6 +461,8 @@ fn plane_states(s: &Session) -> Vec<contract::SectionPlaneState> {
             origin: arr(c.origin),
             normal: arr(c.normal),
             hidden: *hidden,
+            stale: active_attachment(s, c.id).map(|a| a.stale),
+            reference: active_attachment(s, c.id).map(|a| s.section_support_label(&a.support)),
             slice: s.section_slices.get(&c.id).copied(),
         })
         .collect()
@@ -479,6 +498,9 @@ fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, St
             }
             state.slices.insert(c.id, t);
         }
+        if c.attachment.is_some() {
+            state.sources.insert(c.id, (saved.id, c.id));
+        }
         if c.hidden { state.hidden.push(plane) } else { state.planes.push(plane) }
     }
     state.planes.sort_by_key(|c| c.id);
@@ -502,7 +524,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|c| (c, false))
         .chain(s.section_hidden.iter().map(|c| (c, !back.contains(&c.id))))
-        .map(|(c, hidden)| SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden, slice: s.section_slices.get(&c.id).copied() })
+        .map(|(c, hidden)| SavedSectionPlane {
+            attachment: active_attachment(s, c.id).cloned().map(Box::new),
+            id: c.id,
+            origin: c.origin,
+            normal: c.normal,
+            hidden,
+            slice: s.section_slices.get(&c.id).copied(),
+        })
         .collect();
     planes.sort_by_key(|c| c.id);
     // One plane of the section, kept as one on show.
@@ -521,7 +550,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     }
     room_for(s, &name, cmd)?;
     let count = planes.len();
-    keep(s, name.clone(), planes);
+    keep(s, name.clone(), planes)?;
     serde_json::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
@@ -536,8 +565,18 @@ fn room_for(s: &Session, name: &str, cmd: &str) -> Result<()> {
 
 /// Keep `planes` as the saved section `name` (checked by [`room_for`]), with the section's hatch,
 /// replacing one of that name.
-fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) {
-    let saved = SavedSection { name, planes, hatch: s.section_hatch };
+fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result<()> {
+    let id = match s.doc.saved_sections.iter().find(|x| x.name == name).map(|x| x.id) {
+        Some(id) if id != 0 => id,
+        _ => s.doc_mut().allocate_id()?,
+    };
+    s.section_sources.retain(|_, (saved, _)| *saved != id);
+    for p in &planes {
+        if p.attachment.is_some() {
+            s.section_sources.insert(p.id, (id, p.id));
+        }
+    }
+    let saved = SavedSection { id, name, planes, hatch: s.section_hatch };
     let d = s.doc_mut();
     match d.saved_sections.iter().position(|x| x.name == saved.name) {
         Some(i) => {
@@ -547,6 +586,7 @@ fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) {
         }
         None => d.saved_sections.push(saved),
     }
+    Ok(())
 }
 
 /// Show a saved section in place of the one on show.
@@ -581,7 +621,8 @@ fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result
         let slice = state.slices.get(&c.id).copied();
         let width = |s: &Session, id: u64| if s.section_slices.contains_key(&id) { 2 } else { 1 };
         let cuts: usize = s.section.iter().chain(&s.section_hidden).map(|c| width(s, c.id)).sum();
-        let found = s.section.iter().chain(&s.section_hidden).find(|o| same(o, c)).map(|o| o.id);
+        let found =
+            s.section.iter().chain(&s.section_hidden).find(|o| same(o, c) && s.section_sources.get(&o.id) == state.sources.get(&c.id)).map(|o| o.id);
         // A plane already there counts once: as it is now, or as the slice it becomes.
         let was = found.map_or(0, |id| width(s, id));
         if cuts - was + if slice.is_some() { 2 } else { 1 } > MAX_SECTION_PLANES
@@ -598,6 +639,9 @@ fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result
             continue;
         }
         let id = free_id(s);
+        if let Some(source) = state.sources.get(&c.id) {
+            s.section_sources.insert(id, *source);
+        }
         s.section.push(SectionPlane { id, origin: c.origin, normal: c.normal });
         s.section.sort_by_key(|c| c.id);
         if let Some(t) = slice {
@@ -630,8 +674,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // model with no saved section to name it. A plane of the section is the saved one as the
     // browser tells it: the same cut to a rounding (`same_cut`), and the same slice.
     let is_saved = |s: &Session, c: &SectionPlane| {
+        if let Some((saved, _)) = s.section_sources.get(&c.id) {
+            return *saved == gone.id;
+        }
         gone.planes.iter().any(|p| {
-            !p.hidden && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal)) && p.slice == s.section_slices.get(&c.id).copied()
+            p.attachment.is_none()
+                && !p.hidden
+                && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal))
+                && p.slice == s.section_slices.get(&c.id).copied()
         })
     };
     let off: Vec<u64> = s.section.iter().chain(&s.section_hidden).filter(|c| is_saved(s, c)).map(|c| c.id).collect();
@@ -653,7 +703,11 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
             .iter()
             .find(|x| {
                 state_of(x).is_ok_and(|st| {
-                    st.hatch == on.hatch && same_planes(&st.planes, &on.planes) && same_planes(&st.hidden, &on.hidden) && st.slices == on.slices
+                    st.sources == on.sources
+                        && st.hatch == on.hatch
+                        && same_planes(&st.planes, &on.planes)
+                        && same_planes(&st.hidden, &on.hidden)
+                        && st.slices == on.slices
                 })
             })
             .map(|x| x.name.clone())
@@ -663,14 +717,72 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
         .saved_sections
         .iter()
         .map(|x| contract::SectionEntry {
+            id: x.id,
             name: x.name.clone(),
             planes: x
                 .planes
                 .iter()
-                .map(|c| contract::SectionPlaneState { id: c.id, origin: arr(c.origin), normal: arr(c.normal), hidden: c.hidden, slice: c.slice })
+                .map(|c| contract::SectionPlaneState {
+                    stale: c.attachment.as_ref().map(|a| a.stale),
+                    reference: c.attachment.as_ref().map(|a| s.section_support_label(&a.support)),
+                    id: c.id,
+                    origin: arr(c.origin),
+                    normal: arr(c.normal),
+                    hidden: c.hidden,
+                    slice: c.slice,
+                })
                 .collect(),
             hatch: x.hatch,
         })
         .collect();
     serde_json::to_value(contract::SectionListResult { sections, shown, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn active_attachment(s: &Session, slot: u64) -> Option<&SectionAttachment> {
+    let &(saved, plane) = s.section_sources.get(&slot)?;
+    s.saved_section_plane(saved, plane)?.attachment.as_deref()
+}
+
+/// Resolve before changing the view, so a failed replacement cannot detach the old cut.
+fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
+    use contract::SectionReference;
+    let cmd = "inspect.section";
+    let value = p.get("follow").ok_or_else(|| bad(cmd, "missing reference"))?;
+    if str_(p, "save").is_none() || p.get("at").is_some() {
+        return Err(bad(cmd, "follow needs save and a relative offset, not a world coordinate"));
+    }
+    let mut pick: SectionReference = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if !matches!(pick, SectionReference::Named(true)) && p.get("plane").is_some_and(|v| !v.is_object()) {
+        return Err(bad(cmd, "with an explicit reference, omit plane or give a world origin and normal"));
+    }
+    if matches!(pick, SectionReference::Named(true)) {
+        let solidcraft_doc::PlaneRef::Construction { feature, .. } = super::features::plane_param(s, p.get("plane"), cmd)? else {
+            return Err(bad(cmd, "choose a construction plane to follow"));
+        };
+        let f = s.doc.feature(feature.0).ok_or_else(|| bad(cmd, "missing construction plane"))?;
+        let paths = s.doc.component_placement_paths(f.component).unwrap_or_default();
+        let [path] = paths.as_slice() else { return Err(bad(cmd, "specify the exact occurrence path for this plane")) };
+        pick = SectionReference::Construction { feature: feature.0, path: path.clone() };
+    }
+    let invalid = || bad(cmd, "choose an unambiguous plane, axis, face or edge to follow");
+    let (support, frame) = s.section_support(&pick).ok_or_else(invalid)?;
+    let base = if p.get("plane").is_some_and(Value::is_object) {
+        let (origin, normal, _) = plane(s, p, cmd)?;
+        if let Some(v) = p.get("x_direction") {
+            let x = crate::params::vec3(v).ok_or_else(invalid)?;
+            let [x, y, _] = cad_geom::frame::z_frame(normal.into(), Some(x.into())).map_err(|_| invalid())?;
+            Plane { origin, x: x.into(), y: y.into() }
+        } else {
+            Plane::from_normal(origin, normal).ok_or_else(invalid)?
+        }
+    } else {
+        let base = solidcraft_doc::map_plane(&frame, &Plane::named("XY").ok_or_else(invalid)?).ok_or_else(invalid)?;
+        p["plane"] = json!({"origin":arr(base.origin),"normal":arr(base.normal())});
+        base
+    };
+    let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(invalid)?;
+    let local = solidcraft_doc::map_plane(&inverse, &base).ok_or_else(invalid)?;
+    let pivot = p.get("pivot").map(|v| crate::params::vec3(v).map(|p| solidcraft_doc::apply_point(&inverse, p)).ok_or_else(invalid)).transpose()?;
+    let offset = expr(p, "offset").map_or_else(|| "0 mm".into(), |e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length));
+    Ok(Box::new(SectionAttachment { support, local, pivot, offset, flip: flag(p, "flip", cmd)?.unwrap_or(false), last_support: frame, stale: false }))
 }
