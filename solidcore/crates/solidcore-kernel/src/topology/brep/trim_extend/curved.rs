@@ -433,27 +433,43 @@ pub fn extend_trim_keeping_on_surface(
     // trim is built on: one more round for each found not to on the second (two at most)
     let (on, trim, continued) = loop {
         let trial = trimmed(k, &probe, None, &asked, ways)?;
-        let crossed = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
-        if crossed.is_empty() {
+        let read = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
+        if read.is_empty() {
             // within the box the continued surface is the face's own, bit for bit
             break (own.clone(), trial, false);
         }
-        // each side crossed continued as asked as far as the probe's
-        let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
+        let crossed = sides_needed(k, &own, &read, &trial, distance, tol)?;
         if how == Continuity::Natural {
-            // continued as itself, the surface past the sides crossed is the probe's
+            // each side crossed continued as far as the probe's: continued as itself, the surface
+            // past them is the probe's
+            let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
             break (on, trial, true);
         }
-        // the geodesics the corners are found on run on past it: there the surface
-        // continued on as itself (the face does not reach it)
-        let work = grown(
-            k,
-            &on,
-            &BoxSide::ALL,
-            Continuity::Natural,
-            GROWTH * distance,
-        )?;
-        let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
+        // the surface continued as asked past `sides`, and the trim grown on it
+        let grown_past = |sides: &[BoxSide]| -> Result<(Surface, Trim)> {
+            let on = grown(k, &own, sides, how, GROWTH * distance)?;
+            // the geodesics the corners are found on run on past it: there the surface
+            // continued on as itself (the face does not reach it)
+            let work = grown(
+                k,
+                &on,
+                &BoxSide::ALL,
+                Continuity::Natural,
+                GROWTH * distance,
+            )?;
+            let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
+            Ok((on, trim))
+        };
+        if crossed.len() < read.len() {
+            // continued as asked the surface bends otherwise than as itself: where the trim there
+            // does run past a side left out, that side is continued too
+            if let Some((on, trim)) = native_failure(grown_past(&crossed))? {
+                if trim.ways == trial.ways && within(k, &on, trim.fresh(), tol)? {
+                    break (on, trim, true);
+                }
+            }
+        }
+        let (on, trim) = grown_past(&read)?;
         if trim.ways == trial.ways {
             break (on, trim, true);
         }
@@ -690,6 +706,41 @@ fn sides_crossed<'a>(
         }
     }
     Ok(crossed)
+}
+
+/// Of the sides `read` of `s`'s box that `trim`, grown on `s` continued as itself past every side,
+/// was read to cross ([`sides_crossed`]), those `s` has to be continued past to hold it.
+///
+/// A point past one side is read against the sides beside it from the corner of the box, along
+/// the surface's directions there. Where the surface bends on past the first side, a point of the
+/// second side's own line, continued, reads as out across that one: by `b l^2 / 2`, `l` how far on
+/// it is and `b` how the line bends there within the surface's tangent plane, square to itself.
+/// So a side is left out where the surface continued past the others already holds the trim. One
+/// continued without need costs more than its size: a Tangent or Curvature continuation mirrors
+/// each row of the net by itself, so past two sides that meet the surface is creased between them,
+/// and one continued as itself far past a side can turn back.
+fn sides_needed(
+    k: &Kernel,
+    s: &Surface,
+    read: &[BoxSide],
+    trim: &Trim,
+    distance: f64,
+    tol: f64,
+) -> Result<Vec<BoxSide>> {
+    let mut needed = read.to_vec();
+    for side in read {
+        // (a side is misread only beside one that is crossed)
+        if !needed.iter().any(|other| other.is_u() != side.is_u()) {
+            continue;
+        }
+        let rest: Vec<BoxSide> = needed.iter().filter(|x| *x != side).copied().collect();
+        let over = grown(k, s, &rest, Continuity::Natural, GROWTH * distance);
+        let holds = |over: Surface| within(k, &over, trim.fresh(), tol);
+        if native_failure(over.and_then(holds))? == Some(true) {
+            needed = rest;
+        }
+    }
+    Ok(needed)
 }
 
 /// Whether `curves` lie over `s`'s own box ([`sides_crossed`]).
@@ -1184,9 +1235,11 @@ fn corner(
         None,
         SolverOperation::Minimize,
     )?;
+    // (every corner stands on the neighbour's line, and the moved edge is brought to it)
     let at_end = |along: f64| -> Result<Option<Corner>> {
+        let p = line.evaluate_point(k, along)?;
         let along = carry.up_to(k, along)?;
-        Ok(Some(Corner::carried(tip.end, Some(tip.t), along, None)))
+        Ok(Some(Corner::carried(p, Some(tip.t), along, None)))
     };
     if dropped.success && dropped.distance <= tol && carry.run(dropped.parameter) > tol {
         return at_end(dropped.parameter);
@@ -1246,11 +1299,31 @@ fn spline_of(k: &Kernel, c: &Curve, tol: f64) -> Result<Option<BSplineCurve>> {
     Ok((same(own.min(), ivl.min())? && same(own.max(), ivl.max())?).then_some(b))
 }
 
+/// How often [`continuing`] halves the length over which two joined pieces are made to run on into
+/// each other. Each is a cubic through stations `h` apart, within `w` of its curve, `w` a tenth of
+/// the tolerance: at its end, where the interpolant's error is `h^3 / 4` of the curve's fourth
+/// derivative in its slope against `15 h^4 / 384` in the middle of its last span, it turns off the
+/// curve by up to `6.4 w / h`. The control point beside the joint is `2 h / 3` from it, so there
+/// that is `4.3 w` or 0.43 of the tolerance for the piece itself, and `h / h'` times that for the
+/// one it joins, whose stations are `h'` apart: together over half the tolerance for two good fits.
+/// Halved three times they are within it where `h` is up to eight times `h'`. A corner is still
+/// told: one that turns by more than 4 tolerances over the control point's distance.
+const JOINT_HALVINGS: u32 = 3;
+
+/// Control point `i` of `c`, of the weights `weights`, moved to `point`.
+fn put(c: &mut BSplineCurve, weights: &[f64], i: usize, point: Point3) -> Result<()> {
+    match weights.get(i) {
+        Some(&w) => c.set_control_point(ControlPointForm::EuclideanRational, i, point, w),
+        None => c.set_control_point(ControlPointForm::NonRational, i, point, 1.0),
+    }
+}
+
 /// `add`, whose start continues `base` past its end (`at_end`) or whose end runs into its start,
 /// made to leave it at the same point, along the same tangent and at the same speed, so that the
 /// two joined turn nowhere: `add` is a fit, near in its points but less so in its direction, and
-/// an edge that turns by a hair is refused when it is offset ([`offset_by_pieces`]). `None` where
-/// that would move `add` by more than half the tolerance.
+/// an edge that turns by a hair is refused when it is offset ([`offset_by_pieces`]). A turn that
+/// would move `add` by more than half the tolerance is made nearer the joint, where it moves it
+/// less ([`JOINT_HALVINGS`]); `None` where it still would.
 fn continuing(
     base: &BSplineCurve,
     mut add: BSplineCurve,
@@ -1284,32 +1357,73 @@ fn continuing(
         return Ok(None);
     }
     add.edit_parameterization(&Extent1d::from_raw(0.0, ratio * own.length()))?;
-    let (points, weights) = add.control_polygon()?;
-    let last = points.len().saturating_sub(1);
-    let (end, next) = if at_end {
-        (0, 1)
-    } else {
-        (last, last.saturating_sub(1))
-    };
-    let (Some(&was), Some(&beside), true) = (points.get(end), points.get(next), last > 1) else {
-        return Ok(None);
-    };
-    let handle = (beside - was).length();
-    let to = if at_end {
-        p + way * handle
-    } else {
-        p - way * handle
-    };
-    if (p - was).length() > 0.5 * tol || (to - beside).length() > 0.5 * tol {
-        return Ok(None);
-    }
-    for (i, point) in [(end, p), (next, to)] {
-        match weights.get(i) {
-            Some(&w) => add.set_control_point(ControlPointForm::EuclideanRational, i, point, w)?,
-            None => add.set_control_point(ControlPointForm::NonRational, i, point, 1.0)?,
+    for halving in 0..=JOINT_HALVINGS {
+        let (points, weights) = add.control_polygon()?;
+        let last = points.len().saturating_sub(1);
+        let (end, next) = if at_end {
+            (0, 1)
+        } else {
+            (last, last.saturating_sub(1))
+        };
+        let (Some(&was), Some(&beside), true) = (points.get(end), points.get(next), last > 1)
+        else {
+            return Ok(None);
+        };
+        let handle = (beside - was).length();
+        let to = if at_end {
+            p + way * handle
+        } else {
+            p - way * handle
+        };
+        if (p - was).length() > 0.5 * tol {
+            return Ok(None);
+        }
+        if (to - beside).length() <= 0.5 * tol {
+            put(&mut add, &weights, end, p)?;
+            put(&mut add, &weights, next, to)?;
+            return Ok(Some(add));
+        }
+        if halving < JOINT_HALVINGS {
+            // a knot half way along the span at the joint puts the control point beside it half
+            // as far away, the curve the same
+            let (knots, _) = add.knots(None)?;
+            let span = if at_end {
+                knots.first().zip(knots.get(1))
+            } else {
+                knots.last().zip(knots.iter().nth_back(1))
+            };
+            let Some((&joint, &other)) = span else {
+                return Ok(None);
+            };
+            add.insert_knots(&[joint + 0.5 * (other - joint)])?;
         }
     }
-    Ok(Some(add))
+    Ok(None)
+}
+
+/// `curve`, its last point (`at_max`) or its first brought to `to`, the corner it was found to
+/// meet another curve at. The two are found to meet within the tolerance, but a body is valid only
+/// with each edge's end within half of it from its vertex, and the vertex stands at the end of the
+/// one or the other. Left as it is within a tenth of the tolerance, as near as the curves are to
+/// what they are fitted to, and past the tolerance, for the face's check to say.
+fn brought(k: &Kernel, curve: Curve, at_max: bool, to: Point3, tol: f64) -> Result<Curve> {
+    let ivl = curve.natural_interval();
+    let end = curve.evaluate_point(k, if at_max { ivl.max() } else { ivl.min() })?;
+    let gap = (end - to).length();
+    if gap <= 0.1 * tol || gap > tol {
+        return Ok(curve);
+    }
+    let Some(mut spline) = spline_of(k, &curve, tol)? else {
+        return Ok(curve);
+    };
+    let (points, weights) = spline.control_polygon()?;
+    let i = if at_max {
+        points.len().saturating_sub(1)
+    } else {
+        0
+    };
+    put(&mut spline, &weights, i, to)?;
+    Ok(Curve::from(spline))
 }
 
 /// `parts`, curves of a loop that run on into each other, as one edge: the one that part `base`
@@ -1538,7 +1652,7 @@ fn on_neighbour(
         };
         let here = u.curve.evaluate_point(k, on_neighbour)?;
         if (there - p).length() <= tol && (here - p).length() <= tol {
-            on_both.push((p, on_neighbour, t, past));
+            on_both.push((here, on_neighbour, t, past));
         }
     }
     let corner = c.parameter();
@@ -1886,6 +2000,15 @@ fn trimmed(
         let mut piece = moved.copy(k)?;
         let mut span = Extent1d::from_raw(a.min(z), a.max(z));
         piece.trim(k, &mut span, TrimMode::Silent)?;
+        // it, or the piece it is carried on by, ends at each corner
+        let mut added = [None, None];
+        for (added, (end, at_max)) in added.iter_mut().zip([(e0, a > z), (e1, z > a)]) {
+            match &end.added {
+                Some(on) => *added = Some(brought(k, on.clone(), true, end.point, tol)?),
+                None => piece = brought(k, piece, at_max, end.point, tol)?,
+            }
+        }
+        let [added0, added1] = &added;
 
         // the edges from the one after the picked one round to the one before it, kept
         let mut new_outer: Vec<(NewCurve, bool)> = Vec::new();
@@ -1921,7 +2044,7 @@ fn trimmed(
             (added, true)
         };
         let mut run: Vec<(NewCurve, bool)> = Vec::new();
-        run.extend(e0.added.iter().map(|c| carried_on(c, OrientType::Opposite)));
+        run.extend(added0.iter().map(|c| carried_on(c, OrientType::Opposite)));
         let base = run.len();
         let moved = NewCurve {
             from: Some(picked.edge),
@@ -1929,7 +2052,7 @@ fn trimmed(
             orientation: picked.orientation(),
         };
         run.push((moved, true));
-        run.extend(e1.added.iter().map(|c| carried_on(c, OrientType::Same)));
+        run.extend(added1.iter().map(|c| carried_on(c, OrientType::Same)));
         if run.len() > 1 {
             let edge = one_edge(k, &run, base, tol)?;
             one.extend(edge.map(|edge| (new_outer.len(), run.len(), edge)));
@@ -2046,8 +2169,10 @@ fn met_on_line(
     if let Some(along) = &met.along {
         let ivl = along.curve.natural_interval();
         let to = if along.away { ivl.max() } else { ivl.min() };
+        // its other end stays where the edge next to it ends
+        let whole = piece(k, &line.whole, line.far, to)?;
         met.whole = Some(Along {
-            curve: piece(k, &line.whole, line.far, to)?,
+            curve: brought(k, whole, line.far > to, c.far(k)?, tol)?,
             away: along.away,
         });
     }

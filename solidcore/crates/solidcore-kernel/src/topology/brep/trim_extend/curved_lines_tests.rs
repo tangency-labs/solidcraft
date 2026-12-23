@@ -474,3 +474,77 @@ fn a_near_miss_of_the_outline_is_no_crossing() {
         assert_eq!(crosses_itself(&k, &outer, 1e-6), Ok(crossed), "{stop}");
     }
 }
+
+/// The patch (s, h, 5 (s / 10) (h / 10)^2) over 0 to 10 both ways, its side `h` = 10 moved 2. The
+/// side `s` = 10 runs on along (10, h, h^2 / 20). Read from the box's corner (10, 10, 5), its point
+/// at `h` = 12 is off by (0, 2, 2.2), and square to that side there runs (10, 0, 5) less a quarter
+/// of (0, 10, 10): 0.5 / 10.6 = 0.047 out past `s` = 10, though it is on it. The surface is
+/// continued past `h` = 10 alone: the corner is on that parabola, and `s` stays 0 to 10.
+#[test]
+fn a_line_that_bends_on_past_one_side_does_not_leave_the_side_it_is() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let mut k = Kernel::default();
+    // the rows s = 0 and s = 10, each three points along h
+    let row = |s: f64, top: f64| {
+        [(0.0, 0.0), (5.0, 0.0), (10.0, top)]
+            .map(|(h, z)| CPoint::new(s, h, z, 1.0))
+            .to_vec()
+    };
+    let net = [row(0.0, 0.0), row(10.0, 5.0)];
+    let across = [0.0, 0.0, 10.0, 10.0];
+    let along = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+    let patch = BSplineSurface::from_data(1, 2, 1, 2, 3, 5, &net, &across, &along);
+    let on = On {
+        name: "patch",
+        surface: Surface::from(patch.expect("a patch")),
+        at: Box::new(|s, h| Point3::new(s, h, s * h * h / 200.0)),
+        strip: Box::new(|_| f64::NAN),
+    };
+    let (b, f) = on.face(
+        &mut k,
+        vec![
+            on.line([0.0, 0.0], [10.0, 0.0]),
+            on.line([10.0, 0.0], [10.0, 10.0]),
+            on.line([10.0, 10.0], [0.0, 10.0]),
+            on.line([0.0, 10.0], [0.0, 0.0]),
+        ],
+    );
+    let how = Continuity::Natural;
+    let out = grown_by(&mut k, &on, (&b, f), [5.0, 10.0], 2.0, how);
+    assert_eq!((out.brep.edge_list().len(), out.added.len()), (4, 0));
+    let surface = out.brep.face(out.face).expect("face").surface.as_ref();
+    let dom = surface.expect("a surface").natural_uv_domain_with_nurb(&k);
+    let dom = dom.expect("a box");
+    // (the face may be turned over, its u and v swapped)
+    let mut spans = [dom.max().x - dom.min().x, dom.max().y - dom.min().y];
+    spans.sort_by(f64::total_cmp);
+    assert!(spans[0] == 10.0 && spans[1] > 12.0, "{spans:?}");
+    let on_side = |v: &crate::topology::VertexId| {
+        let p = out.brep.vertex(*v).expect("vertex").point;
+        p.y > 11.0 && (p - (on.at)(10.0, p.y)).length() < 1e-5
+    };
+    assert!(out.brep.vertex_list().iter().any(on_side));
+}
+
+/// An edge's end within the tolerance of its corner but not within a tenth of it is brought there,
+/// the rest of the edge as it was; one nearer is near enough, one farther is no corner of it.
+#[test]
+fn an_edge_ends_at_the_corner_it_meets() {
+    let k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let edge = on.line([0.0, 0.0], [10.0, 0.0]);
+    let ivl = edge.natural_interval();
+    let end = |c: &Curve, at_max: bool| {
+        let t = if at_max { ivl.max() } else { ivl.min() };
+        c.evaluate_point(&k, t).expect("an end")
+    };
+    for (off, moved) in [(6.5e-7, true), (5e-8, false), (2e-6, false)] {
+        for at_max in [false, true] {
+            let to = end(&edge, at_max) + Vec3::Z * off;
+            let out = brought(&k, edge.clone(), at_max, to, 1e-6).expect("read");
+            assert_eq!((end(&out, at_max) - to).length() < 1e-12, moved, "{off}");
+            assert_eq!(end(&out, !at_max), end(&edge, !at_max));
+        }
+    }
+}
