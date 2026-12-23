@@ -948,7 +948,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 let body = kernel::extrude_sheet_tapered(&ss.plane, &regions, &corners, off, off + reach, taper)?;
                 let travel = ss.plane.normal() * reach.signum();
-                if let Some(note) = super::taper_short_note([&body], ss.plane.offset(off).origin, travel, taper, reach.abs()) {
+                if let Some(note) =
+                    super::taper_short_note([&body], ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
+                {
                     append_warning(warning, note);
                 }
                 let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();

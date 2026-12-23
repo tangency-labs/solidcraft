@@ -795,3 +795,25 @@ fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
         assert!(build(distance, slope).is_ok() && build(5.0, draft / 180.0 * PI).is_ok(), "{c:?}");
     }
 }
+
+/// solidcraft#36572: of a stair's eight corner rounds, of radii 8 to 1 in the profile's order, the
+/// one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
+#[test]
+fn a_draft_that_closes_many_rounds_names_the_smallest() {
+    let mut stair = vec![line([0.0; 3], [160.0, 0.0, 0.0])];
+    let mut foot = [160.0, 0.0, 0.0];
+    for (step, radius) in (1..=8).zip((1..=8).rev()) {
+        let (radius, top) = (f64::from(radius), 20.0 * f64::from(step));
+        let center = [foot[0] - radius, top - radius, 0.0];
+        stair.push(line(foot, [foot[0], center[1], 0.0]));
+        stair.push(Curve::Arc { center, axis: Z, reference: [1.0, 0.0, 0.0], radius, start: 0.0, end: FRAC_PI_2 });
+        foot = [foot[0] - 20.0, top, 0.0];
+        stair.push(line([center[0], top, 0.0], foot));
+    }
+    stair.push(line(foot, [0.0; 3]));
+    let build = |distance: f64| extrude(&stair, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
+    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(20.0) else { panic!("built") };
+    assert_eq!(c.part, crate::sweeps::ClosingPart::Arc);
+    assert!((c.depth - 1.0).abs() < 1e-6 && c.size.is_some_and(|r| (r - 1.0).abs() < 1e-6), "{c:?}");
+    assert!(c.distance.is_some_and(|d| d < 1.0 && build(d).is_ok()), "{c:?}");
+}

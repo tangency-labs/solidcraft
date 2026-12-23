@@ -84,3 +84,34 @@ fn a_refused_taper_names_the_narrow_part_and_what_builds() {
         assert_eq!(warning(&tapered(step.clone(), extent.clone()).unwrap()), None, "{extent}");
     }
 }
+
+/// #36572: what a refusal says builds was tried on one side of a two-sided extrude, so it names
+/// the side: with the first distance shortened as it says, the second side is the one refused.
+#[test]
+fn a_refused_taper_on_two_sides_names_the_side() {
+    let step = json!([[0, 0], [2, 0], [2, 20], [0.2, 20], [0.2, 40], [0, 40]]);
+    let refusal = |extent: serde_json::Value| tapered(step.clone(), extent).err().unwrap();
+    let e = refusal(json!({"distance": 10, "distance2": 10, "taper": "-3 deg"}));
+    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for the first side only)"), "{e}");
+    let e = refusal(json!({"distance": 1.9042, "distance2": 10, "taper": "-3 deg"}));
+    assert!(e.ends_with("(for the second side only)"), "{e}");
+    let e = refusal(json!({"distance": 20, "direction": "symmetric", "taper": "-3 deg"}));
+    assert!(e.ends_with("(for each side)"), "{e}");
+}
+
+/// #36572: Through All's tool runs past the bodies by a margin nobody asked for. A strip that
+/// closes at 1.9081 mm goes through a 1.9 mm plate, and is short only in a thicker one.
+#[test]
+fn a_tapered_through_all_is_short_only_when_it_does_not_go_through() {
+    let plate = json!([[-5, -5], [5, -5], [5, 25], [-5, 25]]);
+    for (thick, note) in
+        [(1.9, None), (5.0, Some("the taper closes the profile 1.908 mm from the start, short of the 5 mm to the far side of the bodies"))]
+    {
+        let mut s = tapered(plate.clone(), json!({"distance": thick})).unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0.2, 0], [0.2, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Strip", "through_all": true, "operation": "cut", "taper": "-3 deg"}));
+        assert_eq!(warning(&s).as_deref(), note, "{thick} mm");
+    }
+}

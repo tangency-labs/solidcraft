@@ -1139,35 +1139,47 @@ fn read_wall(
 }
 
 /// The walls of the profile, read from its segments (the first loop of
-/// `sm_CreateCurvatureKeepingWalls`).
+/// `sm_CreateCurvatureKeepingWalls`). Of the arcs that close before the far end, the one that
+/// closes lowest is refused (SolidCraft change, solidcraft#36572: the fork refuses the first).
 fn read_walls(
     k: &Kernel,
     input: &WallsInput<'_>,
 ) -> Result<core::result::Result<Vec<Wall>, CornerRefusal>> {
     let canon = input.composite.canonical();
     let mut walls = Vec::new();
+    let mut lowest: Option<(f64, CornerRefusal)> = None;
     for (pc, &sense) in canon.curves.iter().zip(&canon.senses) {
-        let w = match read_wall(k, input, pc, sense)? {
-            Ok(w) => w,
-            Err(start) => {
+        let w = match read_wall(k, input, pc, sense) {
+            Ok(Ok(w)) => w,
+            // an arc that closes is refused before what comes after it in the profile
+            _ if lowest.is_some() => break,
+            Ok(Err(start)) => {
                 return Ok(Err(CornerRefusal {
                     reason: TaperCornerRefusal::NotExact,
                     corner: start,
                     closes: None,
                 }));
             }
+            Err(e) => return Err(e),
         };
         if w.arc && w.radius - w.shrink <= input.tol {
-            let corner = pc.evaluate_point(k, pc.natural_interval().mid())?;
-            return Ok(Err(CornerRefusal {
-                reason: TaperCornerRefusal::WallCloses,
-                corner,
-                closes: WallClosing::below_far_end(w.radius / w.shrink, ClosingPart::Arc),
-            }));
+            let share = w.radius / w.shrink;
+            if lowest.as_ref().is_none_or(|(least, _)| share < *least) {
+                let corner = pc.evaluate_point(k, pc.natural_interval().mid())?;
+                let refusal = CornerRefusal {
+                    reason: TaperCornerRefusal::WallCloses,
+                    corner,
+                    closes: WallClosing::below_far_end(share, ClosingPart::Arc),
+                };
+                lowest = Some((share, refusal));
+            }
         }
         walls.push(w);
     }
-    Ok(Ok(walls))
+    Ok(match lowest {
+        Some((_, refusal)) => Err(refusal),
+        None => Ok(walls),
+    })
 }
 
 /// The unit normal of the profile's plane, on the side of `d`, the direction the height
