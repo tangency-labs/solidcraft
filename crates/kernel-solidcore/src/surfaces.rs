@@ -4366,15 +4366,8 @@ mod imp {
     fn cut_back(sheet: &SmBrep, prov: &[FaceProv], cuts: &[(Vec3, Vec3)], size: f64) -> Result<(Brep, Vec<FaceProv>)> {
         let (_, order) = sheet.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let tagged = sheet.tagged(0).map_err(sm("sweep mitre"))?;
-        let cut = match tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? {
-            Some(cut) => cut,
-            // No wall is cut in two, but whole walls can lie past a mitre: beside an arc the
-            // stretch carried past the corner is a wall of its own, and a straight profile in
-            // the mitre's plane puts that wall's edge in the plane (#37441).
-            None => {
-                checked(sheet, "sweep mitre")?;
-                tagged
-            }
+        let Some(cut) = tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? else {
+            return Ok((checked(sheet, "sweep mitre")?, prov.to_vec()));
         };
         let (record, kept_order) = cut.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let h = cut.history().map_err(sm("sweep mitre"))?.history(&[order], &kept_order).map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
@@ -4404,6 +4397,55 @@ mod imp {
             })
             .collect();
         Ok((c.brep, faces))
+    }
+
+    /// One end of a run carried straight on past a corner: its sections where the stretch ends and
+    /// at the corner, the corner `at`, and the mitre plane's normal there, pointing `beyond` the run.
+    struct CarriedOn {
+        end: Plane,
+        corner: Plane,
+        at: Vec3,
+        beyond: Vec3,
+    }
+
+    /// `piece` (a run cut back at its mitres) without the walls that are only a stretch the run
+    /// was carried on past a corner. Beside an arc that stretch is a wall of its own, and where
+    /// its edge lies in the mitre's plane the imprint cuts no wall and leaves it (#37441). Such a
+    /// wall runs from the section at the corner to the stretch's end, no edge before the mitre;
+    /// walls past the mitre further along the path stay. `None` where there is none, or nothing
+    /// else.
+    fn without_carried_on(
+        (r, prov): &(Brep, Vec<FaceProv>),
+        swept: &super::SweptChain,
+        stretches: &[CarriedOn],
+    ) -> Result<Option<(Brep, Vec<FaceProv>)>> {
+        let mut only_carried = vec![false; r.faces.len()];
+        for s in stretches {
+            let mut past = vec![true; r.faces.len()];
+            for e in &r.edges {
+                let mid = ExactCurve::read(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1])));
+                let near = 4.0 * e.tolerance.max(r.tolerance);
+                if mid.is_none_or(|q| cad_geom::vector::distance_along(q.into(), s.at.into(), s.beyond.into()) < -near) {
+                    for u in &e.uses {
+                        if let Some(p) = past.get_mut(u.face as usize) {
+                            *p = false;
+                        }
+                    }
+                }
+            }
+            let [at_end, at_corner] = [&s.end, &s.corner].map(|section| swept_from(r, section, &swept.numbered, &swept.runs));
+            for (((only, past), end), corner) in only_carried.iter_mut().zip(past).zip(&at_end).zip(&at_corner) {
+                *only |= past && !end.origins.is_empty() && !corner.origins.is_empty();
+            }
+        }
+        let keep: Vec<(usize, bool)> = only_carried.iter().enumerate().filter(|(_, only)| !**only).map(|(f, _)| (f, false)).collect();
+        if keep.is_empty() || keep.len() == r.faces.len() {
+            return Ok(None);
+        }
+        let c = Parts::of(r, &keep)?.canonical()?;
+        let from = |p: &usize| keep.get(*p).and_then(|(f, _)| prov.get(*f)).cloned().unwrap_or_else(|| record::generated(Vec::new()));
+        let faces = c.faces.iter().map(from).collect();
+        Ok(Some((c.brep, faces)))
     }
 
     /// A sheet swept along a path with corners, by the solid sweep's corner model with open ends:
@@ -4472,6 +4514,15 @@ mod imp {
             // The profile at the run's end, turned through the corner onto the next run.
             let at_end = placed(&from, &at_last);
             pose = Plane { origin: at_end.origin - t1 * post, ..at_end };
+            let begins = Plane { origin: from.origin + t0 * pre, ..from };
+            let entered = entry.map(|(at, m, _)| CarriedOn { end: from, corner: begins, at, beyond: m * -1.0 });
+            let left = exit.map(|(m, _)| CarriedOn { end: at_end, corner: pose, at: b1, beyond: m });
+            let stretches: Vec<CarriedOn> = entered.into_iter().chain(left).collect();
+            if let Some(piece) = pieces.last_mut()
+                && let Some(rest) = without_carried_on(piece, &swept, &stretches)?
+            {
+                *piece = rest;
+            }
             entry = None;
             if let (Some(t2), Some((m, turn))) = (next, exit) {
                 let k = t1.cross(t2).normalized().ok_or_else(|| invalid("path corner"))?;
@@ -5440,6 +5491,10 @@ mod tests {
         let over = line(at(0.0, 10.0), at(10.0, 10.0));
         let after = left(at(10.0, 10.0), at(10.0, 20.0));
         let before = right(at(0.0, 10.0), at(10.0, 10.0));
+        let bend = right(at(0.0, 10.0), at(0.0, 0.0));
+        let back_left = left(at(10.0, 0.0), at(20.0, 0.0));
+        let far = line(at(0.0, 10.0), at(20.0, 10.0));
+        let half = PathSeg::Arc { a: at(20.0, 10.0), center: at(20.0, 0.0), axis: -Vec3::Z, angle: PI };
         let cases = [
             ("no arc", 0.0, vec![up, over], 40.0),
             ("arc after the corner", 0.0, vec![up, over, after], 2.0 * (20.0 + 5.0 * PI)),
@@ -5452,6 +5507,11 @@ mod tests {
                 2.0 * (40.0 + 5.0 * PI),
             ),
             ("beside the path", 1.0, vec![up, over, after], 2.0 * (18.0 + 11.0 * FRAC_PI_2)),
+            // The path meets the mitre plane x + y = 10 again where two of its segments join:
+            // the walls beyond it are the path's own and stay.
+            ("S-bend", 0.0, vec![up, bend, back_left], 2.0 * (10.0 + 10.0 * PI)),
+            ("hairpin", 0.0, vec![up, far, half, line(at(20.0, -10.0), at(5.0, -10.0))], 2.0 * (45.0 + 10.0 * PI)),
+            ("S-bend and a corner", 0.0, vec![up, bend, back_left, line(at(20.0, -10.0), at(20.0, 0.0))], 2.0 * (20.0 + 10.0 * PI)),
         ];
         for (name, x, path, want) in cases {
             let strip = vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }];
@@ -5461,6 +5521,10 @@ mod tests {
             assert!(rel(got, want) < 1e-6, "{name}: {got} vs {want}");
             assert_eq!(swept.face_count(), path.len(), "{name}: a wall for each segment");
         }
+        // Farther to the right than the path is long, no wall comes near its mitre: the two walls
+        // lie past it whole, and are left as they are, not refused.
+        let strip = vec![Seg2::Line { a: Vec2::new(15.0, -1.0), b: Vec2::new(15.0, 1.0) }];
+        assert_eq!(sweep_sheet(&Plane::XZ, &[strip], &[up, over]).unwrap().face_count(), 2);
     }
 
     /// A line swept along a closed 3D sketch spline (eight fit points round a circle of radius 20)
