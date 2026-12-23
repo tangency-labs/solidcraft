@@ -261,6 +261,40 @@ fn materials_carry_density_and_card_properties() {
     assert_eq!(pat_by_name, BTreeMap::from([("Seed", Some("Copper")), ("Seed (2)", Some("Copper")), ("Seed (3)", Some("Copper"))]));
 }
 
+/// A card schema 3 value that holds for one product form or thickness range exports as a kind the
+/// snapshot doesn't know, never as a strength that seems to hold for every form and thickness
+/// (#27576). An unqualified value of the same card keeps its typed kind.
+#[test]
+fn schema_3_values_for_one_form_or_thickness_export_as_other() {
+    let mut doc = box_doc("20 mm");
+    let card = serde_json::json!({
+        "schema_version": 3,
+        "designation": "Test sheet",
+        "family": "metal",
+        "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+        "properties": [
+            {"data": {"kind": "density", "kg_m3": 2700.0}, "source_id": "s1"},
+            {"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": {"product_form": "sheet"}},
+            {"data": {"kind": "tensile_strength", "pa": 2.9e8}, "source_id": "s1", "conditions": {"thickness_max_m": 0.0063}},
+            {"data": {"kind": "bearing_yield_strength", "pa": 3.4e8, "edge_distance_ratio": 1.5}, "source_id": "s1"}
+        ]
+    });
+    doc.user_materials.push(UserMaterial {
+        name: "Sheet X".into(),
+        density: 2.7,
+        origin: None,
+        appearance: None,
+        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
+    });
+    doc.materials.insert("Body1".into(), "Sheet X".into());
+    let s = snap(&doc);
+    let sheet = s.materials.iter().find(|m| m.name.as_str() == "Sheet X").unwrap();
+    assert_eq!(
+        sheet.properties.iter().map(|p| &p.property).collect::<Vec<_>>(),
+        [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other]
+    );
+}
+
 #[test]
 fn a_parameter_keeps_its_value_in_its_kinds_unit_whatever_unit_it_shows() {
     let mut doc = box_doc("20 mm");
@@ -356,7 +390,7 @@ fn the_tagged_3mf_export_and_the_snapshot_agree_on_faces() {
         let mut model = Model::new();
         model.evaluate(&doc);
         let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::ThreeMfTagged, "x").unwrap();
+        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::THREE_MF_TAGGED, "x").unwrap();
         let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
         let tagged = face_tags(&bytes);
         assert_eq!(objects.len(), s.bodies.len());
@@ -436,6 +470,15 @@ fn hostile_input_is_refused_without_panicking() {
     for t in [Tolerance::Relative(0.0), Tolerance::Relative(f64::NAN), Tolerance::Relative(5.0), Tolerance::Absolute(-1.0), Tolerance::Absolute(1e-9)]
     {
         assert!(matches!(design.snapshot(&Options::default().with_tolerance(t)), Err(Error::Invalid(_))), "{t:?}");
+    }
+    // The refusal says the value with its unit and the range, not `Absolute(-1.0)`.
+    for (t, says) in [
+        (Tolerance::Absolute(-1.0), "chord tolerance -1 mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Absolute(f64::NAN), "chord tolerance NaN mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Relative(5.0), "relative chord tolerance 5 is out of range: 1e-6 to 0.1 of each body's size"),
+    ] {
+        let Err(Error::Invalid(text)) = design.snapshot(&Options::default().with_tolerance(t)) else { panic!("{t:?} was accepted") };
+        assert_eq!(text, says);
     }
     assert!(matches!(design.snapshot(&Options::default().with_bodies(vec!["Body9".into()])), Err(Error::NoBody(_))));
     // A value the feature cannot take fails the evaluation, naming the feature; the design still

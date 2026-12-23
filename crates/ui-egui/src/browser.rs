@@ -536,6 +536,51 @@ struct BodyRevealSource {
     creator: u64,
 }
 
+/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
+/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// design is shown (#6990). They name things by numbers every design reuses, so another design
+/// must never see them; and a design shown only to draw its view window gives them back as they
+/// were.
+#[derive(Default)]
+pub(crate) struct BrowserPicks {
+    session: Option<u64>,
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+}
+
+/// The picks of the design shown until now, leaving none.
+pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
+    let t = &mut app.tree;
+    BrowserPicks {
+        session: Some(app.session.uid),
+        components: std::mem::take(&mut t.picked_components),
+        canvases: std::mem::take(&mut t.picked_canvases),
+        joints: std::mem::take(&mut t.picked_joints),
+        links: std::mem::take(&mut t.picked_links),
+        timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
+        timeline_anchor: t.timeline_anchor.take(),
+    }
+}
+
+/// Puts back the picks parked with the design now shown; picks parked with another session (the
+/// slot's design was replaced meanwhile) are dropped.
+pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
+    if picks.session != Some(app.session.uid) {
+        return;
+    }
+    let t = &mut app.tree;
+    t.picked_components = picks.components;
+    t.picked_canvases = picks.canvases;
+    t.picked_joints = picks.joints;
+    t.picked_links = picks.links;
+    t.picked_timeline_groups = picks.timeline_groups;
+    t.timeline_anchor = picks.timeline_anchor;
+}
+
 /// Pending presentation requests parked alongside their session in a bounded document slot.
 /// Pointer input (`view_pick`) deliberately never travels with the slot.
 #[derive(Default)]
@@ -902,6 +947,18 @@ pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
 }
 
+/// Whether the Canvases folder and every canvas in it show. If they do, Alt-click on the folder's
+/// eye and the folder's menu hide them all. If not, they show them all (#29121).
+pub(crate) fn canvases_folder_shown(app: &SolveApp) -> bool {
+    !app.session.folder_hidden(CANVASES) && app.session.doc.canvases.iter().all(|c| c.visible)
+}
+
+/// Show every canvas, or hide them all when all of them show, as one undo step (#29121).
+pub fn toggle_canvases_folder(app: &mut SolveApp) {
+    let show = !canvases_folder_shown(app);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [CANVASES], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: ObjectId) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -1001,13 +1058,26 @@ pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> Item {
     Item::action("component.move_sketches.to_parts", "Move Sketches to Their Parts", "move").with(json!({ "sketches": ids }))
 }
 
-/// The menu of a folder row (Bodies, Sketches, Construction).
+/// The menu of the Canvases folder.
+fn canvases_folder_items(app: &SolveApp) -> Vec<Item> {
+    // Every canvas at once; Alt-click on the folder's eye does the same (#29121).
+    let label = if canvases_folder_shown(app) { tr!("browser.canvases_hide_all") } else { tr!("browser.canvases_show_all") };
+    let mut contents = Item::action("ui.canvasesFolderVisible", label, "eye");
+    // The tip names no kind of item, so it is the Bodies folder's.
+    contents.tip = Some(tr!("browser.bodies_all_tip").into());
+    vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": CANVASES })), contents]
+}
+
+/// The menu of a folder row (Bodies, Sketches, Construction, Canvases).
 pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<Item> {
     if folder == "annotations" {
         return crate::model_annotations::folder_items(app, component);
     }
     if folder == "welds" || folder == "weld_symbols" {
         return weld_folder_items(app, folder);
+    }
+    if folder == "canvases" {
+        return canvases_folder_items(app);
     }
     if folder == "origin" {
         return vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
@@ -1556,7 +1626,10 @@ fn placement_drag(dragged: &Dragged) -> Option<&PlacementDrag> {
 
 /// A click on a selectable row, as the panel read its modifiers: the row alone, toggled, or the
 /// rows from the anchor (Shift), added with Ctrl.
-fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
+///
+/// Returns `true` when the click changed ordinary selection, or `false` when it was consumed by
+/// an open dialog's body picker or had nothing to select.
+fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool {
     if let Some(How::Range(ids) | How::RangeAdd(ids)) = how {
         let items: Vec<Sel> = ids.iter().filter_map(|id| app.tree.node_keys.get(id)).filter_map(|key| sel_of_key(key)).collect();
         // Move/Copy (and any open command whose active input takes bodies) gets every body
@@ -1569,12 +1642,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             })
             .collect();
         if offer_bodies(app, &names, Take::Add) {
-            return;
+            return false;
         }
         let _ = app.run("select.set", json!({ "items": items, "add": matches!(how, Some(How::RangeAdd(_))) }));
-        return;
+        return true;
     }
-    let Some(sel) = sel else { return };
+    let Some(sel) = sel else { return false };
     if matches!(how, Some(How::Toggle)) {
         if app.session.selection.contains(&sel) {
             let rest: Vec<Sel> = app.session.selection.iter().filter(|x| **x != sel).cloned().collect();
@@ -1592,6 +1665,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             crate::feature_dims::clicked(app, Some(&sel), None);
         }
     }
+    true
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -1750,21 +1824,80 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// Apply Expand All / Expand All Visible / Collapse All to the rows the command listed, whichever
 /// way each starts. They count as folded by hand: the next Find in Browser leaves them as they
 /// are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String], close: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row) && !close.contains(row));
+pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default: &[K], closed_by_default: &[K], close: &[K]) {
+    // The command sorts each list. Avoid rescanning the entire reply for every
+    // row temporarily opened by Find in Browser.
+    app.tree.found_rows.retain(|(row, _)| {
+        let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
+        absent(open_by_default) && absent(closed_by_default) && absent(close)
+    });
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
+        let key = key.as_ref();
         set_open(app, key, false, open);
         if !open && searching {
             app.tree.search.close(key);
         }
     }
     for key in close {
+        let key = key.as_ref();
         set_open(app, key, false, false);
         if searching {
             app.tree.search.close(key);
         }
     }
+}
+
+/// The most the preferences keep of the Browser's folds: the JSON text of the row keys of both
+/// sets together, each with its quotes and comma. The web app keeps the preferences in the
+/// browser's local storage, which takes about 5 MB for the whole site and refuses a value that
+/// does not fit: with it every other setting would stop being saved (#33144). Folds over this
+/// size stay as they are while the app runs; they are not saved, so the next start shows the
+/// Browser's rows as they start.
+pub(crate) const SAVED_FOLD_BYTES: usize = 1 << 20;
+
+/// Whether `keys` are within [`SAVED_FOLD_BYTES`] as JSON, where a quote or backslash takes two
+/// characters and a control character up to six.
+fn folds_fit<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let saved = |key: &str| {
+        key.bytes().fold(3_usize, |size, byte| {
+            size.saturating_add(match byte {
+                b'"' | b'\\' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+        })
+    };
+    keys.try_fold(SAVED_FOLD_BYTES, |left, key| left.checked_sub(saved(key))).is_some()
+}
+
+/// The folds the preferences keep, closed rows first: every one, or none when they are over
+/// [`SAVED_FOLD_BYTES`], so what is saved is never a part of them. [`folds_from_prefs`] restores
+/// by the same rule.
+pub(crate) fn saved_folds(app: &SolveApp) -> (&BTreeSet<String>, &BTreeSet<String>) {
+    static NONE: BTreeSet<String> = BTreeSet::new();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (collapsed, expanded) = (&app.tree.collapsed, &app.tree.expanded);
+    if folds_fit(collapsed.iter().chain(expanded).map(String::as_str)) {
+        return (collapsed, expanded);
+    }
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "preferences: the Browser's {} folds are over {SAVED_FOLD_BYTES} bytes and are not saved",
+            collapsed.len().saturating_add(expanded.len())
+        );
+    }
+    (&NONE, &NONE)
+}
+
+/// The folds saved in the preferences `v`, closed rows first. Lists over [`SAVED_FOLD_BYTES`]
+/// (an earlier version saved every fold) restore none, as [`saved_folds`] saves none.
+pub(crate) fn folds_from_prefs(v: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let keys = |list: &str| v.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    if !folds_fit(keys("browser_collapsed").chain(keys("browser_expanded"))) {
+        return Default::default();
+    }
+    (keys("browser_collapsed").map(str::to_owned).collect(), keys("browser_expanded").map(str::to_owned).collect())
 }
 
 /// Everything a frame's rows want done, applied after drawing.
@@ -3234,8 +3367,8 @@ fn occurrence_rows_inner(
         let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
             offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
         });
-        if !offered {
-            click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
+        if !offered && click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() })) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
     }
     if rename_here {
@@ -3610,7 +3743,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
                     pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
-                click_select(app, r.how.as_ref(), sel);
+                let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
     }
@@ -3651,7 +3784,9 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 app.tree.picked_timeline_groups.clear();
                 app.tree.timeline_anchor = None;
             }
-            click_select(app, r.how.as_ref(), Some(sel));
+            if click_select(app, r.how.as_ref(), Some(sel)) {
+                release_dialog_value_focus(app, rows.ui().ctx());
+            }
         }
         if let Some(at) = r.secondary {
             crate::context_menu::open_for(app, at, Target::JointOrigin { name });
@@ -4800,7 +4935,15 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         toggle(app, key, start_open);
     }
     if r.eye {
-        toggle_folder(app, CANVASES);
+        // Alt-click (Option on macOS) shows or hides every canvas in the folder (#29121).
+        if rows.ui().input(|i| i.modifiers.alt) {
+            toggle_canvases_folder(app);
+        } else {
+            toggle_folder(app, CANVASES);
+        }
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::Folder { component: 0, folder: "canvases".into(), scope: "c0".into() }));
     }
     if !open {
         return;
@@ -4932,7 +5075,15 @@ pub(crate) enum CanvasGripKind {
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasEditDrag {
     pub(crate) kind: CanvasGripKind,
-    pub(crate) depth: usize,
+    /// The design when the grip was pressed: the drag's one undo step holds it, so the step is
+    /// found by this, not by the undo stack's length (which stays at its limit when full).
+    pub(crate) start: std::sync::Arc<Document>,
+    /// The history's length once the drag has made its undo step. The step is the drag's only
+    /// while the history has this length and its newest step holds `start`: an earlier edit that
+    /// left the design as it was (hiding a body) holds `start` too, one step further down.
+    pub(crate) step: Option<usize>,
+    /// The redo steps at the press, put back when Esc cancels the drag.
+    pub(crate) redo: Vec<solidcraft_engine::Snapshot>,
     pub(crate) pointer: [f64; 2],
     pub(crate) center: [f64; 2],
     pub(crate) width: f64,
@@ -4953,7 +5104,7 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
-    /// Trace Region: Transient selection state, with one shared tolerance in the interactive card.
+    /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
@@ -5047,16 +5198,29 @@ fn dialog_takes_body(app: &SolveApp) -> bool {
     app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::BODIES != 0)
 }
 
-/// A plain click on a sketch (a Browser row or a History item) while a form that takes profiles
-/// is open (Extrude, Revolve, Emboss, Sweep, Loft, and the surface Extrude, Revolve, Sweep and
-/// Loft) gives the dialog every
-/// profile of that sketch (#6106, #7381). False when it is not one: the click then selects as
-/// usual.
+/// Offer a plain click on a Browser or History sketch to the active input. Profile inputs take
+/// the drawn profiles and path inputs take the curves. Otherwise the click selects as usual.
 pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
+    if app.applying.is_some() {
+        return false;
+    }
     let Some(mut d) = app.dialog.take() else { return false };
     let taken = d.pick_sketch(&app.session, id);
     app.dialog = Some(d);
     taken
+}
+
+/// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
+/// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
+/// typing into that field (#35034).
+fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(d) = app.dialog.as_mut() {
+        d.focus = false;
+        d.restore_value_focus = false;
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
 }
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
@@ -5943,10 +6107,10 @@ fn entry_row(
             && let Some(Sel::Feature { id }) = e.sel
             && pick_sketch_into_dialog(app, id)
         {
-            // The open form took all the sketch's profiles (#6106, #7381).
+            // The open form took the sketch.
             dialog_pick = true;
-        } else {
-            click_select(app, r.how.as_ref(), e.sel.clone());
+        } else if click_select(app, r.how.as_ref(), e.sel.clone()) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
         // A double-click on a construction plane, axis or point opens its editor, as its row in
         // the Features folder does (#30163): an open sketch or tool ends first, and inside a
