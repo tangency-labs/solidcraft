@@ -707,6 +707,9 @@ pub struct FaceRead {
     /// The face as a one-face surface body, facing as its shell uses it; else why it could not
     /// be read (naming the face).
     pub record: R<Brep>,
+    /// The face's edges whose splines were carried on to their vertices, each its EDGE_CURVE and
+    /// the gap closed (mm), for [`carried_note`].
+    pub carried: Vec<(u64, f64)>,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
@@ -726,11 +729,13 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
                 return Err(format!("more than {MAX_FACES} faces"));
             }
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
-            let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
+            let made = b.face(f, 0);
+            let carried = b.asm.carried.clone();
+            let read = made.and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep) },
-                Err(m) => FaceRead { face: f, record: Err(named(m)) },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new() },
             });
         }
     }
@@ -969,8 +974,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             if let Some(longer) = carried_to_vertices(&mapped.curve, mapped.interval, ends, stated) {
                 mapped.curve = longer.curve;
                 mapped.interval = longer.interval;
-                self.asm.splines_carried_on += 1;
-                self.asm.widest_carried_gap = self.asm.widest_carried_gap.max(longer.gap);
+                self.asm.carried.push((id, longer.gap));
             }
         }
         // The gaps as the record will be read: its curve at its interval's ends.
@@ -2808,50 +2812,27 @@ fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stat
     if head.is_none() && tail.is_none() {
         return None;
     }
-    let (mut knots, mut points, rational) = match curve {
-        BCurve::Spline { knots, points } => (knots.clone(), points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect::<Vec<_>>(), false),
-        BCurve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone(), true),
+    let (knots, points, rational) = match curve {
+        BCurve::Spline { knots, points } => (knots, points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect::<Vec<_>>(), false),
+        BCurve::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone(), true),
         BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } | BCurve::Polyline { .. } | BCurve::SurfaceIntersection { .. } => {
             return None;
         }
     };
-    let degree = knots.len().checked_sub(points.len() + 1).filter(|&p| p > 0)?;
-    let clamped = |run: Option<&[f64]>, at: f64| run.is_some_and(|r| r.iter().all(|&k| k == at));
-    if !(clamped(knots.get(..=degree), a) && clamped(knots.get(points.len()..), b)) {
+    let piece = |end: Option<(f64, f64, Vec3)>| end.map(|(span, _, vertex)| (vertex, span));
+    let (knots, points) = solidcore_nurbs::carry::carried_straight(knots, &points, piece(head), piece(tail))?;
+    if points.len() > MAX_SPLINE_POINTS {
         return None;
     }
-    // The straight piece's control points from the curve's end to the vertex, evenly spaced, at
-    // the end's weight: one more Bezier span, joined by a knot of the curve's degree.
-    let piece = |[x, y, z, w]: [f64; 4], vertex: Vec3| {
-        (1..=degree).map(move |k| {
-            let s = k as f64 / degree as f64;
-            [x + (vertex.x * w - x) * s, y + (vertex.y * w - y) * s, z + (vertex.z * w - z) * s, w]
-        })
-    };
     let mut interval = interval;
     let mut widest = 0.0f64;
-    if let Some((span, gap, vertex)) = tail {
-        let end = *points.last()?;
-        points.extend(piece(end, vertex));
-        knots.pop();
-        knots.extend(std::iter::repeat_n(b + span, degree + 1));
+    if let Some((span, gap, _)) = tail {
         interval = [interval[0], b + span];
         widest = widest.max(gap);
     }
-    if let Some((span, gap, vertex)) = head {
-        let end = *points.first()?;
-        let mut before: Vec<[f64; 4]> = piece(end, vertex).collect();
-        before.reverse();
-        before.append(&mut points);
-        points = before;
-        let mut earlier = vec![a - span; degree + 1];
-        earlier.extend(knots.into_iter().skip(1));
-        knots = earlier;
+    if let Some((span, gap, _)) = head {
         interval = [a - span, interval[1]];
         widest = widest.max(gap);
-    }
-    if points.len() > MAX_SPLINE_POINTS {
-        return None;
     }
     let curve = if rational {
         BCurve::RationalSpline { knots, homogeneous: points }
@@ -2859,6 +2840,16 @@ fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stat
         BCurve::Spline { knots, points: points.into_iter().map(|p| [p[0], p[1], p[2]]).collect() }
     };
     Some(Carried { curve, interval, gap: widest })
+}
+
+/// The note that splines were carried on to their vertices: `carried` holds each one's
+/// EDGE_CURVE and the gap it closed (mm), an edge read for several faces counted once. `None`
+/// where there is none.
+pub fn carried_note(carried: &[(u64, f64)]) -> Option<String> {
+    let edges: HashSet<u64> = carried.iter().map(|c| c.0).collect();
+    let widest = carried.iter().fold(0.0f64, |w, c| w.max(c.1));
+    (!edges.is_empty())
+        .then(|| format!("{} B-spline edges that stop short of a vertex carried on straight to it (up to {widest:.3e} mm)", edges.len()))
 }
 
 /// The STEP placement of a record frame: its axis x × y.

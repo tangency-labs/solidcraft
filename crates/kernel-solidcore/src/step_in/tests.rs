@@ -1817,6 +1817,22 @@ fn a_spline_edge_that_stops_short_of_its_vertex_is_carried_on_to_it() {
     assert!(!imp.warnings.iter().any(|w| w.contains("carried on")), "{:?}", imp.warnings);
 }
 
+/// The box of `a_spline_edge_that_stops_short_of_its_vertex_is_carried_on_to_it` read face by
+/// face, as a refused solid is recovered: the short edge bounds two of the six faces, so both say
+/// they carried it, and the note for the faces together counts it once.
+#[test]
+fn faces_read_one_by_one_report_the_splines_they_carried_on() {
+    let text = include_str!("../../../../tests/step-regressions/box_edge_short_of_its_vertex.step");
+    let ex = solidcore_step::p21::parse(text).unwrap();
+    let units = solidcore_step::units::context(&ex, 9);
+    let faces = solidcore_step::topology::read_faces_with(&ex, 212, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
+    assert_eq!(faces.len(), 6);
+    let carried: Vec<(u64, f64)> = faces.iter().flat_map(|f| f.carried.iter().copied()).collect();
+    assert_eq!(carried.len(), 2, "{carried:?}");
+    let note = solidcore_step::topology::carried_note(&carried).unwrap();
+    assert_eq!(note, "1 B-spline edges that stop short of a vertex carried on straight to it (up to 2.600e-1 mm)");
+}
+
 /// Two cylinders of radius 17.65 and height 10, one on the other, whose axes are 1 um apart, in a
 /// file stating 0.01 mm (#25974). At the step their circles cross and leave two strips, each
 /// between two arcs of one circle and two of the other, at most 1 um wide, like the plane strip in
