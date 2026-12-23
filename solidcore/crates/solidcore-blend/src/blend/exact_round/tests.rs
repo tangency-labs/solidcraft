@@ -162,10 +162,10 @@ fn a_wall_tip_round_s_faces_and_edges_keep_their_exact_ranges() {
 #[test]
 fn a_wall_tip_round_is_built_at_every_radius_far_from_the_origin() {
     use super::wall_tips::{wall_round, WallRim, Watch};
-    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
-    let watch = Watch::new(&kernel);
     const SPANS: u32 = 9;
     const LEFT: f64 = 170.0;
+    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
     let last = f64::from(SPANS);
     let knots: Vec<f64> = [0.0; 3]
         .into_iter()

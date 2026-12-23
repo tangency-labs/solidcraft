@@ -72,7 +72,7 @@ pub(crate) struct Held {
     rays: Option<RayCache>,
     /// The room a refused round was last found to have past its wall's tips, and the count of
     /// `edits` it was found at: read only while that is still the count.
-    tip_room: Option<(u64, TipRoom)>,
+    tip_room: Option<Box<(u64, TipRoom)>>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -91,7 +91,8 @@ pub(crate) struct Held {
 /// again.
 #[derive(Debug)]
 pub(crate) struct RayCache {
-    settings: Settings,
+    /// Boxed as `faces` is: a body is moved by value.
+    settings: Box<Settings>,
     state: RayState,
     cache: BrepCache,
     /// The face surface caches (each face's trimmed cache and its tree) the solves of the
@@ -212,7 +213,7 @@ impl RayCache {
         b: &Brep,
         keys: &dyn Fn(CacheObject) -> ObjectRef,
     ) -> solidcore::Result<(&'c BrepCache, &'c KeptFaceCaches)> {
-        let settings = Settings::of(k);
+        let settings = Box::new(Settings::of(k));
         let state = RayState::of(b);
         let kept = match slot.take() {
             Some(kept) if kept.settings == settings && kept.state == state => kept,
@@ -442,15 +443,15 @@ impl Body {
         let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         held.tip_room
             .as_ref()
-            .filter(|(at, _)| *at == seen && held.edits == seen)
-            .map(|(_, room)| room.clone())
+            .filter(|kept| kept.0 == seen && held.edits == seen)
+            .map(|kept| kept.1.clone())
     }
 
     /// Keeps `room`, found on the body as it was at `seen`, for the next refusal.
     pub(crate) fn keep_tip_room(&self, seen: u64, room: TipRoom) {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if held.edits == seen {
-            held.tip_room = Some((seen, room));
+            held.tip_room = Some(Box::new((seen, room)));
         }
     }
 }

@@ -26810,11 +26810,15 @@ fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
             // each round is kept with its definition, the ball between the two faces, and its
             // net proves against it; a tip's patch is its net
             let (rounds, nets) = solidcore_ops::session::with_body("definitions", &body, |k, b| {
-                use solidcore::surface::surface::SurfaceKind;
                 let (mut rounds, mut nets) = (0, 0);
                 for &i in &made.made {
                     let face = b.face_list()[i];
-                    match b.face(face)?.surface.as_ref().map(|s| s.kind()) {
+                    match b
+                        .face(face)?
+                        .surface
+                        .as_ref()
+                        .map(solidcore::surface::surface::Surface::kind)
+                    {
                         Some(SurfaceKind::ProceduralBlend(blend)) => {
                             assert!(blend.recertify(k)? <= blend.bound(), "r {r}");
                             rounds += 1;
@@ -26841,20 +26845,30 @@ fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
             if r < 2.9 {
                 continue;
             }
+            // each edge's largest angle between its two faces, at 33 places along it
             let angles = solidcore_ops::session::with_body("seams", &body, |k, b| {
-                b.edge_list()
-                    .to_vec()
-                    .into_iter()
-                    .map(|e| solidcore::query::continuity::edge_seam_normal_angle(k, b, e))
-                    .collect::<solidcore::Result<Vec<_>>>()
-                    .map(Some)
+                let mut angles = Vec::new();
+                for e in b.edge_list().to_vec() {
+                    let uses = edge::faces(b, e, None)?
+                        .into_iter()
+                        .map(|f| Ok(solidcore::topology::face::p2::faceuses(b, f)?.0.unwrap()))
+                        .collect::<solidcore::Result<Vec<_>>>()?;
+                    let sides = uses[..].try_into().unwrap();
+                    let found = solidcore::query::continuity::continuity_along(k, b, e, sides, 33)?;
+                    // (a patch's corner, a whole row of its net, has no normal to say)
+                    assert!(found.len() >= 32, "{} of 33 places", found.len());
+                    let turn = |t: f64| t.min(PI - t);
+                    let turns = found.iter().map(|s| turn(s.measure.normal_angle));
+                    angles.push(turns.fold(0.0, f64::max));
+                }
+                Ok(Some(angles))
             })
             .unwrap()
             .unwrap();
             // the plate's own edges and the round's on its ends are creases of over 10 degrees
             let mut tangent = 0;
             for (edge, angle) in angles.into_iter().enumerate() {
-                let worst = angle.unwrap().to_degrees();
+                let worst = angle.to_degrees();
                 assert!(
                     !(1e-3..=10.0).contains(&worst),
                     "r {r}, {sides} sides: edge {edge} turns {worst} degrees"

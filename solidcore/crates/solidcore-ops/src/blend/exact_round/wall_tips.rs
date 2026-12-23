@@ -562,15 +562,12 @@ pub(crate) fn largest(
     asked: f64,
     fits: f64,
 ) -> crate::Result<Option<f64>> {
-    let (copy, ids, seen) = match order {
-        Some(o) => {
-            let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-            (copy, Some(mapped.edges), seen)
-        }
-        None => {
-            let (copy, seen) = body.copy_counted()?;
-            (copy, None, seen)
-        }
+    let (copy, ids, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped.edges), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
     };
     crate::session::with_body("blend_wall_tips_fit", &copy, |k, b| {
         let ids = ids.unwrap_or_else(|| b.edge_list().to_vec());

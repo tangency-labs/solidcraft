@@ -1706,9 +1706,7 @@ pub fn plane_loops_hold(
                     .all(|(a, b)| segments_meet(*x, *x, *a, *b, stray).is_none())
         };
         for (li, p) in polys.iter().enumerate() {
-            if li != outer
-                && !(p.iter().all(|x| inside_polygon(*x, ring)) && p.iter().any(|x| off(x)))
-            {
+            if li != outer && !(p.iter().all(|x| inside_polygon(*x, ring)) && p.iter().any(&off)) {
                 return Some(false);
             }
         }
