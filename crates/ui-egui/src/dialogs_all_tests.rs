@@ -1914,7 +1914,7 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     assert_eq!(state(&h), (0, 1), "kept");
     h.app.dialog = None;
     h.app.run("solid.cell_grid", json!({"size": "6 mm", "web": "1.5 mm", "depth": "2 mm", "direction": "negative"})).unwrap();
-    let id = h.app.session.doc.find_feature("CellGrid1").unwrap().id.0;
+    let id = h.app.session.doc.find_feature("CellGrid1").unwrap().id;
     h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
     h.frames(3);
     assert_eq!(state(&h), (0, 1), "a stored direction is left alone");
