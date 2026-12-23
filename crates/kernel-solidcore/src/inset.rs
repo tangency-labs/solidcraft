@@ -593,10 +593,10 @@ fn shared_face(sheet: &Body, edge: usize, p: Vec3, size: f64) -> Result<Option<u
 
 /// How far the edge `e` lies from `p` along `sheet`, `size` across, `nearest` its point nearest `p`
 /// in space and how far that is. On a face they are both on, the straight distance on a plane; on a
-/// curved face the geodesic's where one meets the edge ([`along_face`]), any distance where none
-/// does, except that within half of `distance` in space it is the straight one (nearer only on a
-/// face folded tighter than any inset reaches). On two faces that share an edge, the shortest way
-/// across that ([`across`]). None where they lie on faces further apart, which is not measured.
+/// curved face the geodesic's and the gap it leaves to the edge ([`along_face`]), except that within
+/// half of `distance` in space it is the straight one (nearer only on a face folded tighter than any
+/// inset reaches). On two faces that share an edge, the shortest way across that ([`across`]). None where it can't be measured, and where they lie on faces further
+/// apart, which is not measured.
 fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3), distance: f64, size: f64) -> Result<Option<f64>> {
     let faces = &sheet.record().faces;
     let of = |p: Vec3| -> Result<Vec<usize>> { Ok(sheet.faces_within(p, size * 1e-5 + 1e-6)?.into_iter().map(|(f, _)| f).collect()) };
@@ -604,7 +604,7 @@ fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Ve
     let flat = |f: usize| faces.get(f).is_some_and(|f| matches!(f.surface, brep::Surface::Plane { .. }));
     let unless_stopped = |made: Result<f64>| match made {
         Err(e @ KernelError::Stopped(_)) => Err(e),
-        made => Ok(made.unwrap_or(f64::INFINITY)),
+        made => Ok(made.ok()),
     };
     if let Some(&f) = from.iter().find(|f| to.contains(f)) {
         if flat(f) || apart < 0.5 * distance {
@@ -612,14 +612,14 @@ fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Ve
         }
         let along = crate::surfaces::face_sheet(sheet, f)
             .and_then(|own| along_face(own.record(), e, p, nearest, distance, size))
-            .map(|(along, met)| if met { along } else { f64::INFINITY });
-        return unless_stopped(along).map(Some);
+            .map(|(along, gap)| along + gap);
+        return unless_stopped(along);
     }
     let mut best: Option<f64> = None;
     for (&a, &b) in from.iter().flat_map(|a| to.iter().map(move |b| (a, b))) {
         for shared in shared_edges(faces, a, b) {
             let Some(shared) = sheet.record().edges.get(shared) else { continue };
-            let way = unless_stopped(across(sheet, shared, [(a, p), (b, nearest)], distance, size))?;
+            let Some(way) = unless_stopped(across(sheet, shared, [(a, p), (b, nearest)], distance, size))? else { return Ok(None) };
             best = Some(best.map_or(way, |b| b.min(way)));
         }
     }
@@ -639,7 +639,7 @@ fn shared_edges(faces: &[brep::Face], a: usize, b: usize) -> Vec<usize> {
 
 /// The length of the shortest way found from one of two points to the other, each on its face,
 /// across the edge `shared` between the faces: to the point of the edge the straight distances add
-/// up to least at, then along each face to it.
+/// up to least at, then along each face to it, with the gap a geodesic leaves to that point.
 fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distance: f64, size: f64) -> Result<f64> {
     const SPLITS: usize = 32;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
@@ -677,7 +677,8 @@ fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distanc
             let line = solidcore_ops::curve::geodesic_toward(own.record(), from.into(), through.into(), 1.01 * distance.max(straight), size * 1e-7)
                 .map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, through.into(), size * 1e-9).map_err(unmeasured)?;
-            Ok(passes.map_or(f64::INFINITY, |p| p.parameter))
+            let passes = passes.ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
+            Ok(passes.parameter + Vec3::from(passes.point).dist(through))
         })?;
     }
     Ok(way)
@@ -689,13 +690,14 @@ const AIMS: usize = 8;
 /// How far the edge `e` lies from `p` along the one-face `sheet`, `nearest` its point nearest `p`
 /// in space: the length of the geodesic from `p` to where it meets the edge, aimed at `nearest`
 /// and then at the edge's point nearest to where it passed. Where the two distances differ by a
-/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also
-/// whether the last one meets the edge, and so is a way there of that length.
-fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, bool)> {
+/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also how
+/// far from the edge the last one still passes: nothing where it meets it, a hair where the point
+/// aimed at is the edge's end, more where the face ends on the way.
+fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, f64)> {
     let fine = size * 1e-9;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
     crate::watch::under_stop(|| {
-        let (mut aim, mut along, mut met) = (nearest, 0.0, false);
+        let (mut aim, mut along, mut gap) = (nearest, 0.0, f64::INFINITY);
         for _ in 0..AIMS {
             let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7).map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, aim.into(), fine)
@@ -703,13 +705,13 @@ fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distan
                 .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
             along = passes.parameter;
             let (off, next) = nearest_on_edge(e, Vec3::from(passes.point), size)?;
-            met = off <= size * 1e-7;
-            if met {
+            gap = off;
+            if off <= size * 1e-7 {
                 break;
             }
             aim = next;
         }
-        Ok((along, met))
+        Ok((along, gap))
     })
 }
 
