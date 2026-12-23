@@ -943,19 +943,27 @@ pub fn cap_slab(
 /// axis and both full affine sections. The radial vector need not itself be
 /// a world axis. Projection onto its outward-rounded unit direction gives
 /// the original radius in this plane, so the affine-domain proof still applies.
+///
+/// A frame turned from the world axes and back leaves its sections a rounding
+/// off the plane. With `d` a point's coordinate along the radial direction and
+/// `q` its distance off the plane, its radius is `sqrt(d^2 + q^2) <=
+/// d + q^2 / 2d`. So `q^2 <= EPSILON d^2` keeps `d` its radius to within half
+/// a unit in the last place.
 pub fn screw_meridian(origin: Vec3, axis: Vec3, points: &[Vec3]) -> Option<(Vec3, [Box3; 2])> {
     if points.is_empty() {
         return None;
     }
     let aligned = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-    let positive = |unit: Box3| {
+    let holds = |unit: Box3, normal: Vec3| {
         points.iter().all(|p| {
             let from_origin = subtract(boxed(p.to_array()), boxed(origin.to_array()));
-            dot(from_origin, unit).lo > 0.0
+            let d = dot(from_origin, unit);
+            let q = Ivl::from(dot(from_origin, boxed(normal.to_array())).mag());
+            d.lo > 0.0 && q.square().hi <= (Ivl::from(f64::EPSILON) * Ivl::from(d.lo).square()).lo
         })
     };
     for normal in [Vec3::X, Vec3::Y, Vec3::Z] {
-        if axis.dot(normal) != 0.0 || points.iter().any(|p| p.dot(normal) != origin.dot(normal)) {
+        if axis.dot(normal) != 0.0 {
             continue;
         }
         let radial = axis.cross(normal);
@@ -969,11 +977,11 @@ pub fn screw_meridian(origin: Vec3, axis: Vec3, points: &[Vec3]) -> Option<(Vec3
         } else {
             scale_box(components, Ivl::from(1.0) / length)
         };
-        if positive(unit) {
+        if holds(unit, normal) {
             return Some((radial, [unit, boxed(normal.to_array())]));
         }
         let opposite = unit.map(|component| Ivl::new(-component.hi, -component.lo));
-        if positive(opposite) {
+        if holds(opposite, normal) {
             return Some((-radial, [opposite, boxed(normal.to_array())]));
         }
     }

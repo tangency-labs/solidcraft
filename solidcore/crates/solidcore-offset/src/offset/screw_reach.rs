@@ -1168,8 +1168,33 @@ mod tests {
         let orthogonality = dot(boxed(axis.to_array()), unit);
         assert!(orthogonality.lo <= 0.0 && orthogonality.hi >= 0.0);
 
+        // A point 1e-18 off the plane x = 0 at radius 10.125: its radius is
+        // 10.125 (1 + 5e-39), the same number, so the plane still holds it.
         let [a, b] = second;
-        let outside = Vec3::new(1.0e-18, b.y, b.z);
+        let rounded = Vec3::new(1.0e-18, b.y, b.z);
+        assert!(screw_meridian(origin, axis, &[first[0], first[1], a, rounded]).is_some());
+        // 1e-3 off it, (q / d)^2 is 1e-8, far past EPSILON: not in the plane.
+        let outside = Vec3::new(1.0e-3, b.y, b.z);
         assert!(screw_meridian(origin, axis, &[first[0], first[1], a, outside]).is_none());
+    }
+
+    /// The sections of a thread started on a frame turned and turned back lie a
+    /// rounding (2^-53 of the radius) off the plane x = 0.
+    #[test]
+    fn sections_a_rounding_off_a_coordinate_plane_keep_their_meridian() {
+        let u = f64::EPSILON / 2.0;
+        let points = [
+            (6.0875, -0.5),
+            (5.0527847146107705, 0.1),
+            (5.0527847146107705, 0.3),
+            (6.0875, 0.9),
+        ]
+        .map(|(r, z)| Vec3::new(u * r, r, z));
+        let (radial, _) = screw_meridian(Vec3::ZERO, Vec3::Z, &points).unwrap();
+        assert_eq!(radial, Vec3::Z.cross(Vec3::X));
+        // Behind the axis is the other half of the plane.
+        let [a, b, c, d] = points;
+        let behind = Vec3::new(-d.x, -d.y, d.z);
+        assert!(screw_meridian(Vec3::ZERO, Vec3::Z, &[a, b, c, behind]).is_none());
     }
 }
