@@ -209,6 +209,7 @@ mod loft_centerline_dialog_tests;
 pub(crate) mod loft_handles;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
+pub(crate) mod loft_sections;
 pub mod log_file;
 #[cfg(test)]
 mod look_at_tests;
@@ -419,6 +420,7 @@ pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
 pub(crate) mod quick_menu;
+mod radial_context;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;
@@ -4307,6 +4309,12 @@ impl SolveApp {
             self.start_sketch_edit(opener);
             return;
         }
+        // Edit Feature from a key or command search: the selected feature opens for editing, as
+        // the History bar's own Edit Feature does, rather than running with no feature (#35580).
+        if matches!(id, "timeline.edit" | "timeline.redefine") {
+            self.start_feature_edit();
+            return;
+        }
         if id == "sketch.finish" {
             self.finish_sketch();
             return;
@@ -4750,6 +4758,17 @@ impl SolveApp {
         }
     }
 
+    /// Edit Feature started without a feature (a key, command search): the one selected feature,
+    /// else a status line asking for one. While a change to the design is still being worked out
+    /// (a Cancel Sketch or Finish Sketch rebuilding the history), it waits and says so: opening
+    /// the editor first would take the sketch as it was, and a cancelled sketch's changes with it.
+    fn start_feature_edit(&mut self) {
+        match timeline::selected_feature_ids(self).as_slice() {
+            [id] => self.edit_feature(*id),
+            _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
+        }
+    }
+
     /// Edit a feature: sketches open in sketch mode; other features roll the
     /// timeline back to just before themselves and reopen their dialog, filled in.
     pub fn edit_feature(&mut self, id: u64) {
@@ -4819,6 +4838,13 @@ impl SolveApp {
     /// arrow sits by that point (a fillet's or chamfer's edge nearest it).
     pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<cad_values::Vec3>) {
         use solidcraft_engine::doc::FeatureKind;
+        // A Cancel or Finish Sketch still rebuilding the history in the background ends first:
+        // opening an editor now would finish the sketch as it was and keep cancelled changes
+        // (#35580). The status line says to wait, as the in-place editors do.
+        if self.deferred.is_some() {
+            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
+            return;
+        }
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
@@ -5609,6 +5635,15 @@ impl SolveApp {
     /// (`units` of an STL or OBJ file). The web file loader uses it for its own formats that have
     /// no staged open, and answers its request with the result.
     pub fn open_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>) -> Result<(), String> {
+        self.open_path_with_name(path, options, None)
+    }
+
+    /// Open a synchronous linked import as a clean copy, preserving edits in reused tabs.
+    pub fn open_linked_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>, name: String) -> Result<(), String> {
+        self.open_path_with_name(path, options, Some(name))
+    }
+
+    fn open_path_with_name(&mut self, path: &str, options: &serde_json::Map<String, Value>, linked_name: Option<String>) -> Result<(), String> {
         match documents::reuse_path(self, path) {
             Ok(true) => return Ok(()),
             Err(e) => {
@@ -5629,6 +5664,9 @@ impl SolveApp {
         if !self.docs.camera_recalled {
             self.cam.set_view(StandardView::Iso);
             self.fit_view();
+        }
+        if let Some(name) = linked_name {
+            file_load::adopt_linked_design(&mut self.session, name);
         }
         stand_up::offer(self, path, &[], Some(&r));
         // Print faces the open left out (#30189), before the notices that follow, which keep the
@@ -7021,6 +7059,7 @@ impl SolveApp {
                     context_menu::show(self, ui.ctx());
                 }
                 app_bar_custom::show(self, ui.ctx());
+                radial_context::show_editor(self, ui.ctx());
                 if settings_open {
                     panel_runtime::hide_app_host(self);
                 }
@@ -7092,6 +7131,7 @@ impl SolveApp {
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
         prefs::show(self, ui.ctx());
+        radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
         // All persistent producers have now registered this pass's actual
@@ -7928,6 +7968,8 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
     "tab.view.move_to_window",
+    "timeline.edit",
+    "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
     "view.layout",
