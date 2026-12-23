@@ -1,0 +1,1 @@
+exchange: a STEP solid refused at the file's stated tolerance for a face smaller than it (a loop with no area) is read again at a tolerance that fits that face, where it came in as open surfaces

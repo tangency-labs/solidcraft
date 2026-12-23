@@ -283,14 +283,20 @@ pub(crate) fn module_files(file: &Path, owns_dir: bool, out: &mut Vec<PathBuf>) 
     let source = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ast = syn::parse_file(&source).map_err(|e| format!("{}: cannot parse Rust source: {e}", file.display()))?;
     out.push(file.to_path_buf());
+    for (child, owns) in modules_of(&ast, file, owns_dir) {
+        module_files(&child, owns, out)?;
+    }
+    Ok(())
+}
+
+/// The files of the out-of-line modules that `file`, parsed as `ast`, declares, each with whether it
+/// owns its directory.
+pub(crate) fn modules_of(ast: &syn::File, file: &Path, owns_dir: bool) -> Vec<(PathBuf, bool)> {
     let here = file.parent().unwrap_or(Path::new("."));
     let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
     let mut children = Vec::new();
     declared_modules(&ast.items, here, &dir, &mut children);
-    for (child, owns) in children {
-        module_files(&child, owns, out)?;
-    }
-    Ok(())
+    children
 }
 
 /// The files of the out-of-line modules `items` declare, each with whether it owns its directory.
