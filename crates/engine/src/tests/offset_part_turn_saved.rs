@@ -5,8 +5,9 @@ use super::*;
 /// It was built with `lift` 0 and then set to 1 mm, where 0.70.0 refused the feature ("no certified
 /// bound") and kept the revolve's body.
 ///
-/// It opens with that error and the revolve's body, and the rebuild beside the window builds the
-/// move. By Pappus the volume is 12.5 pi times the area under the arc of radius `r`, 15 either
+/// It opens as saved, with that error and the revolve's body. The rebuild beside the window makes the
+/// move, so the part keeps the saved body (`Body1 Saved Model`), says that it came out differently,
+/// and Undo shows the moved top. By Pappus the volume is 12.5 pi times the area under the arc of radius `r`, 15 either
 /// side of its middle, 15 sqrt(r² - 15²) + r² asin(15 / r): r = 25 before the move and 26 after.
 #[test]
 fn a_quarter_turns_top_0_70_0_refused_to_move_builds_when_opened() {
@@ -25,9 +26,15 @@ fn a_quarter_turns_top_0_70_0_refused_to_move_builds_when_opened() {
     let v = volume(&mut s);
     assert!((v - want(25.0)).abs() < 0.02, "the revolve's body: {v}");
 
-    let said = s.settle_recheck(true);
-    println!("said {said:?} dirty {}", s.is_dirty());
-    assert_eq!(errors(&s), Vec::<String>::new(), "built by this one: {said:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo"), "{said}");
+    assert!(s.doc.find_feature("Body1 Saved Model").is_some() && s.is_dirty(), "{said}");
+    assert_eq!(errors(&s), Vec::<String>::new(), "the move builds now");
     let v = volume(&mut s);
-    assert!((v - want(26.0)).abs() < 0.02, "the moved top: {v}, {said:?}");
+    assert!((v - want(25.0)).abs() < 0.02, "kept as saved: {v}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(errors(&s), Vec::<String>::new(), "rebuilt");
+    let v = volume(&mut s);
+    assert!((v - want(26.0)).abs() < 0.02, "the moved top: {v}");
 }
