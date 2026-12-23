@@ -32,7 +32,7 @@ use solidcore::nurbs::srf_tool::p3::remove_all_knots;
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_record::brep::{
-    knot_domain, Brep, Curve, Curve2, Face, Loop, Natural, OrientedEdge, Shell, Surface,
+    knot_domain, Brep, Curve, Curve2, Edge, Face, Loop, Natural, OrientedEdge, Shell, Surface,
     MAX_SPLINE_DEGREE,
 };
 
@@ -44,6 +44,7 @@ use solidcore::topology::brep::sheet::editable_sheet;
 use solidcore::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
 
 use crate::body::Body;
+use crate::curve_gap::GapFace;
 use crate::error::status;
 use crate::session::with_body;
 use crate::session::{read_body, run};
@@ -1319,11 +1320,10 @@ fn splice_judged(
             }
         }
     }
-    // each edited face on its moved surface: the use of each edge its own sheet gave the sheet's
-    // pcurve on its side (exact: the edge is the sheet's, and runs the same way now), every other
-    // made again on the surface (a kept edge, or one another face's sheet gave, has its own
-    // parameter, not this sheet's)
-    let mut exact: Vec<Vec<usize>> = Vec::new();
+    // each edited face on its moved surface, its edges along the sides of its box they were on, bit
+    // for bit where that is known ([`OnSide`]), so a face that is its surface's whole box still
+    // reads as it; any other use is made again on the surface
+    let mut exact: Vec<Vec<(usize, usize)>> = Vec::new();
     for (x, edit) in edits.iter().enumerate() {
         let [new_face] = edit.moved.faces.as_slice() else {
             return Err(Error::Argument);
@@ -1336,17 +1336,29 @@ fn splice_judged(
         f.surface = new_face.surface.clone();
         f.nurbs.clone_from(&new_face.nurbs);
         f.domain = new_face.domain;
+        // whether the sheet is on the face's own parameters ([`sheet_sided_loop`])
+        let own_box = !edit.in_order && !planar(old_face);
+        let on = GapFace::new(&new_face.surface, new_face.domain)?;
         if let Some(Loop::Edges { edges }) = f.loops.first_mut() {
             for (p, (u, (_, side))) in edges.iter_mut().zip(&old_loop).enumerate() {
-                let given_here = moved_edges
-                    .iter()
-                    .any(|&(e, _, by)| by == x && usize::try_from(u.edge).is_ok_and(|i| i == e));
-                let same = new_loop
-                    .iter()
-                    .find(|(n, s)| given_here && s == side && n.forward == u.forward);
-                if let Some((n, _)) = same {
-                    u.pcurve = n.pcurve.clone();
-                    kept.push(p);
+                let e = usize::try_from(u.edge).map_err(|_| Error::Argument)?;
+                let given = moved_edges.iter().find(|m| m.0 == e).map(|m| m.2);
+                let sheet_use = new_loop.iter().find(|(_, s)| s == side).map(|(n, _)| *n);
+                let edge = out.edges.get(e).ok_or(Error::Argument)?;
+                let made = OnSide {
+                    side: *side,
+                    domain: new_face.domain,
+                    on: on.as_ref(),
+                    sheet_use,
+                    row: match given {
+                        Some(by) if by == x => Row::Given,
+                        None if own_box => Row::Unmoved,
+                        _ => Row::Other,
+                    },
+                };
+                if let Some(pcurve) = made.pcurve(u, edge, tol.max(edge.tolerance))? {
+                    u.pcurve = pcurve;
+                    kept.push((0, p));
                 }
             }
         }
@@ -1431,8 +1443,12 @@ fn splice_judged(
     }
     for &n in &refit {
         let at = edited.iter().position(|&f| f == n);
-        let kept = at.and_then(|x| exact.get(x)).map_or(&[][..], Vec::as_slice);
-        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), kept, proved)?;
+        let kept = match at {
+            Some(x) => exact.get(x).cloned().unwrap_or_default(),
+            None if proved => along_neighbour(&mut out, n, &moved_edges, tol)?,
+            None => Vec::new(),
+        };
+        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), &kept, proved)?;
         let f = out.faces.get_mut(n).ok_or(Error::Argument)?;
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
@@ -1549,10 +1565,103 @@ fn use_mut(b: &mut Brep, face: u32, l: u32, position: u32) -> Option<&mut Orient
     edges.get_mut(usize::try_from(position).ok()?)
 }
 
-/// The pcurves of face `n`'s loops on its surface, the kernel's ([`crate::pcurve`]): a use of
-/// an edge not in `moved` keeps its given pcurve; on the edited face (`edited`), whose surface
-/// changed, only the uses of its first loop at the positions `kept` (the moved sheet's own) do,
-/// the rest made again. A moved edge that is not on the surface within `tol` is refused as
+/// What an edit did to the edge along a side of an edited face's box ([`OnSide`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// The face's own sheet gave the edge: it is that sheet's boundary.
+    Given,
+    /// Neither the edge nor the boundary under it moved, and the face is on the parameters it had: a
+    /// row held exactly, or one no moved point is on.
+    Unmoved,
+    /// Another face's sheet gave the edge, or the face is on new parameters.
+    Other,
+}
+
+/// A side of an edited face's box, for the pcurve of an edge that runs along it.
+struct OnSide<'a> {
+    side: Boundary,
+    domain: [[f64; 2]; 2],
+    /// The face's new surface; `None` where the kernel bounds no pcurve on it.
+    on: Option<&'a GapFace>,
+    /// The use of the face's own sheet along the side.
+    sheet_use: Option<&'a OrientedEdge>,
+    row: Row,
+}
+
+impl OnSide<'_> {
+    /// The pcurve of `used`, a use of `edge` along this side, on the side bit for bit: the sheet's for
+    /// the edge it gave, the one the use has where nothing under it moved, and else the straight line
+    /// from corner to corner where that is proved to be the edge within the zone of `tolerance`
+    /// ([`GapFace::corner_line`]). `None` for an edge with a pace of its own along the side: the kernel
+    /// finds its pcurve, by projection, which can come out a rounding off the side.
+    fn pcurve(&self, used: &OrientedEdge, edge: &Edge, tolerance: f64) -> Result<Option<Curve2>> {
+        if self.row == Row::Unmoved && side_in(self.domain, &used.pcurve) == Some(self.side) {
+            return Ok(Some(used.pcurve.clone()));
+        }
+        let Some(sheet_use) = self.sheet_use else {
+            return Ok(None);
+        };
+        if self.row == Row::Given && sheet_use.forward == used.forward {
+            return Ok(Some(sheet_use.pcurve.clone()));
+        }
+        let (Some(on), Some(ends)) = (self.on, convert::side_ends(sheet_use, used.forward)) else {
+            return Ok(None);
+        };
+        on.corner_line(edge.parameters(), edge.interval, ends, tolerance)
+    }
+}
+
+/// The uses (loop, position) of the edges `moved` (each with whether it turned over) on face `n` of
+/// `b`, one no edit gave, that ran straight along a side of its box and still do: each pcurve set to the
+/// line between the ends it had, where that is proved to be the moved edge within the zone of `tol`
+/// ([`GapFace::corner_line`]), so a neighbour that is its surface's whole box still reads as it. Only on
+/// a B-spline surface: any other face has no net to read.
+fn along_neighbour(
+    b: &mut Brep,
+    n: usize,
+    moved: &[(usize, bool, usize)],
+    tol: f64,
+) -> Result<Vec<(usize, usize)>> {
+    let f = b.faces.get_mut(n).ok_or(Error::Argument)?;
+    let spline = matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) && f.nurbs.is_none();
+    let mut kept = Vec::new();
+    if !spline {
+        return Ok(kept);
+    }
+    let Some(on) = GapFace::new(&f.surface, f.domain)? else {
+        return Ok(kept);
+    };
+    for (l, edges) in f.loops.iter_mut().enumerate() {
+        let Loop::Edges { edges } = edges else {
+            continue;
+        };
+        for (p, u) in edges.iter_mut().enumerate() {
+            let e = usize::try_from(u.edge).map_err(|_| Error::Argument)?;
+            let Some(&(_, turned, _)) = moved.iter().find(|m| m.0 == e) else {
+                continue;
+            };
+            let ends = side_in(f.domain, &u.pcurve).and_then(|_| convert::pcurve_ends(&u.pcurve));
+            let Some([from, to]) = ends else {
+                continue;
+            };
+            let ends = if turned { [to, from] } else { [from, to] };
+            let edge = b.edges.get(e).ok_or(Error::Argument)?;
+            if let Some(line) = on.corner_line(edge.parameters(), edge.interval, ends, tol)? {
+                u.pcurve = line;
+                kept.push((l, p));
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// The pcurves of face `n`'s loops on its surface, the kernel's ([`crate::pcurve`]): a use at one of the
+/// places `kept` (loop, position) keeps the pcurve it has, already the new one; so does a use of an
+/// edge not in `moved`, but not on the edited face (`edited`), whose surface changed; the rest are
+/// made again. A moved edge that is not on the surface within `tol` is refused as
 /// leaving the face's plane. With `proved`, a moved edge's use on a face no edit gave is made
 /// within `tol` alone, not its edge's own tolerance, as its proof is held to it.
 fn face_pcurves(
@@ -1561,7 +1670,7 @@ fn face_pcurves(
     moved: &[usize],
     tol: f64,
     edited: bool,
-    kept: &[usize],
+    kept: &[(usize, usize)],
     proved: bool,
 ) -> Result<Vec<Vec<Curve2>>> {
     let f = b.faces.get(n).ok_or(Error::Argument)?;
@@ -1585,11 +1694,8 @@ fn face_pcurves(
                 } else {
                     e.tolerance
                 },
-                given: if edited {
-                    (li == 0 && kept.contains(&p)).then_some(&u.pcurve)
-                } else {
-                    (!moved.contains(&i)).then_some(&u.pcurve)
-                },
+                given: (kept.contains(&(li, p)) || (!edited && !moved.contains(&i)))
+                    .then_some(&u.pcurve),
             });
         }
         loops.push(uses);

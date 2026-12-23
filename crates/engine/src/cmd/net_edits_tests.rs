@@ -727,6 +727,57 @@ fn a_removal_with_nothing_to_remove_warns_and_changes_nothing() {
     assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
 }
 
+/// Knots go into converted flat faces one after another, as often as asked: each edit leaves the
+/// face, and the converted wall beside it, its surface's whole box (`trimmed: false`), so the next
+/// takes it. An 8 mm tall prism on the quadrilateral (3.1, 2.7) (23.3, 4.9) (17.7, 15.1) (5.3, 11.9),
+/// 162.7 mm² by the shoelace sum, and one on the triangle with two sides of 20 at 60°, 100√3 mm²: a
+/// knot along u and along v of the top and one along u of the wall, then every knot of the top
+/// removed (its net 2 × 2 again) and one more. The solid keeps its volume, also after a cold reopen, and
+/// a hole of radius 1 drilled through takes 8π mm³ out.
+#[test]
+fn converted_faces_take_one_knot_edit_after_another() {
+    let quadrilateral = json!([[3.1, 2.7], [23.3, 4.9], [17.7, 15.1], [5.3, 11.9]]);
+    let triangle = json!([[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]]);
+    for (what, points, area, wall) in
+        [("quadrilateral", quadrilateral, 162.7, [13.2, 3.8, 4.0]), ("triangle", triangle, 100.0 * 3.0_f64.sqrt(), [10.0, 0.0, 4.0])]
+    {
+        let top = [10.0, 6.0, 8.0];
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+        convert(&mut s, json!({"faces": [top, wall], "body": "P"}));
+        let whole = |s: &mut Session, step: &str| {
+            for at in [top, wall] {
+                let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+                assert_eq!(net["trimmed"], json!(false), "{what}, {step}: {net}");
+            }
+            assert!(near(volume(s, "P"), 8.0 * area), "{what}, {step}: {}", volume(s, "P"));
+        };
+        let insert = |s: &mut Session, at: [f64; 3], direction: &str, part: f64| {
+            let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+            let knots: Vec<f64> = serde_json::from_value(net["knots"][direction].clone()).unwrap();
+            let value = knots[0] + part * (knots[knots.len() - 1] - knots[0]);
+            run(s, "surface.insert_knot", json!({"body": "P", "face": at, "direction": direction, "value": value}));
+            whole(s, &format!("{direction} at {part} in {at:?}"));
+        };
+        insert(&mut s, top, "u", 0.3);
+        insert(&mut s, top, "v", 0.3);
+        insert(&mut s, wall, "u", 0.6);
+        let r = run(&mut s, "surface.remove_knots", json!({"body": "P", "face": top, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 2}), "{what}: {r}");
+        whole(&mut s, "all removed");
+        insert(&mut s, top, "u", 0.7);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        whole(&mut cold, "reopened");
+        let hole = json!({"base": [10, 6, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", hole);
+        let want = 8.0 * (area - std::f64::consts::PI);
+        assert!(near(volume(&s, "P"), want), "{what}: {}, not {want}", volume(&s, "P"));
+    }
+}
+
 /// The lens in a component moved 10 mm along X and turned 30 degrees about Z, a knot inserted
 /// and then every removable one removed, with the component or the root active: picked where it
 /// is shown, the wall is edited in the component's frame. The insertion adds one point along u;

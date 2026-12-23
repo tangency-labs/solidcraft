@@ -462,6 +462,8 @@ pub fn edit_faces_with(
     let mut seams: Vec<(usize, usize, Boundary, Boundary)> = Vec::new();
     let mut inner: BTreeMap<usize, Vec<(usize, Boundary, Option<bool>)>> = BTreeMap::new();
     let mut outer: Vec<(usize, usize, Boundary, usize)> = Vec::new();
+    // the sides no edge runs along that are one point: a three-sided face's corner
+    let mut points: Vec<(usize, Boundary)> = Vec::new();
     for (&f, p) in &picked {
         for side in SIDES {
             let on: Vec<(usize, Option<bool>)> = p
@@ -471,7 +473,11 @@ pub fn edit_faces_with(
                 .map(|u| (u.0, u.2))
                 .collect();
             match on.as_slice() {
-                [] => {}
+                [] => {
+                    if one_point(&row_of(&p.original, side).map_err(status)?) {
+                        points.push((f, side));
+                    }
+                }
                 &[(e, rising)] => match meets(body, e, f)? {
                     Meets::Free => {
                         kinds.insert(e, EdgeKind::Free);
@@ -636,6 +642,18 @@ pub fn edit_faces_with(
                 edge: e,
                 faces: [from, to],
             });
+        }
+    }
+    // a side that was one point is one point still: the control points between its corners come out
+    // of the fit or the knot tools a rounding off it
+    for &(f, side) in &points {
+        let p = picked.get_mut(&f).ok_or(Error::Argument)?;
+        let row = row_of(&p.fit, side).map_err(status)?;
+        if let (Some(&a), Some(b)) = (row.first(), row.last()) {
+            if a == *b {
+                let point: Vec<CPoint> = row.iter().map(|_| a).collect();
+                set_row(&mut p.fit, side, &point).map_err(status)?;
+            }
         }
     }
     // each face's one-face sheet, its edges the refit's boundary curves
@@ -1073,6 +1091,11 @@ fn row_of(s: &NurbSurface, side: Boundary) -> solidcore::Result<Vec<CPoint>> {
         Boundary::Bottom => (0..=s.n()).map(|i| s.cpt(i, 0)).collect(),
         Boundary::Top => (0..=s.n()).map(|i| s.cpt(i, s.m())).collect(),
     }
+}
+
+/// Whether the control points of `row` are all one point, bit for bit.
+fn one_point(row: &[CPoint]) -> bool {
+    row.first().is_some_and(|a| row.iter().all(|p| p == a))
 }
 
 /// `s`'s boundary row along `side` made `row` (in the order [`row_of`] reads it).

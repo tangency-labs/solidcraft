@@ -629,6 +629,41 @@ fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
     assert!(error.contains("now trimmed") && error.contains("Convert to NURBS"), "{error}");
 }
 
+/// `edit-face-loft-0.70.0.sc`, saved by the 0.70.0 release CLI: a loft 12 mm up from the corners
+/// (-10, -6) (10, -7) (9, 8) (-8, 7) to (-9, -3) (2, -12.5) (14.5, 4) (3, 11.5), the second of the upper ones
+/// moved by (1, 0.5) with an Edit Face of the wall over the first side. That edit gives the walls beside it
+/// their edges again, and 0.70.0 left one edge of the wall over the last side 4e-17 off the side of its box, so
+/// the wall read as trimmed and the next edit of it was refused. The design is evaluated again on open and gives
+/// the same solid, that wall whole: it takes an edit.
+///
+/// Its walls are ruled, so its section's corners run straight from one outline to the other and its volume is
+/// h/6 (A₀ + 4 A + A₁) exactly, of the lower, middle and upper outlines' areas: 3042 mm³.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_edit_face_beside_a_wall_saved_by_0_70_0_leaves_the_wall_whole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-loft-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently the saved body is shown again: Undo gives the rebuilt one
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+    assert!((volume(&s, "P") - 3042.0).abs() <= 1e-6 * 3042.0, "{}", volume(&s, "P"));
+    // the middles of the four walls, over the first side to the last
+    let walls = [[-1.5, -7.0, 6.0], [9.125, -1.75, 6.0], [4.625, 7.625, 6.0], [-6.0, 2.375, 6.0]];
+    for at in walls {
+        let net = run(&mut s, "model.control_net", json!({"body": "P", "face": at}));
+        assert_eq!(net["trimmed"], json!(false), "{net}");
+    }
+    let edit = json!({"moves": [{"at": [1, 1], "by": [0.5, 0, 0]}], "freeform": true, "face": walls[3], "body": "P"});
+    run(&mut s, "surface.edit_face", edit);
+}
+
 /// `edit-face-triangle-0.70.0.sc`, saved by the 0.70.0 release CLI: a prism 8 mm tall on the
 /// triangle with two sides of 20 at 60° (100√3 mm²), one corner of its top raised by 2 by a freeform
 /// Edit Face (its area by 2/3 on average: 200/√3 mm³ more), then a hole of radius 1 and

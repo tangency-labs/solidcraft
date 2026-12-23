@@ -937,3 +937,243 @@ fn a_corner_line_is_held_to_its_edge_between_samples() {
     assert_eq!(ask(1e-6), None);
     assert!(ask(3e-3).is_some());
 }
+
+/// `f` is its surface's whole box: its net reads as untrimmed, which every control point of each of its
+/// pcurves on one side of the box, bit for bit, makes it.
+fn whole(record: &Brep, f: usize, what: &str) -> FaceNet {
+    let read = face_surface_net(record, f, 1 << 16).unwrap();
+    let face = &record.faces[f];
+    assert!(
+        !read.trimmed,
+        "{what}: face {f} reads as trimmed: box {:?}, {:?}",
+        face.domain, face.loops
+    );
+    read
+}
+
+/// A solid of volume `want` that passes the kernel's whole check.
+fn solid_of(body: &Body, want: f64, what: &str) {
+    let found = body.check(CheckLevel::All).unwrap();
+    assert!(found.is_valid(), "{what}: {found}");
+    let v = body.volume(1e-9).unwrap();
+    assert!((v - want).abs() <= 1e-6 * want, "{what}: {v}, not {want}");
+}
+
+/// Twice the area an outline runs round, counter-clockwise (the shoelace sum).
+fn twice_area(corners: &[[f64; 2]]) -> f64 {
+    let next = corners.iter().cycle().skip(1);
+    corners
+        .iter()
+        .zip(next)
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum()
+}
+
+/// The outlines the knot edits below take: the box, the trapezoid, a quadrilateral with no side along
+/// an axis, the triangle with a corner 0.55° off straight in its base, and triangles of 60°, 30° and 1°
+/// between two sides of 20, the ends of their sides 8e-10 mm apart. Each as its corners and that gap.
+fn outlines() -> Vec<(&'static str, Vec<[f64; 2]>, f64)> {
+    let d = 10.0 * (0.55 / 2.0 * PI / 180.0).tan();
+    vec![
+        (
+            "box",
+            vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
+            0.0,
+        ),
+        (
+            "trapezoid",
+            vec![[0.0, 0.0], [20.0, 0.0], [14.0, 10.0], [0.0, 10.0]],
+            0.0,
+        ),
+        (
+            "quadrilateral",
+            vec![[3.1, 2.7], [23.3, 4.9], [17.7, 15.1], [5.3, 11.9]],
+            0.0,
+        ),
+        (
+            "0.55 degrees off straight",
+            vec![[0.0, 0.0], [10.0, -d], [20.0, 0.0], [10.0, 15.0]],
+            0.0,
+        ),
+        ("tip of 60 degrees", thin(60.0).to_vec(), 8e-10),
+        ("tip of 30 degrees", thin(30.0).to_vec(), 8e-10),
+        ("tip of 1 degree", thin(1.0).to_vec(), 8e-10),
+    ]
+}
+
+/// A prism 8 mm tall on an outline of [`outlines`], every face converted, with its top and a side.
+fn converted_prism(corners: &[[f64; 2]], gap: f64) -> (Brep, usize, usize) {
+    let sides = outline(corners, gap);
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&sides, up, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let all: Vec<usize> = (0..record.faces.len()).collect();
+    let flat = ends(&record);
+    let top = *flat.iter().find(|&&f| top_of(&record, f) > 4.0).unwrap();
+    let side = *all.iter().find(|f| !flat.contains(f)).unwrap();
+    (convert_faces(&record, &all).unwrap().0, top, side)
+}
+
+/// Knot edits of converted faces, one after another: after each, every face of the prism is still its
+/// surface's whole box (so the next edit takes it, on that face or beside it), the body passes the
+/// kernel's whole check and its volume is the outline's area times 8. Both directions, on the top and
+/// on a side, then every knot removed (the edges then follow, on the neighbours' surfaces too), and
+/// again. An insertion moves no edge, bit for bit; a removal of all that was inserted gives the first
+/// net's counts back; a triangle's collapsed side stays one point. Then the body is drilled through (a
+/// hole of radius r, a ninth of the outline's height at most) and takes a post and a pocket 2r square:
+/// less 8 π r², plus 8 r², less 12 r².
+///
+/// The pcurve of an edge that did not move was made again by projecting its ends on the new net, which
+/// put the quadrilateral's 4e-11 off their sides.
+#[test]
+fn converted_faces_take_knot_edits_one_after_another() {
+    use crate::surface_cvs::{edit_faces_with, Direction, EditLimits, FaceMake, KnotTimes, Make};
+    let edit = |record: &Brep, face: usize, make: Make, tolerance: f64, what: &str| {
+        let limits = EditLimits {
+            tolerance,
+            keep: None,
+        };
+        edit_faces_with(record, &[FaceMake { face, make }], &limits)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+            .0
+    };
+    let mut failed = Vec::new();
+    for (name, corners, gap) in outlines() {
+        let run = || {
+            let area = twice_area(&corners) / 2.0;
+            let (mut now, top, side) = converted_prism(&corners, gap);
+            let (first, faces) = (now.clone(), now.faces.len());
+            let steps = [
+                (top, Some((Direction::U, 0.3))),
+                (top, Some((Direction::V, 0.3))),
+                (side, Some((Direction::V, 0.6))),
+                (side, Some((Direction::U, 0.3))),
+                (top, Some((Direction::U, 0.6))),
+                (top, None),
+                (side, Some((Direction::U, 0.7))),
+                (side, None),
+                (top, Some((Direction::V, 0.7))),
+                (top, Some((Direction::U, 0.4))),
+            ];
+            for (n, (f, step)) in steps.into_iter().enumerate() {
+                let what = format!("{name}, step {n}");
+                let before = whole(&now, f, &what).net;
+                let make = match step {
+                    Some((direction, at)) => {
+                        let d = usize::from(direction == Direction::V);
+                        let (lo, hi) = (before.knots[d][0], *before.knots[d].last().unwrap());
+                        Make::InsertKnots(vec![KnotTimes {
+                            direction,
+                            value: lo + at * (hi - lo),
+                            times: 1,
+                        }])
+                    }
+                    None => Make::RemoveKnots(None),
+                };
+                let tolerance = if step.is_some() { 1e-9 } else { 0.01 };
+                let after = edit(&now, f, make, tolerance, &what);
+                for g in 0..faces {
+                    whole(&after, g, &what);
+                }
+                let net = whole(&after, f, &what).net;
+                if step.is_some() {
+                    assert_eq!(after.edges, now.edges, "{what}");
+                    assert_eq!(after.vertices, now.vertices, "{what}");
+                    assert_eq!(net.rows + net.cols, before.rows + before.cols + 1, "{what}");
+                } else {
+                    let was = whole(&first, f, &what).net;
+                    assert_eq!((net.rows, net.cols), (was.rows, was.cols), "{what}");
+                }
+                if f == top && corners.len() == 3 {
+                    let pole = &net.points[..net.cols];
+                    assert!(pole.iter().all(|p| *p == pole[0]), "{what}: {pole:?}");
+                }
+                let body = Body::from_record(&after, true).unwrap().0;
+                solid_of(&body, 8.0 * area, &what);
+                now = after;
+            }
+            let n = f64::from(u32::try_from(corners.len()).unwrap());
+            let [x, y] = [0, 1].map(|c| corners.iter().map(|p| p[c]).sum::<f64>() / n);
+            let height = corners.iter().map(|p| p[1]).fold(0.0, f64::max);
+            let r = (height / 9.0).min(1.0);
+            let square = |low: f64, high: f64| {
+                make_box([x - r, y - r, low], [2.0 * r, 2.0 * r, high - low]).unwrap()
+            };
+            let drill = make_cylinder([x, y, -1.0], r, 10.0).unwrap();
+            for (tool, op, more) in [
+                (drill, BooleanOp::Subtract, -PI * r * r * 8.0),
+                (square(7.0, 10.0), BooleanOp::Union, 8.0 * r * r),
+                (square(5.0, 9.0), BooleanOp::Subtract, -12.0 * r * r),
+            ] {
+                let what = format!("{name}, {op:?}");
+                let body = Body::from_record(&now, true).unwrap().0;
+                let made = boolean(body, tool, op)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    .unwrap();
+                solid_of(&made, 8.0 * area + more, &what);
+            }
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Two converted faces edited together, or one whose points move its neighbours': the edge they share
+/// is one face's boundary, along the other's side at the other's own parameters. Both are still their
+/// surfaces' whole boxes after, with every face beside them: the top and a side refitted to two spans
+/// each way, and a corner of the top pushed 0.01 mm along the top's first edge, which takes the two
+/// sides' corners along (a flat top stays flat, so what is left is a solid the kernel's check takes).
+#[test]
+fn faces_edited_together_stay_their_whole_boxes() {
+    use crate::surface_cvs::{edit_faces, move_face_cvs, EdgeKind, EditLimits, FaceRebuild};
+    let mut failed = Vec::new();
+    for (name, corners, gap) in outlines() {
+        let run = || {
+            let (record, top, side) = converted_prism(&corners, gap);
+            let volume = 4.0 * twice_area(&corners);
+            let twice = |face| FaceRebuild {
+                face,
+                degree: [1, 1],
+                spans: [2, 2],
+            };
+            let limits = EditLimits {
+                tolerance: 1e-6,
+                keep: None,
+            };
+            let (after, report) = edit_faces(&record, &[twice(top), twice(side)], &limits)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(
+                report.edges.iter().any(|e| e.kind == EdgeKind::Inner),
+                "{name}: {report:?}"
+            );
+            for f in 0..after.faces.len() {
+                whole(&after, f, &format!("{name}, refitted"));
+            }
+            let body = Body::from_record(&after, true).unwrap().0;
+            solid_of(&body, volume, &format!("{name}, refitted"));
+
+            // the top's last corner: never the collapsed side's
+            let net = whole(&record, top, name).net;
+            let (i, j) = (net.rows - 1, net.cols - 1);
+            let p = net.points[i * net.cols + j];
+            let ([x0, y0], [x1, y1]) = (corners[0], corners[1]);
+            let l = (x1 - x0).hypot(y1 - y0);
+            let to = [
+                p[0] + 0.01 * (x1 - x0) / l,
+                p[1] + 0.01 * (y1 - y0) / l,
+                p[2],
+            ];
+            let moved = move_face_cvs(&record, top, &[((i, j), to)])
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            for f in 0..moved.faces.len() {
+                whole(&moved, f, &format!("{name}, a corner moved"));
+            }
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}

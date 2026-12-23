@@ -131,11 +131,23 @@ enum Plan {
 
 /// The first and last control points of a pcurve: its ends, for a clamped one. `None` for a
 /// rational one (a side of a sheet's box has a polynomial pcurve).
-fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
+pub(super) fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
     match c {
         Curve2::Spline { points, .. } => Some([*points.first()?, *points.last()?]),
         Curve2::RationalSpline { .. } => None,
     }
+}
+
+/// The ends of the side of a face's box that `side`, the use of the face's own sheet there, runs
+/// along from corner to corner, in the direction of an edge whose use there runs `forward`: both uses
+/// run round the loop the same way, each along or against its own edge.
+pub(super) fn side_ends(side: &OrientedEdge, forward: bool) -> Option<[[f64; 2]; 2]> {
+    let [a, b] = pcurve_ends(&side.pcurve)?;
+    Some(if side.forward == forward {
+        [a, b]
+    } else {
+        [b, a]
+    })
 }
 
 /// The B-spline `net` of a planar face, each of its points put square on the face's own plane
@@ -175,14 +187,8 @@ fn side_line(
     let edge = usize::try_from(used.edge)
         .ok()
         .and_then(|e| body.edges.get(e));
-    let (Some(e), Some([a, b])) = (edge, pcurve_ends(&side.pcurve)) else {
+    let (Some(e), Some(ends)) = (edge, side_ends(side, used.forward)) else {
         return Ok(None);
-    };
-    // both run round the loop the same way, each along or against its own edge
-    let ends = if side.forward == used.forward {
-        [a, b]
-    } else {
-        [b, a]
     };
     let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
     let Some(line) = on.made.corner_line(curve, e.interval, ends, e.tolerance)? else {
