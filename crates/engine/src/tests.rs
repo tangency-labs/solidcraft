@@ -2286,7 +2286,7 @@ mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
-mod large_step_import;
+pub(crate) mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
