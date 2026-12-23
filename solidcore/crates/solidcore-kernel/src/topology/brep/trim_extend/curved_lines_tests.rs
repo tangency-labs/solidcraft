@@ -75,7 +75,7 @@ fn assert_square(on: &On, out: &TrimExtension, lo: f64, hi: f64) {
     assert_eq!((b.edge_list().len(), out.added.len()), (4, 0), "{name}");
     let (lo, hi) = ((on.at)(0.0, lo).z, (on.at)(0.0, hi).z);
     for v in b.vertex_list() {
-        let z = b.vertex(v).expect("vertex").point.z;
+        let z = b.vertex(*v).expect("vertex").point.z;
         let off = (z - lo).abs().min((z - hi).abs());
         assert!(off < 2e-6, "{name}: a corner at z = {z}");
     }
