@@ -1,18 +1,18 @@
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.61.0-1
 Priority: optional
 Section: graphics
 Maintainer: SolidCraft contributors <https://github.com/bherbruck/solidcraft>
-Installed-Size: 475247
+Installed-Size: 401883
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.61.0/solidcraft-0.61.0-linux-x86_64.deb
-Size: 165327412
-MD5sum: 8224b42cc4f826ec8cf5b86b4a3f3d53
-SHA1: 83eba04cfdaf0c552600109e4743d2b749ca1285
-SHA256: 7d5614ca2f663b000e8c37522267b8e9c0f7b2dcb1be63b0b3b7a714fe3f48d7
-SHA512: 9b421856386733d89b2a6442b0e38d0d7eb954d05c677e4d649cdff61bda92854b9123ed7142c5151296d3e1f7e8fc5e2d08b33df5730086c71bb1bea3035e0c
+Filename: pool/v0.61.0/solidcraft-0.61.0-linux-aarch64.deb
+Size: 141702652
+MD5sum: 3f9b47a9675b9463497109ff2b643949
+SHA1: cd286e65df4246c8bbf8140f99ce90ae1477ee2a
+SHA256: bcd38e9e3de1592b4da1166e07705e1c22d568492de88bb557d98fb1483d19d3
+SHA512: 86a009f15d2eda1d1f952f52beeb6ca48f14f3937af557aa0c6f95a418ae9283d10a411dd894dc17d96583e6b61726a0e990537c1432413f0cf518a345f11ed0
 Homepage: https://docs.solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -20,20 +20,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.62.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 523646
+Installed-Size: 444883
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.62.0/solidcraft-0.62.0-linux-x86_64.deb
-Size: 180514656
-MD5sum: 076bc46aeaba327d290523bf2dfeb6ca
-SHA1: e5a32ebb3edaeafd5721ffa3a3c29ed8180504e5
-SHA256: 170e5cc6b9f2bcf4c7ffce452a9c36a26399fee9a49fd4cd6bc51cc4dae5ba4b
-SHA512: 9e1bc2e5c12a5b8d5bf1d13695b85b6be06efce451f7eff204b5f0d3422a906ccce9de1a92c06ef7e7c459b2fc542f5e6334255ef6febe417fcc427409fb6edf
+Filename: pool/v0.62.0/solidcraft-0.62.0-linux-aarch64.deb
+Size: 155161304
+MD5sum: 5ab917a725dd132b500ef04191d6c867
+SHA1: 48fa94723cdb6856d1257f8da91cdf601631c749
+SHA256: 5f87a3cb354f6d6c5f78ee51ee96a1543b871830ffcf119ea12aeeb63099030a
+SHA512: f9cc3ba573afd2fbad8044efdc5f53a40589b26421c02dcbe825ce2e9b5630d4d12e7754a5af966e20c119fcfb4dc71866df60ad0e7258874dc6ba78f1e1aa38
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -41,20 +41,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.63.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 525298
+Installed-Size: 446259
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.63.0/solidcraft-0.63.0-linux-x86_64.deb
-Size: 181013182
-MD5sum: 1336fc4a81a9769d667adfe0ce861558
-SHA1: 376ae27ad5161fc90b205620b9a02416d7f7a72c
-SHA256: 0f056390b07df23b93fbb1d7880bf62728624ca7316621c11a9d5b66b9ace6da
-SHA512: 2ce920dde9b25cd7ca8a7261ba223f302e0c735cf51e1e0338ef511b1d74190dae0c8ada5b43a30345c0ea7fd9d6701d0bc54193ee9f5bbd1c6cc409665a07c4
+Filename: pool/v0.63.0/solidcraft-0.63.0-linux-aarch64.deb
+Size: 155727692
+MD5sum: 7fcbb2461cabbee2e55ae0af3c4bd275
+SHA1: d3f1d164392bfdcd405b9e9900efe16f69eecd35
+SHA256: 664de974e99c97278b6a483d6b024a9da0e58e271963213dd9df3c73b8773ad2
+SHA512: 87141cafce0a23a031a8fc4fc576d4d6f810cfd85cd0d084fb2fa9d867a7ded2755d9d6a82a4ea9d4edf0d2e45190d485eed7ff74c4495afc11616e2e4e3ba29
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -62,20 +62,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.64.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 529646
+Installed-Size: 449226
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.64.0/solidcraft-0.64.0-linux-x86_64.deb
-Size: 182782544
-MD5sum: a84e79dd6c995759e8bac879d0c01c2e
-SHA1: c601cef65ec6c377bcfae89e01c13db5b035029e
-SHA256: 999ec3ee86c6b2d6d8864ba2531d9073824fce82772b642439da1a99cb04f4a8
-SHA512: 02dffc83e44c8f7c42ec232a63c646abaea185e85692123164507ddff7da746266a3e07ab0c360c1f7d9f36f245a0efaa7798bc1036661b648cdfd8f2919b438
+Filename: pool/v0.64.0/solidcraft-0.64.0-linux-aarch64.deb
+Size: 157032078
+MD5sum: 4318174a3ffba6f4fa61e8a172433b4a
+SHA1: 7365ffac2d2393e0673257bd887acc57852f3647
+SHA256: b4bdcc0bf66274b784bb82c3f960108468634c4a39074402b0a51cf47751b4c5
+SHA512: 711157e4b3b060dfbdbae0cbf075616d924de58d558c5adf94eb38ab16d2594e1b6fdcd78141dba2240d0af98a5235357772fa65f2f9c7c3c992957bc306cfa5
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -83,20 +83,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.65.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 535682
+Installed-Size: 453905
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.65.0/solidcraft-0.65.0-linux-x86_64.deb
-Size: 184547102
-MD5sum: 97bce69d86c7259f4585f8fdf2799a21
-SHA1: 836dd6a529d66a683a615db76c06d8521216e806
-SHA256: 98dd037592430d51b39d80e740b41130bf4797fb8ef29949f45b42c1014401b4
-SHA512: 49c1109e145d85738d642274f988a8e8ce1ef0a03918123bce8b94e4cb23f944650f6a2cfe7200d5cc0199d9d2381405f5bf2b5a468bed88111f22a894445c49
+Filename: pool/v0.65.0/solidcraft-0.65.0-linux-aarch64.deb
+Size: 158596892
+MD5sum: e83ef8b93ecb4a561a68e549135e3492
+SHA1: 192d153bb6d770f5fd7a1f3bb08d8ef363b8ce23
+SHA256: 164cac55a1f01afd5653858beef1096453b3d80aae6a83cd3ca6e2a7a805b03c
+SHA512: 054f59036377233a08785ca1330e5b0e01c9d99508aed001234b445eee5fc9b1559aa89c288533fbaef10325180d8ccdb5bf6861302dfa37d14d95bf490c0765
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -104,20 +104,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.66.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 539663
+Installed-Size: 457435
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.66.0/solidcraft-0.66.0-linux-x86_64.deb
-Size: 185995086
-MD5sum: 4a1175e26f90014fa044774a23241633
-SHA1: 6c59cebaf3820ff691ba14ce0b928a9c2b218507
-SHA256: 501ed8d3eee012ac4ebaf9dbedba8c65bec107106f1732f1e3b690480d2549f9
-SHA512: fa13da30336f495ee89cf0a51898be58c0311ac8aa6bc0c55b2727f94e0327321bf1af1ddaadcf29bf688386615e9e52304b45631f095e5028692053ce0be036
+Filename: pool/v0.66.0/solidcraft-0.66.0-linux-aarch64.deb
+Size: 159879152
+MD5sum: aadcd39544ccad0c022e598af498ce46
+SHA1: 4aad07547e70749089efaee016338b726eaa163f
+SHA256: 47c508659bb7ff4cc885800ca61ceef52134c641dc114ec30cda8fe80894d572
+SHA512: 6d72143fd518ff7ca9bf4fa4d24718298b69d630a33692c5c0eabb9fa98848c60da033d95dcc553ab9f20efce370b2b5109ef3f53f590cd2db8d63eacaa14f60
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -125,20 +125,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.67.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 544593
+Installed-Size: 462179
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.67.0/solidcraft-0.67.0-linux-x86_64.deb
-Size: 188003342
-MD5sum: 0a6874c5f72c28eb60f746e75fad8835
-SHA1: 6b748c49c1f66bfefa775f0cadb213352e5749de
-SHA256: 8282670197a8c8427368cd7bec5aa620ed52c5781dc6c3991fcf29c5da3c2df4
-SHA512: 8e39f32098329b877bd70e794e75b3dcd0f3da9d854e9f65131d550bdfd781461f03f2f902d6cde2a67da329111d15eaa940aa2e01c13acbcd40d4897dd67083
+Filename: pool/v0.67.0/solidcraft-0.67.0-linux-aarch64.deb
+Size: 161774852
+MD5sum: a1af26d2eeb8e76bb815ca043e9d1d48
+SHA1: 3539cf343f19e40ab21462615a97245f27d11d86
+SHA256: ca55ceddde5f4f824a6f83d85f2d8daaa2f28c21c8e3bde5d3727ed48907fd10
+SHA512: aa1bc67f2df396d7d919b19e74a39190b75ce3d0399b601c4f4f37c1e044a7b4dc998d21c381dc33ed82449580f1c90456f5432c9f2661c1cf6932bd86740139
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -146,20 +146,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.67.1-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 544842
+Installed-Size: 462134
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.67.1/solidcraft-0.67.1-linux-x86_64.deb
-Size: 188220996
-MD5sum: 9e9226d95cea671001c3c2e88931e5af
-SHA1: 94102b892a26836009f7f8c43b75f19c3ec743d8
-SHA256: add39175d426f21a37d451f520d39e0150b5e3cd8504db8a53eee44c47030004
-SHA512: df865a9aeeed2f8b723014e8916b0b89719481c2807d6611be0da6ac01fed667d66f6b5df45e12cee24f430c60bb21512cd9cbf29c91ecfc5ff778c7763bffeb
+Filename: pool/v0.67.1/solidcraft-0.67.1-linux-aarch64.deb
+Size: 161852776
+MD5sum: 0054d39eae9394b6bdc83173d7eb0cd9
+SHA1: aaec4e24cce05955c1131bdf727e7f84f5ff34be
+SHA256: 9de3ae114953e4e085fb56065a98b1c1f5c104f4c1d034a50c035cd4b063e96a
+SHA512: 2893137899e5d2f71007091f6594fe438732b8de75f6d513cbe1ea23017ab1a64c90130dd0348aa5aa490ff2691f9cb17207cb6f710a4807e7d7ac3a0667e58d
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -167,20 +167,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.68.0-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 548887
+Installed-Size: 465813
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.68.0/solidcraft-0.68.0-linux-x86_64.deb
-Size: 189444198
-MD5sum: 435378ac5cee3e44f8a01395055a18ab
-SHA1: 57fc7e2c7ef1f582c99e768ffe471c437ffdcf18
-SHA256: 58eea994ff78f16b3d691efd35e8a0610ad7f1ae2f85c2eda265d1e5ceb2f0cb
-SHA512: f051e1d4b075bcf76dfd53aabae675687441b888624f4094ae2a69086681186c1c7990e7da7b86e23e51cffba4f16a29716bf03d6aa025b4272467c74750e200
+Filename: pool/v0.68.0/solidcraft-0.68.0-linux-aarch64.deb
+Size: 162881902
+MD5sum: 327ca078a1daebcbf2848383fef07bf6
+SHA1: f6526d55233746dd26475b67e127ce9851bd885f
+SHA256: 0eb632cdf07e10eada17cc693720c3152d503aff519108534d00a005df702803
+SHA512: ab51aa9e0e57a2b1d48191abdd1b1b9346905e45f2a1c81e54e70da5a91dec00b2ecfbb22ec7b60dd57eeba6b7f8b407053674ba2f67c3e43c8398afe09ad1b1
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -188,41 +188,20 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
-Version: 0.69.0-1
-Priority: optional
-Section: graphics
-Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 559797
-Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
-Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.69.0/solidcraft-0.69.0-linux-x86_64.deb
-Size: 193570740
-MD5sum: b14b3cf9681b906c4dd8cdfb05abff86
-SHA1: e421b9a7967690a05af2ede240e3bdb17ef078f0
-SHA256: 1c9ece1e9843867e0683ec47b160ed994fa982b6faeac56d76334bd58af4e829
-SHA512: a8fced651b5cfc5f4b9bf8a09ef8496d8264e53eb0164eb1274d0fb387a2135a6b97cea5b09521b134ef50986365de88a944673e5802f5eee45ceda2fffa1887
-Homepage: https://solidcraft.io/
-Description: Open-source, independent parametric 3D CAD
- Sketches with a constraint solver, a parametric feature timeline, components and
- joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
- headless command runner and MCP server for AI agents.
-
-Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.69.1-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 559748
+Installed-Size: 474465
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.69.1/solidcraft-0.69.1-linux-x86_64.deb
-Size: 193512928
-MD5sum: 31d345b62b2d705082f7df1de41a5f22
-SHA1: bd1485e85b3914aba94c71fb9d04b835f838403a
-SHA256: 62c1eee4a53395d7a7f9609a990b6aac250ec8a0fb7e73693e0bbc5b7e1f44db
-SHA512: 5fad2e8044fcf0695ee067dbc00dc10a0e91f7d8cda7780d7f2212b9d827b3dc0e4f25d88f2be76ca2204cb6f74143b33806ff068235165f4ebd0522153418de
+Filename: pool/v0.69.1/solidcraft-0.69.1-linux-aarch64.deb
+Size: 166397760
+MD5sum: 6597e1638ac9c7fbf1833848b095efd8
+SHA1: 375c8f950a70c60f736c65955bcd9ea1ffe7f5f5
+SHA256: 10067ff776eea0f33e3ec3bcfd837d7bdb7f05cb70cb5c7ef13c96be3a2baf50
+SHA512: 5d44d53038822f409b4e9fc524ee010c4855aac588c6d5e8a9a279bceba5e789501d62c71e267cc91b0a6defa4a2861b080a6602f4dadd4b79f6c412ef0f7d7e
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and
@@ -230,20 +209,41 @@ Description: Open-source, independent parametric 3D CAD
  headless command runner and MCP server for AI agents.
 
 Package: solidcraft
-Architecture: amd64
+Architecture: arm64
 Version: 0.69.2-1
 Priority: optional
 Section: graphics
 Maintainer: Tangency Labs <contact@tangencylabs.io>
-Installed-Size: 560142
+Installed-Size: 474276
 Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
 Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
-Filename: pool/v0.69.2/solidcraft-0.69.2-linux-x86_64.deb
-Size: 193633206
-MD5sum: 980957ae65f5172ab04f0e2e94f09066
-SHA1: 9aabef1b9189480fe4e9433ab125f78409ff0bc5
-SHA256: 97268b67afa135487399d727f29a13a88a28983655326479a6fdcab8df8c0870
-SHA512: 38af8172e84652181c1d0bfa66fed89080dd40130071d2b2ed53db7d8834c7d24e718bb32fb8ad4c3fabe69820deea5dbd5d6a9887c9ec5898a8c2fde33e1750
+Filename: pool/v0.69.2/solidcraft-0.69.2-linux-aarch64.deb
+Size: 166374012
+MD5sum: 8091e33af28958c2053729041c93fd5b
+SHA1: 182704eacfc9dcee5da9799006de2023f89af8e3
+SHA256: 78908e44aa1f40f4dd23c3b507e297f4ae12d29e21bd8b70e42ce424806efa57
+SHA512: 04f164b3948322108544b03e477684a0709b499ea190922d48f0e2d27265058d6340f988f8c0ebdb9338b323a48c276d5911f2147f98e76847e2a6280772714b
+Homepage: https://solidcraft.io/
+Description: Open-source, independent parametric 3D CAD
+ Sketches with a constraint solver, a parametric feature timeline, components and
+ joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
+ headless command runner and MCP server for AI agents.
+
+Package: solidcraft
+Architecture: arm64
+Version: 0.70.0-1
+Priority: optional
+Section: graphics
+Maintainer: Tangency Labs <contact@tangencylabs.io>
+Installed-Size: 494950
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
+Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
+Filename: pool/v0.70.0/solidcraft-0.70.0-linux-aarch64.deb
+Size: 173759196
+MD5sum: ec6987a18f8ddac4ffdddd577bb56e48
+SHA1: 1dd9b22182c31fbfe1d448bc2e15e2adea1acf3b
+SHA256: 4f059a7f56aafb8dbd54b5471ad6a954d46b793d7d1eeeee154cef6a0011b87c
+SHA512: 3d81b200739a1dec0f4527bedc387f92a72d9dfc0d5de23f59e1cea4362aaabf652dbe60e56f4c428a05bd9af10f66084c5442024a195c3606f2637ed0c6a4eb
 Homepage: https://solidcraft.io/
 Description: Open-source, independent parametric 3D CAD
  Sketches with a constraint solver, a parametric feature timeline, components and

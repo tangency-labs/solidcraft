@@ -2,7 +2,7 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: beta
 Components: main
-Date: Wed, 23 Dec 2026 01:14:45 +0000
+Date: Wed, 23 Dec 2026 03:43:38 +0000
 Description: SolidCraft, open-source parametric 3D CAD (beta)
 Label: SolidCraft
 Origin: SolidCraft
