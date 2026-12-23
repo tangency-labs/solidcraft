@@ -36,16 +36,11 @@ const SECONDARY: u16 = 1 << (PointerButton::Secondary as usize);
 /// The browser's `buttons` bitmask bit for the primary (left) button.
 const PRIMARY: u16 = 1 << (PointerButton::Primary as usize);
 
-const MIDDLE: u16 = 1 << (PointerButton::Middle as usize);
-
 /// What the browser last said about the mouse buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observed {
     /// The `buttons` bitmask: the buttons held now.
     pub buttons: u16,
-    /// Side buttons seen with the same middle press since the previous frame. A complete
-    /// tap can arrive as two pointer moves, with neither edge reported by eframe.
-    middle_chords: u16,
     /// The buttons went down on the canvas, so a press egui missed may be added. A drag that
     /// started elsewhere on the page and came over the canvas must not become a press in the app.
     pub on_canvas: bool,
@@ -168,12 +163,7 @@ impl Tracker {
             Happened::Blur { of_window: false } => return false,
         };
         let lost = matches!(happened, Happened::Lost | Happened::Blur { of_window: true }) || self.pending.is_some_and(|o| o.lost);
-        let middle_chords = if self.on_canvas && !lost && buttons & MIDDLE != 0 {
-            self.pending.map_or(0, |o| o.middle_chords) | (buttons & (PRIMARY | SECONDARY))
-        } else {
-            0
-        };
-        let observed = Observed { buttons, middle_chords, on_canvas: self.on_canvas, lost };
+        let observed = Observed { buttons, on_canvas: self.on_canvas, lost };
         if buttons == 0 {
             self.on_canvas = false;
         }
@@ -251,15 +241,11 @@ impl Tracker {
 /// always added; presses only for buttons that went down on the canvas.
 pub fn corrections(down: [bool; NUM_POINTER_BUTTONS], events: &[Event], observed: Observed, pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
     let mut down = down;
-    let mut unseen = observed.middle_chords & !observed.buttons;
     let mut pos = pos;
     for event in events {
         match event {
             Event::PointerButton { button, pressed, pos: at, .. } => {
                 down[*button as usize] = *pressed;
-                if matches!(button, PointerButton::Primary | PointerButton::Secondary) {
-                    unseen &= !(1 << *button as usize);
-                }
                 pos = *at;
             }
             Event::PointerMoved(at) => pos = *at,
@@ -284,16 +270,6 @@ pub fn corrections(down: [bool; NUM_POINTER_BUTTONS], events: &[Event], observed
         };
         out.push(Event::PointerButton { pos, button, pressed, modifiers });
     }
-    // Only replay a missing pair. A press delivered in a previous frame needs only its
-    // normal release. A tap already in the raw input must not become a double click.
-    for button in [PointerButton::Primary, PointerButton::Secondary] {
-        let bit = button as usize;
-        if unseen & (1 << bit) != 0 && !down[bit] {
-            for pressed in [true, false] {
-                out.push(Event::PointerButton { pos, button, pressed, modifiers });
-            }
-        }
-    }
     out
 }
 
@@ -305,14 +281,9 @@ pub fn egui_down(ctx: &egui::Context) -> [bool; NUM_POINTER_BUTTONS] {
 
 #[cfg(target_arch = "wasm32")]
 /// Add the button events egui is missing to hold what the browser holds.
-pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput, chord_release: bool) {
+pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput) {
     let mut tracker = tracker.borrow_mut();
-    let Some(mut observed) = tracker.take() else { return };
-    // Only the presets that use a release to change mode need these otherwise invisible
-    // taps. Other mappings must not get extra clicks or context menus.
-    if !chord_release {
-        observed.middle_chords = 0;
-    }
+    let Some(observed) = tracker.take() else { return };
     let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();
     let modifiers = ctx.input(|i| i.modifiers);
     let fixes = corrections(egui_down(ctx), &raw.events, observed, pos, modifiers);
@@ -527,30 +498,6 @@ mod tests {
         Happened::Pointer { buttons, down_on_canvas }
     }
 
-    #[test]
-    fn a_tap_during_a_middle_drag_survives_two_pointer_moves_in_one_frame() {
-        for side in [PointerButton::Primary, PointerButton::Secondary] {
-            let mut t = Tracker::default();
-            let (down, _) = frame(&mut t, NONE, &[press(PointerButton::Middle, true)], pointer(MIDDLE, true));
-            let both = pointer(MIDDLE | (1 << side as usize), false);
-            let tap = [press(side, true), press(side, false)];
-            // Even the first press may have to be supplied by the tracker. It comes first.
-            let mut first = Tracker::default();
-            first.note(pointer(MIDDLE, true));
-            first.note(both);
-            let (_, fixes) = frame(&mut first, NONE, &[], pointer(MIDDLE, false));
-            assert_eq!(fixes, [press(PointerButton::Middle, true), tap[0].clone(), tap[1].clone()]);
-            t.note(both);
-            let (after, fixes) = frame(&mut t, down, &[], pointer(MIDDLE, false));
-            assert_eq!(fixes, tap);
-            assert_eq!(after, down);
-            t.note(both);
-            assert!(frame(&mut t, down, &tap, pointer(MIDDLE, false)).1.is_empty());
-            t.note(both);
-            assert_eq!(frame(&mut t, down, &[], Happened::Lost).1, [press(PointerButton::Middle, false)]);
-        }
-    }
-
     /// Right, then left, held together; right let go, then left. The browser fires pointerdown
     /// (right), pointermove (buttons 3), pointermove (buttons 1), pointerup (left), so eframe
     /// says only "right down" and "left up": egui kept right held for good.
@@ -676,9 +623,7 @@ mod tests {
         assert!(fixes.is_empty() && down == NONE, "{fixes:?}");
         assert_eq!(t.take(), None, "an observation is used once");
         let touch_held = held(&[PointerButton::Primary]);
-        assert!(
-            corrections(touch_held, &[], Observed { buttons: 1, middle_chords: 0, on_canvas: false, lost: false }, P, Modifiers::NONE).is_empty()
-        );
+        assert!(corrections(touch_held, &[], Observed { buttons: 1, on_canvas: false, lost: false }, P, Modifiers::NONE).is_empty());
     }
 
     /// The tracker asks for a frame only when the held buttons change.
