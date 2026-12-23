@@ -932,14 +932,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     if m.trace && !applying && !closed && action != ui_kit::Action::Cancel && action != ui_kit::Action::Ok {
         update_trace(app, ctx, &mut m, &c);
     }
-    if let Some(p) = edit
-        && app.run("canvas.edit", p).is_ok()
-    {
-        // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
+    if let Some(p) = edit {
+        m.start.follow_undo(&app.session.undo);
+        if app.run("canvas.edit", p).is_ok() {
+            // One undo step for the whole edit.
+            m.start.fold(&mut app.session.undo);
         }
     }
     match follow {
@@ -1133,7 +1130,7 @@ pub(crate) fn cancel_drag(app: &mut SolveApp) -> bool {
     if drag_step_on_top(&app.session.undo, &drag) && app.run("edit.undo", json!({})).is_ok() {
         app.session.redo = drag.redo;
     }
-    panel.depth = app.session.undo.len();
+    panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
     app.tree.canvas_panel = Some(panel);
     // This Esc has cancelled something: the Edit Canvas card stays open (`panel`).
     app.esc_handled = true;
@@ -1158,7 +1155,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         }
         let owned = panel.dragging.take().is_some() || panel.edit_drag.take().is_some();
         if owned {
-            panel.depth = app.session.undo.len();
+            panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
         }
         app.tree.canvas_panel = Some(panel);
         return owned;
@@ -1252,7 +1249,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         // The drag's step is gone from the top (an Undo during the drag took it back): the drag
         // ends, so the rest of it never edits inside the step of the edit made before it.
         panel.edit_drag = None;
-        panel.depth = app.session.undo.len();
+        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
         app.tree.canvas_panel = Some(panel);
         return true;
     }

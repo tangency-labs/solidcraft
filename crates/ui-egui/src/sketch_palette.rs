@@ -231,7 +231,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     };
     let rest: Vec<String> = curves.iter().filter(|c| !lines.contains(c)).cloned().collect();
     // Part of the drawing's own undo step.
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     if !lines.is_empty() {
         let line_type = if m == 3 { "sketch.infinite" } else { "sketch.centerline" };
         let _ = app.session.execute(line_type, &json!({ "curves": lines, "value": true }));
@@ -239,7 +239,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
     }
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
@@ -249,9 +249,9 @@ pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
         return;
     }
     let Some(sketch) = app.session.active_sketch else { return };
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// Selected curves of the active sketch.

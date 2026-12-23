@@ -553,6 +553,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
         steps: snap.steps,

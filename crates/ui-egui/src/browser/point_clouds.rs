@@ -27,13 +27,13 @@ use range_track::{Part, Track, range_track};
 /// Filters the GPU applies; the others are kept but not drawn.
 pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 
-/// The Edit Point Cloud card: the cloud, the undo depth when it opened, what it worked out once
+/// The Edit Point Cloud card: the cloud, where the undo history was when it opened, what it worked out once
 /// for the cloud's data (the automatic height range, the number of dots), its tracks' bars, and
 /// a filter playing.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
     pub cloud: ObjectId,
-    pub(crate) depth: usize,
+    pub(crate) start: crate::undo_merge::GestureStart,
     auto: Option<(usize, [u64; 16], Option<[f64; 2]>)>,
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
@@ -101,7 +101,14 @@ impl Play {
 
 impl CloudPanel {
     pub fn new(app: &SolveApp, cloud: ObjectId) -> Self {
-        CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
+        CloudPanel {
+            cloud,
+            start: crate::undo_merge::GestureStart::of(&app.session.undo),
+            auto: None,
+            dots: None,
+            tracks: Tracks::default(),
+            play: None,
+        }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
     /// change.
@@ -575,14 +582,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     if reload {
         crate::network_prompt::reload_cloud(app, c.id, &c.source);
     }
-    if let Some(p) = edit
-        && app.run("pointcloud.edit", p).is_ok()
-    {
-        // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
+    if let Some(p) = edit {
+        m.start.follow_undo(&app.session.undo);
+        if app.run("pointcloud.edit", p).is_ok() {
+            // One undo step for the whole edit.
+            m.start.fold(&mut app.session.undo);
         }
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
