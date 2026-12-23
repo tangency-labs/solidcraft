@@ -951,9 +951,50 @@ fn skins_meet(
             }
             let crossing =
                 faces_cross_transversally_inside(kernel, built, *m, s1, bm, *u, s2, bu, tol, &at)?;
-            if crossing != Some(false) {
+            if crossing != Some(false)
+                || lies_on(kernel, built, (*m, s1), (*u, s2), tol)?
+                || lies_on(kernel, built, (*u, s2), (*m, s1), tol)?
+            {
                 return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a point inside face `f` of `built` lies on face `g`, looked for on a grid over `f`'s
+/// domain: two faces that lie on each other, or touch there, whatever kinds their surfaces are.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the face queries.
+fn lies_on(
+    kernel: &Kernel,
+    built: &mut Brep,
+    (f, on_f): (FaceId, &Surface),
+    (g, on_g): (FaceId, &Surface),
+    tol: f64,
+) -> Result<bool> {
+    let (dom_f, dom_g) = (built.face(f)?.uv_domain, built.face(g)?.uv_domain);
+    let at = [0.03, 0.17, 0.37, 0.61, 0.83, 0.97];
+    let (us, vs) = (dom_f.u_interval(), dom_f.v_interval());
+    let grid = at.map(|x| at.map(|y| Point2::new(us.evaluate(x), vs.evaluate(y))));
+    for uv in grid.into_iter().flatten() {
+        kernel.check_cancelled(OP_WINDING)?;
+        if ignored(face_classify_uv(kernel, built, f, uv))? != Some(PointClassType::Face) {
+            continue;
+        }
+        let Some(p) = ignored(on_f.evaluate_point(kernel, uv))? else {
+            continue;
+        };
+        let Some(other) = curve_uv(kernel, None, on_g, &dom_g, 0.0, p)? else {
+            continue;
+        };
+        let near = ignored(on_g.evaluate_point(kernel, other))?;
+        if near.is_none_or(|q| p.distance(q) > tol) {
+            continue;
+        }
+        if ignored(face_classify_uv(kernel, built, g, other))? == Some(PointClassType::Face) {
+            return Ok(true);
         }
     }
     Ok(false)
