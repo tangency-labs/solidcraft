@@ -2073,27 +2073,17 @@ fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
     let snap = edge_snap(&doc, &st, 0, pick, None, None).unwrap();
     let component = doc.add_component(Some("Follower"), 0).unwrap();
     let occurrence = doc.occurrence_of(component).unwrap().id;
-    let joint = Joint {
-        id: 1,
-        name: "J1".into(),
-        kind: JointKind::Revolute,
-        a: JointOrigin::new(0, snap.clone()),
-        b: JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        values: vec![0.0],
-        limits: vec![None],
-        flip: false,
-        offset: 0.0,
-        angle: 0.0,
-        suppressed: false,
-        exprs: Default::default(),
-        offset_xy: [0.0; 2],
-        captured: None,
-        base_values: None,
-        base_exprs: Vec::new(),
-        starts_at: None,
-        constraint: None,
-        dynamics: Vec::new(),
-    };
+    // As a design saves it, so a field it does not name has its default.
+    let joint: Joint = serde_json::from_value(json!({
+        "id": 1,
+        "name": "J1",
+        "kind": "revolute",
+        "a": JointOrigin::new(0, snap.clone()),
+        "b": JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        "values": [0.0],
+        "limits": [null],
+    }))
+    .unwrap();
     doc.assembly.joints.push(joint);
     let solution = solve(&doc, &st);
     assert!(solution.errors.is_empty(), "{:?}", solution.errors);
