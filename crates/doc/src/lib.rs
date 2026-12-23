@@ -107,6 +107,8 @@ pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
 pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;

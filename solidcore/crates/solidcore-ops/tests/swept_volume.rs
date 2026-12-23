@@ -17,8 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_framed,
-    swept_volume_moved, Motion, Moves, PathPiece,
+    screw_cut, swept_parts, swept_volume, swept_volume_along, swept_volume_along_curve,
+    swept_volume_direct, swept_volume_framed, swept_volume_moved, Motion, Moves, PathPiece,
 };
 use solidcore_ops::{
     affine, blend, make_box, make_cylinder, make_sphere, make_torus, Blend, Body, Corners, Error,
@@ -2893,6 +2893,11 @@ fn a_standing_ring_moved_a_little_is_whole() {
         (3.0, 1.0, vec![0.1, 0.2, 0.3, 0.5, 1.0, 2.5]),
         (2.0, 0.419, vec![0.4]),
         (3.0, 1.128, vec![0.6]),
+        // moves of about 1% of the ring: straight down, the union of what the halves sweep loses
+        // one of them and is refused
+        (3.0, 0.898, vec![0.032]),
+        (2.0, 0.865, vec![0.0276]),
+        (3.0, 1.172, vec![0.0359]),
     ] {
         for (name, ring) in [("revolved", revolved(big, r)), ("turned", turned(big, r))] {
             for &l in &lengths {
@@ -2913,9 +2918,48 @@ fn a_standing_ring_moved_a_little_is_whole() {
             }
         }
     }
-    println!("rings built {built} of 48");
+    println!("rings built {built} of 66");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 20, "{built} of 48 built");
+    assert!(built >= 63, "{built} of 66 built");
+}
+
+/// A slide that only another way round builds: `swept_volume_direct` refuses it, so a search that
+/// asks for many slides goes on to `swept_parts` at once, and builds what joins directly the same.
+#[test]
+fn a_slide_that_does_not_join_directly_is_refused_directly() {
+    all_fixes();
+    let circle = Curve::Arc {
+        center: [0.0, 3.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: TAU,
+    };
+    let ring = revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let little = Motion::Slide {
+        by: [0.0, 0.3, 0.0],
+    };
+    // 66.4156: see `a_standing_ring_moved_a_little_is_whole`
+    let v = swept_volume(&ring, &little).unwrap().volume(1e-10).unwrap();
+    assert!((v - 66.415_574_118).abs() < 1e-6 * v, "{v}");
+    let refused = swept_volume_direct(&ring, &little);
+    assert!(
+        matches!(&refused, Err(Error::Unsupported(why)) if why.contains("could not be joined")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(swept_parts(&ring, &little).unwrap().len() > 1);
+    // 4RrL + πr²L + π(2R²r + πRr² + 4r³/3), longer than the ring is wide
+    let far = Motion::Slide {
+        by: [0.0, 9.0, 0.0],
+    };
+    let whole = 108.0 + 9.0 * PI + PI * (18.0 + 3.0 * PI + 4.0 / 3.0);
+    let v = swept_volume_direct(&ring, &far)
+        .unwrap()
+        .volume(1e-10)
+        .unwrap();
+    assert!((v - whole).abs() < 1e-6 * whole, "{v}");
 }
 
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
