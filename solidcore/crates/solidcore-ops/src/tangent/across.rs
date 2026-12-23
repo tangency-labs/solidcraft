@@ -9,6 +9,10 @@
 //! across every joining edge, so a geodesic reaching such an edge goes on along the next face
 //! from the same point in the same direction.
 //!
+//! It is walked once for all that is asked on it ([`SmoothFaces`]): deciding which edges are smooth
+//! costs far more than a geodesic does, and an offset cut where geodesics leave asks hundreds of
+//! times.
+//!
 //! **The offset** ([`offset_across_faces`]): the kernel's
 //! `solidcore::curve::geodesic_across::geodesic_offset_across` over the region's faces, each
 //! joined to those across its smooth edges, read against the caller's trims (`on_face`): the
@@ -43,7 +47,7 @@ use solidcore_record::brep::{check_curve, check_interval, Budget, Curve, Invalid
 
 use super::{angle_ok, face_walk, index_of, Smooth};
 use crate::curve::OffsetSide;
-use crate::session::with_body;
+use crate::session::{read_body, with_body};
 use crate::sweep::coord_ok;
 use crate::{Body, Error, Order, Result};
 
@@ -107,6 +111,102 @@ pub struct AcrossOffset {
     pub ends: Vec<StationEnd>,
     /// Some station's geodesic went on across a smooth edge onto another face.
     pub crossed: bool,
+}
+
+/// A face and those joined to it across smooth edges (the region of the module notes), read from the
+/// body once for every offset asked on them.
+#[derive(Debug)]
+pub struct SmoothFaces {
+    /// A copy of the body, whose faces' surfaces the geodesics run on.
+    body: Body,
+    /// The faces, in the walk's order.
+    faces: Vec<FaceId>,
+    /// Which of `faces` each is joined to across a smooth edge.
+    joined: Vec<Vec<usize>>,
+    /// Their record indices in the body it was asked of.
+    members: Vec<usize>,
+}
+
+impl SmoothFaces {
+    /// The region of face `face` of `body` (record indices through `order`) at `angle` radians.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an angle not strictly between 0 and a right angle, or a face index
+    /// past the order or with no surface; the kernel's refusals as for
+    /// [`super::tangent_face_chain_ordered`].
+    pub fn of(body: &Body, order: &Order, face: usize, angle: f64) -> Result<Self> {
+        if !angle_ok(angle) {
+            return Err(Error::Argument);
+        }
+        let (copy, mapped) = body.copy_with_order(order)?;
+        let (faces, joined, members) = with_body("smooth_faces", &copy, |k, b| {
+            let Some(&f0) = mapped.faces.get(face) else {
+                return Ok(Err(Error::Argument));
+            };
+            let mut smooth = Smooth {
+                known: BTreeMap::new(),
+            };
+            let ids = region(k, b, f0, &mapped.edges, &mut smooth, angle)?;
+            let mut joined = vec![Vec::new(); ids.len()];
+            // a face alone is joined to none
+            let several = ids.iter().zip(&mut joined).filter(|_| ids.len() > 1);
+            for (&f, joined) in several {
+                for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+                    let across = solidcore::query::edge::edge_faces(b, e)?;
+                    if across.len() != 2
+                        || !matches!(smooth.of(k, b, e, angle)?, Some(Tangency::Tangent))
+                    {
+                        continue;
+                    }
+                    for g in across.into_iter().filter(|&g| g != f) {
+                        if let Some(j) = index_of(&ids, g).filter(|j| !joined.contains(j)) {
+                            joined.push(j);
+                        }
+                    }
+                }
+            }
+            let members: Option<Vec<usize>> =
+                ids.iter().map(|&f| index_of(&mapped.faces, f)).collect();
+            Ok(members
+                .map(|members| (ids, joined, members))
+                .ok_or(Error::Argument))
+        })??;
+        Ok(Self {
+            body: copy,
+            faces,
+            joined,
+            members,
+        })
+    }
+
+    /// The faces, record indices, the one the region was asked of first.
+    #[must_use]
+    pub fn members(&self) -> &[usize] {
+        &self.members
+    }
+
+    /// The faces, which each is joined to and their record indices, with the one of record index
+    /// `face` first, as the kernel takes them. None where it is not among them.
+    fn from_face(&self, face: usize) -> Option<(Vec<FaceId>, Vec<Vec<usize>>, Vec<usize>)> {
+        let first = self.members.iter().position(|&m| m == face)?;
+        let others = (0..self.members.len()).filter(|&i| i != first);
+        let order: Vec<usize> = std::iter::once(first).chain(others).collect();
+        let at = |i: &usize| order.iter().position(|o| o == i);
+        let joined = order.iter().filter_map(|&i| self.joined.get(i));
+        Some((
+            order
+                .iter()
+                .filter_map(|&i| self.faces.get(i).copied())
+                .collect(),
+            joined
+                .map(|to| to.iter().filter_map(at).collect())
+                .collect(),
+            order
+                .iter()
+                .filter_map(|&i| self.members.get(i).copied())
+                .collect(),
+        ))
+    }
 }
 
 /// The kernel faces of `face`'s region (module notes), `face` first.
@@ -232,65 +332,58 @@ pub fn boundary_chain(
     })?
 }
 
-/// `curve` over `range` of its record parameter, lying on face `face` of `body` (record indices
-/// through `order`), offset `distance` along the surface to `side` (about the face's surface's
-/// own normal, as [`crate::curve::offset_on_surface_over`]) and on across the edges where the
-/// faces meet within `angle` radians (module notes), within `tolerance`. `on_face(f, p)` says
+/// `curve` over `range` of its record parameter, lying on face `face` of the region `on` (a record
+/// index), offset `distance` along the surface to `side` (about the face's surface's own normal, as
+/// [`crate::curve::offset_on_surface_over`]) and on across the smooth edges (module notes), within
+/// `tolerance`. `on_face(f, p)` says
 /// whether the point `p` lies on face `f` (record index) within its trims: each leg is read
 /// against it, so a geodesic that runs over a trim (a hole) leaves.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance or a tolerance not finite and positive, a distance past the
-/// coordinate bound, an angle not strictly between 0 and a right angle, a traced intersection
-/// curve, a curve or range the record or the kernel's constructors refuse, or a face index past
-/// the order or with no surface; [`Error::OffsetPastTolerance`] for a fit still past `tolerance`
+/// coordinate bound, a traced intersection curve, a curve or range the record or the kernel's
+/// constructors refuse, or a face not in the region; [`Error::OffsetPastTolerance`] for a fit still past `tolerance`
 /// at the most stations; [`Error::Record`] for an offset the record cannot hold; the kernel's
 /// refusals otherwise (a geodesic leaving the region, a station off the face, a singular
 /// surface, an offset folding over itself, a geodesic running over more than [`MAX_LEGS`]
 /// faces).
 #[allow(clippy::too_many_arguments)]
 pub fn offset_across_faces(
-    body: &Body,
-    order: &Order,
+    on: &SmoothFaces,
     face: usize,
     curve: &Curve,
     range: [f64; 2],
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
-    angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
 ) -> Result<AcrossOffset> {
     offset_across_faces_legs(
-        body, order, face, curve, range, distance, side, tolerance, angle, on_face, MAX_LEGS,
+        on, face, curve, range, distance, side, tolerance, on_face, MAX_LEGS,
     )
 }
 
 /// [`offset_across_faces`] with at most `max_legs` legs to a geodesic.
 #[allow(clippy::too_many_arguments)]
 fn offset_across_faces_legs(
-    body: &Body,
-    order: &Order,
+    on: &SmoothFaces,
     face: usize,
     curve: &Curve,
     range: [f64; 2],
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
-    angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
     max_legs: usize,
 ) -> Result<AcrossOffset> {
     let made = across_faces(
-        body,
-        order,
+        on,
         face,
         curve,
         range,
         distance,
         side,
         tolerance,
-        angle,
         on_face,
         max_legs,
         Ask::Offset,
@@ -312,8 +405,7 @@ fn offset_across_faces_legs(
 /// parameter outside the offset's own interval.
 #[allow(clippy::too_many_arguments)]
 pub fn ends_across_faces(
-    body: &Body,
-    order: &Order,
+    on: &SmoothFaces,
     face: usize,
     curve: &Curve,
     range: [f64; 2],
@@ -321,19 +413,16 @@ pub fn ends_across_faces(
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
-    angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
 ) -> Result<Vec<Option<StationEnd>>> {
     let told = across_faces(
-        body,
-        order,
+        on,
         face,
         curve,
         range,
         distance,
         side,
         tolerance,
-        angle,
         on_face,
         MAX_LEGS,
         Ask::Ends(params),
@@ -352,27 +441,23 @@ pub fn ends_across_faces(
 /// As [`offset_across_faces`], but the fit's: a geodesic leaving the region above all.
 #[allow(clippy::too_many_arguments)]
 pub fn stays_across_faces(
-    body: &Body,
-    order: &Order,
+    on: &SmoothFaces,
     face: usize,
     curve: &Curve,
     range: [f64; 2],
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
-    angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
 ) -> Result<()> {
     across_faces(
-        body,
-        order,
+        on,
         face,
         curve,
         range,
         distance,
         side,
         tolerance,
-        angle,
         on_face,
         MAX_LEGS,
         Ask::Stays,
@@ -398,25 +483,23 @@ enum Told {
     Ends(Vec<Option<StationEnd>>),
 }
 
-/// The set-up [`offset_across_faces`], [`stays_across_faces`] and [`ends_across_faces`] share: the
-/// region's faces and which are joined, then what is asked.
+/// What [`offset_across_faces`], [`stays_across_faces`] and [`ends_across_faces`] share: the checks
+/// of what is asked, then the asking.
 #[allow(clippy::too_many_arguments)]
 fn across_faces(
-    body: &Body,
-    order: &Order,
+    on: &SmoothFaces,
     face: usize,
     curve: &Curve,
     range: [f64; 2],
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
-    angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
     max_legs: usize,
     ask: Ask<'_>,
 ) -> Result<Told> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
-    if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) || !angle_ok(angle) {
+    if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
         return Err(Error::Argument);
     }
     if matches!(curve, Curve::SurfaceIntersection { .. })
@@ -430,55 +513,26 @@ fn across_faces(
         OffsetSide::Left => Side::Left,
         OffsetSide::Right => Side::Right,
     };
-    let (copy, mapped) = body.copy_with_order(order)?;
-    with_body("offset_across_faces", &copy, |k, b| {
-        let Some(&f0) = mapped.faces.get(face) else {
-            return Ok(Err(Error::Argument));
-        };
-        let mut smooth = Smooth {
-            known: BTreeMap::new(),
-        };
-        let ids = region(k, b, f0, &mapped.edges, &mut smooth, angle)?;
-        // which region faces each is joined to across a smooth edge
-        let mut joined = vec![Vec::new(); ids.len()];
-        for (i, &f) in ids.iter().enumerate() {
-            for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
-                let across = solidcore::query::edge::edge_faces(b, e)?;
-                if across.len() != 2
-                    || !matches!(smooth.of(k, b, e, angle)?, Some(Tangency::Tangent))
-                {
-                    continue;
-                }
-                for g in across {
-                    if let Some(j) = index_of(&ids, g) {
-                        if j != i && !joined.get(i).is_some_and(|l: &Vec<usize>| l.contains(&j)) {
-                            if let Some(l) = joined.get_mut(i) {
-                                l.push(j);
-                            }
-                        }
-                    }
-                }
-            }
+    let Some((ids, joined, records)) = on.from_face(face) else {
+        return Err(Error::Argument);
+    };
+    read_body("offset_across_faces", &on.body, |k, b| {
+        let mut faces = Vec::new();
+        for &f in &ids {
+            let data = b.face(f)?;
+            let Some(surface) = data.surface.as_ref() else {
+                return Ok(Err(Error::Argument));
+            };
+            faces.push((surface, data.uv_domain));
         }
         let made = match from_parameters(k, &record, range) {
             Ok(made) => made,
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
             Err(e) => return Err(e),
         };
-        let b: &Brep = b;
-        let mut faces = Vec::new();
-        let mut records = Vec::new();
-        for &f in &ids {
-            let data = b.face(f)?;
-            let (Some(surface), Some(r)) = (data.surface.as_ref(), index_of(&mapped.faces, f))
-            else {
-                return Ok(Err(Error::Argument));
-            };
-            faces.push((surface, data.uv_domain));
-            records.push(r);
-        }
         // the caller reads its faces by record index
-        let on = |i: usize, p: Point3| records.get(i).is_some_and(|&r| on_face(r, [p.x, p.y, p.z]));
+        let held =
+            |i: usize, p: Point3| records.get(i).is_some_and(|&r| on_face(r, [p.x, p.y, p.z]));
         // a station's end with its face's record index
         let told = |e: &solidcore::curve::geodesic_across::StationEnd| {
             records.get(e.face).map(|&face| StationEnd {
@@ -498,7 +552,7 @@ fn across_faces(
                 params,
                 &faces,
                 &joined,
-                &on,
+                &held,
                 distance,
                 side,
                 tolerance,
@@ -514,7 +568,7 @@ fn across_faces(
                 &made.interval,
                 &faces,
                 &joined,
-                &on,
+                &held,
                 distance,
                 side,
                 tolerance,
@@ -529,7 +583,7 @@ fn across_faces(
             &made.interval,
             &faces,
             &joined,
-            &on,
+            &held,
             distance,
             side,
             tolerance,

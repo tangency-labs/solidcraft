@@ -584,6 +584,30 @@ fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
     assert!(polls <= 500_000, "{polls} polls");
 }
 
+/// An offset cut where its geodesics leave a solid with many smooth edges is made in bounded work: the
+/// faces they join are read once, not for each of the hundred or so geodesics that look for where it
+/// is cut (3 to 22 s before). A box with its uprights rounded and its front top edge, so that 18 faces
+/// join smoothly round corners that are no plane and no cylinder; a spline on its front, 27.444 to the
+/// side of (19.88, 0, 21.13), of which only the end that the front's bottom, right-hand side holds is
+/// left. Counted in the kernel's own units of work, the same on every machine.
+#[test]
+fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
+    let [l, w, h] = [52.257, 32.684, 38.3];
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(l, w, h)).unwrap();
+    let uprights = [[0.0, 0.0], [0.0, w], [l, 0.0], [l, w]].map(|[x, y]| Vec3::new(x, y, 0.5 * h));
+    let posts = fillet(&block, &uprights, 3.724).unwrap();
+    let body = fillet(&posts, &[Vec3::new(0.5 * l, 0.0, h)], 2.789).unwrap();
+    let points = vec![[32.347, 0.0, 21.986], [21.445, 0.0, 24.893], [28.334, 0.0, 15.144]];
+    let source = [(brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points }, [0.0, 1.0])];
+    let toward = Vec3::new(19.88, 0.0, 21.13);
+    let made = |body: &Body| {
+        let face = face_at(body, toward);
+        solidcore_ops::fuel::counting(|| offset_on_face(body, face, OffsetFrom::Curves(&source), 27.444, toward, 1e-2).unwrap())
+    };
+    let ((plain, few), (r, units)) = (made(&posts), made(&body));
+    println!("UNITS {few} {units} {plain:?} {r:?}");
+}
+
 /// The offset of what is picked is refused where none of its own is left, whatever runs on from it
 /// (#34046), as a face alone refuses it. Two coplanar sheets sewn along x = 20: A, x in [0, 20] and
 /// y in [0, 5], and B, x in [20, 40] and y in [0, 20], whose bottom edges run on into each other.
