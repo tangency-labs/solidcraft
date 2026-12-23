@@ -3086,37 +3086,58 @@ fn plate_with_a_symmetric_pocket() -> Session {
     s
 }
 
-/// The pocket plate with one of its lower corners rounded at 2: the plate, 40 × 80 × 10, less the
-/// pocket, (24 + 12) / 2 × 60 × 2, is 29840. At a lower corner the pocket's angle θ has
+/// The pocket plate with `rounded_corners` of its lower corners rounded at `radius`: the plate,
+/// 40 × 80 × 10, less the pocket, (24 + 12) / 2 × 60 × 2, is 29840. At a lower corner the pocket's angle θ has
 /// cos θ = 6 / √3636 = 1 / √101, and a round of radius r there fills r² (cot(θ/2) − (π − θ) / 2)
 /// of the section, with cot(θ/2) = sin θ / (1 − cos θ) = (√101 + 1) / 10, along a depth of 2.
-fn pocket_plate_volume(rounded_corners: f64) -> f64 {
+fn pocket_plate_volume(radius: f64, rounded_corners: f64) -> f64 {
     let theta = (1.0 / 101.0_f64.sqrt()).det_acos();
-    let section = 4.0 * ((101.0_f64.sqrt() + 1.0) / 10.0 - (std::f64::consts::PI - theta) / 2.0);
+    let section = radius * radius * ((101.0_f64.sqrt() + 1.0) / 10.0 - (std::f64::consts::PI - theta) / 2.0);
     29840.0 + rounded_corners * section * 2.0
 }
 
 /// #37045: a fillet mirrored or patterned onto a corner that already has its own round was applied
-/// to the nearest other edge, an arc of that round. It is refused, naming the fillet, and the part
-/// stays as it was.
+/// to the nearest other edge. It is refused, naming the fillet, and the part stays as it was; also
+/// for a round small enough that its faces pass 0.15 from the old corner.
 #[test]
 fn a_fillet_copied_onto_a_rounded_corner_is_refused_and_rounds_no_other_edge() {
-    let mut s = plate_with_a_symmetric_pocket();
-    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[12, -4, 10]], "radius": "2"}));
-    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
     let copies = [
         ("solid.mirror", json!({"plane": "YZ", "features": ["Fillet2"]}), "mirrored"),
         ("solid.pattern.rectangular", json!({"features": ["Fillet2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24}), "patterned"),
     ];
-    for (command, params, verb) in copies {
-        let why = s.execute(command, &params).unwrap_err().to_string();
-        let position = format!("the {verb} position of its edge");
-        for part in ["Fillet2 has no edge at (12.000, -4.000, 10.000) to round", position.as_str(), "may already be rounded"] {
-            assert!(why.contains(part), "{command}, {part}: {why}");
+    for radius in [2.0, 0.3] {
+        let mut s = plate_with_a_symmetric_pocket();
+        run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[12, -4, 10]], "radius": radius}));
+        run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": radius}));
+        for (command, params, verb) in &copies {
+            let why = s.execute(command, params).unwrap_err().to_string();
+            let position = format!("the {verb} position of its edge");
+            for part in ["Fillet2 has no edge at (12.000, -4.000, 10.000) to round", position.as_str(), "may already be rounded"] {
+                assert!(why.contains(part), "{command} at {radius}, {part}: {why}");
+            }
+            let v = volume(&mut s);
+            assert!((v - pocket_plate_volume(radius, 2.0)).abs() < 1e-3, "{command} at {radius}: {v}");
         }
-        let v = volume(&mut s);
-        assert!((v - pocket_plate_volume(2.0)).abs() < 1e-3, "{command}: {v}");
     }
+}
+
+/// #37045: a copied round of a circular rim still builds where the image is that of another rim.
+/// The plate 60 × 20 × 10 has two holes of radius R = 5 made apart, 30 apart. A round of radius
+/// r = 1 on a rim takes off a square of side r less a quarter disc centred at its far corner,
+/// turned about the hole's axis: by Pappus, 2π (r² (R + r / 2) − (π r² / 4)(R + r − 4r / 3π)).
+#[test]
+fn a_patterned_round_of_a_hole_rim_rounds_the_other_holes_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -10, 0]}));
+    for x in [15, -15] {
+        run(&mut s, "solid.hole", json!({"position": [x, 0, 10], "diameter": 10, "depth": 10}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Fillet1"], "axis": {"dir": [0, 0, 1]}, "count": 2}));
+    let round = 2.0 * PI * (5.5 - PI / 4.0 * (6.0 - 4.0 / (3.0 * PI)));
+    let want = 12000.0 - 500.0 * PI - 2.0 * round;
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
 /// #37045: the same mirror onto a corner still sharp rounds it.
@@ -3126,7 +3147,7 @@ fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
     run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
     run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Fillet1"]}));
     let v = volume(&mut s);
-    assert!((v - pocket_plate_volume(2.0)).abs() < 1e-3, "{v}");
+    assert!((v - pocket_plate_volume(2.0, 1.0)).abs() < 1e-3, "{v}");
 }
 
 /// #37045: `mirror-onto-rounded-corner-0.69.0.sc`, saved by the 0.69.0 release, holds the mirror of

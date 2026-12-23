@@ -25686,22 +25686,37 @@ fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
     )))
 }
 
+/// Whether the edge a blend takes at each of `at` on `mb` ([`kernel::blend_edges`]) runs through
+/// it: its own curve, not a polyline, lies within the body's and that edge's tolerance of the
+/// point, and the rounding of moving it there.
+fn copied_edges_at(mb: &ModelBody, at: &[Vec3]) -> Result<bool> {
+    let edges = kernel::blend_edges(&mb.body, at)?;
+    for (p, e) in at.iter().zip(edges) {
+        let allowed = mb.body.tolerance() + mb.body.edge_tolerance(e).unwrap_or(0.0) + 1e-12 * (1.0 + p.len());
+        if kernel::edge_distance(&mb.body, e, *p)?.is_none_or(|d| d > allowed) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A copy of a fillet or chamfer copied without the geometry it blends rounds the image of its
-/// edge and no other: each moved pick `at` must have an edge of `mb` running through it, or the
-/// copy is refused. The kernel's own pick takes the nearest edge within a twentieth of the body's
-/// size, which where the image is already blended is another edge (#37045).
+/// edge and no other: each moved pick `at` must have an edge of `mb` running through it
+/// ([`copied_edges_at`]), or the copy is refused. The kernel's own pick takes the nearest edge
+/// within a twentieth of the body's size, which where the image is already blended is another
+/// edge (#37045).
 fn require_copied_edges(mb: &ModelBody, at: &[Vec3], src: &Feature, f: &Feature) -> Result<()> {
     if mb.body.is_mesh() {
         return Ok(());
     }
-    match at.iter().find(|p| edge_through(mb, **p).is_none()) {
-        Some(p) => Err(copied_edge_missing(
-            DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))),
-            src,
-            f,
-        )),
-        None => Ok(()),
+    for p in at {
+        // A pick near no edge is refused by the kernel, and worded as one off its edge is.
+        if !copied_edges_at(mb, std::slice::from_ref(p)).map_err(|e| copied_edge_missing(e, src, f))? {
+            let none = format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
+            return Err(copied_edge_missing(DocError::Kernel(solidcraft_kernel::KernelError::Invalid(none)), src, f));
+        }
     }
+    Ok(())
 }
 
 /// Move a copy using the same record checks as any other transform, with advice for the pattern
@@ -30332,16 +30347,16 @@ fn fillet_copies_together(
             if *target.get_or_insert(ti) != ti {
                 return Ok(false);
             }
-            // A copy with no edge at its image is refused one by one ([`require_copied_edges`]).
-            if exact && st.bodies.get(ti).is_none_or(|b| edge_through(b, q).is_none()) {
-                return Ok(false);
-            }
             moved.push(q);
         }
         copies.push(moved);
     }
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
+    // A copy with no edge at its image is refused one by one ([`require_copied_edges`]).
+    if exact && !copied_edges_at(&before, &copies.concat()).unwrap_or(false) {
+        return Ok(false);
+    }
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
     // Copies whose edges share no face or vertex cannot meet. Copies on one shared face (rims of
     // holes on a plate's top) are blended together too, and their result is kept only where
