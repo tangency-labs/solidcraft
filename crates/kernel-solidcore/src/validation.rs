@@ -83,6 +83,24 @@ pub fn not_recordable() {
     });
 }
 
+/// The validation scope this thread's work runs in, as a kernel that cannot read it takes it (a
+/// kernel library, with its own copy of this crate): its mode, and whether it records under
+/// [`Validation::Off`]. `None` outside [`validating`].
+#[must_use]
+pub fn validating_now() -> Option<(Validation, bool)> {
+    CURRENT.with(|c| c.borrow().as_deref().map(|s| (s.mode, s.record)))
+}
+
+/// A step of such a kernel left its result's check to the end of the feature, as [`step`] notes
+/// a step of this one's: the feature then checks the bodies it keeps ([`check_kept`]).
+pub fn left_for_later() {
+    CURRENT.with(|c| {
+        if let Some(s) = c.borrow().as_deref() {
+            s.deferred.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
 /// The scope this thread's work runs in, to hand to the worker threads it starts.
 pub(crate) fn current() -> Option<Arc<Scope>> {
     CURRENT.with(|c| c.borrow().clone())

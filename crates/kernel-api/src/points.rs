@@ -46,7 +46,7 @@ pub enum EdgeEnd {
 pub struct PointsRefused(pub String);
 
 /// A unit normal with its proved bound: the exact unit normal is within `bound` of `value`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnitNormal {
     /// The unit normal.
     pub value: [f64; 3],
@@ -64,7 +64,7 @@ pub enum PointNormalFace {
 }
 
 /// A point's material class and, on the boundary, its face (by record index) and normal.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ClassifiedPoint {
     /// Inside a material region.
     Inside,

@@ -37,6 +37,9 @@ raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
 # testing the kernel layer's seam only, never in a release build.
 kernel-probe = ["dep:solidcraft-kernel-probe"]
+# Kernels built as dynamic libraries (crates/kernel-dylib, spike): loaded from a `kernels` folder
+# beside the executable and from `--kernel-lib PATH`, offered like a compiled-in kernel. Desktop only.
+kernel-dylib = ["dep:solidcraft-kernel-dylib"]
 # The loopback kernel compiled in, chosen with SOLIDCRAFT_KERNEL=loopback (`cargo xtask
 # kernel-cases --kernel loopback --cli <a build with this>`, the naming corpus on the loopback):
 # for measurement only, never in a release build. `--features solidcraft-kernel/backend-loopback`
@@ -75,6 +78,7 @@ solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
 solidcraft-kernel-probe = { workspace = true, optional = true }
+solidcraft-kernel-dylib = { path = "../../crates/kernel-dylib", optional = true }
 log = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }

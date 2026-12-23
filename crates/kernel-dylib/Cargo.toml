@@ -1,0 +1,27 @@
+[package]
+name = "solidcraft-kernel-dylib"
+description = "Loads a kernel built as a dynamic library (the C ABI of solidcraft-kernel-abi) as a HeldKernel the router asks first: the host side (spike, desktop only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The FFI island (see crates/kernel-abi/Cargo.toml): unsafe only around the table's calls.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+print_stderr = "deny"
+
+[dependencies]
+solidcraft-kernel-abi = { path = "../kernel-abi" }
+# The owned forms of borrowed arguments, as the library reads them.
+solidcraft-kernel-abi-export = { path = "../kernel-abi-export" }
+solidcraft-kernel-api = { workspace = true }
+libloading = "0.8"
+log = { workspace = true }
+# The questions' arguments and answers (the ABI's `query` documents).
+serde = { workspace = true }
+ciborium = { workspace = true }
+# The digest of a library file, as a design built on it records its version.
+sha2 = { workspace = true }

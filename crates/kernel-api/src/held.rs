@@ -57,7 +57,7 @@ pub struct HeldMesh {
 /// and vertices it has and how they bound each other, with no geometry. The router numbers it
 /// into the record's canonical order (`docs/native-brep.md`, "Canonical order") by walking it,
 /// so a kernel's ids and the order of these lists never reach a name.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldTopology {
     /// The regions, the infinite region first.
     pub regions: Vec<HeldRegion>,
@@ -68,14 +68,14 @@ pub struct HeldTopology {
 }
 
 /// A region of a held body: its shells, and whether it is a void.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldRegion {
     pub shells: Vec<HeldShell>,
     pub void: bool,
 }
 
 /// A shell of a held body, in its kernel's ids.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HeldShell {
     /// Faces, each with whether the shell uses it forward, and the loose edges it holds.
     Faces { faces: Vec<(u64, bool)>, wires: Vec<u64> },
@@ -86,14 +86,14 @@ pub enum HeldShell {
 }
 
 /// A face of a held body: its id and its loops, in the kernel's stored order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldFace {
     pub id: u64,
     pub loops: Vec<HeldLoop>,
 }
 
 /// A loop of a held face.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HeldLoop {
     /// Edges in order round the loop, each with whether the loop runs along it.
     Edges(Vec<(u64, bool)>),
@@ -102,7 +102,7 @@ pub enum HeldLoop {
 }
 
 /// An edge of a held body: its id and its start and end vertices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldEdge {
     pub id: u64,
     pub vertices: [u64; 2],
@@ -114,7 +114,7 @@ pub struct HeldEdge {
 /// its kernel's topology, a solidcore operand's its record indices. The router renumbers it all
 /// into canonical indices through the walk of each body's topology, so no kernel's ids reach a
 /// name. An origin's id must fit a `usize`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HeldHistory {
     /// How many operands the operation had.
     pub operands: usize,
@@ -129,7 +129,7 @@ pub struct HeldHistory {
 /// numbers of an analytic one. Directions are unit vectors; the router checks the numbers (a
 /// radius more than 0, a half-angle between 0 and a right angle, every number finite) and takes
 /// a surface whose numbers are out of range as [`HeldSurface::Other`] where a kind is asked for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HeldSurface {
     /// A plane: a point on it, and its normal out of the material as the face is used.
     Plane { point: [f64; 3], normal: [f64; 3] },
@@ -155,7 +155,7 @@ pub enum HeldSurface {
 /// the axis from `origin` along the unit `normal` up to `top`, the part of it more than
 /// `plane_limit` along `normal`, within the box from `column_min` to `column_max`; each face's
 /// bound is grown by `margin` and the face's own tolerance.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunOnColumn {
     pub origin: [f64; 3],
     pub normal: [f64; 3],
@@ -171,7 +171,7 @@ pub struct RunOnColumn {
 /// ([`HeldTopology`]): the face (where the ray passes through an edge or a vertex, the one of its
 /// faces that turns most toward the ray), the edge or the vertex it passes through, the point on
 /// the ray, the face's outward unit normal there and the distance along the ray.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HeldRayPick {
     pub face: u64,
     pub edge: Option<u64>,
@@ -184,7 +184,7 @@ pub struct HeldRayPick {
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HeldPlane {
     pub origin: [f64; 3],
     pub x: [f64; 3],
@@ -314,7 +314,7 @@ pub trait HeldQueries {
 /// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
 /// constructions read it: its line (a point on it and its unit direction) when it is straight,
 /// its circle (centre, unit axis, radius) when it is one; `None` for what it is not.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeDatum {
     pub line: Option<crate::datum::Line>,
     pub circle: Option<(crate::Vec3, crate::Vec3, f64)>,
@@ -322,7 +322,7 @@ pub struct EdgeDatum {
 
 /// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
 /// `Body::edge_exact` for any body).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeExact {
     /// What the curve is: a line, circle, ellipse, B-spline or NURBS curve, by its own numbers.
     pub curve: Curve,
@@ -343,7 +343,7 @@ impl EdgeExact {
 
 /// A face's surface, exactly, in the exchange form ([`HeldBody::face_exact`], and the router's
 /// `Body::face_exact` for any body): what comparing a free-form face with another reads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceExact {
     /// What the surface is: a plane, cylinder, B-spline or NURBS surface, a blend, by its own
     /// numbers.
@@ -394,7 +394,7 @@ pub struct EdgeTaper {
 }
 
 /// How a tangent chain walks ([`HeldBody::edge_chain`]), angles in radians.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChainAngles {
     /// Edges meeting at a shared vertex at less than this continue one another.
     pub join: f64,
@@ -407,7 +407,7 @@ pub struct ChainAngles {
 }
 
 /// How a morph carries a body from one surface onto another ([`HeldKernel::morph`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HeldMorph {
     /// The direction points are projected along onto the base surface; `None`: closest point
     /// (along the normal).
@@ -494,7 +494,7 @@ pub enum Certainty {
 /// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
 /// which the router tags with the kernel's name. A build reads it back only through that kernel,
 /// and only from the same version of it; any other build replays the design's timeline.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredBody {
     /// The version of the kernel that wrote it.
     pub version: String,
@@ -504,7 +504,7 @@ pub struct StoredBody {
 
 /// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
 /// kind for the curve, not its shape (a straight B-spline is a spline).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HeldCurveKind {
     /// A straight line.
     Line,

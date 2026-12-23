@@ -2143,16 +2143,18 @@ pub fn regions_overlap(_a: &Region2, _b: &Region2, _eps: f64) -> Option<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
-    refused("boolean")
+pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    let (Some(ha), Some(hb)) = (a.held_body(), b.held_body()) else { return refused("boolean") };
+    super::route::ask("boolean", |k| k.boolean(ha, hb, op)).map_or_else(|| refused("boolean"), |r| r.map(|made| made.map(Body::held)))
 }
 
 /// The union of `bodies`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn union_all(_bodies: &[&Body]) -> Result<Body> {
-    refused("union")
+pub fn union_all(bodies: &[&Body]) -> Result<Body> {
+    let Some(held) = super::route::held(bodies) else { return refused("union") };
+    super::route::one("union", |k| k.union_all(&held))
 }
 
 /// A mesh body from triangles (`positions` in mm).
@@ -2250,24 +2252,25 @@ pub fn placed_mesh(_m: &Mesh, _t: &[[f64; 4]; 4]) -> Option<Mesh> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn box_solid(_a: Vec3, _b: Vec3) -> Result<Body> {
-    refused("box")
+pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
+    super::route::one("box", |k| k.primitive(&solidcraft_kernel_api::Primitive::Box { a, b }))
 }
 
 /// A cylinder.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn cylinder(_base: Vec3, _axis: Vec3, _radius: f64, _height: f64) -> Result<Body> {
-    refused("cylinder")
+pub fn cylinder(base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
+    super::route::one("cylinder", |k| k.primitive(&solidcraft_kernel_api::Primitive::Cylinder { base, axis, radius, height }))
 }
 
 /// `body` moved by the affine map `m`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn transform_matrix(_body: &Body, _m: [[f64; 4]; 4]) -> Result<Body> {
-    refused("transform")
+pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    let Some(held) = body.held_body() else { return refused("transform") };
+    held.transformed(m).map_or_else(|| refused("transform"), |r| r.map(Body::held).map_err(KernelError::from))
 }
 
 /// Faces `faces` of `body` offset by `distance`.
@@ -2367,8 +2370,8 @@ pub fn region_reach_lower(_region: &Region2, _from: Vec2, _along: PlaneDirection
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn extrude(_plane: &Plane, _regions: &[Region2], _start: f64, _end: f64) -> Result<Vec<Body>> {
-    refused("extrude")
+pub fn extrude(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<Vec<Body>> {
+    super::route::many("extrude", |k| k.extrude(plane, regions, start, end, solidcraft_kernel_api::ExtrudeSides::AsDrawn))
 }
 
 /// `body` turned by `angle` about `axis` through `origin`, then moved by `translate`.

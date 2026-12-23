@@ -27,6 +27,15 @@ pub fn validating_recorded<R>(mode: Validation, record: bool, f: impl FnOnce() -
     (f(), Recorded::default())
 }
 
+/// The validation scope over this thread's work: the stub keeps none.
+#[must_use]
+pub fn validating_now() -> Option<(Validation, bool)> {
+    None
+}
+
+/// A step of another kernel left its check for later: the stub keeps no scope to mark.
+pub fn left_for_later() {}
+
 /// The caller's work is no longer what the default mode would do: the stub records nothing, so
 /// there is nothing to mark.
 pub fn not_recordable() {}

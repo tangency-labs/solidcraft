@@ -1,0 +1,32 @@
+[package]
+name = "solidcraft-kernel-solidcore-dylib"
+description = "solidcore and its adapter built as a dynamic library behind the kernel C ABI (spike): the loopback kernel, exported as `solidcore-dylib`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# The entry symbol needs `#[unsafe(no_mangle)]`, which the workspace's forbid would refuse.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+print_stderr = "deny"
+
+[dependencies]
+solidcraft-kernel-abi-export = { path = "../kernel-abi-export" }
+solidcraft-kernel-api = { workspace = true }
+# The adapter, with the loopback kernel (solidcore behind the held interface).
+solidcraft-kernel-solidcore = { workspace = true, features = ["backend-loopback"] }
+
+[dev-dependencies]
+# The test and the bench load this kernel back through the host side and compare it with the same
+# kernel compiled in.
+solidcraft-kernel-dylib = { path = "../kernel-dylib" }
+solidcraft-kernel-abi = { path = "../kernel-abi" }
+
+[[example]]
+name = "dylib_bench"

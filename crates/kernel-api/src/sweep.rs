@@ -6,7 +6,7 @@ use cad_values::Vec3;
 use crate::KernelError;
 
 /// How the profile turns as it follows a sweep path.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SweepOrientation {
     /// Square to the path, turned along it by a rotation-minimising frame.
     #[default]
@@ -19,7 +19,7 @@ pub enum SweepOrientation {
 }
 
 /// How guide rails reshape the profile at each station.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RailFit {
     /// The profile grows or shrinks evenly with its distance across to the rail (between the
     /// two rails).
@@ -38,7 +38,7 @@ pub enum RailFit {
 /// A rational Bézier span in space: 2 to 10 homogeneous control points `[x·w, y·w, z·w, w]`
 /// with positive weights, on 0…1, with its maths (point, derivative, length, polyline). One type
 /// for every kernel and application.
-pub use cad_geom::bezier::SpaceBezier;
+pub use cad_geom::bezier::{HPoint, SpaceBezier};
 
 /// A 3D path segment of a sweep: a line, an arc, a sketch curve on its plane, or a rational
 /// Bézier span, with its maths (ends, directions, length, points along it). One type for every
@@ -96,7 +96,7 @@ impl PointPath {
 /// length (radians, right hand about the direction of travel), its size at the end (about the
 /// path's start), and one or two guide rails (polylines from the end nearest the profile) with
 /// how they reshape it. The default is a plain sweep.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SweepOptions {
     /// How the profile turns along the path.
     pub orientation: SweepOrientation,

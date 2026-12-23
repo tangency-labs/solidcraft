@@ -6788,6 +6788,7 @@ dependencies = [
  "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
+ "solidcraft-kernel-dylib",
  "solidcraft-kernel-probe",
  "solidcraft-mcp",
  "solidcraft-viewport",
@@ -7317,6 +7318,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-kernel-abi"
+version = "0.67.1"
+
+[[package]]
+name = "solidcraft-kernel-abi-export"
+version = "0.67.1"
+dependencies = [
+ "ciborium",
+ "log",
+ "serde",
+ "serde_bytes",
+ "solidcraft-kernel-abi",
+ "solidcraft-kernel-api",
+ "solidcraft-profile",
+]
+
+[[package]]
 name = "solidcraft-kernel-api"
 version = "0.70.0"
 dependencies = [
@@ -7331,6 +7349,20 @@ dependencies = [
  "solidcore-record",
  "solidcore-weld-values",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-dylib"
+version = "0.67.1"
+dependencies = [
+ "ciborium",
+ "libloading",
+ "log",
+ "serde",
+ "sha2 0.10.9",
+ "solidcraft-kernel-abi",
+ "solidcraft-kernel-abi-export",
+ "solidcraft-kernel-api",
 ]
 
 [[package]]
@@ -7387,6 +7419,17 @@ dependencies = [
  "sysinfo",
  "thiserror 2.0.21",
  "web-time",
+]
+
+[[package]]
+name = "solidcraft-kernel-solidcore-dylib"
+version = "0.67.1"
+dependencies = [
+ "solidcraft-kernel-abi",
+ "solidcraft-kernel-abi-export",
+ "solidcraft-kernel-api",
+ "solidcraft-kernel-dylib",
+ "solidcraft-kernel-solidcore",
 ]
 
 [[package]]

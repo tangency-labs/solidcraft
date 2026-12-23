@@ -75,7 +75,7 @@ pub enum AxisRefusal {
 }
 
 /// A planar face square to a direction ([`crate::OpKind::Affine`]): its level and tolerance.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SquareFaceLevel {
     /// The signed distance from the origin to the face's plane, along the direction.
     pub level: f64,
