@@ -951,15 +951,6 @@ fn skins_meet(kernel: &Kernel, built: &mut Brep) -> Result<bool> {
     Ok(false)
 }
 
-/// The regions a winding number above 0 makes material.
-fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
-    winding
-        .into_iter()
-        .filter(|&(_, w)| w > 0)
-        .map(|(r, _)| r)
-        .collect()
-}
-
 /// Computes the exact integer winding number `W(R)` of every region of `result` from
 /// `infinite_region` (`W = 0`) using each face's carried [`ids::OFFSET_VOID_ORIENT`] tag, and
 /// returns the regions with `W(R) > 0` (material).
