@@ -7073,7 +7073,7 @@ fn waving_wall_with_window(wave: f64) -> Body {
     let points: Vec<[f64; 4]> = (0..knots.len() - 4)
         .map(|i| {
             let y = -30.0 + 60.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
-            let x = wave * det::sin(std::f64::consts::PI * y / 15.0);
+            let x = wave * det::sin(PI * y / 15.0);
             [x, y, 0.0, 1.0]
         })
         .collect();
