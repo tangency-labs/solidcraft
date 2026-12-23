@@ -66,6 +66,41 @@ fn reverted(r: &Value) -> bool {
     r.get("reverted").and_then(Value::as_bool) == Some(true)
 }
 
+/// A pending move of a part that a joint holds is shown, but no capture can keep it: the move says so,
+/// and so does Capture Position, which names the part. Before, both answered as if it had worked.
+#[test]
+fn a_pending_move_the_joints_will_not_keep_is_said_by_the_move_and_the_capture() {
+    let (mut s, _, b) = held([0.0, 0.0, 1.0]);
+    let free = part(&mut s, "Free", false);
+    let from = at(&s, b);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false}));
+    assert_eq!(r["pending"], true, "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Hold holds HoldB") && w.contains("capture_position")), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 7, 0], "capture": false}));
+    assert!(r.get("warning").is_none(), "nothing holds this one: {r}");
+
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!((&r["captured"], &r["reverted"]), (&json!(2), &json!(["HoldB"])), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("joint.edit")), "{r}");
+    assert!(near(at(&s, b), shifted(from, [0.0; 3])) && near(at(&s, free), [0.0, 7.0, 0.0]), "{:?} {:?}", at(&s, b), at(&s, free));
+
+    run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 1, 0], "capture": false}));
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r["captured"] == json!(1) && r.get("reverted").is_none() && r.get("warning").is_none(), "{r}");
+    assert!(near(at(&s, free), [0.0, 8.0, 0.0]), "{:?}", at(&s, free));
+
+    // Moves given to Capture Position itself are told of in the same way.
+    let given = json!({"moves": [{"occurrence": b, "translate": ["5 mm", "0", "0"]}, {"occurrence": free, "translate": ["0", "2 mm", "0"]}]});
+    let r = run(&mut s, "component.capture_position", given);
+    assert_eq!(r["reverted"], json!(["HoldB"]), "{r}");
+    assert!(near(at(&s, free), [0.0, 10.0, 0.0]), "{:?}", at(&s, free));
+
+    // Where a drag shows the part at each step is not told of.
+    let identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "base_transform": identity, "translate": [3, 0, 0], "capture": false}));
+    assert!(r["pending"] == json!(true) && r.get("warning").is_none(), "{r}");
+}
+
 const VECTORS: [[f64; 3]; 3] = [[0.0, 0.0, 25.0], [10.0, 0.0, 0.0], [3.0, -4.0, 5.0]];
 const AXES: [[f64; 3]; 2] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
 

@@ -1787,6 +1787,13 @@ pub struct CapturePositionResult {
     /// The timeline feature created, when at least one move or joint was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// The occurrences whose move was not kept, by name: the joints put them back where they hold
+    /// them. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted: Vec<String>,
+    /// With `reverted`: what to change instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2211,7 +2218,8 @@ pub struct MoveResult {
     /// `transform` is where it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
-    /// With `reverted`: the joint that holds it and what to change instead.
+    /// With `reverted`, or for a pending move that the joints will not keep: the joint that holds the
+    /// occurrence and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
