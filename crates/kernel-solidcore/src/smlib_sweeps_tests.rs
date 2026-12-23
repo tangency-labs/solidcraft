@@ -643,6 +643,22 @@ fn a_profile_off_the_path_in_the_paths_own_plane_is_refused() {
     in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &line, false).unwrap_err());
 }
 
+/// A profile off the path whose plane holds the direction of a straight first line is carried along
+/// that line within its own plane, so it sweeps no volume there, though the path then turns out of
+/// the plane at a corner or round an arc: refused in words, where SMLib failed with a bare status.
+#[test]
+fn a_profile_off_the_path_in_the_plane_of_a_straight_side_is_refused() {
+    let square = region(Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(6.0, 2.0), Vec2::new(6.0, 5.0), Vec2::new(2.0, 5.0)]));
+    let corner = Vec3::new(0.0, 20.0, 0.0);
+    let first = crate::PathSeg::Line { a: Vec3::ZERO, b: corner };
+    let across = crate::PathSeg::Line { a: corner, b: Vec3::new(-30.0, 20.0, 0.0) };
+    let round = crate::PathSeg::Arc { a: corner, center: Vec3::new(-30.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    for next in [across, round] {
+        let e = smlib_sweeps::sweep(&Plane::YZ, &pieces_of(&square), &[first, next], false).unwrap_err().to_string();
+        assert!(e.contains("the profile lies along the path") && !e.contains("SMLib"), "{e}");
+    }
+}
+
 #[test]
 fn a_sweep_follows_a_free_form_path_as_a_curve() {
     // A 4 x 4 square along a planar S-shaped cubic Bézier (curvature radius above 20): V = A L.

@@ -1195,7 +1195,42 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        let plane = &at_path_start(plane, pieces, path, translate)?;
+        if !translate && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)? {
+            return sweep_from_start(plane, pieces, &path, false);
+        }
+        sweep_from_start(plane, pieces, path, translate)
+    }
+
+    /// A closed `path` that starts along the profile's own plane, begun instead where it leaves
+    /// that plane, at the corner nearest the profile ([`cad_geom::path::closed_path_leaving_plane`]).
+    /// A closed path has no start of its own: a profile drawn on a plate's end face, for a sweep
+    /// round the plate's top, has the end's edge in its plane, and the path's point nearest the
+    /// profile is on that edge, along which the profile sweeps no volume (SMLib fails there with a
+    /// bare status, #38042). None for any other path, which is swept as it is.
+    ///
+    /// Refused where the profile reaches so far inside that the mitres at a side's two corners
+    /// cross within it, so the swept body would pass through itself.
+    fn from_where_it_leaves_the_plane(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<Option<Vec<crate::PathSeg>>> {
+        const TOL: f64 = 1e-6;
+        let outline: Vec<Vec3> =
+            pieces.iter().flat_map(|x| (0..=8).map(move |i| x.seg.point_at(f64::from(i) / 8.0))).map(|q| plane.to_world(q)).collect();
+        let Some(path) = cad_geom::path::closed_path_leaving_plane(path, plane, &outline, CROSSING_SAMPLES, TOL) else { return Ok(None) };
+        if let Some(side) = cad_geom::path::side_short_of_its_mitres(&path, &outline, TOL) {
+            let mm = |v: f64| match crate::blend::trimmed_mm(v) {
+                zero if zero == "-0" => "0".to_owned(),
+                v => v,
+            };
+            let at = |p: Vec3| format!("({}, {}, {})", mm(p.x), mm(p.y), mm(p.z));
+            return Err(KernelError::Invalid(format!(
+                "the profile reaches too far inside the path's corners at {} and {}: the side between them is {} mm long and this profile needs {} mm there, so the swept body would cross itself: make the profile narrower, or draw it on the outside of the path",
+                at(side.from),
+                at(side.to),
+                mm(side.length),
+                mm(side.needed)
+            )));
+        }
+        Ok(Some(path))
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1253,13 +1288,23 @@ mod imp {
     /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
     /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
     /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
-    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
-    /// whose plane holds only the start's direction sweeps a volume.
+    /// in. So is one whose plane holds the direction at the start of a path with a straight line in
+    /// it. Any other path that leaves the plane is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume round an arc.
     fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
         if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
             return Err(KernelError::Invalid(
                 "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
             ));
+        }
+        // The profile keeps its angle to the path, so one whose plane holds the direction at the
+        // start holds it on every line of the path, and is carried along each within its own
+        // plane, touching the path or not. Round an arc alone a profile off the path still turns.
+        let start = path.first().and_then(crate::PathSeg::tangents);
+        if let Some((t0, _)) = start
+            && path.iter().any(|s| matches!(s, crate::PathSeg::Line { .. }))
+        {
+            crate::sweep_path::crossing_check(plane, &[t0], true)?;
         }
         Ok(())
     }

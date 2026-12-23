@@ -352,6 +352,50 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+/// A plate 80 x 50 x 8 with its top at z = 8, and `Prof` on its end face x = -40: `w` wide from the
+/// corner y = -25 and as high as the plate, less a 3 x 3 notch at that corner's top. The sweep of
+/// it round the plate's four top edges, `S`.
+fn notched_end_face_round_a_plate(w: f64) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40, -25, 0], "length": 80, "width": 50, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-40, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    let points = json!([[25, 5], [25, 0], [25.0 - w, 0], [25.0 - w, 8], [22, 8], [22, 5]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let edges = json!([[0, -25, 8], [40, 0, 8], [0, 25, 8], [-40, 0, 8]]);
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_body": "Plate", "path_edges": edges, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// #38042: a profile on a plate's end face, swept round the plate's top edges, whose nearest point
+/// of the path is on the end's own edge, in the profile's plane. It is swept from the corner it
+/// stands at. The body is the plate's rim `w` wide, less a 3 x 3 groove round its outer top edge:
+/// `8 (80 50 - (80 - 2 w) (50 - 2 w)) - 3 (80 50 - 74 44)`, which is 20352 - 2232 = 18120 for
+/// w = 12 and 9600 - 2232 = 7368 for w = 5.
+#[test]
+fn a_notched_end_face_sweeps_round_the_plates_top_edges() {
+    for (w, want) in [(12.0, 18120.0), (5.0, 7368.0)] {
+        let s = notched_end_face_round_a_plate(w).unwrap();
+        let m = measure(&s, "S");
+        assert!((m.volume - want).abs() < want * 1e-6, "w = {w}: {} vs {want}", m.volume);
+        for (got, want) in [(m.bbox.min.x, -40.0), (m.bbox.max.x, 40.0), (m.bbox.min.y, -25.0), (m.bbox.max.y, 25.0)] {
+            assert!((got - want).abs() < 1e-3, "w = {w}: {:?}", m.bbox);
+        }
+    }
+}
+
+/// #38042: 30 wide, the same profile reaches past the middle of the 50 mm end: a right angle's
+/// mitre takes its 30 mm along each side, so an end between two needs 60 mm. Refused in words that
+/// name the profile and the corners, not with a status number.
+#[test]
+fn a_notched_end_face_past_the_middle_of_the_plate_is_refused_in_words() {
+    let e = notched_end_face_round_a_plate(30.0).err().expect("refused");
+    assert!(e.contains("the profile reaches too far inside the path's corners at"), "{e}");
+    assert!(e.contains("(-40, -25, 8)") && e.contains("50 mm long") && e.contains("needs 60 mm"), "{e}");
+    assert!(!e.contains("status"), "{e}");
+}
+
 #[cfg(feature = "solidcore")]
 /// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
 /// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
