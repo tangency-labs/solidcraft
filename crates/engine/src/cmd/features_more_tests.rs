@@ -9785,6 +9785,27 @@ fn a_top_edge_a_slanted_slot_cuts_in_two_is_rounded_on_either_side() {
     assert!((sharp - l + (sharp - r) - (sharp - both)).abs() < 1e-5, "{l} and {r}, not {both} of {sharp}");
 }
 
+/// Two designs beside #37597, as the release that built them saved them. In
+/// `top-edge-round-beside-slanted-slot-0.70.0.sc` a Fillet rounds both pieces of the edge in the test
+/// above. In `rounded-top-moved-into-bore-0.69.0.sc` Offset Face moves the top of a 60 x 30 x 20
+/// block, rounded 1 mm at its front edge, 9 mm down into a 3 mm bore (0.70.0 refused that). Both
+/// open as saved, rebuild to the same solid without a message, and no feature fails.
+#[test]
+fn rounds_across_a_gap_saved_by_0_69_0_and_0_70_0_open_and_rebuild_the_same() {
+    for (file, want) in
+        [("top-edge-round-beside-slanted-slot-0.70.0.sc", 16966.16852592457), ("rounded-top-moved-into-bore-0.69.0.sc", 19032.851266244743)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((volume(&mut s) - want).abs() < 1e-4, "{file} opens at {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: a feature fails");
+        assert!((volume(&mut s) - want).abs() < 1e-4, "{file} rebuilds to {}", volume(&mut s));
+    }
+}
+
 /// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
 /// exact rulings, mirrored across XZ and XY, and the four stitched. The result is one closed
 /// solid with the oloid's volume, 3.0524184684 R^3 (Dirnböck and Stachel), and area, 4 pi R^2.
