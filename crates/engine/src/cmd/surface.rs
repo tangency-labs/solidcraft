@@ -522,7 +522,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let symmetric = bool_(p, "symmetric").unwrap_or(false) || str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let symmetric = super::features::revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
@@ -699,6 +699,8 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rails,
         rail_fit,
         faced,
+        rails_leaning: false,
+        measured_spacing: true,
         stays_surface,
         connectors,
         leave,
@@ -2159,7 +2161,9 @@ mod tests {
 
     /// The issue's own repro (#32028) puts the L on a floor larger than it (x and y -5..30): the
     /// L's legs end inside the floor without cutting it through, which the trim refuses before
-    /// any round, as it does for a wall of one face; the floor and the L are as they were.
+    /// any round (a wall of one face cuts the floor along its plane, continued:
+    /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor`); the floor and the L are as
+    /// they were.
     #[test]
     fn surface_fillet_refuses_an_l_ending_inside_a_larger_floor() {
         let mut s = Session::default();
@@ -2170,6 +2174,105 @@ mod tests {
         assert!(!err.contains("more than one face"), "{err}");
         one_surface(&s, "L", 2, 400.0, "refused");
         one_surface(&s, "Floor", 1, 1225.0, "refused");
+    }
+
+    /// A wall of one face standing on a floor larger than it (#32433): the wall (0, 0) to (20, 0),
+    /// 10 high, on a floor x and y -5..30. The wall's plane, continued, cuts the floor, which keeps
+    /// y > 0 (35 x 35 less 35 x 5 = 1050), and the round of radius 2 (a quarter cylinder 20 long,
+    /// 20 pi) runs along the wall's foot and ends square at its free ends, x = 0 and 20, as a
+    /// solid's round ends at an open edge. The wall keeps 20 x 8 above the round, the floor 1050
+    /// less the 20 x 2 strip under it, still one face. With `none` the round alone is a new body
+    /// and both surfaces are as they were; a cold reopen builds it again.
+    #[test]
+    fn surface_fillet_rounds_a_wall_ending_inside_a_larger_floor() {
+        let pi = std::f64::consts::PI;
+        let wall_on_floor = || {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [20.0, 0.0]], 0.0, 10.0);
+            sheet(&mut s, "XY", "Floor", [-5.0, -5.0], [30.0, 30.0]);
+            s
+        };
+        let p =
+            |trim: &str| json!({"a": {"body": "Wall", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2, "trim": trim});
+        let mut s = wall_on_floor();
+        run(&mut s, "surface.fillet", p("both"));
+        assert!(s.world_state().unwrap().body("Floor").is_none());
+        one_surface(&s, "Wall", 3, 160.0 + 1010.0 + 20.0 * pi, "both");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        one_surface(&cold, "Wall", 3, 160.0 + 1010.0 + 20.0 * pi, "reopened");
+        let mut s = wall_on_floor();
+        run(&mut s, "surface.fillet", p("none"));
+        one_surface(&s, "Wall", 1, 200.0, "none");
+        one_surface(&s, "Floor", 1, 1225.0, "none");
+        let made = made_beside(&s, &["Wall", "Floor"]);
+        assert_eq!(made.len(), 1, "{made:?}");
+        one_surface(&s, &made[0], 1, 20.0 * pi, "none");
+    }
+
+    /// The wall of `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` chamfered (#32433).
+    /// Equal 2 mm: the wall keeps 20 x 8, the floor 1050 less 20 x 2, the bevel is 2 sqrt 2 wide.
+    /// 2 and 3 (`distance` along the floor, which looks most upward; along the wall with `flip`):
+    /// 20 x 7 and 1050 - 20 x 2, or 20 x 8 and 1050 - 20 x 3, both 1150, and a bevel sqrt 13 wide.
+    #[test]
+    fn surface_chamfer_bevels_a_wall_ending_inside_a_larger_floor() {
+        let ends = json!({"a": {"body": "Wall", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "distance": 2});
+        let two = |flip: bool| {
+            let mut p = ends.clone();
+            p["distance2"] = json!(3);
+            p["flip"] = json!(flip);
+            p
+        };
+        let uneven = 1150.0 + 20.0 * 13f64.sqrt();
+        for (what, p, want) in
+            [("equal", ends.clone(), 160.0 + 1010.0 + 40.0 * 2f64.sqrt()), ("2 and 3", two(false), uneven), ("flipped", two(true), uneven)]
+        {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [20.0, 0.0]], 0.0, 10.0);
+            sheet(&mut s, "XY", "Floor", [-5.0, -5.0], [30.0, 30.0]);
+            run(&mut s, "surface.chamfer", p);
+            assert!(s.world_state().unwrap().body("Floor").is_none(), "{what}");
+            one_surface(&s, "Wall", 3, want, what);
+        }
+    }
+
+    /// An arc wall ending inside a floor (#32433): radius 10 about the origin, 10 high, on a floor
+    /// x and y -30..30, rounded with radius 2. The wall's cylinder, continued, cuts the floor all
+    /// round: 3600 - 100 pi outside it, 100 pi inside. Over a quarter turn the wall keeps
+    /// 5 pi x 8, the floor loses a quarter of the ring between radius 10 and 12 (11 pi) or 8 (9 pi),
+    /// and the round is a quarter of a torus's quarter: 2 (pi / 2) (12 pi / 2 - 2) outside, 2 (pi / 2)
+    /// (8 pi / 2 + 2) inside. Over 200 degrees the square end of the round, continued, crosses
+    /// the seam again: refused by the round itself, not as wrong picks, both surfaces as they were.
+    #[test]
+    fn surface_fillet_rounds_an_arc_wall_ending_inside_a_larger_floor() {
+        let pi = std::f64::consts::PI;
+        let rounded = |degrees: f64, floor: [f64; 3]| {
+            let mut s = Session::default();
+            let at = |a: f64| [10.0 * a.to_radians().det_cos(), 10.0 * a.to_radians().det_sin()];
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": at(0.0), "through": at(degrees / 2.0), "end": at(degrees)}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": arc["created"]["curves"], "distance": 10, "body_name": "Wall"}));
+            sheet(&mut s, "XY", "Floor", [-30.0, -30.0], [30.0, 30.0]);
+            let on = at(degrees / 2.0);
+            let made = s.execute(
+                "surface.fillet",
+                &json!({"a": {"body": "Wall", "point": [on[0], on[1], 7]}, "b": {"body": "Floor", "point": floor}, "radius": 2}),
+            );
+            (s, made)
+        };
+        for (what, floor, disc, ring, torus) in [
+            ("outside", [25.0, 25.0, 0.0], 3600.0 - 100.0 * pi, 11.0 * pi, pi * (6.0 * pi - 2.0)),
+            ("inside", [0.0, 0.0, 0.0], 100.0 * pi, 9.0 * pi, pi * (4.0 * pi + 2.0)),
+        ] {
+            let (s, made) = rounded(90.0, floor);
+            made.unwrap_or_else(|e| panic!("{what}: {e}"));
+            one_surface(&s, "Wall", 3, 40.0 * pi + disc - ring + torus, what);
+        }
+        let (s, made) = rounded(200.0, [0.0, 0.0, 0.0]);
+        let e = made.expect_err("over a half turn").to_string();
+        assert!(!e.contains("pick a point") && !e.contains("not two surfaces"), "{e}");
+        one_surface(&s, "Wall", 1, 100.0 * pi * 200.0 / 180.0, "refused");
+        one_surface(&s, "Floor", 1, 3600.0, "refused");
     }
 
     /// Surface Fillet's `trim`: `first` cuts back and sews only the first surface, `none` leaves
@@ -2633,14 +2736,12 @@ mod tests {
     }
 
     /// Between a surface and a solid face, what can't be built is refused with a message and the
-    /// design is unchanged: two solids, a ball too big for the face or the sheet, a sheet
-    /// narrower than the face it stands on (its round would end partway along the seam), and a
-    /// sheet that stops short of the face.
+    /// design is unchanged: two solids, a ball too big for the face or the sheet, and a sheet
+    /// that stops short of the face.
     #[test]
     fn surface_fillet_to_a_solid_face_refuses_what_it_cannot_round() {
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Other"}));
-        sheet(&mut s, "YZ", "Narrow", [2.0, -5.0], [8.0, 10.0]);
         sheet(&mut s, "YZ", "Short", [0.0, 3.0], [10.0, 10.0]);
         let before = s.doc.features.len();
         let top = json!({"body": "Box", "point": [5, 5, 0]});
@@ -2650,13 +2751,360 @@ mod tests {
         };
         refused(&mut s, json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "radius": 1}), "both solids");
         refused(&mut s, json!({"a": {"body": "S", "point": [0, 5, 9]}, "b": top, "radius": 30}), "");
-        refused(&mut s, json!({"a": {"body": "Narrow", "point": [0, 5, 6]}, "b": top, "radius": 2}), "along whole edges");
         refused(&mut s, json!({"a": {"body": "Short", "point": [0, 5, 6]}, "b": top, "radius": 2}), "");
         let e = s.execute("surface.chamfer", &json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "distance": 1})).unwrap_err().to_string();
         assert!(e.contains("both solids"), "{e}");
         assert_eq!(s.doc.features.len(), before);
         box_unchanged(&s);
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
+    }
+
+    /// `surface-fillet-wall-on-larger-floor-0.69.0.sc`: the design of
+    /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` (the floor's x extent set by
+    /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose
+    /// Surface Fillet failed there: the wall (20 x 10 = 200) and the floor (35 x 35 = 1225) as
+    /// they were. It opens showing what it saved, and the rebuild beside the window, where the
+    /// fillet builds, says that the wall came out differently; Undo shows the rebuilt wall, one
+    /// body of 3 faces, 160 + 1010 + 20 pi, the floor sewn into it.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_on_a_larger_floor_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-wall-on-larger-floor-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        one_surface(&s, "wall", 1, 200.0, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("wall came out differently") && said.contains("1 faces saved, 3 rebuilt"), "{said}");
+        one_surface(&s, "wall", 1, 200.0, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        one_surface(&s, "wall", 3, 160.0 + 1010.0 + 20.0 * std::f64::consts::PI, "rebuilt");
+        assert!(s.world_state().unwrap().body("floor").is_none(), "{said}");
+    }
+
+    /// `surface-fillet-narrow-sheet-on-a-box-0.69.0.sc`: a sheet standing on a box's top
+    /// (y 0..10), its start along y set by the parameter `s0`: made as wide as the top (s0 = 0), then
+    /// narrowed (s0 = 2) and saved by SolidCraft 0.69.0, whose Surface Fillet refused it before any
+    /// blend (the sheet y 2..10, z -5..10: 120). The rebuilt sheet keeps 8 x 8 above a round 8 long.
+    /// It opens showing what it saved, and the rebuild beside the
+    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
+    /// rebuilt, the sheet and one round.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_on_a_narrow_sheet_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-narrow-sheet-on-a-box-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let sheet = |s: &Session| (s.world_state().unwrap().body("S").unwrap().body.face_count(), area(s, "S"));
+        let (faces, shown) = sheet(&s);
+        assert!(faces == 1 && (shown - 120.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (faces, rebuilt) = sheet(&s);
+        let want = 64.0 + 8.0 * std::f64::consts::PI;
+        assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// A sheet narrower or wider than the solid's face it stands on (#32433): the seam ends partway
+    /// along the longer cut edge, and the round (radius 2, rolling on +x) ends square there. The
+    /// narrow sheet (y 2..8, from z = -5) keeps 6 x 8 above a round 6 long (6 pi); the wide one (y
+    /// -5..15, standing on the top from z = 0) keeps 20 x 10 less the 10 x 2 strip over the top's
+    /// width, beside a round 10 long (10 pi). The box is as it was.
+    #[test]
+    fn surface_fillet_rounds_a_sheet_narrower_or_wider_than_the_solid_face() {
+        let pi = std::f64::consts::PI;
+        for (y0, y1, z0, faces, want) in [(2.0, 8.0, -5.0, 2, 48.0 + 6.0 * pi), (-5.0, 15.0, 0.0, 2, 180.0 + 10.0 * pi)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, 0, -10], "body_name": "Box"}));
+            sheet(&mut s, "YZ", "S", [y0, z0], [y1, 10.0]);
+            run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 5, 0]}, "radius": 2}));
+            one_surface(&s, "S", faces, want, &format!("y {y0}..{y1}"));
+            box_unchanged(&s);
+        }
+        // The narrow sheet across a top split in two at y = 5: the round runs over both halves and
+        // ends partway along each, the same 48 + 6 pi, not only along the half picked.
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+        sheet(&mut s, "YZ", "N", [2.0, -5.0], [8.0, 10.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "N", "point": [0, 4, 6]}, "b": {"body": "Box", "point": [5, 4, 0]}, "radius": 2}));
+        one_surface(&s, "N", 2, 48.0 + 6.0 * pi, "narrow across a split top");
+        // A sheet hanging from the edge of a box's top, wider than it: the box x, y and z 0..10,
+        // the sheet in y = 0, x and z -10..10, its top edge on the top's edge (x 0..10). The round
+        // of radius 1 runs 10 along that edge (5 pi), and the sheet keeps 20 x 20 less the 10 x 1
+        // strip beside the round.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Solid"}));
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "Solid", "point": [5, 5, 10]}, "b": {"body": "B", "point": [0, 0, 5]}, "radius": 1}));
+        one_surface(&s, "B", 2, 390.0 + 5.0 * pi, "hanging from the top's edge");
+        assert!((volume(&s, "Solid") - 1000.0).abs() < 1e-9);
+    }
+
+    /// A sheet standing on a top split in two (#32434), its foot resting on the top or below it,
+    /// reaching across both halves or ending inside the other one, whichever half is picked: the
+    /// round runs the whole length the sheet stands on, never only the picked half's. The box x
+    /// and y 0..20, z -10..0, split at x = 10; the sheet in y = 6, 10 high; radius 2: the sheet
+    /// keeps 8 of its height beside a quarter cylinder, (8 + pi) a mm.
+    #[test]
+    fn surface_fillet_rounds_all_of_a_seam_on_a_split_top() {
+        for (x0, x1) in [(0.0, 20.0), (5.0, 15.0), (0.0, 15.0), (2.0, 9.0)] {
+            for foot in [0.0, -1e-4, -3.0] {
+                for picked in [8.0, 12.0] {
+                    if x1 < 10.0 && picked > 10.0 {
+                        continue;
+                    }
+                    let what = format!("x {x0}..{x1}, foot at {foot}, picked at x = {picked}");
+                    let mut s = Session::default();
+                    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, -10], "body_name": "Box"}));
+                    run(
+                        &mut s,
+                        "solid.split_face",
+                        json!({"body": "Box", "faces": [[1, 1, 0]], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}),
+                    );
+                    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6, "name": "Six"}));
+                    // the plane's y is -z
+                    sheet(&mut s, "Six", "S", [x0, -10.0], [x1, -foot]);
+                    run(
+                        &mut s,
+                        "surface.fillet",
+                        json!({"a": {"body": "S", "point": [8, 6, 9]}, "b": {"body": "Box", "point": [picked, 19, 0]}, "radius": 2}),
+                    );
+                    let want = (x1 - x0) * (8.0 + std::f64::consts::PI);
+                    assert!((area(&s, "S") - want).abs() < 1e-3, "{what}: {} vs {want}", area(&s, "S"));
+                    assert!((volume(&s, "Box") - 4000.0).abs() < 1e-9, "{what}: the box is not changed");
+                }
+            }
+        }
+    }
+
+    /// A sheet that ends just past a split line is rounded over all its length, whichever half is
+    /// picked (#32434), never over the picked half alone. Where it ends on the line, or closer past it
+    /// than faces are told apart, the half it stands on can be picked; what does not build there is
+    /// refused. A sheet at y = 6 from x = 0.5 to 10 + `past`, 10 tall,
+    /// on a box 20 x 20 x 10 with its top split at x = 10, radius 0.4: the sheet keeps
+    /// 10 - 0.4 of its height beside a quarter cylinder, 9.6 + 0.2 pi a mm. The last is the same on
+    /// a box 1000 wide split at x = 500, the sheet from x = 25, 500 tall, radius 5: 495 + 2.5 pi.
+    #[test]
+    fn surface_fillet_rounds_a_sheet_that_ends_just_past_a_split_line() {
+        let pi = std::f64::consts::PI;
+        for (scale, x0, tall, radius) in [(1.0, 0.5, 10.0, 0.4), (50.0, 25.0, 500.0, 5.0)] {
+            for past in [0.0, 1e-5, 6e-5, 2e-4, 1e-3, 0.01, 0.024, 0.06, 0.3].map(|p: f64| p * scale) {
+                for picked in [8.0, 12.0] {
+                    for foot in [0.0, -1.0] {
+                        let (half, x1) = (10.0 * scale, 10.0 * scale + past);
+                        let what = format!("scale {scale}, {past} past the line, foot at {foot}, picked at x = {picked}");
+                        let mut s = Session::default();
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"length": 2.0 * half, "width": 2.0 * half, "height": half, "corner": [0, 0, -half], "body_name": "Box"}),
+                        );
+                        run(
+                            &mut s,
+                            "solid.split_face",
+                            json!({"body": "Box", "faces": [[scale, scale, 0]], "plane": {"origin": [half, 0, 0], "normal": [1, 0, 0]}}),
+                        );
+                        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6.0 * scale, "name": "Six"}));
+                        // the plane's y is -z
+                        sheet(&mut s, "Six", "S", [x0, -tall], [x1, -foot]);
+                        let params = json!({"a": {"body": "S", "point": [8.0 * scale, 6.0 * scale, 0.9 * tall]},
+                            "b": {"body": "Box", "point": [picked * scale, 19.0 * scale, 0]}, "radius": radius});
+                        if let Err(e) = s.execute("surface.fillet", &params) {
+                            let close = past < 1e-3 * scale && (past > 0.0 || picked > 10.0);
+                            assert!(close, "{what}: {e}");
+                            continue;
+                        }
+                        let want = (x1 - x0) * (tall - radius + radius * pi / 2.0);
+                        assert!((area(&s, "S") - want).abs() < 1e-3 * scale, "{what}: {} vs {want}", area(&s, "S"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A sheet standing on a split face whose sides only rest on the walls beside it, or lie in the
+    /// solid's own sides (#32434): the round runs along the split face alone, as on one that is not
+    /// split, never up the walls. A block 40 x 20 x 10 (its top at z = 0) with a pocket 30 x 14 x 6
+    /// or a channel 14 wide and open at both ends, the floor split at y = 10 or whole, the sheet in
+    /// x = 0 from the foot to z = 30; size 2: the sheet keeps 34 of its height beside a quarter
+    /// cylinder, (34 + pi) a mm, or a bevel, (34 + 2 sqrt 2). It reaches from wall to wall
+    /// (y 3..17) or stops short of one of them. Last, a sheet kept inside the block, as wide as it,
+    /// from its bottom to the split top: 20 (8 + pi).
+    #[test]
+    fn surface_fillet_leaves_the_walls_a_sheet_s_sides_rest_on() {
+        let pi = std::f64::consts::PI;
+        let block = |cut: Option<f64>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [-20, 0, -10], "body_name": "Box"}));
+            if let Some(half) = cut {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 2.0 * half, "width": 14, "height": 6, "corner": [-half, 3, -6], "operation": "cut", "targets": ["Box"]}),
+                );
+            }
+            s
+        };
+        let halve = |s: &mut Session, z: f64| {
+            run(s, "solid.split_face", json!({"body": "Box", "faces": [[10, 5, z]], "plane": {"origin": [0, 10, 0], "normal": [0, 1, 0]}}));
+        };
+        // The YZ sketch plane's x is y and its y is z.
+        let round = |s: &mut Session, bevel: bool, a: [f64; 3], b: [f64; 3]| {
+            let (command, size) = if bevel { ("surface.chamfer", "distance") } else { ("surface.fillet", "radius") };
+            run(s, command, json!({"a": {"body": "S", "point": a}, "b": {"body": "Box", "point": b}, size: 2}));
+        };
+        for (what, half, split) in [("pocket", 15.0, true), ("pocket", 15.0, false), ("channel", 25.0, true)] {
+            for (y0, y1) in [(3.0, 17.0), (5.0, 17.0)] {
+                for foot in [-8.0, -6.0] {
+                    for bevel in [false, true] {
+                        let what = format!("{what}, split {split}, y {y0}..{y1}, foot at {foot}, bevel {bevel}");
+                        let mut s = block(Some(half));
+                        if split {
+                            halve(&mut s, -6.0);
+                        }
+                        sheet(&mut s, "YZ", "S", [y0, foot], [y1, 30.0]);
+                        round(&mut s, bevel, [0.0, 10.0, -2.0], [10.0, 5.0, -6.0]);
+                        let want = (y1 - y0) * (34.0 + if bevel { 8f64.sqrt() } else { pi });
+                        assert!((area(&s, "S") - want).abs() < 1e-3, "{what}: {} vs {want}", area(&s, "S"));
+                    }
+                }
+            }
+        }
+        for foot in [-12.0, -10.0] {
+            let mut s = block(None);
+            halve(&mut s, 0.0);
+            sheet(&mut s, "YZ", "S", [0.0, foot], [20.0, 30.0]);
+            round(&mut s, false, [0.0, 10.0, -6.0], [10.0, 5.0, 0.0]);
+            let want = 20.0 * (-foot - 2.0 + pi);
+            assert!((area(&s, "S") - want).abs() < 1e-3, "kept inside, foot at {foot}: {} vs {want}", area(&s, "S"));
+        }
+    }
+
+    /// A seam across every face of a solid (#32434): a drum of radius 5 and 16 long cut along its
+    /// axis by a sheet. Refused, and nothing made: not a round along one face alone.
+    #[test]
+    fn surface_fillet_refuses_a_seam_across_every_face_of_a_drum() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 16, "base": [0, 0, -8], "body_name": "Drum"}));
+        sheet(&mut s, "XZ", "S", [-20.0, -20.0], [20.0, 20.0]);
+        let p = json!({"a": {"body": "S", "point": [18, 0, 0]}, "b": {"body": "Drum", "point": [0, 5, 0]}, "radius": 1});
+        let e = s.execute("surface.fillet", &p).unwrap_err().to_string();
+        assert!(!e.contains("is a solid"), "{e}");
+        assert!((area(&s, "S") - 1600.0).abs() < 1e-6);
+    }
+
+    /// A seam across two faces of a solid (#32434): the standing sheet of `box_and_standing_sheet`
+    /// (x = 0, y 0..10, z -5..10) on the box's top, split in two at y = 5. The seam runs from
+    /// y = 0 to 10 across both halves, so both are taken: the round is a quarter cylinder of
+    /// radius 2 along all 10 mm of it, area pi / 2 * 2 * 10 = 10 pi (one face: the rounds of
+    /// flush faces are joined, as across a sheet's), and the sheet keeps 10 x 8 above it, as on a
+    /// top of one face. The box is not changed.
+    #[test]
+    fn surface_fillet_to_a_solid_rounds_a_seam_across_two_faces() {
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+        assert_eq!(s.world_state().unwrap().body("Box").unwrap().body.face_count(), 7);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 2, 0]}, "radius": 2}));
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        let check = |s: &Session| {
+            assert!((area(s, "S") - want).abs() < 1e-3, "{} vs {want}", area(s, "S"));
+            assert_eq!(s.world_state().unwrap().body("S").unwrap().body.face_count(), 2, "the sheet and the round");
+            let bb = bbox(s, "S");
+            assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6, "{bb:?}");
+            assert!((volume(s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+
+    /// Surface Chamfer on the seam of `surface_fillet_extends_a_sheet_to_a_seam_across_two_faces`,
+    /// the sheet running through the split top (y 0..10, z -5..10), picked on one half: one bevel
+    /// across both, 10 long. Equal 2 mm: the sheet keeps 10 x 8 and the bevel is 2 sqrt 2 wide.
+    /// `distance` 1 and `distance2` 2: the reference is the face that looks most upward, the top,
+    /// so 1 along it and 2 along the sheet (10 x 8, the bevel sqrt 5 wide), whichever is picked
+    /// first; with `flip` it is the sheet: 1 along it (10 x 9). The box is not changed.
+    #[test]
+    fn surface_chamfer_to_a_solid_bevels_a_seam_across_two_faces() {
+        let (sheet_at, top_at) = (json!({"body": "S", "point": [0, 5, 6]}), json!({"body": "Box", "point": [5, 2, 0]}));
+        for (what, params, want) in [
+            ("equal", json!({"a": sheet_at, "b": top_at, "distance": 2}), 80.0 + 20.0 * 2f64.sqrt()),
+            ("1 and 2", json!({"a": sheet_at, "b": top_at, "distance": 1, "distance2": 2}), 80.0 + 10.0 * 5f64.sqrt()),
+            ("the top first", json!({"a": top_at, "b": sheet_at, "distance": 1, "distance2": 2}), 80.0 + 10.0 * 5f64.sqrt()),
+            ("flipped", json!({"a": sheet_at, "b": top_at, "distance": 1, "distance2": 2, "flip": true}), 90.0 + 10.0 * 5f64.sqrt()),
+        ] {
+            let mut s = box_and_standing_sheet(-5.0);
+            run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+            run(&mut s, "surface.chamfer", params);
+            assert!((area(&s, "S") - want).abs() < 1e-6, "{what}: {} vs {want}", area(&s, "S"));
+            assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "{what}: the box is not changed");
+        }
+    }
+
+    /// `surface-fillet-across-a-split-top-0.69.0.sc`: the design of
+    /// `surface_fillet_to_a_solid_rounds_a_seam_across_two_faces`, its sheet's start along y set by
+    /// the parameter `s0`: made on one half of the top (s0 = 5), then run across both (s0 = 0) and
+    /// saved by SolidCraft 0.69.0, whose Surface Fillet failed there (the sheet y 0..10, z -5..10:
+    /// 150). It opens showing what it saved, and the rebuild beside the
+    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
+    /// rebuilt, the sheet and one round.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_across_a_split_top_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-across-a-split-top-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let sheet = |s: &Session| (s.world_state().unwrap().body("S").unwrap().body.face_count(), area(s, "S"));
+        let (faces, shown) = sheet(&s);
+        assert!(faces == 1 && (shown - 150.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (faces, rebuilt) = sheet(&s);
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// The seam of `surface_fillet_to_a_solid_rounds_a_seam_across_two_faces` from a sheet that
+    /// stops 3 above the split top (z 3..10), with
+    /// `extend`: extended down to both halves, it gives the same 80 + 10 pi. Without `extend` it
+    /// is refused as short of the top. A radius that fits neither half (30, on a box 10 either
+    /// side of the sheet) is refused for the round, not as a seam that leaves the picked half.
+    #[test]
+    fn surface_fillet_extends_a_sheet_to_a_seam_across_two_faces() {
+        let mut s = box_and_standing_sheet(3.0);
+        run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+        let fillet = |radius: f64, extend: bool| json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 2, 0]}, "radius": radius, "extend": extend});
+        let e = s.execute("surface.fillet", &fillet(2.0, false)).unwrap_err().to_string();
+        assert!(e.contains("does not reach"), "{e}");
+        let e = s.execute("surface.fillet", &fillet(30.0, true)).unwrap_err().to_string();
+        assert!(!e.contains("along whole edges"), "{e}");
+        run(&mut s, "surface.fillet", fillet(2.0, true));
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        assert!((area(&s, "S") - want).abs() < 1e-3, "{} vs {want}", area(&s, "S"));
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// A sheet through a solid, its seam a closed ring across four faces (#32434): the box x
+    /// -10..10, y -5..5, z -10..0 and the sheet y = 0, x -15..15, z -15..5 (XZ sketches have v
+    /// along -z), crossing the top, the bottom and both ends. The rounds (radius r = 2) sit on the
+    /// y > 0 side, outside the box, and meet in mitres at its four edges: two equal cylinders
+    /// whose axes meet, so each mitre lies on the plane halving the right angle outside the edge.
+    /// A point of a round at height h = r (1 - cos t) off its face (t the angle round its arc)
+    /// runs on past each end of its seam by h, so a round along a seam of length L has area
+    /// int_0^(pi/2) r (L + 2 r (1 - cos t)) dt = r L pi / 2 + r^2 (pi - 2); the four seams (20,
+    /// 20, 10, 10) give 30 pi r + 4 r^2 (pi - 2) = 76 pi - 32. The sheet keeps what lies outside
+    /// the box grown by r (x -12..12, z -12..2): 600 - 24 * 14 = 264. The box is not changed.
+    #[test]
+    fn surface_fillet_rounds_a_ring_seam_round_a_solid() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, -5, -10], "body_name": "Box"}));
+        sheet(&mut s, "XZ", "Ring", [-15.0, -5.0], [15.0, 15.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "Ring", "point": [0, 0, 4]}, "b": {"body": "Box", "point": [0, 3.5, 0]}, "radius": 2}));
+        let pi = std::f64::consts::PI;
+        let want = 264.0 + 76.0 * pi - 32.0;
+        assert!((area(&s, "Ring") - want).abs() < 1e-3, "{} vs {want}", area(&s, "Ring"));
+        let bb = bbox(&s, "Ring");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 2.0).abs() < 1e-6, "the rounds on the y > 0 side: {bb:?}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
     }
 
     /// An arch standing on a box's top (#24347): a half-round wall of radius 5 round the y axis
@@ -2726,7 +3174,6 @@ mod tests {
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("B", [0.0, 0.0, 5.0]), "radius": -1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("A", [0.0, 5.0, 0.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("Nope", [0.0, 0.0, 5.0]), "radius": 1}),
-            json!({"a": face("Solid", [5.0, 5.0, 10.0]), "b": face("B", [0.0, 0.0, 5.0]), "radius": 1}),
             json!({"a": {"body": "A"}, "b": face("B", [0.0, 0.0, 5.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("Far", [0.0, 0.0, 0.0]), "radius": 1}),
@@ -3322,6 +3769,72 @@ mod tests {
         run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 3, "body_name": "Solid"}));
         assert!((volume(&s, "Walls") - volume(&s, "Solid")).abs() < 1e-9);
         assert!((volume(&s, "Walls") - 180.0).abs() < 1e-9);
+    }
+
+    /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
+    /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
+    /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
+    #[test]
+    fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"}));
+        run(&mut s, "surface.patch", json!({"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]], "body": "Walls", "body_name": "Top"}));
+        // The heights the patch lies between.
+        let top_at = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            let top = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Top").unwrap().clone();
+            (top["bbox"]["min"][2].as_f64().unwrap(), top["bbox"]["max"][2].as_f64().unwrap())
+        };
+        assert_eq!(top_at(&mut s), (3.0, 3.0));
+        for (c, z) in [("20 mm", 20.0), ("5 mm", 5.0), ("3 mm", 3.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": c}));
+            assert_eq!(r["errors"], json!([]), "C = {c}: {r}");
+            assert_eq!(top_at(&mut s), (z, z), "C = {c}");
+            assert!((area(&s, "Top") - 60.0).abs() < 1e-9, "C = {c}: {}", area(&s, "Top"));
+        }
+        // Saved and opened again, it still follows.
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut again, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut again), (12.0, 12.0));
+        // A design saved before the names were kept has only the points, as before.
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("edge_names");
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert!(r["errors"].to_string().contains("no edge at [5, 0, 3]"), "{r}");
+        let patch = s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        // An edit that leaves the loop alone keeps its names, though its points are where the
+        // edges were: one edge given a continuity of its own, picked where it is now.
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "20 mm"}));
+        let names = |s: &Session| s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().edge_names.clone();
+        let before = names(&s);
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {"edges": [{"edge": [5, 0, 20], "g": "g0"}]}}}));
+        let after = names(&s);
+        assert_eq!((after.len(), &after[..4], &after[4]), (5, &before[..], &before[0]), "the loop's names stay; the new pick is the first edge");
+        assert_eq!(top_at(&mut s), (20.0, 20.0));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "7 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (7.0, 7.0));
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {}}}));
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        // A design saved before the names were kept gets them when its picks are sent again.
+        let legacy = old.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        run(&mut old, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut old, "timeline.edit", json!({"feature": legacy, "set": {"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]]}}));
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        // Edges picked anew are named anew: the bottom rim, wherever the top goes after.
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"edges": [[5, 0, 0], [10, 3, 0], [5, 6, 0], [0, 3, 0]]}}));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "9 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (0.0, 0.0));
     }
 
     /// Surface Extrude with a taper (#10129): the walls of a closed profile lean by the angle and
@@ -4534,6 +5047,60 @@ mod tests {
         );
     }
 
+    /// #36011: a Surface Loft section that is refused is named by its place in the list and its
+    /// sketch, with the reason: its profile has a hole (a ring between two circles), or its curves
+    /// are not one chain (apart, or branching). Two plain circles, 10 and 6 in radius and 8 apart,
+    /// still loft to a frustum's wall, π(10 + 6)√(8² + 4²).
+    #[test]
+    fn a_refused_surface_loft_section_is_named_with_its_reason() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "Mid"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Big"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "Mid", "name": "Plain"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 6}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]], "ids": ["up"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, -5]], "ids": ["down"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [10, 30]], "ids": ["apart"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let holed = {
+            let st = s.world_state().unwrap();
+            let ring = st.sketches.iter().find(|k| k.name == "Ring").unwrap();
+            ring.profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap()
+        };
+        let ring = json!({"sketch": "Ring", "profiles": [holed]});
+        let plain = json!({"sketch": "Plain", "profiles": [0]});
+        let chain = |ids: Value| json!({"sketch": "Lines", "curves": ids});
+        let hole = "its profile has a hole";
+        let apart = "its curves do not form one chain";
+        for (sections, named, why, not) in [
+            (json!([ring, plain]), "loft section 1 (sketch `Ring`)", hole, apart),
+            (json!([plain, ring]), "loft section 2 (sketch `Ring`)", hole, apart),
+            (json!([chain(json!(["a", "apart"])), plain]), "loft section 1 (sketch `Lines`)", apart, hole),
+            (json!([plain, chain(json!(["a", "up", "down"]))]), "loft section 2 (sketch `Lines`)", apart, hole),
+        ] {
+            for ends in ["g0", "g1"] {
+                let p = json!({"sections": sections, "continuity": [ends, ends]});
+                let e = s.execute("surface.loft", &p).unwrap_err().to_string();
+                assert!(e.contains(named) && e.contains(why) && !e.contains(not), "{ends} {sections}: {e}");
+            }
+            // The handles the dialog draws read the same sections.
+            let e = s.loft_handles("surface.loft", &json!({"sections": sections})).unwrap_err().to_string();
+            assert!(e.contains(named) && e.contains(why), "handles {sections}: {e}");
+        }
+        run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Big", "profiles": [0]}, plain], "body_name": "Cone"}));
+        let wall = std::f64::consts::PI * 16.0 * 80f64.sqrt();
+        assert!((area(&s, "Cone") - wall).abs() < wall * 1e-6, "{} vs {wall}", area(&s, "Cone"));
+    }
+
     /// Check the command's two original rims and stitch independently made sketch caps.
     /// Keep the checks independent of how the kernel sets the G1 derivative magnitude.
     /// Ends above g0 are built the way surface lofts saved before #20545's square ends keep
@@ -5069,6 +5636,7 @@ mod tests {
         assert!(gap.contains("not connected"), "{gap}");
         let both = err(&mut s, json!({"sections": [{"sketch": "Space", "curves": [a], "profiles": [0]}, {"sketch": "Space", "curves": [b]}]}));
         assert!(both.contains("one chain"), "{both}");
+        assert!(both.contains("loft section 1 (sketch `Space`)"), "{both}");
         // A closed section, of 3D sketch curves or a planar profile, next to an open 3D one: the
         // sections must be all open or all closed, as a planar loft's must (closed 3D sections
         // together loft since #32025).
@@ -6793,6 +7361,40 @@ mod tests {
         assert!((area(&s, "Sheet") - 17105.511247615).abs() < 1e-6, "side edge at 30 mm: {}", area(&s, "Sheet"));
     }
 
+    /// A sheet lofted from the line (10, 0, 0) to (20, 0, 0) to the quarter circle of radius 10
+    /// about (10, 30, 5) from (10, 20, 5) to (20, 30, 5), its arc edge (picked at its middle,
+    /// (10 + 5 sqrt 2, 30 - 5 sqrt 2, 5)) extended 20 mm all along: the edge's offset runs
+    /// towards the arc's centre, 10 mm away, so it can't be built that far and the edge is
+    /// extended at its middle only, said with the offset's own reason. 0.68.0 said it in the
+    /// kernel's text ("the offset leaves the surface: a geodesic runs out of its parameter
+    /// box"); #32982 typed that refusal as too far, and the warning said only "the edge's offset
+    /// across the surface does not reach that far". The reason names no distance, so the
+    /// warning names none it builds all along to.
+    #[test]
+    fn extend_at_the_middle_only_says_why_the_offset_is_too_far() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"}));
+        let h = 5.0 * std::f64::consts::SQRT_2;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 20], "through": [10.0 + h, 30.0 - h], "end": [20, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["a1"]}], "name": "Loft", "body_name": "Sheet"}),
+        );
+        let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10.0 + h, 30.0 - h, 5.0]], "distance": 20}));
+        assert_eq!(
+            reply["warning"].as_str(),
+            Some(
+                "the edge at [17.071, 22.929, 5] is extended 20 mm at its middle only (the moved edge's offset leaves the surface): the surface can't be extended 20 mm all along that edge"
+            ),
+            "{reply}"
+        );
+    }
+
     /// #32920's sheet, Sheet: lofted (Loft) through fit-point splines on the planes y = 0, 40, 80
     /// and 120, each through x = 0, 30, 60 and 100.
     fn fit_point_loft() -> Session {
@@ -7085,6 +7687,39 @@ mod tests {
             assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
             assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
         }
+    }
+
+    /// #35351's script, the hook extended 10 mm in Tangent mode, saved by the 0.68.0 release CLI
+    /// (`solidcraft-cli run --save`). 0.68.0 had no self-crossing check, and its Tangent was
+    /// still the mirrored run-off (the flat one, #31971, came after it): it built the extension
+    /// curled back up the way the span came, over the hook's top (y = 7.68, at t = 0.8) and never
+    /// below its start (y = 0), with no warning. The offset family's result version went up since
+    /// (the flat run-off, then the check reading its crossing), so it opens shown as saved, then
+    /// rebuilds once beside the window, where the flat run-off, down to y = −4 through the face,
+    /// is refused with the reason. `H` without its
+    /// extension is not the body saved, so that body is kept as saved and said (a base feature
+    /// after it, as for any result another build made). Undo shows the rebuild: the extension
+    /// refused, `H` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_saved_by_0_68_0_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-tangent-10-0.68.0.sc");
+        let saved = bbox(&s, "H");
+        assert!(saved.min.y > -1e-6 && saved.max.y > 7.68 + 1.0, "shown as saved, curled up over the top: {saved:?}");
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.68.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("H came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("H Saved Model").is_some(), "{said}");
+        let kept = bbox(&s, "H");
+        let corners = |b: &solidcraft_geom::Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+        assert!(corners(&kept).iter().zip(corners(&saved)).all(|(a, b)| (a - b).abs() < 1e-6), "kept as saved: {kept:?} vs {saved:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
     }
 
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
@@ -9555,6 +10190,110 @@ mod tests {
         assert!((v - want).abs() < 1e-9 * want, "{v} against {want}, after: {said}");
     }
 
+    /// `patch-square-rim-g1-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI: a
+    /// 40 × 40 square extruded 20 as `Box`, its top deleted, and the open rim patched G1 to the
+    /// walls as `Lid`. At each corner the walls' tangent planes disagree, so G1 is asked only
+    /// away from them. 0.67.0 asked it at the corner's fade there and made a lid of
+    /// 2092.6061519494974 mm². This build asks G1 at its full weight wherever it is held (the
+    /// make family's pending result version, `make-ring-patch-any-edge-count.txt`), which makes
+    /// a lid of 2089.253144493945 mm². That lid passes the patch's own check, normals within
+    /// its angle tolerance of the walls, or the patch would be refused. Opened, the saved lid
+    /// is shown, the rebuild says it came out differently and keeps it, and Undo shows the lid
+    /// as built fresh here.
+    #[test]
+    fn a_g1_patch_on_a_square_rim_saved_by_0_67_0_says_it_came_out_differently() {
+        let (saved, rebuilt) = (2092.6061519494974, 2089.253144493945);
+        let mut fresh = Session::default();
+        run(&mut fresh, "sketch.create", json!({"plane": "XY"}));
+        for [a, b] in [[[0, 0], [40, 0]], [[40, 0], [40, 40]], [[40, 40], [0, 40]], [[0, 40], [0, 0]]] {
+            run(&mut fresh, "sketch.line", json!({"points": [a, b]}));
+        }
+        run(&mut fresh, "sketch.finish", json!({}));
+        run(&mut fresh, "solid.extrude", json!({"sketch": 1, "profiles": [0], "distance": 20, "body_name": "Box"}));
+        run(&mut fresh, "face.delete", json!({"faces": [[20, 20, 20]], "heal": false}));
+        let rim = json!([[20, 0, 20], [40, 20, 20], [20, 40, 20], [0, 20, 20]]);
+        run(&mut fresh, "surface.patch", json!({"edges": rim, "body": "Box", "body_name": "Lid", "continuity": "g1"}));
+        let now = area(&fresh, "Lid");
+        assert!((now - rebuilt).abs() < 1e-6, "built here: {now}");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-square-rim-g1-0.67.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "Lid") - saved).abs() < 1e-6, "shown as 0.67.0 saved it at first: {}", area(&opened, "Lid"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&opened, "Lid") - saved).abs() < 1e-6, "kept as saved: {}", area(&opened, "Lid"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Lid") - rebuilt).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "Lid"));
+    }
+
+    /// `stitch-tee-on-a-spline-knot-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI.
+    /// A fit-point spline through (0, 0), (30, 8), (60, -6) and (100, 0) is extruded 20 up as
+    /// `A` and twice 20 down. The two down sheets are trimmed at x = 30, one kept on each side,
+    /// and all three are stitched into `A`. The down sheets meet at the fit point (30, 8, 0),
+    /// where the spline has a knot (its spans join at its fit points), so `A`'s bottom edge is
+    /// cut at a vertex on its own knot: the cut this build snaps to the knot (the make family's
+    /// pending result version, `make-ring-patch-any-edge-count.txt`). Here the snap does not
+    /// move the sewn sheet: it is 4238.803594044 mm² in 0.67.0 and here. Opened, it rebuilds
+    /// with no came-out-differently note.
+    #[test]
+    fn a_stitch_cut_at_a_spline_knot_saved_by_0_67_0_reopens_unchanged() {
+        let sewn = 4238.803594044;
+        let mut fresh = Session::default();
+        run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut fresh, "sketch.spline.fit_point", json!({"sketch": "S", "points": [[0, 0], [30, 8], [60, -6], [100, 0]]}));
+        run(&mut fresh, "sketch.finish", json!({}));
+        for (name, distance) in [("A", 20), ("B1", -20), ("B2", -20)] {
+            run(&mut fresh, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": distance, "body_name": name}));
+        }
+        let cut = json!({"origin": [30, 0, 0], "normal": [1, 0, 0]});
+        run(&mut fresh, "surface.trim", json!({"body": "B1", "plane": cut, "keep": [10, 2, -10]}));
+        run(&mut fresh, "surface.trim", json!({"body": "B2", "plane": cut, "keep": [80, -4, -10]}));
+        run(&mut fresh, "surface.stitch", json!({"bodies": ["A", "B1", "B2"]}));
+        assert!((area(&fresh, "A") - sewn).abs() < 1e-6, "built here: {}", area(&fresh, "A"));
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-tee-on-a-spline-knot-0.67.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        assert!((area(&opened, "A") - sewn).abs() < 1e-6, "as saved and as built here: {}", area(&opened, "A"));
+    }
+
+    /// `extend-strip-free-past-a-spline-corner-0.67.0.sc` was saved by the SolidCraft 0.67.0
+    /// release CLI. A region bounded by two fit-point splines meeting at a crease at (10, 0),
+    /// through (0, 0), (5, -1.5), (10, 0) and (10, 0), (11.5, 5), (10, 10), and closed by lines,
+    /// is patched as `Sheet`. Law strips run off the two spline spans that meet at the crease:
+    /// 30°, 5 long and 15°, 4 long. The 15° strip's end edge at the crease is extended 2 by
+    /// natural, past the crease, and the grown strip is sewn back to the sheet: Surface Extend's
+    /// sewing, whose cuts at vertices on spline edges this build makes with the stitch's knot
+    /// rule (the offset family's pending result version,
+    /// `offset-ring-patch-any-edge-count.txt`). Natural, not tangent: a tangent extension now
+    /// runs off flat and is rebuilt differently anyway. The sheet is 181.94713292036383 mm² in
+    /// 0.67.0 and here. Opened, it rebuilds with no came-out-differently note.
+    #[test]
+    fn a_strip_extended_free_past_a_spline_corner_saved_by_0_67_0_reopens_unchanged() {
+        let sewn = 181.947_132_920_363_83;
+        let mut fresh = Session::default();
+        run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut fresh, "sketch.spline.fit_point", json!({"sketch": "F", "points": [[0, 0], [5, -1.5], [10, 0]], "ids": ["s1"]}));
+        run(&mut fresh, "sketch.spline.fit_point", json!({"sketch": "F", "points": [[10, 0], [11.5, 5], [10, 10]], "ids": ["s2"]}));
+        run(&mut fresh, "sketch.line", json!({"sketch": "F", "points": [[10, 10], [0, 10], [0, 0]], "ids": ["l1", "l2"]}));
+        run(&mut fresh, "sketch.finish", json!({}));
+        run(&mut fresh, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
+        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[7.5713, -1.007, 0]], "distance": 5, "mode": "law", "angle": "30 deg"}));
+        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[11.007, 2.4287, 0]], "distance": 4, "mode": "law", "angle": "15 deg"}));
+        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[11.7617, -0.7928, 0.5176]], "distance": 2, "mode": "natural"}));
+        assert!((area(&fresh, "Sheet") - sewn).abs() < 1e-6, "built here: {}", area(&fresh, "Sheet"));
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-strip-free-past-a-spline-corner-0.67.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        assert!((area(&opened, "Sheet") - sewn).abs() < 1e-6, "as saved and as built here: {}", area(&opened, "Sheet"));
+    }
+
     /// A rectangle patched, trimmed by a plane and thickened; a box's open top patched; a rim
     /// that is not planar patched.
     #[test]
@@ -10004,6 +10743,68 @@ mod tests {
         assert!(bbox(&s, "Body1").min.x.abs() < 1e-6, "shown as saved: {}", bbox(&s, "Body1").min.x);
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    }
+
+    /// #28775: `offset-revolved-spline-0.65.0.sc`, written by the 0.65.0 release CLI: a spline
+    /// (control points `(-10, 2) (-10, 4) (-5, 6) (5, 6) (10, 4) (10, 2)` on XY) surface-revolved
+    /// 60° about x, and its face offset by 0.5 mm. 0.65.0 offset the face as a fitted general net; it
+    /// now offsets as the profile's offset turned. Both are within tolerance of `S + d n`, so the
+    /// design opens showing what it saved, the rebuild beside the window refuses nothing, and the
+    /// offset it keeps (and the one Undo shows, where it came out differently) lies where the
+    /// saved one does.
+    #[test]
+    fn an_offset_of_a_revolved_spline_saved_by_0_65_0_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-revolved-spline-0.65.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = bbox(&s, "Offset");
+        let near = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| (a.min - b.min).length().max((a.max - b.max).length());
+        // the profile is symmetric about x = 0, so at its widest point (on the y axis, where the
+        // turn starts) the face's normal is radial: the offset's widest point is 0.5 farther from
+        // the axis or nearer to it
+        let turned = bbox(&s, "Turned");
+        assert!(((saved.max.y - turned.max.y).abs() - 0.5).abs() < 1e-3, "shown as saved: {saved:?} over {turned:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "kept as saved: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "rebuilt: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #28777: `spline-shell-0.69.0.sc`, written by the 0.69.0 release CLI with "Certify geometry"
+    /// on: a closed spline outline extruded 10 mm and shelled 1 mm, whose offset walls are stored
+    /// with their definition and the bound 0.69.0 proved, which left the certificate's rounding
+    /// out. The certificate counts it now and proves a larger bound for the same walls: the file
+    /// still opens with them read as they were saved, and the rebuild keeps the solid.
+    #[test]
+    fn a_certified_spline_shell_saved_by_0_69_0_opens_the_same() {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-shell-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let shell = |s: &Session| s.world_state().unwrap().body("Wall").unwrap().body.clone();
+        let saved = shell(&s);
+        let offset =
+            |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(saved.record().faces.iter().any(|face| offset(&face.surface)), "an offset wall is stored by its definition");
+        // the kernel's own form of the body: every wall's definition read, its bound proved
+        assert!(saved.is_manifold_solid().unwrap(), "{:?}", saved.is_manifold_solid());
+        let was = volume(&s, "Wall");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved solid is shown again: Undo gives the rebuilt
+        // one, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
+        assert!(shell(&s).is_manifold_solid().unwrap());
     }
 
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of

@@ -14,6 +14,8 @@ pub use solidcraft_viewport_gpu::view::{
     extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
 };
 
+pub(crate) mod mesh_picture;
+
 /// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
 /// picture covers the window from its centre, so a narrower window keeps the middle of it, and
 /// panels and the view's own size don't move it.
@@ -114,7 +116,12 @@ pub(crate) fn report_gpu_error(e: &wgpu::Error) {
 /// count the device can't draw falls back to the largest supported count up to the default (4x),
 /// not to 1x, so an 8x chosen on another device still antialiases here.
 pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
-    let requested = backend_samples(backend, chosen.max(1));
+    supported_samples(backend_samples(backend, chosen.max(1)), supported)
+}
+
+/// `requested` where the device draws it (`supported`; empty: unknown), else the largest
+/// supported count up to the default (4x), as [`scene_samples`] falls back.
+pub(crate) fn supported_samples(requested: u32, supported: &[u32]) -> u32 {
     if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
         requested
     } else {

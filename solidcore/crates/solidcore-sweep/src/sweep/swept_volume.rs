@@ -37,7 +37,11 @@
 //!
 //! Deviations: no upstream counterpart.
 
+mod arrange;
+mod certify;
+pub mod moves;
 pub mod one_sided;
+pub mod planar;
 pub mod shadow;
 pub mod traced;
 
@@ -101,6 +105,35 @@ pub enum Refusal {
     /// revolution screwed about an axis not parallel to its own: its characteristic is no line
     /// or circle.
     ScrewOffAxis,
+    /// The region a section sweeps in its plane: no loops put together from its boundary's curves
+    /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
+    /// tolerance).
+    Region,
+    /// A section given in a plane whose axes are not finite unit vectors square to each other,
+    /// a corner that is not finite, or a tolerance that is not finite and positive.
+    Section,
+    /// A motion that does not keep the plane of the section it moves on itself.
+    OutOfPlane,
+    /// A path or an envelope that no curve fits within the tolerance.
+    Fit,
+    /// A path to carry a frame along that is no curve: malformed, or a weight not above zero.
+    Path,
+    /// A path that leaves the plane square to the frame's z axis.
+    PathOutOfPlane,
+    /// A path whose tangent vanishes somewhere (a cusp), or is not shown not to: the frame has no
+    /// direction there.
+    PathStops,
+    /// A path with a gap or a corner: the frame would jump there.
+    PathCorner,
+    /// A motion that turns further than the most intervals it is cut into can follow.
+    TurnsTooMuch,
+    /// A section, its motion or its plane so far from the origin that rounding hides what is no
+    /// smaller than the tolerance.
+    FarFromOrigin,
+    /// The caller's stop, asked while the region a section sweeps is built.
+    Cancelled,
+    /// The region a section sweeps takes more work to build and show right than is done for one.
+    TooMuchWork,
 }
 
 impl Refusal {
@@ -121,6 +154,36 @@ impl Refusal {
             }
             Refusal::OnAxis => "swept volume: a tool with a corner on the axis is not turned about it yet; move the axis or the tool so that no corner lies on it",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
+            Refusal::Region => {
+                "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::Section => {
+                "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
+            }
+            Refusal::OutOfPlane => "swept volume: the motion leaves the plane of the section",
+            Refusal::Fit => {
+                "swept volume: a path the section's boundary runs along does not fit within the tolerance"
+            }
+            Refusal::Path => "swept volume: the path is not a curve with weights above zero",
+            Refusal::PathOutOfPlane => {
+                "swept volume: the path leaves the plane square to the frame's z axis"
+            }
+            Refusal::PathStops => {
+                "swept volume: the path has a cusp, or a place its direction there is not shown to exist"
+            }
+            Refusal::PathCorner => {
+                "swept volume: the path has a gap or a corner, where the frame would jump"
+            }
+            Refusal::TurnsTooMuch => {
+                "swept volume: the motion turns further than is followed yet (some 170 turns)"
+            }
+            Refusal::FarFromOrigin => {
+                "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
+            }
+            Refusal::Cancelled => "swept volume: stopped by the caller",
+            Refusal::TooMuchWork => {
+                "swept volume: showing the region the section sweeps right takes more work than is done for one"
+            }
             Refusal::ScrewOffAxis => {
                 "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
             }
@@ -276,11 +339,20 @@ impl Motion {
 
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
+    ///
+    /// The rows are the directions turned, not differences of moved points: those round at the
+    /// size of the axis's distance, and a body turned by axes that far off unit and square has
+    /// circles off their own frames.
     #[must_use]
     pub fn end_matrix(&self) -> [[f64; 4]; 4] {
         let o = self.at([0.0; 3], 1.0);
         let row = |e: V| {
-            let q = sub(self.at(e, 1.0), o);
+            let q = match *self {
+                Motion::Slide { .. } => e,
+                Motion::Turn { axis, angle, .. } | Motion::Screw { axis, angle, .. } => {
+                    turn([0.0; 3], axis, angle, e)
+                }
+            };
             [q[0], q[1], q[2], 0.0]
         };
         [
@@ -2101,10 +2173,13 @@ pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, 
 ///   its hole is a bore.
 ///
 /// `carrier` is the NURBS the face is parameterised on when it has one (the record's `nurbs`;
-/// then `domain` is in its parameters, not the torus's angles).
+/// then `domain` is in its parameters, not the torus's angles). A torus's face may run past its
+/// half as far as leaves a pit no deeper than `tolerance`: a round drawn through a point typed to
+/// a few digits ends a little past straight down.
 ///
 /// Any other surface is not judged (false).
 #[must_use]
+#[allow(clippy::too_many_arguments)] // a face and the axis it is judged against
 pub fn faces_off_axis(
     surface: &Surface,
     carrier: Option<&Surface>,
@@ -2113,6 +2188,7 @@ pub fn faces_off_axis(
     normal: V,
     point: V,
     axis: V,
+    tolerance: f64,
 ) -> bool {
     let radial = |p: V| {
         let d = sub(p, point);
@@ -2145,7 +2221,7 @@ pub fn faces_off_axis(
                 return false;
             };
             let sense = dot(normal, own);
-            sense != 0.0 && on_tube_half(surface, carrier, domain, sense > 0.0)
+            sense != 0.0 && on_tube_half(surface, carrier, domain, sense > 0.0, tolerance)
         }
         _ => false,
     }
@@ -2538,17 +2614,21 @@ const ANGLE_SLACK: f64 = 1e-9;
 /// The meridian angle runs monotonically with `v` across one period, so the angles at the box's
 /// two `v` ends and its middle, read off the points there, bound the face's: all three on the
 /// half, the middle between the ends, means the whole span is.
+///
+/// An end the angle `d` past the half leaves the other half's surface no farther than
+/// `r (1 - cos d)` from the flat of the tube there: it passes where that is within `pit`.
 fn on_tube_half(
     surface: &Surface,
     carrier: Option<&Surface>,
     domain: [[f64; 2]; 2],
     outer: bool,
+    pit: f64,
 ) -> bool {
     let Surface::Torus {
         frame,
         major_radius,
+        minor_radius,
         tube_start,
-        ..
     } = surface
     else {
         return false;
@@ -2597,7 +2677,8 @@ fn on_tube_half(
     };
     // angles read off points carry their rounding: a face that ends on the flat end's circle
     // (w = -π/2, where the bend round the axis is nought) reads a hair past it
-    let half = core::f64::consts::FRAC_PI_2 + ANGLE_SLACK;
+    let past = det::acos((1.0 - pit / minor_radius).max(0.0)).max(ANGLE_SLACK);
+    let half = core::f64::consts::FRAC_PI_2 + past;
     for [a, b, c] in triples {
         let (lo, hi) = (a.min(c), a.max(c));
         if lo < -half || hi > half || b < lo - ANGLE_SLACK || b > hi + ANGLE_SLACK {
@@ -2636,7 +2717,7 @@ pub fn face_bulges_out(
         return false;
     }
     let z = z_of(frame);
-    if !on_tube_half(surface, carrier, domain, true) {
+    if !on_tube_half(surface, carrier, domain, true, 0.0) {
         return false;
     }
     // the solid inside the tube: the normal points away from the tube's centre near p
@@ -2897,6 +2978,49 @@ mod tests {
 
     use super::*;
 
+    /// A turn's or a screw's end matrix is a rotation to rounding however far its axis is, and
+    /// moves a point where the motion does.
+    #[test]
+    fn an_end_matrix_far_from_its_axis_is_a_rotation() {
+        let axis = unit([0.48, -0.6, 0.64]).unwrap();
+        for (point, axis) in [
+            ([0.0, 29.4, 0.0], [0.0, 0.0, 1.0]),
+            ([-1300.0, 2100.0, 40_000.0], axis),
+        ] {
+            for k in 1..60_u8 {
+                let angle = 0.1 * f64::from(k);
+                for motion in [
+                    Motion::Turn { point, axis, angle },
+                    Motion::Screw {
+                        point,
+                        axis,
+                        angle,
+                        rise: 7.0,
+                    },
+                ] {
+                    let m = motion.end_matrix();
+                    let rows = [0, 1, 2].map(|i| [m[i][0], m[i][1], m[i][2]]);
+                    for (i, a) in rows.iter().enumerate() {
+                        for (j, b) in rows.iter().enumerate() {
+                            let expected = if i == j { 1.0 } else { 0.0 };
+                            let off = (dot(*a, *b) - expected).abs();
+                            assert!(off <= 8.0 * f64::EPSILON, "{motion:?}: {i} {j} {off:e}");
+                        }
+                    }
+                    let p = [3.0, -5.0, 11.0];
+                    let to = motion.at(p, 1.0);
+                    for c in 0..3 {
+                        let q = m[3][c] + (0..3).map(|i| p[i] * m[i][c]).sum::<f64>();
+                        assert!(
+                            (q - to[c]).abs() <= 1e-15 * 60_000.0,
+                            "{motion:?}: {q} {to:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The outline's pieces linked by their corners and, where it leaves the reach, by turns along
     /// the reach's edge.
     #[test]
@@ -2959,12 +3083,17 @@ mod tests {
                 mul(own, sense),
                 [0.0; 3],
                 z,
+                1e-6,
             )
         };
         assert!(off([0.0, FRAC_PI_2], 0.5, 1.0) && off([-FRAC_PI_2, FRAC_PI_2], 0.5, 1.0));
         assert!(off([FRAC_PI_2, PI], 2.0, -1.0) && off([FRAC_PI_2, 3.0 * FRAC_PI_2], 3.0, -1.0));
         assert!(!off([0.0, FRAC_PI_2], 0.5, -1.0) && !off([FRAC_PI_2, PI], 2.0, 1.0));
         assert!(!off([0.0, 2.0], 0.5, 1.0) && !off([0.0, 2.0 * PI], 0.5, 1.0));
+        // a tube of radius 1 run d past its half leaves a pit 1 - cos d deep: 5e-7 at d = 1e-3,
+        // within 1e-6; 2e-6 at d = 2e-3, past it
+        assert!(off([-FRAC_PI_2 - 1e-3, 0.0], -0.5, 1.0));
+        assert!(!off([-FRAC_PI_2 - 2e-3, 0.0], -0.5, 1.0));
     }
 
     /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
