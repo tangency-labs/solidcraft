@@ -41,6 +41,29 @@ fn a_pocket_floor_that_breaks_through_keeps_a_separate_piece() {
     }
 }
 
+/// Shell 1 mm, open at the top, of a block with a pocket from above and one from below whose walls
+/// meet inside it, and a separate 6 mm cube (#37077): the block was left solid. The block's
+/// inside, 58 x 48 x 19, loses each pocket grown by the wall (`above` and `below`, which share
+/// `both`), and the cube is hollowed to 4 a side.
+#[test]
+fn a_shell_beside_a_separate_piece_hollows_the_block_too() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 70, 0], "length": 6, "width": 6, "height": 6, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"corner": [30.64, 17, 11.3], "length": 8.46, "width": 6.23, "height": 40, "operation": "cut", "targets": ["P"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [34.18, 12.46, -5], "length": 7.66, "width": 10.45, "height": 15.49, "operation": "cut", "targets": ["P"]}),
+    );
+    let block = 60000.0 - 8.46 * 6.23 * 8.7 - 7.66 * 10.45 * 10.49;
+    assert!(rel(volume(&mut s), block + 216.0) < 1e-9, "before: {}", volume(&mut s));
+    run(&mut s, "solid.shell", json!({"faces": [[1, 1, 20]], "thickness": 1, "body": "P"}));
+    let (above, below, both) = (10.46 * 8.23 * 9.7, 9.66 * 12.45 * 10.49, 6.92 * 7.91 * 1.19);
+    let want = block - (58.0 * 48.0 * 19.0 - above - below + both) + 216.0 - 64.0;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} not {want}", volume(&mut s));
+}
+
 /// `offset-face-loses-a-piece-0.69.0.sc`, saved by SolidCraft 0.69.0: the part of
 /// [`a_pocket_floor_that_breaks_through_keeps_a_separate_piece`] with its cube at x 80, which
 /// 0.69.0 lost, 58193 - 125 = 58068. It opens as saved, the rebuild says it came out
