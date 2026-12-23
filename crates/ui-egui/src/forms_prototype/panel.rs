@@ -133,21 +133,33 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     if !profile {
         tools::show_options(app, ui, true);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let has_edges = app.forms_prototype.elements.iter().any(|e| matches!(e, Element::Edge(_)));
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.edge_loop"), crate::ui_kit::Button::Enabled(has_edges));
-        crate::scenario::publish_handle("forms_select_loop", r.rect.center());
-        if r.clicked() {
-            selection::expand(app, false);
+        let any = !app.forms_prototype.elements.is_empty();
+        let last = selection::active(app).is_some();
+        use selection::Step;
+        let mut clicked = None;
+        for (step, label, help, handle, enabled) in [
+            (Step::Loop, tr!(app, "forms.prototype.edge_loop"), None, "forms_select_loop", has_edges),
+            (Step::Ring, tr!(app, "forms.prototype.edge_ring"), Some(tr!(app, "forms.prototype.edge_ring_help")), "forms_select_ring", has_edges),
+            (Step::Next, tr!(app, "forms.prototype.select_next"), Some(tr!(app, "forms.prototype.select_next_help")), "forms_select_next", last),
+            (Step::Connected, tr!(app, "forms.prototype.connected"), None, "forms_select_connected", any),
+            (Step::Grow, tr!(app, "forms.prototype.grow"), Some(tr!(app, "forms.prototype.grow_help")), "forms_select_grow", any),
+            (Step::Shrink, tr!(app, "forms.prototype.shrink"), Some(tr!(app, "forms.prototype.shrink_help")), "forms_select_shrink", any),
+            (Step::Invert, tr!(app, "forms.prototype.invert"), Some(tr!(app, "forms.prototype.invert_help")), "forms_select_invert", any),
+        ] {
+            // As in the topology row: a plain button inside `add_enabled` takes part in the wrap.
+            let mut r = ui.add_enabled(enabled, |ui: &mut egui::Ui| crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal));
+            if let Some(help) = help {
+                r = r.backing_on_hover_text(help).backing_on_disabled_hover_text(help);
+            }
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                clicked = Some(step);
+            }
         }
-        let r = crate::ui_kit::button(
-            ui,
-            tr!(app, "forms.prototype.connected"),
-            crate::ui_kit::Button::Enabled(!app.forms_prototype.elements.is_empty()),
-        );
-        crate::scenario::publish_handle("forms_select_connected", r.rect.center());
-        if r.clicked() {
-            selection::expand(app, true);
+        if let Some(step) = clicked {
+            selection::apply(app, step);
         }
     });
     freeze(app, ui);

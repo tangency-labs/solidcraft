@@ -31,7 +31,35 @@ and segments, or **CAD diagnostics** to run a CAD check.
    both. The selection summary counts selected points, edges, faces and whole
    surfaces independently of the filter.
    Double-click an edge to select its continuous loop. Connected and edge-loop
-   selection are also available in the panel.
+   selection are also available in the panel, under **More**, with these
+   steps beside them. They change only the selection, kind by kind, and like
+   every other selection they don't add the mirrored elements of a symmetric
+   Form:
+   - **Select edge ring** adds, for each selected edge, the edge across each
+     four-sided face, in both directions, until a face with another number of
+     sides, an open border, an edge shared by three faces, or back at the start.
+   - **Select next** continues the loop or ring you are picking by one step.
+     It goes on from the last picked element, away from its one selected
+     neighbour: for two edges joined at a point, along their edge loop; for two
+     edges across a four-sided face, along their ring; for two points joined by
+     an edge, to the next point of that edge's loop; for two faces sharing an
+     edge, to the next face across the four-sided face. It stops at a pole, a
+     border, a face with another number of sides, or an element already
+     selected, and says so.
+   - **Grow selection** adds one layer of neighbours: the points joined by an
+     edge to a selected point, the edges that share a point with a selected
+     edge, and the faces that share an edge with a selected face (a face that
+     only touches at a corner is not a neighbour, nor is one across an edge
+     three faces share, as for **Select connected**).
+   - **Shrink selection** takes that layer off again: it deselects each selected
+     point, edge or face that has a neighbour of its kind, by the same rule,
+     outside the selection. Elements that can't be picked, such as a Form
+     Surface's fixed rim points, don't count as neighbours.
+   - **Invert selection** selects, for each kind in the selection, the other
+     elements of that kind that can be picked in the open Form. As **Invert
+     Selection** elsewhere, it needs a selection to invert. A key assigned to
+     **Invert Selection** in the keyboard shortcuts runs it while a Form is
+     open.
    On desktop, drag from empty space for a selection window, or enable Lasso
    for a freehand boundary. Shift adds; Ctrl+Shift toggles the region result.
    Window selection requires the complete element inside the boundary;

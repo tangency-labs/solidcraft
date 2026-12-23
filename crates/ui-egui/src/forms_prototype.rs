@@ -885,7 +885,7 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
         && let Some(Element::Edge(edge)) = input.hover.and_then(|p| surface::nearest(app, &proj, p))
     {
         app.forms_prototype.elements.insert(Element::Edge(edge));
-        selection::expand(app, false);
+        selection::apply(app, selection::Step::Loop);
     }
     if escape {
         selection::cancel_region_work(app);
@@ -1022,6 +1022,14 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     }
     if mods.command && !mods.alt && !mods.shift && key == egui::Key::A {
         select_all(app);
+        return true;
+    }
+    // Invert Selection has no key of its own; one bound to it in Preferences inverts the cage's
+    // selection here, not the bodies behind the Form.
+    if crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"select.invert") {
+        if !(tools::active(app) || tool_panel::active(app) || transform_job::active(app)) {
+            selection::apply(app, selection::Step::Invert);
+        }
         return true;
     }
     if mods.is_none() && matches!(key, egui::Key::Delete | egui::Key::Backspace) {
