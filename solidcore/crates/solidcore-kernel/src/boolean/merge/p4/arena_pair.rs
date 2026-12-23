@@ -1213,7 +1213,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         edgeuse: H,
         param: f64,
-    ) -> crate::Result<crate::math::Vec3> {
+    ) -> crate::Result<Vec3> {
         if edgeuse.kind != K_EDGEUSE {
             return Err(invalid("not an edge use handle"));
         }
