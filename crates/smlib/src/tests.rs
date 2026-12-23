@@ -193,6 +193,8 @@ const ANSWERING: &[&str] = &[
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
     "blend_dropping_edges",
+    "blend_dropping_edges_into_square_walls",
+    "blend_dropping_into_square_walls",
     "blend_setback",
     "blend_setback_edges",
     "blend_setback_open",
@@ -376,6 +378,10 @@ fn every_entry_point_answers() {
     );
     says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
     assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+    says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
+    says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));

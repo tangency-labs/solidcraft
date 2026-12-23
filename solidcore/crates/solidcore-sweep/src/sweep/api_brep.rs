@@ -309,7 +309,8 @@ fn rotational_sweep(
 
     // The primitive's full-turn dispatch precedes its partial-turn axis checks.
     // A crossing axial section otherwise becomes an annulus, silently losing its centre.
-    if angle_deg >= 359.99999 {
+    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+        let axis = if angle_deg < 0.0 { -axis } else { axis };
         super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
     }
 
@@ -1043,7 +1044,8 @@ pub fn create_rotational_sweep_with_repetitions(
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
-    if angle_deg >= 359.99999 {
+    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+        let axis = if angle_deg < 0.0 { -axis } else { axis };
         super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
     }
 
