@@ -2061,6 +2061,11 @@ impl SeamSides {
         }
     }
 
+    /// Whether a trim extended a surface at a side besides the nearest.
+    pub(super) fn extended_further(&self) -> bool {
+        self.further.borrow().iter().any(|side| side.left_short.is_none())
+    }
+
     /// What the feature says of the sides its trims left short, once it is built.
     pub(super) fn notes(&self) -> Vec<String> {
         self.further.borrow().iter().filter_map(kernel::FurtherSide::note).collect()
@@ -2501,7 +2506,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) => return Err(e),
+        Err(e) if whole || stopped(&e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_))) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -3292,6 +3297,39 @@ mod tests {
             let (made, warning, blends) = shelf_in_a_vee("1", Some(passed_on));
             let want = passed_on("forced by a test".into());
             assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == want) && warning.is_empty() && blends == 1, "{made:?} {warning} {blends}");
+        }
+    }
+
+    /// A failure inside the kernel stays one where the round would end partway along the seam
+    /// (#32433, #36215): a sheet in x = 0, y −5…15, standing on the top of a box y 0…10, runs on past
+    /// the top at both ends. There an ordinary refusal of the round says it can't end partway, and a
+    /// failure inside the kernel or a stop is passed on as it is.
+    #[test]
+    fn a_failure_inside_the_kernel_is_no_refusal_of_a_round_that_ends_partway() {
+        let made = |fails: fn(String) -> kernel::KernelError| {
+            let mut st = ModelState::default();
+            let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+            let up = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 10.0) }];
+            let sheet = kernel::extrude_sheet(&xz, &[up], -15.0, 5.0).unwrap();
+            st.bodies.push(ModelBody::new("S".into(), sheet, 0));
+            st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 0.0)).unwrap(), 0));
+            let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
+            let (a, b) = (at("S", 0.0, 6.0), at("Box", 5.0, 0.0));
+            let mut doc = Document::default();
+            let id = doc.add_feature(FeatureKind::SurfaceFillet { a, b, radius: "2".into(), trim: FilletTrim::Both, extend: false }, None).unwrap();
+            let f = doc.feature(id).unwrap().clone();
+            let empty = ModelState::default();
+            let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+            SEAM_BLENDS.with(|b| b.set((0, Some(fails))));
+            let made = eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None);
+            SEAM_BLENDS.with(|b| b.set((0, None)));
+            made
+        };
+        let refused = made(kernel::KernelError::Failed);
+        assert!(matches!(&refused, Err(e) if e.to_string().contains("can't end partway along the seam there")), "{refused:?}");
+        for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
+            let made = made(passed_on);
+            assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == passed_on("forced by a test".into())), "{made:?}");
         }
     }
 

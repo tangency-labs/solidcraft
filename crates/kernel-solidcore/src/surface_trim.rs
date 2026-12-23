@@ -1119,7 +1119,7 @@ fn still_short(
 /// Whether failure `e` is the work's own, to be passed on rather than read as an answer: the
 /// work was cancelled or its allowance spent ([`crate::surface_extend::stopped`]), or the kernel
 /// failed inside ([`KernelError::Internal`]: a defect, never a result to fall back from).
-fn halted(e: &KernelError) -> bool {
+pub(crate) fn halted(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::surface_extend::stopped()
 }
 

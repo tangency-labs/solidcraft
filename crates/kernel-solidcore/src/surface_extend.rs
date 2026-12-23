@@ -3448,6 +3448,31 @@ mod tests {
         assert!((bb.min.y + 2.0).abs() < 1e-6, "{bb:?}");
     }
 
+    /// A B-spline face grown at two opposite sides up to one target is grown no farther than it takes
+    /// to reach it (#36215): the parabolic sheet z = x²/20, x −10…10, y 0…10, up to z = 8, meets it at
+    /// x = ±√160 = ±12.65 and stays the parabola, 20 arc(√160). A Bézier piece of it over ±a has its
+    /// middle control point at z = −a²/20, so its net is as large as its box: under 100 here even at
+    /// three times the reach (a = 38, z = 72). It was grown by 50 times the sheet's size instead, a net
+    /// tens of thousands of mm large.
+    #[test]
+    fn a_spline_face_grown_at_two_opposite_sides_keeps_a_net_of_its_size() {
+        let p = vec![Seg2::Conic { a: Vec2::new(-10.0, -5.0), apex: Vec2::new(0.0, 5.0), b: Vec2::new(10.0, -5.0), w: 1.0 }];
+        let s = crate::extrude_sheet(&Plane::XZ, &[p], 0.0, 10.0).unwrap();
+        assert!(rel(area(&s), 20.0 * parabola_arc(10.0)) < 1e-4, "{}", area(&s)); // (measured on meshes)
+        let bb = measure(&s).unwrap().bbox;
+        let y = 0.5 * (bb.min.y + bb.max.y);
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 8.0), Vec3::Z).unwrap());
+        let at = [Vec3::new(10.0, y, 5.0), Vec3::new(-10.0, y, 5.0)];
+        let up = extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        let want = 20.0 * parabola_arc(160.0_f64.sqrt());
+        assert!(rel(area(&up), want) < 1e-4, "{} against {want}", area(&up)); // (measured on meshes)
+        let faces = &up.record().faces;
+        assert_eq!(faces.len(), 1);
+        let brep::Surface::Spline { points, .. } = faces[0].parameters() else { panic!("{:?}", faces[0].surface) };
+        let largest = points.iter().flatten().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(largest < 100.0, "a control point {largest} mm away");
+    }
+
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges
     /// is today's planar extension, exactly; the general path builds the same square.
     #[test]

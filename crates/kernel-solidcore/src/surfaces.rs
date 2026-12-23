@@ -1163,11 +1163,18 @@ pub fn faces_crossed_from(
     let mut further = None;
     // Which other sides of the sheet come down depends on the faces cut, and which faces are
     // crossed on the sides that came down: each side is grown once, so this ends.
+    // What refuses a further side leaves the faces found before it, as the nearest side's stand alone.
+    let mut found: Option<Vec<usize>> = None;
     let faces = loop {
-        let faces = crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch)?;
+        let faces = match (crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch), found.take()) {
+            (Ok(faces), _) => faces,
+            (Err(e), Some(before)) if !crate::surface_trim::halted(&e) => break before,
+            (Err(e), _) => return Err(e),
+        };
         let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
         let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
+        found = Some(faces);
         grown = Some(on);
         further = further.or(Some(FurtherSide { surface: "first", at: Some(first), left_short: None }));
     };

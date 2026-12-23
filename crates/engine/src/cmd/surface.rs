@@ -9111,7 +9111,11 @@ mod tests {
         let out = run(&mut s, "surface.fillet", fillet);
         let warning = out["warning"].as_str().unwrap_or_default().to_string();
         assert!(warning.contains("is extended at one side only: its side at (-4.330, 5.000, 6.500)"), "{out}");
-        assert!(s.world_state().unwrap().body("Floor").is_some_and(|b| b.body.is_surface()), "{out}");
+        // The arch and the round of its longer-floor sibling below; the floor is 6 × 6 here.
+        let pi = std::f64::consts::PI;
+        let beta = (7.0_f64 / 9.0).det_asin();
+        let arch = 30.0 * (5.0 * pi / 6.0 + beta) + 3.0 * (pi / 2.0 - beta);
+        one_surface(&s, "Floor", 3, arch + 36.0 - 6.0 * (3.0 - 8.0_f64.sqrt()), "over a floor as long");
     }
 
     /// The lopsided arch of [`floor_and_lopsided_arch`] over a floor y 0…10, longer than the arch
@@ -9479,6 +9483,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         one_surface(&opened, "Shelf", 4, want, "opened");
         assert_eq!(warning(&opened), said);
+    }
+
+    /// Bevels that are all made, but whose finished body the check at the feature's end refuses, are
+    /// a refusal of the blend too (#36215): the sheet z = −1, x −4.2247…4.3482, comes down to both
+    /// legs of a V (one narrower towards its foot) with a bevel of two distances at each, and the
+    /// sheet 0.70.0 made is kept instead, bevelled at the right leg alone, with the warning. The legs
+    /// go down from z = −1 by 5.67/0.75876 = 7.4727 and 5.67/0.7618 = 7.4429, the left one 6 wide
+    /// there and 6.7297 at the foot; the sheet runs on to the right leg at x = 4.8216, and a bevel
+    /// taking 2.180033 and 0.872013 where cos a = 0.647808 is 1.7465 wide: 138.6636, four faces.
+    #[test]
+    fn a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side() {
+        let mut s = Session::default();
+        let (left, right) = ([-0.6513677408761576, 0.7587621934083768], [0.6478080219612962, 0.7618036273755808]);
+        let (foot, ends, wide) = (-6.670008637142789, [-4.224713477504139, 4.34815565186208], [-0.6579869217517522, 6.071680524453809]);
+        let mut patch = |name: &str, z: f64, x_dir: [f64; 2], outline: Vec<[f64; 2]>| {
+            let plane = json!({"origin": [0, 2, z], "x_dir": [x_dir[0], 0, x_dir[1]], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "profiles": [0], "body_name": name}));
+        };
+        let legs = [(-1.0 - foot) / left[1], (-1.0 - foot) / right[1]];
+        let past = 9.896105869557134;
+        patch("Floor", foot, left, vec![[0.0, wide[0]], [legs[0], 0.0], [past, 0.0], [past, 6.0], [legs[0], 6.0], [0.0, wide[1]]]);
+        patch("Leg", foot, right, vec![[0.0, 0.0], [9.85659653742333, 0.0], [9.85659653742333, 6.0], [0.0, 6.0]]);
+        patch("Sheet", -1.0, [1.0, 0.0], vec![[ends[0], 0.0], [ends[1], 0.0], [ends[1], 6.0], [ends[0], 6.0]]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Leg"], "allow_open": true}));
+        let (a, b) = (
+            json!({"body": "Sheet", "point": [-1.0424443930997154, 6.762555849025052, -1]}),
+            json!({"body": "Floor", "point": [-3.2315911211685604, 6.509542741735703, -2.9056079562022745]}),
+        );
+        let out = run(&mut s, "surface.chamfer", json!({"a": a, "b": b, "extend": true, "distance": 2.180033, "distance2": 0.872013}));
+        let warning = out["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("its side at (-4.225, 5.000, -1.000)"), "{out}");
+        assert!(warning.contains("extended there too, the seams can't be blended (body `Sheet`"), "{out}");
+        let (d1, d2) = (2.180033_f64, 0.872013_f64);
+        let bevel = (d1 * d1 + d2 * d2 - 2.0 * d1 * d2 * right[0]).sqrt();
+        let widths = 0.5 * (6.0 + wide[1] - wide[0]);
+        let want = widths * legs[0] + 6.0 * (legs[1] + right[0] * legs[1] - ends[0] - d1 - d2 + bevel);
+        one_surface(&s, "Sheet", 4, want, "bevelled at the right leg");
     }
 
     /// Where the shelf in the V can't be rounded at its left end alone either, the refusal is that
