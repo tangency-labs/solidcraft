@@ -25885,10 +25885,10 @@ fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
 ///    notch on the bottom `-Y` edge (group 0 `Auto`, sweeps cleanly at `r = 2.8`) and a narrow
 ///    `4.8 x 2.4` notch on the top `+Y` edge (group 1 `Auto`, side edges `2.4 < 2.8` must fall
 ///    back to `Mitre`), only group 1 demotes to `Mitre` while group 0's bottom turns stay Swept.
-/// 4. Collinear split-edge merge (`without_splits_at_picks`): on a U-block (`45 x 30 x 10` less a
-///    `15 x 15 x 10` cutout at `x in [15, 30], y in [15, 30]`) split across `x = 22.5`, merging
-///    the left rim half (`Mitre`, group 0) with the right rim half (`Auto`, group 1) preserves
-///    endpoint turn ownership: `(15, 15, 10)` stays Mitred while `(30, 15, 10)` sweeps.
+/// 4. Collinear pieces of a split edge: on a U-block (`45 x 30 x 10` less a `15 x 15 x 10`
+///    cutout at `x in [15, 30], y in [15, 30]`) split across `x = 22.5`, the left rim half
+///    (`Mitre`, group 0) and the right one (`Auto`, group 1) each keep the turn at their own
+///    corner: `(15, 15, 10)` stays Mitred while `(30, 15, 10)` sweeps. The split stays (#37950).
 #[test]
 fn blend_with_turns_preserves_per_corner_turn_by_group() {
     use solidcore_ops::{
@@ -26188,8 +26188,8 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
     assert!(dist_to_surface(&b_fb, [ftx, fty, 25.0 - rf + fdz_mitre]) < 1e-6);
     assert!(dist_to_surface(&b_fb, [ftx, fty, 25.0 - rf + fdz_swept]) > 0.1);
 
-    // Case 5: collinear split-edge merge (`without_splits_at_picks`) preserves per-endpoint turn
-    // ownership when two collinear rim pieces with different turns merge across a split vertex.
+    // Case 5: two collinear rim pieces with different turns, joined at a split line's vertex, keep
+    // the turn each has at its own corner, and the line stays on both faces (#37950).
     let u_pts = [
         [0.0, 0.0, 0.0],
         [45.0, 0.0, 0.0],
@@ -26282,10 +26282,11 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
     )
     .unwrap();
     assert!(u_split.check(CheckLevel::All).unwrap().is_valid());
-    // Split edges at (22.5, 15, 10) removed cleanly: 10 U-block planes + 3 rounds + 1 right horn
-    // torus = 14 faces; 21 blended U-block vertices + 2 kept far split-edge vertices on the
-    // unblended bottom/front edges = 23 vertices; 35 edges (23 - 35 + 14 = 2).
-    assert_eq!(u_split.counts().unwrap(), [14, 35, 23]);
+    // The line stays on the top and on the wall, and the middle rim's round is one face: 10 U-block
+    // planes, two of them in two, + 3 rounds + 1 right horn torus = 16 faces; 21 blended U-block
+    // vertices + the line's two far ends on the unblended bottom/front edges + its two ends on the
+    // round's rails = 25 vertices; 39 edges (25 - 39 + 16 = 2).
+    assert_eq!(u_split.counts().unwrap(), [16, 39, 25]);
     let want_u = 11_250.0 - 45.0 * r * r * a - (2.0 + PI / 2.0) * det::powi(r, 3) * m;
     let v_u = u_split.volume(1e-10).unwrap();
     assert!(rel(v_u, want_u) < 1e-9, "{v_u} vs {want_u}");
@@ -28045,9 +28046,10 @@ fn mixed_valence3_saddle_torus_exact_volume() {
         );
     }
 
-    // 4. Pass 2 taking the split-cleanup copy path (`without_splits_with_ends` -> `splits_out_at`)
-    //    must preserve pass 1's surviving concave cylinder face in `Blended::made` without
-    //    dropping it or substituting an unrelated face whose new ID matches pass 1's pre-copy ID.
+    // 4. Pass 2 with a split line that ends on the rim, which stays on the top and on the wall
+    //    (#37950), must preserve pass 1's surviving concave cylinder face in `Blended::made`
+    //    without dropping it or substituting an unrelated face whose new ID matches pass 1's
+    //    pre-copy ID.
     {
         use solidcore_ops::split::{split_faces, Tool};
 
@@ -28112,8 +28114,8 @@ fn mixed_valence3_saddle_torus_exact_volume() {
         assert!(split_body.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(
             split_body.counts().unwrap()[0],
-            13,
-            "pass-2 split cleanup should remove both coplanar splits (9 planes + 4 blend faces)"
+            15,
+            "both coplanar splits stay (9 planes, two of them in two, + 4 blend faces)"
         );
         let (dv_vert, dv_legs, dv_saddle) = saddle_deltas(deg, 2.0);
         let want = raw.volume(1e-10).unwrap() + dv_vert - dv_legs - dv_saddle;
@@ -28142,12 +28144,12 @@ fn mixed_valence3_saddle_torus_exact_volume() {
         for &idx in &non_planar {
             assert!(
                 blended.made.contains(&idx),
-                "pass-2 split cleanup dropped blend face {idx} from Blended::made {:?}",
+                "pass 2 dropped blend face {idx} from Blended::made {:?}",
                 blended.made
             );
         }
         // Untouched planar faces (back face and notch walls) must never be misreported in `made`
-        // due to pre-copy FaceId collisions after `splits_out_at`.
+        // due to pre-copy FaceId collisions.
         let native_of_point = |pt: [f64; 3]| -> usize {
             let (k_chk, mut b_chk) = kernel_copy(&split_body);
             b_chk
@@ -36555,4 +36557,151 @@ fn a_concave_round_ending_on_curved_barrel_rims_builds_past_its_edge_span() {
             "multi-edge: dv_got={dv_got}, dv_want={dv_want}"
         );
     }
+}
+
+/// The 40 x 30 x 20 block at the origin with a split line at each `y` of `top` across its top and
+/// at each of `side` down its face x = 40 (each list ascending).
+fn block_with_lines(top: &[f64], side: &[f64]) -> Body {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface;
+    let mut b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+    let cuts = top
+        .iter()
+        .map(|&y| (y, [20.0, y, 20.0]))
+        .chain(side.iter().map(|&y| (y, [40.0, y, 10.0])));
+    for (y, on) in cuts {
+        let (_, order) = b.to_record().unwrap();
+        let face = b.face_at(&order, on, 1e-4).unwrap().unwrap();
+        let line = Tool {
+            surface: Surface::Plane {
+                origin: [0.0, y, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        b = split_faces(&b, &order, &[face], &[line])
+            .unwrap()
+            .unwrap()
+            .0;
+    }
+    b
+}
+
+/// The pieces of the edge x = 40, z = 20 of [`block_with_lines`].
+fn pieces_of_the_long_edge(b: &Body, top: &[f64], side: &[f64]) -> Vec<usize> {
+    let mut ends: Vec<f64> = [0.0, 30.0]
+        .into_iter()
+        .chain(top.iter().copied())
+        .chain(side.iter().copied())
+        .collect();
+    ends.sort_by(f64::total_cmp);
+    ends.dedup();
+    ends.windows(2)
+        .map(|w| edge_at(b, [40.0, 0.5 * (w[0] + w[1]), 20.0]))
+        .collect()
+}
+
+/// The areas of the faces of `b`, ascending.
+fn face_areas(b: &Body) -> Vec<f64> {
+    let (record, order) = b.to_record().unwrap();
+    let mut areas: Vec<f64> = (0..record.faces.len())
+        .map(|f| b.face_area(&order, f, 1e-10).unwrap())
+        .collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// Blend the whole edge x = 40, z = 20 of [`block_with_lines`] and compare every face's area with
+/// `want` (any order) and the volume with 24000 less 30 times `section`.
+fn whole_edge_blended(
+    kind: Blend,
+    size: f64,
+    top: &[f64],
+    side: &[f64],
+    want: &[f64],
+    section: f64,
+) {
+    let what = format!("{kind:?} {size}, lines at {top:?} on the top, {side:?} on the side");
+    let b = block_with_lines(top, side);
+    let picks = pieces_of_the_long_edge(&b, top, side);
+    let sizes = vec![size; picks.len()];
+    blend(&b, kind, &picks, &sizes, &[], Corners::Filled).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    let got = face_areas(&b);
+    let mut want = want.to_vec();
+    want.sort_by(f64::total_cmp);
+    assert_eq!(got.len(), want.len(), "{what}: {got:?}, not {want:?}");
+    for (g, w) in got.iter().zip(&want) {
+        assert!(rel(*g, *w) < 1e-9, "{what}: {got:?}, not {want:?}");
+    }
+    let v = 24_000.0 - 30.0 * section;
+    assert!(rel(volume(&b), v) < 1e-9, "{what}: {} vs {v}", volume(&b));
+}
+
+/// tangency-labs/solidcraft#37950: a line that splits a flat face stays when a blend runs along
+/// an edge it ends on. The block is 40 x 30 x 20 and its whole edge x = 40, z = 20 is blended at
+/// 1, in as many pieces as the lines leave it in.
+///
+/// By hand: the blend takes 1 off the top and off the side, so a piece of the top `l` long along y
+/// keeps `39 l` and one of the side `19 l`. The round is one quarter turn along the whole 30,
+/// `15 pi`, and takes `s = 1 - pi/4` off each 40 x 20 end; the chamfer is `30 sqrt 2` and takes
+/// 1/2. The bottom (1200) and the back (600) stay whole.
+#[test]
+fn a_line_across_a_flat_face_stays_beside_a_blend_along_the_edge() {
+    all_fixes();
+    let round = (Blend::Round, 1.0 - PI / 4.0, 15.0 * PI);
+    let chamfer = (Blend::Chamfer, 0.5, 30.0 * 2f64.sqrt());
+    let cases: [(&[f64], &[f64]); 6] = [
+        // no line: 7 faces, the top 1170 and the side 570
+        (&[], &[]),
+        // the issue's: the top in two of 585
+        (&[15.0], &[]),
+        (&[], &[15.0]),
+        // both lines end at one point of the edge
+        (&[15.0], &[15.0]),
+        // each ends at its own
+        (&[10.0], &[20.0]),
+        (&[10.0, 20.0], &[]),
+    ];
+    for (kind, section, band) in [round, chamfer] {
+        for (top, side) in cases {
+            let pieces = |lines: &[f64], wide: f64| -> Vec<f64> {
+                let ends: Vec<f64> = [&[0.0][..], lines, &[30.0][..]].concat();
+                ends.windows(2).map(|w| wide * (w[1] - w[0])).collect()
+            };
+            let mut want = vec![1200.0, 600.0, 800.0 - section, 800.0 - section, band];
+            want.extend(pieces(top, 39.0));
+            want.extend(pieces(side, 19.0));
+            whole_edge_blended(kind, 1.0, top, side, &want, section);
+        }
+    }
+}
+
+/// [`a_line_across_a_flat_face_stays_beside_a_blend_along_the_edge`] for the other two rounds. At
+/// a square edge a chord of sqrt 2 is the round of radius 1. A curvature round's rails lie where
+/// its ball's do, 1 from the edge, so it leaves the same halves of the top, 585 each.
+#[test]
+fn a_line_across_a_flat_face_stays_beside_a_chord_round_and_a_curvature_round() {
+    all_fixes();
+    let s = 1.0 - PI / 4.0;
+    let ends = 800.0 - s;
+    let want = [585.0, 585.0, 570.0, 1200.0, 600.0, ends, ends, 15.0 * PI];
+    whole_edge_blended(Blend::Chord, 2f64.sqrt(), &[15.0], &[], &want, s);
+
+    let b = block_with_lines(&[15.0], &[]);
+    let picks = pieces_of_the_long_edge(&b, &[15.0], &[]);
+    blend(
+        &b,
+        Blend::Curvature,
+        &picks,
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let areas = face_areas(&b);
+    let halves = areas.iter().filter(|a| rel(**a, 585.0) < 1e-6).count();
+    assert_eq!(halves, 2, "{areas:?}");
 }

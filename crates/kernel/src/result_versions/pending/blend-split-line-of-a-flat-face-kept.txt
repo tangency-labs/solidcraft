@@ -1,0 +1,1 @@
+blend: a fillet along an edge where a line that splits a flat face ends keeps the line (#37950)

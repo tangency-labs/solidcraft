@@ -57,6 +57,7 @@ pub use solidcore_kernel::blend::round_room;
 pub mod rounds_run_into;
 pub mod run_out;
 pub mod seam_pieces;
+pub mod split_lines;
 pub mod straight_wedge;
 mod tangent_seam;
 pub mod touching_faces;

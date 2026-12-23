@@ -2696,3 +2696,70 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
+
+/// #37950: `fillet-ends-split-line-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 30 x 20 block
+/// whose top is split across at y = 15, with a fillet of 1 along the whole edge x = 40, z = 20.
+/// 0.69.0 joined the two halves of the top, 39 x 30, and saved 7 faces.
+///
+/// It opens as saved, the note says that B came out differently, and Undo shows the 8 faces with
+/// the halves of the top, 39 x 15 each. The volume is the same both times: the round takes
+/// (1 - pi/4) off a section along the 30.
+#[test]
+fn a_split_line_a_fillet_ends_on_saved_by_0_69_0_comes_back_when_the_design_is_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-ends-split-line-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = 24000.0 - 30.0 * (1.0 - PI / 4.0);
+    let top = |s: &mut Session, faces: usize, halves: &[f64], when: &str| {
+        let got = volume(s);
+        assert!((got - want).abs() < 1e-6, "{when}: {got} vs {want}");
+        let listed = run(s, "model.faces", json!({"body": "B"}));
+        let areas: Vec<f64> = listed["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+        assert_eq!(areas.len(), faces, "{when}: {areas:?}");
+        // The halves are the only faces of their size: the others are 570, 600, 1200, the ends and the round.
+        let found = |a: f64| areas.iter().filter(|b| (**b - a).abs() < 1e-6).count();
+        assert!(halves.iter().all(|a| found(*a) == halves.len()), "{when}: {areas:?}");
+    };
+    top(&mut s, 7, &[1170.0], "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    top(&mut s, 7, &[1170.0], "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    top(&mut s, 8, &[585.0, 585.0], "rebuilt");
+}
+
+/// #37950: where a fillet covers a split line whole, the line goes with the face it was on. The top
+/// of a block 3 x 30 x 20 is split across at y = 15 and the edge x = 3, z = 20 is rounded at 4, more
+/// than the top is wide. The ball's axis lies at x = -1, z = 16, so the round takes 4 off the side
+/// and leaves the back at `16 + sqrt 15`: 6 faces, and nothing of the top.
+///
+/// Off the section it takes `4 * 3` less the part of the disc from 1 to 4 from its axis,
+/// `4 pi - sqrt 15 / 2 - 8 asin(1/4)`.
+#[test]
+fn a_fillet_wider_than_a_split_top_still_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 30, "height": 20, "body_name": "B"}));
+    let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[1, 3, 20]], "body": "B", "plane": line}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 3, 20]], "radius": 4}));
+    let under = 4.0 * PI - 15f64.sqrt() / 2.0 - 8.0 * 0.25f64.det_asin();
+    let want = 30.0 * (60.0 - (12.0 - under));
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6);
+}
+
+/// #37950: with the tangent chain off, half of the split edge is rounded and the line stays, as
+/// before: 9 faces, the round's own end among them, and the section goes along 15 only.
+#[test]
+fn a_fillet_up_to_a_split_line_leaves_the_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 3, 20]], "body": "B", "plane": line}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1, "tangent_chain": false}));
+    let want = 24000.0 - 15.0 * (1.0 - PI / 4.0);
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 9);
+}

@@ -88,6 +88,7 @@ use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
 };
+use solidcore::blend::split_lines::{clear_of_bands, flat_splits};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -7760,8 +7761,11 @@ struct WithoutSplitsDetail {
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
-/// body and keeps its splits. `None` when no two picks share a vertex with another edge, no
-/// vertex has only splits beside its picks, no pick is left, or a pick is gone into another (the
+/// body and keeps its splits. A split between two flat faces stays where the corner step joins the
+/// two picks with it there and some of it lies clear of the blend
+/// ([`solidcore::blend::split_lines`]): a line the user drew with Split Face, say (#37950).
+/// `None` when no two picks share a vertex with another edge, no vertex has only splits beside
+/// its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
 /// blend calls use it before their construction as [`blend`] does.
@@ -7784,17 +7788,18 @@ fn without_splits_with_ends(
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> solidcore::Result<Option<WithoutSplitsDetail>> {
-    // the vertices two or more picks share, and the other edges there
-    let mut uses: HashMap<VertexId, usize> = HashMap::new();
-    for &e in picked {
+    // the vertices two or more picks share, with the places of their picks, and the other edges
+    // there
+    let mut uses: PickVertices = HashMap::new();
+    for (i, &e) in picked.iter().enumerate() {
         let (a, z) = edge::start_end_vertices(b, e)?;
         for v in [a, z].into_iter().flatten() {
-            *uses.entry(v).or_default() += 1;
+            uses.entry(v).or_default().push(i);
         }
     }
     let mut shared = false;
-    for (&v, &n) in &uses {
-        if n >= 2
+    for (&v, at) in &uses {
+        if at.len() >= 2
             && vertex::edges(b, v, None)?
                 .iter()
                 .any(|e| !picked.contains(e))
@@ -7809,7 +7814,7 @@ fn without_splits_with_ends(
     // Which of those vertices have only splits beside their picks is read off the body with the
     // splits taken out at all of them: one where an edge that is no pick is left has another
     // edge of the body, and its splits stay.
-    let Some((all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None)? else {
+    let Some((all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None, None)? else {
         return Ok(None);
     };
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
@@ -7823,12 +7828,26 @@ fn without_splits_with_ends(
             only_splits.remove(pair);
         }
     }
-    let (c, picks, at, pre_ends) = if only_splits.len() == pairs.len() {
-        (all, picks, at, pre_ends)
-    } else if only_splits.is_empty() {
+    if only_splits.is_empty() {
         return Ok(None);
+    }
+    // The split lines the blend may keep (#37950). A blend refused with a wall left in two is
+    // built once more with every split out ([`with_swept_walls`]).
+    let lines = if swept_walls() {
+        Vec::new()
     } else {
-        let Some((c, picks, at, pre_ends)) = splits_out_at(k, b, picked, Some(&only_splits))?
+        let vertices: Vec<VertexId> = uses
+            .iter()
+            .filter(|(_, at)| only_splits.contains(*at))
+            .map(|(&v, _)| v)
+            .collect();
+        flat_splits(b, picked, &vertices)?.into_iter().collect()
+    };
+    let (c, picks, at, pre_ends) = if only_splits.len() == pairs.len() && lines.is_empty() {
+        (all, picks, at, pre_ends)
+    } else {
+        let Some((c, picks, at, pre_ends)) =
+            splits_out_at(k, b, picked, Some(&only_splits), Some((&lines, sizes)))?
         else {
             return Ok(None);
         };
@@ -7919,12 +7938,15 @@ type SplitsOut = (Brep, Vec<EdgeId>, PickVertices, PickEnds);
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
 /// vertices two or more picks share (those whose picks are in `only`, or all of them), the
 /// picks as the copy's edges, those vertices with the places of their picks, and each pick's
-/// pre-removal endpoints. `None` when the picks are not all in the copy.
+/// pre-removal endpoints. Of the edges `lines` names (edges of `b`, with the picks' sizes), those
+/// not wholly under the blend's bands stay ([`clear_of_bands`]). `None` when the picks are not
+/// all in the copy.
 fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
     only: Option<&HashSet<Vec<usize>>>,
+    lines: Option<(&[EdgeId], &[f64])>,
 ) -> solidcore::Result<Option<SplitsOut>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
@@ -7933,6 +7955,23 @@ fn splits_out_at(
         _ => None,
     }) else {
         return Ok(None);
+    };
+    let lines = match lines {
+        Some((lines, sizes)) if !lines.is_empty() => {
+            let Some(lines) = crate::split::copies_of(&map, lines, EntityRef::Edge, |e| match e {
+                EntityRef::Edge(x) => Some(x),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            // where that cannot be read, the lines come out with the other splits
+            match clear_of_bands(k, &mut c, &lines, &picks, sizes) {
+                Ok(clear) => clear,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     };
     let mut seen: HashMap<VertexId, Vec<usize>> = HashMap::new();
     let mut pre_ends: PickEnds = Vec::new();
@@ -7961,7 +8000,7 @@ fn splits_out_at(
         free.extend(
             vertex::edges(&c, v, None)?
                 .into_iter()
-                .filter(|e| !picks.contains(e) && !stays.contains(e)),
+                .filter(|e| !picks.contains(e) && !stays.contains(e) && !lines.contains(e)),
         );
     }
     // a wall whose pieces each have their own part of the turn, as a reader of a file leaves one:
