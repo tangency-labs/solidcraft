@@ -66,7 +66,8 @@ pub const INSTANCE_SIZE: usize = 64;
 /// Copies of a part placed many times share their palette entries, so each copy's own motion is
 /// named here.
 pub const INSTANCE_MOTION_AT: usize = 60;
-/// Model edges drawn this wide (pixels), as a body's edges in its block are.
+/// Model edges drawn this wide (pixels), as a body's edges in its block are. The shader knows a
+/// model edge by this exact width (`MODEL_EDGE`) and draws it lighter where the studio lights the faces.
 pub const EDGE_WIDTH: f32 = 1.3;
 /// Hidden model edges drawn this wide (pixels).
 pub const HIDDEN_EDGE_WIDTH: f32 = 1.0;
@@ -10799,6 +10800,23 @@ mod glass_tests {
         frame.product = true;
         let preview = middle(&render_frame(&mut r, &device, &queue, &frame, true));
         assert!(preview[2] > preview[0] + 60, "the preview shows its own blue square: {preview:?}");
+    }
+
+    /// A device lost before or during the startup check ends it with `DeviceLost` instead of
+    /// waiting on the lost device, which panics inside wgpu (#35617).
+    #[test]
+    fn startup_msaa_check_on_a_lost_device_returns_an_error() {
+        let (_adapter, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(d) => d,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the startup check needs a GPU: {e}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth: Some(depth), ..window }, window, None);
+        let lost = crate::DeviceLost::default();
+        lost.mark("test: device lost");
+        assert!(matches!(renderer.check_msaa_watching(&device, &queue, &lost), Err(crate::GpuError::DeviceLost)));
     }
 
     /// The startup check that picks the viewport's anti-aliasing: it passes where the device
