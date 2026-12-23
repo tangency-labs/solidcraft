@@ -185,6 +185,11 @@ fn order_schema(_: &mut SchemaGenerator) -> Schema {
         "description": "g0: the side runs along the chain; g1: also tangent to the faces beside it; g2: also matching their curvature. The orders the kernel builds, g0 only where the cage is linear across the side (s0 and s1 by its degree along s, t0 and t1 along t), and g0 only for sketch curves, which have no faces beside them."})
 }
 
+/// [`order_schema`] where the order may be left out, or be null.
+fn optional_order_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["g0", "g1", "g2", null]})
+}
+
 /// The orders `surface.tspline.edge_order` takes: an attached side's, and a replacement's
 /// `as_face`.
 fn order_or_face_schema(_: &mut SchemaGenerator) -> Schema {
@@ -645,7 +650,7 @@ pub struct FillParams {
     pub body: Option<String>,
     /// How the fill meets the faces beside the rim (default g1, tangent; g0 for a linear cage).
     #[serde(default)]
-    #[schemars(schema_with = "order_schema")]
+    #[schemars(schema_with = "optional_order_schema")]
     pub order: Option<String>,
     /// Edges of the rim with their own continuity; the fill eases from one to the next over about
     /// one cage square.
@@ -767,7 +772,7 @@ pub struct ReplaceParams {
     /// How the new surface meets the faces beside every edge (default: as the old face did,
     /// tangent where it met its neighbour smoothly, touching elsewhere; g0 for a linear cage).
     #[serde(default)]
-    #[schemars(schema_with = "order_schema")]
+    #[schemars(schema_with = "optional_order_schema")]
     pub order: Option<String>,
     /// Edges of the face with their own continuity.
     #[serde(default)]
