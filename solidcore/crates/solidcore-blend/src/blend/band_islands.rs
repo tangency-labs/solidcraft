@@ -198,6 +198,8 @@ pub struct BandIsland {
     pub faces: BTreeSet<FaceId>,
     /// The middle of its rim.
     pub at: Point3,
+    /// Points along its rim, [`RIM_SAMPLES`] an edge.
+    pub rim: Vec<Point3>,
     /// A point a little inside it by its far face.
     pub probe: Point3,
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
@@ -275,6 +277,7 @@ fn probe(
 ) -> Result<Option<BandIsland>> {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
     let mut n = 0.0;
+    let mut along = Vec::new();
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
             return Ok(None);
@@ -283,7 +286,9 @@ fn probe(
         for i in 0..RIM_SAMPLES {
             #[allow(clippy::cast_precision_loss)]
             let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
-            sum += curve.evaluate_point(k, t)?;
+            let p = curve.evaluate_point(k, t)?;
+            along.push(p);
+            sum += p;
             n += 1.0;
         }
     }
@@ -346,6 +351,7 @@ fn probe(
     Ok(Some(BandIsland {
         faces,
         at: middle,
+        rim: along,
         probe: p + off,
         around,
         far: f,
