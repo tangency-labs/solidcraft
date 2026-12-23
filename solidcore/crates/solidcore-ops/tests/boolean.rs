@@ -18592,38 +18592,3 @@ fn a_block_past_two_rounds_at_a_slabs_corner_joins() {
         assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{x} {y}");
     }
 }
-
-/// The same slab, the block's bottom h = 1e-7 below the top: within the tolerance, but no longer
-/// through the corner (3, 35, 20). The curve on the corner patch is then part of the crossing,
-/// joining the curves the plane z = 20 - h makes on the two rounds, the end's at
-/// x = 3 - √(6h) = 2.99923. It must stay: without it the union was refused.
-///
-/// The block is dx = 47.509831891760835 by dy = 104.20236929574857 by 30, and its lowest h lies
-/// in the slab wherever the slab reaches that high, at most dx dy h = 5e-4 in volume. So the
-/// union adds dx dy (30 - h), within that 5e-4.
-#[test]
-fn a_block_a_hair_in_a_rounded_slab_joins_at_its_corner() {
-    all_fixes();
-    let (x, dx, dy, h) = (
-        2.490_168_108_239_165_3,
-        47.509_831_891_760_835,
-        104.202_369_295_748_57,
-        1e-7,
-    );
-    let slab = slab_rounded_over_a_curvature_round;
-    let block = || make_box([x, -60.0, 20.0 - h], [dx, dy, 30.0]).unwrap();
-    let alone = volume(&slab());
-    let added = dx * dy * (30.0 - h);
-    for (what, a, b) in [
-        ("slab and block", slab(), block()),
-        ("block and slab", block(), slab()),
-    ] {
-        let u = boolean(a, b, BooleanOp::Union)
-            .unwrap_or_else(|e| panic!("{what}: {e}"))
-            .unwrap();
-        let got = volume(&u) - alone;
-        assert!((got - added).abs() <= 1e-2, "{what}: {got} {added}");
-        assert!(u.is_manifold_solid().unwrap(), "{what}");
-        assert_eq!(u.check(CheckLevel::All).unwrap().failures, 0, "{what}");
-    }
-}

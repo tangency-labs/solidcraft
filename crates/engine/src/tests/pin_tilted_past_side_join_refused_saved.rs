@@ -107,3 +107,32 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
     let joined = volume(&mut s);
     assert!((joined - plate - wedge).abs() < 2e-4, "rebuilt: {joined} against {}", plate + wedge);
 }
+
+/// solidcore#3747: a slab with a curvature-continuous round of 5 along one top edge and a rolling
+/// round of 3 over the end beside it, and a block whose bottom is 1e-7 below the slab's top and
+/// reaches past both rounds. At that depth the curve on the corner patch is part of the crossing;
+/// a join that dropped it was refused. It builds in either order.
+///
+/// The two share a layer at most 1e-7 thick under the block, 47.51 x 80 at the most: under 4e-4 mm³.
+/// Joined they hold the sum of both less that.
+#[test]
+fn a_block_a_hair_in_a_rounded_slab_joins_past_both_rounds() {
+    for (target, tool) in [("A", "B"), ("B", "A")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[50, 80, 20]], "radius": 5, "body": "A", "type": "curvature"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 32, 20]], "radius": 3, "body": "A"}));
+        let slab = volume(&mut s);
+        let (length, width) = (47.509_831_891_760_835, 104.202_369_295_748_57);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [2.490_168_108_239_165_3, -20, 19.999_999_9], "length": length, "width": width, "height": 30, "operation": "new", "body_name": "B"}),
+        );
+        run(&mut s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "join"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{target}: {:?}", s.model.results);
+        assert_eq!(s.model.state().bodies.len(), 1, "{target}: one body");
+        let shared = slab + length * width * 30.0 - volume(&mut s);
+        assert!((-1e-4..5e-4).contains(&shared), "{target}: {shared} shared");
+    }
+}
