@@ -659,13 +659,21 @@ fn an_edge_off_the_surface_everywhere_asks_for_no_side() {
 }
 
 /// The sheet (s, h, s + h^3 / 1000) over 0 to 10 both ways, its side `h` = 10 moved 2, its right
-/// side a cut from (9.657, 0) to (9.99, 10) in `[s, h]`. The sheet is a cylinder along (1, 0, 1):
-/// unrolled, the cut runs on straight, and the moved edge is the straight line 2 beside the old
-/// one. The side `s` = 10 is a curve there, bending out past the cut, so the new corner is read as
-/// out past it. Continued as itself that side is 0.0018 outside the corner, at s = 9.9982; mirrored
-/// (Tangent), as the sheet bends less before `h` = 10 than after, it is 0.0018 inside it, at
-/// s = 10.0019 (both by quadrature of the unrolled lengths). So the side is left out for the one
-/// and continued past for the other, where the rows are all mirrored alike and nothing creases.
+/// side a straight cut in `[s, h]` that ends at `h` = 10. The sheet is a cylinder along (1, 0, 1):
+/// unrolled, a geodesic is straight, so where the cut runs on, 2 s + z grows evenly with the length
+/// `b` of the profile square to the rulings, and the moved edge is where `b` has grown by 2. The side
+/// `s` = 10 is a curve there, bending out past the cut, so the new corner is read as out past it.
+///
+/// - The cut to (9.9182, 10), leaning out by 0.07 a unit, still leans out at the new corner, its
+///   farthest point. Continued as itself the sheet puts it at s = 9.99816, inside the side, which is
+///   left out; mirrored (Tangent), as the sheet bends less before `h` = 10 than after, at
+///   s = 10.00185, past it. The side is continued past then, where the rows are all mirrored
+///   alike and nothing creases.
+/// - The cut to (9.99, 10), leaning out by 0.0333, comes back before the corner: that is inside, at
+///   s = 9.99816, but the edge to it runs out to s = 10.00888 at `h` = 11.11. The side is continued
+///   past.
+///
+/// (All by quadrature of the profile's length.)
 #[test]
 fn a_side_the_trim_runs_past_as_asked_is_continued_past() {
     use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -687,25 +695,27 @@ fn a_side_the_trim_runs_past_as_asked_is_continued_past() {
         at: Box::new(|s, h| Point3::new(s, h, s + h * h * h / 1000.0)),
         strip: Box::new(|_| f64::NAN),
     };
-    let (b, f) = on.face(
-        &mut k,
-        vec![
-            on.line([0.0, 0.0], [9.657, 0.0]),
-            on.line([9.657, 0.0], [9.99, 10.0]),
-            on.line([9.99, 10.0], [0.0, 10.0]),
-            on.line([0.0, 10.0], [0.0, 0.0]),
-        ],
-    );
-    for (how, corner) in [
-        (Continuity::Natural, 9.9982),
-        (Continuity::Tangent, 10.0019),
+    for (cut, how, corner, continued) in [
+        ([9.2182, 9.9182], Continuity::Natural, 9.99816, false),
+        ([9.2182, 9.9182], Continuity::Tangent, 10.00185, true),
+        ([9.657, 9.99], Continuity::Natural, 9.99816, true),
     ] {
+        let [from, to] = cut;
+        let (b, f) = on.face(
+            &mut k,
+            vec![
+                on.line([0.0, 0.0], [from, 0.0]),
+                on.line([from, 0.0], [to, 10.0]),
+                on.line([to, 10.0], [0.0, 10.0]),
+                on.line([0.0, 10.0], [0.0, 0.0]),
+            ],
+        );
         let out = grown_by(&mut k, &on, (&b, f), [5.0, 10.0], 2.0, how);
         // (x is s: each row of the sheet stays in its plane)
         let reached = out.brep.vertex_list().iter();
         let reached = reached.map(|v| out.brep.vertex(*v).expect("vertex").point.x);
         let reached = reached.fold(0.0, f64::max);
-        assert!((reached - corner).abs() < 1e-4, "{how:?}: {reached}");
+        assert!((reached - corner).abs() < 1e-4, "{to} {how:?}: {reached}");
         let surface = out.brep.face(out.face).expect("face").surface.as_ref();
         let surface = surface.expect("a surface");
         let dom = surface.natural_uv_domain_with_nurb(&k).expect("a box");
@@ -714,7 +724,7 @@ fn a_side_the_trim_runs_past_as_asked_is_continued_past() {
             p.x
         });
         let past = far[0].max(far[1]) > 10.5;
-        assert_eq!(past, how == Continuity::Tangent, "{how:?}");
+        assert_eq!(past, continued, "{to} {how:?}");
     }
 }
 
