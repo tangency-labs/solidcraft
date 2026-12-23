@@ -1904,10 +1904,14 @@ impl PrimitiveCreation {
                     // 2e-9 at 1e7 mm, a few 1e-4 of the tolerance), so where the profile lies
                     // decides whether the caps' edges are closer than it.
                     let at_tolerance = distance <= tolerance * 1.001;
-                    if at_tolerance && (stitched.is_err() || brep.face_list().len() < built) {
-                        return Err(too_small());
+                    match stitched {
+                        Err(e) if !at_tolerance || e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => return Err(too_small()),
+                        Ok(_) if at_tolerance && brep.face_list().len() < built => {
+                            return Err(too_small());
+                        }
+                        Ok(_) => {}
                     }
-                    stitched?;
                 }
             } else {
                 // the profile's two copies stay open: the walls are a sheet

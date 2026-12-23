@@ -932,6 +932,18 @@ impl Error {
                 }
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
+            // the check passes over the tolerance, never at it. A distance over it was refused
+            // because rounding still joined the two ends: no size is named there
+            Error::SweepDistanceTooSmall {
+                distance,
+                tolerance,
+            } => {
+                if distance <= tolerance {
+                    resize(*tolerance, Distance, Bound::AtLeast, false, None)
+                } else {
+                    SOME_SIZE
+                }
+            }
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
             Error::TooFar { largest, .. } => at_most(*largest, Distance),
             Error::RoundTooSmall { edge, smallest, .. } => {
@@ -1066,7 +1078,6 @@ impl Error {
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
             | Error::AxisNormalToProfile
-            | Error::SweepDistanceTooSmall { .. }
             | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
             | Error::OperandSelfIntersects { .. }
@@ -3733,7 +3744,14 @@ mod remedy_tests {
                     distance: 9e-6,
                     tolerance: 1e-5,
                 },
-                None,
+                Some(open(1e-5, Distance, Bound::AtLeast)),
+            ),
+            (
+                Error::SweepDistanceTooSmall {
+                    distance: 1.000_000_01e-5,
+                    tolerance: 1e-5,
+                },
+                SOME_SIZE,
             ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (

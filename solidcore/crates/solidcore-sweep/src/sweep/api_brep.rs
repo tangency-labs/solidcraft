@@ -1638,6 +1638,55 @@ mod tests {
         }
     }
 
+    /// #37262: just over the tolerance a stitch that fails is reported as a distance too small,
+    /// but a stop the caller asked for stays one: a 10 x 10 square swept 1.00000001e-5 and
+    /// cancelled at each poll in turn, or given less fuel than it needs, says so every time.
+    #[test]
+    fn a_stopped_sweep_just_over_the_tolerance_says_it_was_stopped() {
+        use crate::kernel::CancelToken;
+
+        let corner = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let corners = [
+            corner(0.0, 0.0),
+            corner(10.0, 0.0),
+            corner(10.0, 10.0),
+            corner(0.0, 10.0),
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                Curve::from(
+                    api_curves::create_line_segment(corners[i], corners[(i + 1) % 4])
+                        .expect("side"),
+                )
+            })
+            .collect();
+        let profile: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let sweep = |token: CancelToken| {
+            let mut k = Kernel::default();
+            k.set_cancel_token(token);
+            let z = Vec3::new(0.0, 0.0, 1.0);
+            create_linear_sweep(&mut k, &profile, z, 1.000_000_01e-5, true)
+        };
+
+        let counting = CancelToken::after_polls(u64::MAX);
+        let whole = sweep(counting.clone()).expect("the sweep left alone");
+        assert_eq!(whole.face_list().len(), 6);
+        let total = counting.polls().expect("a counting token");
+        assert!(total > 0);
+        let (mut cancelled, mut out_of_fuel) = (0, 0);
+        for limit in 1..=total {
+            if let Err(e) = sweep(CancelToken::after_polls(limit)) {
+                assert!(e.is_cancelled(), "stopped at poll {limit}: {e:?}");
+                cancelled += 1;
+            }
+            if let Err(e) = sweep(CancelToken::with_fuel(limit)) {
+                assert!(e.is_out_of_fuel(), "{limit} units of fuel: {e:?}");
+                out_of_fuel += 1;
+            }
+        }
+        assert!(cancelled > 0 && out_of_fuel > 0);
+    }
+
     #[test]
     fn consuming_sweeps_copy_then_run_or_defer() {
         let mut k = Kernel::default();
