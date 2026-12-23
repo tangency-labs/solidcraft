@@ -93,7 +93,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
              when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
-             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
+             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch); in a live drag of a drawing's sketch, \
+             takes back the drag alone. Refused with nothing to undo",
         ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
         .any_part()
@@ -445,6 +446,13 @@ fn sketch_edit_untouched(s: &Session) -> bool {
 }
 
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+    // A live drag in a sheet's or view's sketch has made no undo step yet: Undo takes back the
+    // drag alone, as it does a model sketch's, never the step before it.
+    if s.sheet_sketching() && s.sheet_sketch_drag().is_some() {
+        s.sheet_drag = None;
+        let drag = super::find_command("sketch.drag").ok_or_else(|| EngineError::UnknownCommand("sketch.drag".into()))?;
+        return reply("edit.undo", crate::schema::edit::UndoResult { undone: drag.label.into(), undone_steps: None, param_warnings: Vec::new() });
+    }
     // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
     // step before it and take the last feature back (#29572): it closes the editing instead.
     if sketch_edit_untouched(s) {

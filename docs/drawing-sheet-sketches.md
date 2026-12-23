@@ -653,8 +653,10 @@ drawing and makes one undo step. A drag with the mouse sends `live: true` frames
   constraint the drag let go on, if any. `{"cancel": true}` drops the copy instead.
 - A frame whose sketch cannot be solved is refused, and the copy stays as the frame
   before it left it.
-- The copy is dropped when the design changes in any way before the end (an undo, a
-  redo, another edit, a parameter), and when the sketch is finished or cancelled. The
+- `edit.undo` before the end drops the copy and takes nothing else back: the edit made
+  before the drag stays.
+- The copy is dropped when the design changes in any way before the end (a redo,
+  another edit, a parameter), and when the sketch is finished or cancelled. The
   drawing then keeps what it held before the drag. A command that changes nothing
   leaves the drag open.
 - With no drag open, `sketch.drag_end` only adds the constraint it is given.
