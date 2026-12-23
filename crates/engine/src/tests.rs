@@ -2260,6 +2260,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
+mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
 mod boundary_crown_saved;
@@ -2347,13 +2348,16 @@ mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod surface_offset_apart_saved;
+mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
 mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
 mod trim_past_a_sharp_corner_saved;
+mod tube_under_a_fillet;
 mod window_round_saved;
 mod xz_plane;
 

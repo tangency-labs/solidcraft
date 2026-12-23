@@ -23,7 +23,8 @@
 //! be (a radius that varies along the chain), the step is left asking for its edges.
 //!
 //! Designs with no such patch, or no such pick, are left as they are. The last release warns about
-//! the newer format number and opens the design; it cannot find the picks by their new names.
+//! the newer format number and opens the design. It counts the short pieces, so a new number is another
+//! edge there: a pick may be lost, or a round may take one short piece of the arc.
 //!
 //! The new numbers need the design built, so the step reads its text as the document it is, and then
 //! rewrites the parts that hold such a name, one at a time: no design is held as JSON values.
@@ -240,22 +241,29 @@ impl Facts {
     }
 }
 
-/// The first `upto` features of `doc` worked out: as saved, and with none of them suppressed where some are.
-fn worked_out(doc: &mut Document, upto: usize) -> Vec<crate::Model> {
-    let work = |doc: &Document| {
-        let mut model = crate::Model::new();
-        model.evaluate(doc);
-        model
-    };
-    let marker = doc.marker.replace(upto);
-    let mut out = vec![work(doc)];
-    if doc.features.iter().take(upto).any(|f| f.suppressed) {
-        let suppressed: Vec<bool> = doc.features.iter_mut().map(|f| std::mem::take(&mut f.suppressed)).collect();
-        out.push(work(doc));
-        doc.features.iter_mut().zip(suppressed).for_each(|(f, was)| f.suppressed = was);
+/// The design worked out as saved, and with nothing suppressed where something is. Kept between the
+/// features looked at, so each works out only what changed since the last.
+#[derive(Default)]
+struct Worked {
+    saved: crate::Model,
+    unsuppressed: crate::Model,
+}
+
+impl Worked {
+    /// The first `upto` features of `doc`, which is left as it was.
+    fn out(&mut self, doc: &mut Document, upto: usize) -> Vec<&crate::Model> {
+        let marker = doc.marker.replace(upto);
+        self.saved.evaluate(doc);
+        let mut out = vec![&self.saved];
+        if doc.features.iter().take(upto).any(|f| f.suppressed) {
+            let suppressed: Vec<bool> = doc.features.iter_mut().map(|f| std::mem::take(&mut f.suppressed)).collect();
+            self.unsuppressed.evaluate(doc);
+            doc.features.iter_mut().zip(suppressed).for_each(|(f, was)| f.suppressed = was);
+            out.push(&self.unsuppressed);
+        }
+        doc.marker = marker;
+        out
     }
-    doc.marker = marker;
-    out
 }
 
 /// One loop as a sheet, with its edges' names as feature `id`'s patch gives them.
@@ -301,6 +309,8 @@ fn along_outline(name: &str, n: &Numbered, id: u64) -> bool {
 struct Short {
     edges: Vec<usize>,
     faces: Vec<usize>,
+    /// The patches those picks are on.
+    patches: Vec<u64>,
 }
 
 fn strings(feature: &Value, key: &str) -> Vec<String> {
@@ -315,14 +325,14 @@ fn middle(line: &[Vec3]) -> Option<Vec3> {
 
 /// The edges `feature` (`id` of `doc`) also blends by the tangent chains of its other picks: the point,
 /// name and reference of each. `None` when a pick is not found, or the kernel can't tell.
-fn others_chains(doc: &mut Document, feature: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
+fn others_chains(doc: &mut Document, feature: &Value, id: u64, short: &Short, worked: &mut Worked) -> Option<Vec<(Vec3, String, Value)>> {
     let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
     if short.edges.len() == edges.len() && short.faces.len() == faces.len() {
         return Some(Vec::new());
     }
     let place = doc.features.iter().position(|f| f.id == id)?;
     let component = doc.features.get(place)?.component;
-    worked_out(doc, place).iter().find_map(|model| {
+    worked.out(doc, place).into_iter().find_map(|model| {
         let state = model.state();
         let state = crate::eval::state_in_frame(doc, &state, component).ok()?;
         chains_in(&state, feature, short)
@@ -387,9 +397,19 @@ fn takes_more(feature: &Value) -> bool {
     }
 }
 
+/// The name of an edge nothing has, by which feature `id` asks for its edges beside `patches`
+/// (`crate::reselect_message` reads the patches' names from it).
+fn lost_chain_name(doc: &Document, id: u64, patches: &[u64]) -> String {
+    // Without the marks an edge's name is read by.
+    let plain = |name: &str| name.chars().map(|c| if "|()[]#~:?`".contains(c) { ' ' } else { c }).collect::<String>();
+    let names: Vec<String> = doc.features.iter().filter(|f| patches.contains(&f.id)).map(|f| plain(&f.name)).collect();
+    format!("F{id}:{}{})", crate::LOST_CHAIN, names.join(", "))
+}
+
 /// Keep `feature` (`id` of `doc`) to the edges it blended (see the module's text).
-fn stay(doc: &mut Document, feature: &mut Value, id: u64, short: &Short) {
-    let more = others_chains(doc, feature, id, short);
+fn stay(doc: &mut Document, feature: &mut Value, id: u64, short: &Short, worked: &mut Worked) {
+    let more = others_chains(doc, feature, id, short, worked);
+    let lost = lost_chain_name(doc, id, &short.patches);
     let more = more.filter(|more| more.is_empty() || takes_more(feature));
     let Some(o) = feature.as_object_mut() else { return };
     o.insert("tangent_chain".into(), Value::Bool(false));
@@ -399,9 +419,9 @@ fn stay(doc: &mut Document, feature: &mut Value, id: u64, short: &Short) {
         }
     };
     let Some(more) = more else {
-        // A name nothing has: the step says it lost an edge and asks for it.
+        // A name nothing has: the step says which patch it is about and asks for its edges.
         add("edges", serde_json::json!([0.0, 0.0, 0.0]));
-        add("edge_names", Value::from(format!("F{id}:lost-tangent-chain")));
+        add("edge_names", Value::from(lost));
         o.remove("edge_refs");
         return;
     };
@@ -533,13 +553,14 @@ fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<Stri
     }
     let used: BTreeMap<u64, Vec<String>> = facts.into_iter().filter_map(|f| Some((f.id?, f.bodies))).collect();
     // Only what that feature was given is needed, nothing after it.
-    let models = worked_out(&mut doc, last);
+    let mut worked = Worked::default();
+    let models = worked.out(&mut doc, last);
     drop(doc);
     let mut shorts: BTreeMap<u64, Short> = BTreeMap::new();
     let mut faces_renumbered = false;
     for (id, sketch, loops) in jobs {
         let Some(wanted) = picked.get(&id) else { continue };
-        let built: Vec<_> = models.iter().filter_map(|m| Some((m, renumbered(&m.state_before(id), id, sketch, &loops, wanted)?))).collect();
+        let built: Vec<_> = models.iter().filter_map(|&m| Some((m, renumbered(&m.state_before(id), id, sketch, &loops, wanted)?))).collect();
         let (stem, whole) = (format!("F{id}:face:0~"), format!("F{id}:face:0"));
         // What an edge picked for feature `on` is now (`None`: picked on the finished design). Of loops patched
         // together, the one whose sheet that feature works on counts, or all of them when it names no such sheet.
@@ -599,6 +620,7 @@ fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<Stri
                         let all = shorts.entry(own).or_default();
                         all.edges.extend(edges);
                         all.faces.extend(faces);
+                        all.patches.push(id);
                     }
                 }
                 visit_feature(feature, &mut |s| rewrite(s, Some(own)));
@@ -618,7 +640,7 @@ fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<Stri
         order.sort_by_key(|id| place.get(id));
         for id in order {
             if let (Some(short), Some(&index)) = (shorts.get(&id), place.get(&id)) {
-                saved.edit(index, |feature| stay(&mut doc, feature, id, short))?;
+                saved.edit(index, |feature| stay(&mut doc, feature, id, short, &mut worked))?;
                 if let (Some(old), Some(part)) = (doc.features.get_mut(index), saved.features.get(index)) {
                     *old = crate::format::typed_feature(part)?;
                 }
