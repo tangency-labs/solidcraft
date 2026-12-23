@@ -3225,10 +3225,13 @@ mod tests {
         let apply = dialogs::apply_commands(app, &d).unwrap();
         assert_eq!(apply, dialogs::preview_commands(app, &d).unwrap());
         assert_eq!(apply[0].1["trim_piece"]["sides"], json!([true, false]));
-        // With its piece picked, the preview still changes the body in both places.
+        // With its piece picked, only that piece is left, x 2 to 7, in both places, 40 apart along Y.
         let kept = compute(&app.session, &apply, super::colors(app)).unwrap();
         assert!(kept.error.is_none() && kept.evaluated.is_none());
-        assert!(kept.replaced.contains(&middle) && kept.replaced.len() == 2);
+        let (min, max) = (kept.bounds.min, kept.bounds.max);
+        for (got, want) in [(min.x, 2.0), (max.x, 7.0), (min.y, 0.0), (max.y, 44.0)] {
+            assert!((got - want).abs() < 1e-6, "{min:?} to {max:?}");
+        }
         let mut changed = d;
         changed.inputs[1].items.swap(0, 1);
         assert!(dialogs::apply_commands(app, &changed).is_err(), "changing plane order invalidates the pick");
