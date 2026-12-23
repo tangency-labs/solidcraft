@@ -69,13 +69,12 @@ struct Outline {
     replacements: Vec<(usize, usize, Seg2)>,
 }
 
-/// The control points of a curve that glyph cleanup may straighten, as a cubic: a quadratic's are the same curve's
-/// one degree up.
-fn cubic_points(seg: &Seg2) -> Option<[Vec2; 4]> {
+/// Whether a glyph's curve is a hook small enough to draw as its chord, clear of the glyph's `others` contours.
+fn is_noise(seg: &Seg2, noise: f64, others: &[Vec<Seg2>]) -> bool {
     match *seg {
-        Seg2::Cubic { p0, p1, p2, p3 } => Some([p0, p1, p2, p3]),
-        Seg2::Conic { a, apex, b, w: 1.0 } => Some([a, a + (apex - a) * (2.0 / 3.0), b + (apex - b) * (2.0 / 3.0), b]),
-        _ => None,
+        Seg2::Cubic { p0, p1, p2, p3 } => solidcraft_geom::cubic_cleanup_chord([p0, p1, p2, p3], noise, others),
+        Seg2::Conic { a, apex, b, w: 1.0 } => solidcraft_geom::quadratic_cleanup_chord([a, apex, b], noise, others),
+        _ => false,
     }
 }
 
@@ -101,9 +100,7 @@ impl Outline {
             return;
         }
         let seg = Seg2::Conic { a, apex, b, w: 1.0 };
-        // Only a curve that turns back past one of its ends is a hook; a short or flat one is drawn as given.
-        let turns_back = (apex - a).dot(chord) < 0.0 || (b - apex).dot(chord) < 0.0;
-        if turns_back && self.straighten(seg) {
+        if self.straighten(seg) {
             return;
         }
         self.push(seg);
@@ -112,7 +109,7 @@ impl Outline {
     /// Draws `seg`, from the current point, as a line if it is a hook small enough to be glyph noise. [`Self::finish`]
     /// puts the curve back if another contour lies too near it.
     fn straighten(&mut self, seg: Seg2) -> bool {
-        if !cubic_points(&seg).is_some_and(|points| solidcraft_geom::cubic_cleanup_chord(points, self.noise, &[])) {
+        if !is_noise(&seg, self.noise, &[]) {
             return false;
         }
         let loop_index = self.loops.len().saturating_sub(1);
@@ -140,7 +137,7 @@ impl Outline {
         }
         for &(loop_index, index, curve) in &self.replacements {
             let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-            if !cubic_points(&curve).is_some_and(|points| solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others))
+            if !is_noise(&curve, self.noise, &others)
                 && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
             {
                 *seg = curve;
