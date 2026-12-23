@@ -321,7 +321,9 @@ impl Painter {
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
-        let (requested_w, requested_h, resizing) = (old_state.requested.0, old_state.requested.1, old_state.resizing);
+        let live = window.inner_size();
+        let (requested_w, requested_h) = recreate_extent(old_state.requested, (live.width, live.height));
+        let resizing = old_state.resizing;
 
         let surface = if let Some(host) = &self.surface_host
             && let Some(backend) = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend)
@@ -529,7 +531,9 @@ impl Painter {
         if let Some(host) = &self.surface_host {
             host.resize(viewport_id, requested.0, requested.1);
         }
-        Self::configure_surface(surface_state, render_state, &self.config.surface);
+        if Self::configure_surface(surface_state, render_state, &self.config.surface) {
+            surface_state.needs_reconfigure = false;
+        }
 
         if let Some(depth_format) = self.options.depth_stencil_format {
             self.depth_texture_view.insert(
@@ -674,15 +678,28 @@ impl Painter {
         let extent = window.inner_size();
         let can_present = window_can_present(extent.width, extent.height, window.is_minimized());
 
+        let mut configured_this_frame = false;
+
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
         // below set `needs_recreate`. Recreate the surface now, before re-borrowing
         // `self.render_state` / `self.surfaces` for the rest of the paint.
-        if can_present
-            && self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate)
-            && let Err(err) = self.recreate_surface(viewport_id, window)
+        if can_present && self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate) {
+            if let Err(err) = self.recreate_surface(viewport_id, window) {
+                log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+                return vsync_sec;
+            }
+            configured_this_frame = true;
+        }
+
+        // Reconcile the swap chain with the window's live client size before acquiring a frame,
+        // in case a resize event was missed, dropped during device recovery, or deferred while
+        // minimized. Compare against `requested` (unclamped) so device-clamped windows do not
+        // reconfigure on every frame.
+        if let Some((width, height)) =
+            self.surfaces.get(&viewport_id).and_then(|s| reconcile_extent(can_present, s.requested, (extent.width, extent.height)))
         {
-            log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
-            return vsync_sec;
+            self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height);
+            configured_this_frame = true;
         }
 
         let Some(render_state) = self.render_state.as_mut() else {
@@ -719,7 +736,11 @@ impl Painter {
 
         let output_frame = if can_present {
             if surface_state.needs_reconfigure || surface_state.config_failed {
-                let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
+                let frame_allowed = if configured_this_frame {
+                    !surface_state.config_failed
+                } else {
+                    Self::configure_surface(surface_state, render_state, &self.config.surface)
+                };
                 surface_state.needs_reconfigure = false;
                 if !frame_allowed {
                     return vsync_sec;
@@ -1066,6 +1087,24 @@ pub(crate) fn survive_lost_release(release: impl FnOnce()) -> bool {
 /// framebuffer backing allocation and faults in the driver (#20556).
 pub(crate) fn window_can_present(width: u32, height: u32, minimized: Option<bool>) -> bool {
     width > 0 && height > 0 && minimized != Some(true)
+}
+
+/// The live client size to reconcile `SurfaceState` to before presenting, or `None` when the
+/// window cannot present or its surface already matches `live`.
+///
+/// Compares against `requested` (the unclamped size), not the device-clamped `width`/`height`,
+/// so a window larger than `max_texture_dimension_2d` does not reconfigure on every frame.
+pub(crate) fn reconcile_extent(can_present: bool, requested: (u32, u32), live: (u32, u32)) -> Option<(NonZeroU32, NonZeroU32)> {
+    if !can_present || requested == live {
+        return None;
+    }
+    Some((NonZeroU32::new(live.0)?, NonZeroU32::new(live.1)?))
+}
+
+/// The client size to configure a recreated surface with: live `window.inner_size()` when
+/// non-zero, falling back to `old_requested` only when the live extent is zero.
+pub(crate) fn recreate_extent(old_requested: (u32, u32), live: (u32, u32)) -> (u32, u32) {
+    if live.0 > 0 && live.1 > 0 { live } else { old_requested }
 }
 
 /// Releases textures marked for destruction from `renderer` and `shadow`.
