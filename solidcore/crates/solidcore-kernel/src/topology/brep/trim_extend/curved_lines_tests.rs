@@ -510,24 +510,41 @@ fn a_line_that_bends_on_past_one_side_does_not_leave_the_side_it_is() {
             on.line([0.0, 10.0], [0.0, 0.0]),
         ],
     );
-    let how = Continuity::Natural;
-    let out = grown_by(&mut k, &on, (&b, f), [5.0, 10.0], 2.0, how);
-    assert_eq!((out.brep.edge_list().len(), out.added.len()), (4, 0));
+    for how in [
+        Continuity::Natural,
+        Continuity::Tangent,
+        Continuity::Curvature,
+    ] {
+        assert_side_kept(&mut k, &on, (&b, f), how);
+    }
+}
+
+/// The side `h` = 10 of the patch moved 2: four edges, `s` still 0 to 10, a new corner on the side
+/// `s` = 10's own line: the parabola for a surface continued as itself, and in the plane `s` = 10
+/// for any (each row of the net, in its own plane, is continued within it).
+fn assert_side_kept(k: &mut Kernel, on: &On, (b, f): (&Brep, FaceId), how: Continuity) {
+    let out = grown_by(k, on, (b, f), [5.0, 10.0], 2.0, how);
+    assert_eq!(
+        (out.brep.edge_list().len(), out.added.len()),
+        (4, 0),
+        "{how:?}"
+    );
     let surface = out.brep.face(out.face).expect("face").surface.as_ref();
-    let dom = surface.expect("a surface").natural_uv_domain_with_nurb(&k);
+    let dom = surface.expect("a surface").natural_uv_domain_with_nurb(k);
     let dom = dom.expect("a box");
     // (the face may be turned over, its u and v swapped)
     let mut spans = [dom.max().x - dom.min().x, dom.max().y - dom.min().y];
     spans.sort_by(f64::total_cmp);
-    assert!(spans[0] == 10.0 && spans[1] > 12.0, "{spans:?}");
+    assert!(spans[0] == 10.0 && spans[1] > 12.0, "{how:?}: {spans:?}");
     let on_side = |v: &crate::topology::VertexId| {
         let p = out.brep.vertex(*v).expect("vertex").point;
-        p.y > 11.0 && (p - (on.at)(10.0, p.y)).length() < 1e-5
+        let off = (p - (on.at)(10.0, p.y)).length();
+        p.y > 11.0 && (p.x - 10.0).abs() < 1e-5 && (how != Continuity::Natural || off < 1e-5)
     };
-    assert!(out.brep.vertex_list().iter().any(on_side));
+    assert!(out.brep.vertex_list().iter().any(on_side), "{how:?}");
 }
 
-/// An edge's end within the tolerance of its corner but not within a tenth of it is brought there,
+/// An edge's end within twice the tolerance of its corner but not a tenth is brought there,
 /// the rest of the edge as it was; one nearer is near enough, one farther is no corner of it.
 #[test]
 fn an_edge_ends_at_the_corner_it_meets() {
@@ -539,12 +556,51 @@ fn an_edge_ends_at_the_corner_it_meets() {
         let t = if at_max { ivl.max() } else { ivl.min() };
         c.evaluate_point(&k, t).expect("an end")
     };
-    for (off, moved) in [(6.5e-7, true), (5e-8, false), (2e-6, false)] {
+    for (off, moved) in [(6.5e-7, true), (5e-8, false), (1.5e-6, true), (3e-6, false)] {
         for at_max in [false, true] {
             let to = end(&edge, at_max) + Vec3::Z * off;
             let out = brought(&k, edge.clone(), at_max, to, 1e-6).expect("read");
             assert_eq!((end(&out, at_max) - to).length() < 1e-12, moved, "{off}");
             assert_eq!(end(&out, !at_max), end(&edge, !at_max));
         }
+    }
+}
+
+/// A straight piece carried on by a cubic whose first control point, 1 from the joint, is `off`
+/// beside its line. A knot half way along the first span halves both, so 1.5 tolerances take two
+/// halvings to come within half of one, and 5 are still 0.625 after three: a corner. A cubic a
+/// hundredth as long would be bent too tightly there, and stays apart.
+#[test]
+fn a_joint_that_turns_by_a_hair_is_smoothed_nearer_to_it() {
+    let tol = 1e-6;
+    let line = |from: f64, to: f64| {
+        BSplineCurve::create_line_segment(3, Point3::new(from, 0.0, 0.0), Point3::new(to, 0.0, 0.0))
+            .expect("a line")
+    };
+    let base = line(-3.0, 0.0);
+    for (length, off, joins) in [
+        (3.0, 0.4, true),
+        (3.0, 1.5, true),
+        (3.0, 5.0, false),
+        (0.03, 0.4, true),
+        (0.03, 1.5, false),
+    ] {
+        let mut add = line(0.0, length);
+        add.degree_elevate(3).expect("a cubic");
+        let to = Point3::new(length / 3.0, off * tol, 0.0);
+        put(&mut add, &[], 1, to).expect("moved");
+        let out = continuing(&base, add.clone(), true, tol).expect("read");
+        assert_eq!(out.is_some(), joins, "{length} {off}");
+        let Some(out) = out else { continue };
+        let (was, now) = (add.natural_interval(), out.natural_interval());
+        for i in 0..=32 {
+            let t = f64::from(i) / 32.0;
+            let p = add.evaluate_point(was.evaluate(t)).expect("a point");
+            let q = out.evaluate_point(now.evaluate(t)).expect("a point");
+            assert!((p - q).length() <= 0.5 * tol, "{length} {off} {t}");
+        }
+        let run = out.evaluate(now.min(), 1, false, true).expect("a tangent");
+        let run = run.get(1).expect("a tangent");
+        assert!(run.y.abs() < 1e-12 && run.x > 0.0, "{run:?}");
     }
 }
