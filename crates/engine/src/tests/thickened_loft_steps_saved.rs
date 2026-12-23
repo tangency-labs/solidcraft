@@ -54,3 +54,76 @@ fn an_offset_of_a_split_thickened_lofts_face_saved_by_0_69_0_rebuilds() {
     let change = ("lift", "1 mm", 12078.467029799018);
     rebuilds("thickened-loft-offset-surface-0.69.0.sc", "Body3", "area_mm2", 1, 11944.781999369694, change);
 }
+
+/// The tube of [`split_thickened_tube`] split at z = 10, and with a 0.4 mm chamfer round one end's
+/// rim, in mm³ (0.70.0's and 0.69.0's).
+const TUBE: f64 = 61894.26972972355;
+const TUBE_CHAMFERED: f64 = 61881.07479852559;
+
+/// A tube lofted through three closed splines, split along its sides by z = `height` and
+/// thickened 3.2 mm.
+fn split_thickened_tube(height: f64) -> Session {
+    let mut s = Session::default();
+    for (y, points) in [
+        (-50, json!([[-30, 0], [0, -20], [30, 0], [0, 20]])),
+        (0, json!([[-36, 2], [0, -26], [38, 0], [2, 24]])),
+        (50, json!([[-25, 0], [0, -22], [28, 4], [0, 18]])),
+    ] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+    let plane = json!({"origin": [0, 0, height], "normal": [0, 0, 1]});
+    run(&mut s, "solid.split_face", json!({"body": "Body1", "faces": ["F4:face:0"], "plane": plane}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": 3.2, "symmetric": false}));
+    s
+}
+
+/// Chamfers and a round of 0.4 mm on the end rims of a split, thickened tube, each picked at one
+/// edge and run round the rim across the seams between the split faces. The volumes are 0.69.0's.
+/// Where two of the blends meet at a seam, the corner they share lies 8.3e-5 mm off one of them:
+/// within the tolerance the seam's edge gives them, so a seam fitted tighter loses the blend.
+#[test]
+fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
+    for (height, command, size, pick, want) in [
+        (10.0, "solid.fillet", "radius", [-32.34014469330711, -50.90357015115314, 5.82478882292982], 71194.9328748061),
+        (12.0, "solid.chamfer", "distance", [-30.628451796328797, -50.86517537950814, 8.070931709862721], 61880.187218363244),
+        (15.0, "solid.chamfer", "distance", [0.0011786991940496764, -50.56035857016774, 23.150555213645085], 61880.19101167747),
+    ] {
+        let mut s = split_thickened_tube(height);
+        run(&mut s, command, json!({"edges": [pick], size: 0.4, "body": "Body2"}));
+        last_body(&mut s, "Body2", "volume_mm3", want, 13);
+    }
+}
+
+/// The tube split at z = 10 with a chamfer on its rim, saved by 0.69.0: it rebuilds as saved, and
+/// builds again at 0.3 mm, where the chamfer takes 9/16 of what it takes at 0.4 mm.
+#[test]
+fn a_chamfer_on_a_split_thickened_lofts_rim_saved_by_0_69_0_rebuilds() {
+    let mut s = open("split-thickened-loft-rim-chamfer-0.69.0.sc");
+    last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+    last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
+    run(&mut s, "parameters.change", json!({"name": "rim", "expression": "0.3 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let taken = TUBE - m["bodies"].as_array().unwrap().last().unwrap()["volume_mm3"].as_f64().unwrap();
+    let want = (TUBE - TUBE_CHAMFERED) * 9.0 / 16.0;
+    assert!(rel(taken, want) < 0.01, "{taken} against {want}");
+}
+
+/// The same tube without the chamfer, saved by 0.70.0, which refuses the chamfer: it opens as
+/// saved with nothing said, and then takes the chamfer.
+#[test]
+fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer() {
+    let mut s = open("split-thickened-loft-0.70.0.sc");
+    last_body(&mut s, "Body2", "volume_mm3", TUBE, 10);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+    last_body(&mut s, "Body2", "volume_mm3", TUBE, 10);
+    let pick = [8.041310700812351, 50.65618425650359, -23.95884133469695];
+    run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 0.4, "body": "Body2"}));
+    last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
+}
