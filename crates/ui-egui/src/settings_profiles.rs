@@ -53,6 +53,7 @@ const PROFILE_KEYS: &[&str] = &[
     "browser_eye_left",
     "browser_indent_guides",
     "browser_scroll_wheel",
+    "catia_edge_roll",
     "center_arc_follows_cursor",
     "color_vision",
     "command_search_centred",

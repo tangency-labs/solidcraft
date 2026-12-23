@@ -1524,6 +1524,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `msaa`
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
 - `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `freecad`, `freecad-gesture`, `touchpad`)
+- `catia_edge_roll` (boolean, off by default) lets a CATIA two-button drag roll outside the central circle until it first enters the circle. The circle spans 80% of the shorter side of the view.
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)

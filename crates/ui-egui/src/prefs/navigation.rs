@@ -130,6 +130,10 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 });
             });
         });
+        if app.preferences.nav == "catia" {
+            let roll = setting::catia_edge_roll(app, ui).backing_on_hover_text(tr!("nav.catia_edge_roll.help"));
+            crate::scenario::publish_target("prefs:catia_edge_roll", roll.rect);
+        }
         if app.preferences.nav == "maya" {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);

@@ -55,9 +55,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // CATIA edge roll travels with the mouse settings in a profile.
     assert_eq!(
         keys.len(),
-        127,
+        128,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -835,6 +836,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "browser_eye_left",
         "browser_indent_guides",
         "browser_scroll_wheel",
+        "catia_edge_roll",
         "center_arc_follows_cursor",
         "color_vision",
         "command_search_centred",
@@ -974,7 +976,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, radial_tools.
-    assert_eq!(expected.len(), 127);
+    assert_eq!(expected.len(), 128);
     assert_eq!(actual, expected);
 }
 
