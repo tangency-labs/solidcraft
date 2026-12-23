@@ -155,7 +155,8 @@ puts the rings on straight lines between the openings. Lower it where the
 curve has no room: an opening in a wall, bridged square to the wall, is
 left along the wall towards the middle of the opening, so at blend 1 the
 rings there are narrower than the opening, by up to 15 % of the strand's
-length on each side. Two such openings that face each other across a gap of
+length on each side for one such opening, and by up to 25 % in the middle
+when both openings are of this kind. Two such openings that face each other across a gap of
 more than about four times their half width make the middle ring cross
 itself; the preview shows it, and Bridge does not refuse it.
 
