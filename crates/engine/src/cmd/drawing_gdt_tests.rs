@@ -126,6 +126,285 @@ fn a_size_dimension_makes_a_feature_of_size_for_position() {
     assert_eq!(deleted["feature_frames"], json!([frame["frame"]]));
 }
 
+/// The fixture hole's rim on the front face (y = 0), each piece of it: the edges on the circle of
+/// radius 6 about (40, 0, 15), found as the fixture finds the hole (the kernel may hold a circle as
+/// one closed edge or in pieces). Together they go the whole way round once: their drawn lengths add
+/// up to the circle's 12π, less what the chords cut off, and they reach its four quarters.
+fn front_rims(s: &Session) -> Vec<usize> {
+    let state = s.model.state();
+    let mesh = state.body("Box").unwrap().mesh();
+    let centre = Vec3::new(40.0, 0.0, 15.0);
+    let on = |line: &Vec<Vec3>| line.len() >= 2 && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6);
+    let rims: Vec<usize> = mesh.edges.iter().enumerate().filter(|(_, line)| on(line)).map(|(i, _)| i).collect();
+    let length: f64 = rims.iter().map(|r| mesh.edges[*r].windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
+    let circle = 12.0 * std::f64::consts::PI;
+    assert!(length <= circle + 1e-9 && length > 0.99 * circle, "the rim's pieces {rims:?} go round {length} of {circle}");
+    let points: Vec<Vec3> = rims.iter().flat_map(|r| mesh.edges[*r].iter().copied()).collect();
+    let reaches = |f: &dyn Fn(&Vec3) -> bool| points.iter().any(f);
+    assert!(reaches(&|p| p.x > 45.9) && reaches(&|p| p.x < 34.1) && reaches(&|p| p.z > 20.9) && reaches(&|p| p.z < 9.1), "{rims:?}");
+    rims
+}
+
+/// A feature control frame of the drawing, put there as an older SolidCraft (or a hand edit) saved
+/// it: the rules a command keeps aren't asked.
+fn put_frame(s: &mut Session, frame: &Value, change: impl FnOnce(&mut FeatureFrame)) {
+    let id = solidcraft_doc::ids::decode(frame.as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let mut f = d.feature_frame(id).unwrap().clone();
+    change(&mut f);
+    let index = d.feature_frames.index_of(id).unwrap();
+    *d.feature_frames.get_mut(index).unwrap() = Arc::new(f);
+    s.doc_mut().put_drawing(Arc::new(d));
+}
+
+/// What a frame's record controls: `edge`, `face`, `dimension` or `axis`.
+fn controls_kind(reply: &Value) -> String {
+    let controls = &reply["record"]["controls"];
+    controls.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_else(|| panic!("{reply}"))
+}
+
+/// #35507, as reported (0.68.0): a Ø6.4 through hole in a 40 × 30 × 5 plate, on a top view at 2:1,
+/// with datums A and B on two of the plate's edges. A position frame picked by the hole's rim or
+/// by its wall was refused as needing a derived feature of size; it now controls the hole's axis,
+/// as it does on the hole's Ø dimension.
+#[test]
+fn a_position_frame_on_a_holes_rim_or_wall_controls_its_axis_as_reported() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6.4, "depth": 5}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"edge": [20, 0, 5]}, "at": [0, -40], "letters": "A"}));
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"edge": [0, 15, 5]}, "at": [-50, 0], "letters": "B"}));
+    let frame = |controls: Value| {
+        json!({"view": view, "characteristic": "position", "diameter": true, "tolerance_mm": 0.2, "material": "maximum",
+               "datums": [{"letters": "A"}, {"letters": "B"}], "at": [30, 20], "controls": controls})
+    };
+    for controls in [json!({"edge": [13.2, 10, 5]}), json!({"face": {"face": [13.2, 10, 2.5], "end": [170, 175]}})] {
+        let added = run(&mut s, FRAME_ADD, frame(controls.clone()));
+        assert_eq!(added["text"], "⌖ | ⌀0.2Ⓜ | A | B", "{controls}: {added}");
+        assert_eq!(controls_kind(&added), "axis", "{controls}: {added}");
+        assert_eq!(added["status"], "ok", "{added}");
+        assert!(added["attention"].as_array().is_none_or(Vec::is_empty), "{added}");
+    }
+}
+
+/// A rim (each piece of it) or the wall of a whole round hole is its axis for position and ISO
+/// concentricity, and stays the surface it shows for every other characteristic. A straight edge
+/// is no axis, symmetry takes none, and a datum feature on a rim stays on the edge.
+#[test]
+fn a_holes_rim_or_wall_is_its_axis_only_for_position_and_concentricity() {
+    let (mut s, view, top, _) = fixture();
+    run(&mut s, STANDARD, json!({"standard": "iso"}));
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let wall = json!({"face": {"face": [46, 20, 15], "end": [6, 0]}});
+    let add = |controls: &Value, characteristic: &str, extra: Value| {
+        let mut p = json!({"view": view, "controls": controls, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.1});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        p
+    };
+    let rims = front_rims(&s);
+    let position = json!({"diameter": true, "material": "maximum", "datums": [{"letters": "A"}]});
+    let mut picks: Vec<Value> = rims.iter().map(|r| edge(*r)).collect();
+    picks.push(wall.clone());
+    for pick in &picks {
+        let added = run(&mut s, FRAME_ADD, add(pick, "position", position.clone()));
+        assert_eq!((added["text"].as_str(), controls_kind(&added).as_str()), (Some("⌖ | ⌀0.1Ⓜ | A"), "axis"), "{pick}");
+        let coaxial = run(&mut s, FRAME_ADD, add(pick, "concentricity", json!({"diameter": true, "datums": [{"letters": "A"}]})));
+        assert_eq!((coaxial["text"].as_str(), controls_kind(&coaxial).as_str()), (Some("◎ | ⌀0.1 | A"), "axis"), "{pick}");
+        assert!(
+            refused(&mut s, FRAME_ADD, add(pick, "symmetry", json!({"datums": [{"letters": "A"}]}))).contains("derived feature of size"),
+            "{pick}"
+        );
+    }
+    // The same picks as surfaces.
+    let flat = run(&mut s, FRAME_ADD, add(&edge(rims[0]), "flatness", json!({})));
+    assert_eq!(controls_kind(&flat), "edge");
+    let cylindricity = run(&mut s, FRAME_ADD, add(&wall, "cylindricity", json!({})));
+    assert_eq!(controls_kind(&cylindricity), "face");
+    assert!(refused(&mut s, FRAME_ADD, add(&edge(rims[0]), "flatness", json!({"diameter": true}))).contains("diameter zone"));
+    // A straight edge is no rim, and the refusal says why.
+    let why = refused(&mut s, FRAME_ADD, add(&edge(top), "position", position.clone()));
+    assert!(why.contains("derived feature of size") && why.contains("isn't a rim of a whole round hole or boss"), "{why}");
+    // A datum feature on a rim is on the edge.
+    let datum = run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(rims[0]), "at": [0, -30]}));
+    assert_eq!(datum["record"]["controls"].as_object().and_then(|o| o.keys().next().cloned()).as_deref(), Some("edge"), "{datum}");
+    let other = run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, -40]}))["datum"].clone();
+    run(&mut s, DATUM_EDIT, json!({"datum": other, "set": {"controls": edge(rims[0])}}));
+    let moved = run(&mut s, DATUM_INSPECT, json!({"datum": other}));
+    assert_eq!(moved["record"]["controls"].as_object().and_then(|o| o.keys().next().cloned()).as_deref(), Some("edge"), "{moved}");
+    // ASME has no concentricity, on an axis as on a size dimension.
+    run(&mut s, STANDARD, json!({"standard": "asme"}));
+    assert!(
+        refused(&mut s, FRAME_ADD, add(&edge(rims[0]), "concentricity", json!({"diameter": true, "datums": [{"letters": "A"}]}))).contains("ASME")
+    );
+}
+
+/// An edit that changes the characteristic reads the pick again: position → flatness puts the
+/// frame on the rim's surface, and back to position on its axis. An edit of other fields keeps it.
+#[test]
+fn an_edit_of_the_characteristic_reads_a_holes_rim_again() {
+    let (mut s, view, top, _) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let rim = front_rims(&s)[0];
+    let frame = run(
+        &mut s,
+        FRAME_ADD,
+        json!({"view": view, "controls": edge(rim), "at": [20, 20], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]}),
+    )["frame"]
+        .clone();
+    let inspect = |s: &mut Session| run(s, FRAME_INSPECT, json!({"frame": frame}));
+    let moved = run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"at": [22, 20], "tolerance_mm": 0.2}}));
+    assert_eq!(moved["changed"], json!(["at", "zone"]));
+    assert_eq!(controls_kind(&inspect(&mut s)), "axis");
+    // A flatness of the rim's surface takes no datum or diameter: the edit that keeps them is refused.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(refused(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"characteristic": "flatness"}})).contains("no datum references"));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+    let flat = run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"characteristic": "flatness", "diameter": false, "datums": []}}));
+    assert_eq!(flat["changed"], json!(["controls", "characteristic", "zone", "datums"]));
+    assert_eq!(controls_kind(&inspect(&mut s)), "edge");
+    let back = run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"characteristic": "position", "diameter": true}}));
+    assert_eq!(back["changed"], json!(["controls", "characteristic", "zone"]));
+    let now = inspect(&mut s);
+    assert_eq!((now["text"].as_str(), controls_kind(&now).as_str()), (Some("⌖ | ⌀0.2"), "axis"));
+    // A new pick alone is read for the characteristic the frame has: a straight edge is no axis.
+    assert!(refused(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"controls": edge(top)}})).contains("isn't a rim"));
+    // A new pick and characteristic in one edit: the straight edge's flatness, then the rim's
+    // position again.
+    // (It has no datums since the flatness edit: none given again is no change.)
+    let both = json!({"controls": edge(top), "characteristic": "flatness", "diameter": false, "datums": []});
+    assert_eq!(run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": both}))["changed"], json!(["controls", "characteristic", "zone"]));
+    assert_eq!(controls_kind(&inspect(&mut s)), "edge");
+    let both = json!({"controls": edge(rim), "characteristic": "position", "diameter": true, "datums": [{"letters": "A"}]});
+    assert_eq!(run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": both}))["changed"], json!(["controls", "characteristic", "zone", "datums"]));
+    assert_eq!(controls_kind(&inspect(&mut s)), "axis");
+    // Undo puts the edge back, redo the axis.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(controls_kind(&inspect(&mut s)), "edge");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(controls_kind(&inspect(&mut s)), "axis");
+}
+
+/// A position frame on a hole's rim saved before #35507 is on the edge, needing attention. Moving
+/// it with its own characteristic given again (as the panel sends it) never changes what it
+/// controls: the edit is refused as the frame's grammar is, and changes nothing. Picking the rim
+/// again puts it on the axis. A saved axis frame of a characteristic that takes none shows no text.
+#[test]
+fn an_older_position_frame_on_a_rim_moves_to_the_axis_only_when_picked_again() {
+    let (mut s, view, top, _) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let rim = front_rims(&s)[0];
+    let frame = run(
+        &mut s,
+        FRAME_ADD,
+        json!({"view": view, "controls": edge(rim), "at": [20, 20], "characteristic": "flatness", "tolerance_mm": 0.1}),
+    )["frame"]
+        .clone();
+    put_frame(&mut s, &frame, |f| {
+        f.characteristic = Characteristic::Position;
+        f.zone.shape = ZoneShape::Diameter;
+        f.datums = vec![DatumReference { identifier: "A".into(), material: None }];
+    });
+    let inspect = |s: &mut Session| run(s, FRAME_INSPECT, json!({"frame": frame}));
+    let old = inspect(&mut s);
+    assert_eq!((controls_kind(&old).as_str(), old["text"].is_null()), ("edge", true), "{old}");
+    assert!(old["attention"].to_string().contains("derived feature of size"), "{old}");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(
+        refused(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"at": [25, 20], "characteristic": "position"}}))
+            .contains("derived feature of size")
+    );
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+    let repicked = run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"controls": edge(rim), "characteristic": "position"}}));
+    assert_eq!(repicked["changed"], json!(["controls"]));
+    let now = inspect(&mut s);
+    assert_eq!((now["text"].as_str(), controls_kind(&now).as_str()), (Some("⌖ | ⌀0.1 | A"), "axis"), "{now}");
+    // An axis saved with symmetry: kept, needing attention, with no text and no frame drawn.
+    put_frame(&mut s, &frame, |f| {
+        f.characteristic = Characteristic::Symmetry;
+        f.zone.shape = ZoneShape::Width;
+    });
+    let symmetry = inspect(&mut s);
+    assert_eq!((controls_kind(&symmetry).as_str(), symmetry["text"].is_null()), ("axis", true), "{symmetry}");
+    assert!(symmetry["attention"].to_string().contains(gdt::AXIS_TAKES_ONLY), "{symmetry}");
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    let group = built.scene.groups.iter().find(|g| g.kind == solidcraft_geom::paper::ObjectKind::FeatureFrame);
+    assert!(group.is_none(), "{group:?}");
+}
+
+/// A boss's rims and a blind hole's are axes as a through hole's are: a cylinder of a full turn
+/// between two circles square to its axis, whatever closes it (the plate's top face, the hole's
+/// bottom).
+#[test]
+fn a_bosss_rim_and_a_blind_holes_rim_are_their_axes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 6, "base": [28, 15, 5], "axis": "Z", "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"edge": [20, 0, 5]}, "at": [0, -40], "letters": "A"}));
+    for controls in [json!({"edge": [13, 10, 5]}), json!({"edge": [32, 15, 11]})] {
+        let added = run(
+            &mut s,
+            FRAME_ADD,
+            json!({"view": view, "controls": controls, "at": [30, 20], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]}),
+        );
+        assert_eq!(
+            (added["text"].as_str(), controls_kind(&added).as_str(), added["status"].as_str()),
+            (Some("⌖ | ⌀0.1 | A"), "axis", Some("ok")),
+            "{controls}: {added}"
+        );
+    }
+}
+
+/// A frame on a hole's axis whose hole is cut open stays, needing attention, and its leader goes:
+/// it points at nothing it controls. Its rim is still there, whole.
+#[test]
+fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let (mut s, view, top, _) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let rim = front_rims(&s)[0];
+    let frame = run(
+        &mut s,
+        FRAME_ADD,
+        json!({"view": view, "controls": edge(rim), "at": [20, 20], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]}),
+    )["frame"]
+        .clone();
+    // What is drawn for the frame: its box (the items its own layout has, drawn first) and after
+    // them its leader, if any: how many items that is, and whether they are its line and filled
+    // arrowhead.
+    let id = solidcraft_doc::ids::decode(frame.as_str().unwrap()).unwrap();
+    let drawn = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
+        let f = d.feature_frame(id).unwrap();
+        let layout = crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d)).unwrap();
+        assert!(group.items.len() >= layout.items.len(), "the frame's box is drawn whole");
+        let leader = &group.items[layout.items.len()..];
+        let arrow = leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. }));
+        (leader.len(), arrow)
+    };
+    let (items, arrow) = drawn(&s);
+    assert!(items > 0 && arrow, "a whole hole's axis has its box and its leader");
+    // A slot from the top down to the hole's axis, away from its front rim.
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"length": 12, "width": 10, "height": 16, "corner": [34, 15, 15], "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let inspected = run(&mut s, FRAME_INSPECT, json!({"frame": frame}));
+    assert_eq!(controls_kind(&inspected), "axis", "never read as a surface again: {inspected}");
+    assert_eq!(inspected["status"], "unmeasurable", "{inspected}");
+    assert!(inspected["attention"].to_string().contains("whole round hole or boss"), "{inspected}");
+    assert_eq!(drawn(&s), (0, false), "its box stays, with no leader to a hole that is no longer whole");
+}
+
 #[test]
 fn editing_reopens_any_field_and_a_moved_or_deleted_datum_leaves_its_frames_needing_attention() {
     let (mut s, view, top, _) = fixture();
@@ -317,6 +596,39 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     };
     assert_eq!(drawn(0.127, "in"), drawn(0.005, "mm"), "0.127 mm reads 0.005 in inches");
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
+}
+
+/// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
+/// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
+/// names one feature on the drawing, and the copied frames still name it.
+#[test]
+fn a_view_copied_to_a_sheet_takes_its_feature_control_frames() {
+    let (mut s, view, top, hole) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}}}, "text_to_mm": [30, 30]}),
+    )["dimension"]
+        .clone();
+    let frame = |controls: Value, characteristic: &str| json!({"view": view, "controls": controls, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame(edge(top), "parallelism"));
+    run(&mut s, FRAME_ADD, frame(json!({"dimension": dimension}), "position"));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": view, "sheet": sheet}))["view"].clone();
+
+    let d = s.drawing("test").unwrap().clone();
+    let copy = ids::decode(copy.as_str().unwrap()).unwrap();
+    let copied: Vec<_> = d.feature_frames.iter().filter(|f| f.view == copy).collect();
+    assert_eq!(copied.len(), 2, "both frames are on the copy");
+    let size = d.dimensions.iter().find(|x| x.view == copy).unwrap().id;
+    assert_eq!(copied.iter().filter_map(|f| f.controls.dimension()).collect::<Vec<_>>(), [size]);
+    assert_eq!(d.feature_frames.len(), 4, "the originals stay");
+    assert_eq!(d.datum_features.len(), 1, "a datum letter names one feature");
+    assert!(d.gdt_findings().is_empty(), "{:?}", d.gdt_findings());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
@@ -710,6 +1022,30 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!plain_text.contains("DATUM"));
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
+}
+
+/// #34415: a STEP export with PMI writes no notes (they are personal documentation, not PMI),
+/// and its reply says how many it left out, one `not_written` line, so a manufacturing
+/// instruction kept as a note is never dropped unseen. Before the fix the reply had no
+/// `not_written` at all: nothing in the export looked at the design's notes.
+#[test]
+fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    // No notes: nothing is left out, as before.
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10]}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!(reply["pmi"]["not_written"], json!(["1 note: notes are not written to STEP"]), "{reply}");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+    run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 10], "hidden": true}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
@@ -1220,7 +1556,11 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
-    for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    // and so is one weld's symbol, by its weld's id (W87)
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/welds/3"));
+    let wrong = ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames", "c0/annotations/welds/x", "c0/annotations/frames/3"];
+    for key in wrong {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }
@@ -1254,4 +1594,47 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
         run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
         assert_eq!(places(&s), want, "{rotation}");
     }
+}
+
+/// #35507: a frame on a hole's axis picked by its wall keeps that outline's leader end, and it
+/// turns with the view as a face's does: (6, 0) by 90° to (0, 6), and back again.
+#[test]
+fn a_turned_views_frame_on_a_holes_axis_turns_its_leader_end_with_it() {
+    let (mut s, view, _, _) = fixture();
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let on_axis = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "position", "tolerance_mm": 0.05});
+    let axis = id(run(&mut s, FRAME_ADD, on_axis), "frame");
+    let places = |s: &Session| {
+        use solidcraft_doc::drawing::gdt::{AxisPick, Controls};
+        let d = s.drawing("test").unwrap();
+        let end = match &d.feature_frame(axis).unwrap().controls {
+            Controls::Axis(AxisPick::Face { end, .. }) => *end,
+            other => panic!("not an axis picked by its wall: {other:?}"),
+        };
+        [d.feature_frame(axis).unwrap().at, end]
+    };
+    for (rotation, want) in [(90, [[40.0, 20.0], [0.0, 6.0]]), (450, [[40.0, 20.0], [0.0, 6.0]]), (0, [[20.0, -40.0], [6.0, 0.0]])] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
+    }
+}
+
+#[test]
+fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
+    // The same hole in a millimetre and an inch design: its Ø12 mm is `Ø12` in the one and
+    // 12 / 25.4 = `Ø0.4724` in the other, and a tolerance typed as 0.05 in the inch design (1.27 mm)
+    // reads `±0.05`, not `±1.27` beside a diameter in inches.
+    let text = |units: &str| {
+        let mut s = model_fixture();
+        run(&mut s, "document.units", json!({"units": units}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+        );
+        run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["text"].as_str().map(str::to_string)
+    };
+    assert_eq!(text("mm").as_deref(), Some("Ø12 ±0.05"));
+    assert_eq!(text("in").as_deref(), Some("Ø0.4724 ±0.05"));
 }
