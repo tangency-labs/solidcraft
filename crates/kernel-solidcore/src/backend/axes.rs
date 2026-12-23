@@ -69,8 +69,8 @@ impl SurfaceAxes for Solidcore {
         Ok(AxisSpread { near, far, gap, lean })
     }
 
-    fn part_of_turn(&self, part: (&Body, usize), whole: (&Body, usize)) -> Result<bool> {
-        sk::part_of_turn(part, whole)
+    fn parts_of_turn(&self, parts: &[(&Body, usize)], whole: (&Body, usize)) -> Result<Vec<bool>> {
+        sk::parts_of_turn(parts, whole)
     }
 
     fn points_round_axis(&self, on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>> {

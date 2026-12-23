@@ -144,6 +144,76 @@ fn half_rings_rounded_on_the_second_half_saved_by_0_69_0_keep_the_round() {
     is_rounded(&mut opened, "rebuilt");
 }
 
+/// The outer walls of two 120 degree turns joined at angle 0 (radius 20, 5 high) with a slot 4 wide
+/// cut through the joint from radius 14 out, moved out by 0.5 on `sides` of the slot: the body less
+/// any offset, and per side the third of a turn between radius 20 and 20.5 less its strip in the slot
+/// (`|y| < 2`).
+fn thirds_with_a_slot(sides: f64) -> f64 {
+    // The area under the arc of radius `r` over `0 < y < 2`.
+    let strip = |r: f64| (2.0 * (r * r - 4.0).sqrt() + r * r * (2.0 / r).det_asin()) / 2.0;
+    let slot = 2.0 * (strip(20.0) - 2.0 * 14.0);
+    let body = 5.0 * (2.0 * PI / 3.0 * 300.0 - slot);
+    let moved = 5.0 * (PI / 3.0 * (20.5 * 20.5 - 400.0) - (strip(20.5) - strip(20.0)));
+    body + sides * moved
+}
+
+/// #14423: 0.70.0 kept the walls of two joined turns apart, so with a slot through their joint an
+/// Offset Face of one wall moved that one. The two are pieces of one joined wall here, and each
+/// part's name still means the piece it was picked on: rebuilt, the same one wall moves.
+#[test]
+fn joined_turns_with_a_slot_between_them_saved_by_0_70_0_offset_the_wall_that_was_picked() {
+    for (fixture, sides) in [("thirds-joined-slot-offset-0.70.0.sc", 1.0), ("thirds-joined-slot-offset-both-0.70.0.sc", 2.0)] {
+        let want = thirds_with_a_slot(sides);
+        let is_right = |s: &mut Session, what: &str| {
+            let v = volumes(s);
+            assert!(v.len() == 1 && rel(v[0], want) < 1e-9, "{fixture}, {what}: {v:?} against {want}");
+        };
+        let mut opened = opened_and_rebuilt(fixture, is_right);
+        is_right(&mut opened, "rebuilt");
+    }
+}
+
+/// The same body made here: a pick on one wall moves that one, and picks on both move both.
+#[test]
+fn a_joined_wall_cut_in_two_offsets_the_picked_pieces() {
+    let made = |picks: &[f64]| {
+        let mut s = Session::default();
+        for (body, sketch, angle) in [("A", "P", "120 deg"), ("B", "Q", "-120 deg")] {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": sketch}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0], [20, -5], [10, -5]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.revolve", json!({"sketch": sketch, "axis": "Z", "angle": angle, "body_name": body}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[14, -2], [26, -2], [26, 2], [14, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 12, "operation": "cut", "targets": ["A"], "name": "Slot"}));
+        let at: Vec<[f64; 3]> = picks.iter().map(|y| [(400.0 - y * y).sqrt(), *y, 2.0]).collect();
+        run(&mut s, "solid.offset_face", json!({"faces": at, "distance": 0.5}));
+        volume(&mut s)
+    };
+    for (picks, sides) in [(&[-15.0][..], 1.0), (&[15.0], 1.0), (&[-15.0, 15.0], 2.0)] {
+        let (got, want) = (made(picks), thirds_with_a_slot(sides));
+        assert!(rel(got, want) < 1e-9, "{picks:?}: {got} against {want}");
+    }
+}
+
+/// Two half rings of radius 10 to 20, 5 and 8 high, joined, and the outer wall offset out by 1 with a
+/// pick on the lower half (`half-rings-unequal-offset-0.69.0.sc`): 0.69.0 moved the wall of both, all
+/// the way round, so half of the ring to radius 21 is 5 high and half 8. The lower half is a part of
+/// the turn as the taller one is, so its name still finds the joined wall.
+#[test]
+fn half_rings_of_unequal_height_saved_by_0_69_0_keep_their_offset() {
+    let want = PI / 2.0 * (21.0 * 21.0 - 100.0) * (5.0 + 8.0);
+    let is_right = |s: &mut Session, what: &str| {
+        let v = volumes(s);
+        assert!(v.len() == 1 && rel(v[0], want) < 1e-9, "{what}: {v:?} against {want}");
+    };
+    let mut opened = opened_and_rebuilt("half-rings-unequal-offset-0.69.0.sc", is_right);
+    is_right(&mut opened, "rebuilt");
+}
+
 /// Only the parts of one turn answer to their old names on the face they were joined into. The
 /// ring's flat top is one face too, but a step that picked one half of it did not pick the rest,
 /// and neither did one that picked one of two like cylinders stacked end to end: those names still

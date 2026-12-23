@@ -64,6 +64,29 @@ pub(crate) struct FaceInfo {
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
     /// face by it.
     pub former: Option<String>,
+    /// The names of the parts of one turn joined into it (two or more, its own among them; also
+    /// `synonyms`), kept by each piece of it when it is split later. Such a name was given to one
+    /// part, so on a split face it means one piece, not all of them ([`FaceInfo::part_of_turn`]).
+    pub parts: Vec<String>,
+}
+
+impl FaceInfo {
+    /// Whether `name` is the name of a part of one turn joined into this face, of a piece of such a
+    /// part, or of the face such a part was a piece of.
+    pub(crate) fn part_of_turn(&self, name: &str) -> bool {
+        !self.parts.is_empty() && {
+            let own = whole_name(name);
+            self.parts.iter().any(|part| whole_name(part) == own)
+        }
+    }
+}
+
+/// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
+/// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
+/// a face that is no piece.
+pub(crate) fn whole_name(n: &str) -> String {
+    let (core, instances) = instance_suffix(n);
+    format!("{}{instances}", crate::naming::strip_piece(core))
 }
 
 impl Names {
@@ -127,6 +150,8 @@ struct Named {
     former: Option<String>,
     /// Whether it is a part of one turn of the face it is merged into (see [`Lineage::turned`]).
     turned: bool,
+    /// See [`FaceInfo::parts`].
+    parts: Vec<String>,
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
@@ -534,6 +559,7 @@ impl<'a> OperandNames<'a> {
                 ordinal: None,
                 former: info.former.clone(),
                 turned: false,
+                parts: info.parts.clone(),
             })
         };
         match self.operand {
@@ -549,6 +575,7 @@ impl<'a> OperandNames<'a> {
                     ordinal: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                     turned: false,
+                    parts: copied(&n.parts),
                 }
             }),
             Operand::Inner(_) => {
@@ -827,6 +854,32 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         [one] => one.former.clone(),
         _ => None,
     };
+    let mut parts: Vec<String> = Vec::new();
+    for n in &names {
+        let of_turn: &[String] = match (n.turned, n.parts.is_empty()) {
+            (true, true) => std::slice::from_ref(&n.name),
+            (true, false) => &n.parts,
+            // A piece of the face whose name it takes.
+            (false, _) if descends(&n.name, &name) => &n.parts,
+            (false, _) => &[],
+        };
+        for part in of_turn {
+            if !parts.contains(part) {
+                parts.push(part.clone());
+            }
+        }
+    }
+    if parts.len() < 2 {
+        parts.clear();
+    }
+    // Several pieces of one part (a half turn with a slot through it): the part's own name, which
+    // stood for all of them, finds the face too.
+    let wholes: Vec<String> = parts.iter().map(|part| whole_name(part)).collect();
+    for (k, whole) in wholes.iter().enumerate() {
+        if *whole != name && !synonyms.contains(whole) && !parts.contains(whole) && wholes.iter().skip(k + 1).any(|other| other == whole) {
+            synonyms.push(whole.clone());
+        }
+    }
     for n in names {
         let (kept, merged) = if n.name == name {
             (n.synonyms, n.aliases)
@@ -846,7 +899,7 @@ fn merged(names: Vec<Named>) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, turned: false })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, turned: false, parts })
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the
@@ -1044,7 +1097,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         .into_iter()
         .zip(bounds)
         .zip(verified)
-        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
+        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former, parts: x.parts })
         .collect();
     Names::new(names, info)
 }

@@ -586,11 +586,13 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows (only then, so other records read as before).
+        // A Split Face piece's former name follows, and the parts of one turn a face was joined from
+        // (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
             .map(|i| match &i.former {
+                former if !i.parts.is_empty() => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, i.parts]),
                 Some(former) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
                 None => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
@@ -1188,9 +1190,17 @@ impl PendingChecks {
 }
 
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
-/// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
+/// synonyms and, for a Split Face piece, the name it had before, and the parts of one turn it was
+/// joined from (both absent in records without them).
 #[derive(serde::Deserialize)]
-struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
+struct SavedFaceInfo(
+    Vec<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+    Vec<String>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Vec<String>,
+);
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
 /// record's whole JSON first.
@@ -1250,7 +1260,14 @@ impl SavedModel {
             }
             let info = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, parts)| FaceInfo {
+                    aliases,
+                    synonyms,
+                    bounds,
+                    verified,
+                    former,
+                    parts,
+                })
                 .collect();
             names.push(Arc::new(Names::new(faces, info)));
         }

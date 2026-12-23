@@ -544,8 +544,8 @@ fn moved_up(origin: FaceOrigin, first: usize) -> Option<FaceOrigin> {
 
 /// [`Lineage::turned`] of `result`, made by one kernel operation from `inputs` (their lineages
 /// `lineages`), `turned` what the inputs bring along. A face of the result merged from several
-/// faces of the inputs is compared with each of them (the kernel's
-/// [`solidcraft_kernel::part_of_turn`]): one that is a part of its turn goes on the list, unless
+/// faces of the inputs is compared with all of them (the kernel's
+/// [`solidcraft_kernel::parts_of_turn`]): one that is a part of its turn goes on the list, unless
 /// it was itself merged from faces that are not; one that is not takes what it was made of off.
 /// A face the kernel cannot answer for is no part.
 fn turned_by_step(result: &Body, inputs: &[&Traced], lineages: &[&Lineage], mut turned: Vec<FaceOrigin>) -> Vec<FaceOrigin> {
@@ -553,12 +553,21 @@ fn turned_by_step(result: &Body, inputs: &[&Traced], lineages: &[&Lineage], mut 
     let places: Vec<(usize, &Lineage)> = placed(lineages).collect();
     let mut not: Vec<FaceOrigin> = Vec::new();
     for (whole, prov) in history.faces.iter().enumerate().filter(|(_, prov)| prov.origins.len() > 1) {
-        for origin in &prov.origins {
-            let FaceOrigin::Face { operand, face } = *origin else { continue };
-            let (Some(input), Some(&(first, lineage))) = (inputs.get(operand), places.get(operand)) else { continue };
+        let merged: Vec<(&Traced, usize, usize, &Lineage)> = prov
+            .origins
+            .iter()
+            .filter_map(|origin| {
+                let FaceOrigin::Face { operand, face } = *origin else { return None };
+                let (input, &(first, lineage)) = inputs.get(operand).zip(places.get(operand))?;
+                Some((*input, face, first, lineage))
+            })
+            .collect();
+        let parts: Vec<(&Body, usize)> = merged.iter().map(|(input, face, ..)| (&input.body, *face)).collect();
+        let parts = solidcraft_kernel::parts_of_turn(&parts, (result, whole)).unwrap_or_default();
+        for (k, (_, face, first, lineage)) in merged.into_iter().enumerate() {
             let Some(made_of) = lineage.history.faces.get(face) else { continue };
             let made_of = made_of.origins.iter().filter_map(|o| moved_up(*o, first));
-            if !solidcraft_kernel::part_of_turn((&input.body, face), (result, whole)).unwrap_or(false) {
+            if !parts.get(k).copied().unwrap_or(false) {
                 not.extend(made_of);
             } else if let [one] = made_of.collect::<Vec<_>>().as_slice() {
                 turned.push(*one);

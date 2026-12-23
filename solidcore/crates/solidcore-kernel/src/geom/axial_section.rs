@@ -613,25 +613,46 @@ pub struct AxisSpread {
 /// than the spacing of the points a face is sampled at round its axis.
 const PART_GAP: f64 = 0.1;
 
-/// How far a part's levels and distances may be from the whole's, over the whole's reach: a
-/// section that bulges between the sampled points is seen short of its end by less than this.
+/// How much two parts of one turn reach over the same stretch of the section, at least, over
+/// the whole's reach: faces that only meet at an end are sampled to within less than this of it.
 const PART_REACH: f64 = 5e-3;
 
 impl AxisSpread {
-    /// Whether these points, of a face merged into the face `whole` is of, are a part of one turn
-    /// of it (tangency-labs/solidcraft#14423): both reach as far along the axis and from it, and
-    /// the part goes less of the way round. A face stacked on another along the axis reaches less
-    /// far than the two together; one that goes round as far as the whole is no part of the turn.
-    /// Both about one axis from one point, `tol` the model's tolerance.
+    /// Which of `parts`, the points of the faces merged into one face with the points `whole`, are
+    /// parts of one turn of it (tangency-labs/solidcraft#14423): each goes less of the way round
+    /// than the whole, and lies beside another that does, over some of the same stretch of the
+    /// section (levels along the axis and distances from it). How tall the two are does not
+    /// matter. The faces are parts of one surface and share no area, so two over the same
+    /// stretch are at different places round the axis. Faces stacked along the axis only meet at a
+    /// level, and one that goes round as far as the whole is no part of the turn. All about one
+    /// axis from one point, `tol` the model's tolerance.
     #[must_use]
-    pub fn is_part_of_turn(&self, whole: &AxisSpread, tol: f64) -> bool {
+    pub fn parts_of_turn(parts: &[AxisSpread], whole: &AxisSpread, tol: f64) -> Vec<bool> {
         let reach = tol + PART_REACH * ((whole.high - whole.low) + (whole.far - whole.near));
-        let same = |a: f64, b: f64| (a - b).abs() <= reach;
-        same(self.low, whole.low)
-            && same(self.high, whole.high)
-            && same(self.near, whole.near)
-            && same(self.far, whole.far)
-            && self.gap > whole.gap + PART_GAP
+        // Over some of the same stretch; for two that each stay at one value, at the same one.
+        let over = |a: (f64, f64), b: (f64, f64)| {
+            let shared = a.1.min(b.1) - a.0.max(b.0);
+            let flat = a.1 - a.0 <= reach && b.1 - b.0 <= reach;
+            if flat {
+                shared >= -reach
+            } else {
+                shared > reach
+            }
+        };
+        let less = |p: &AxisSpread| p.gap > whole.gap + PART_GAP;
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                less(p)
+                    && parts.iter().enumerate().any(|(j, q)| {
+                        i != j
+                            && less(q)
+                            && over((p.low, p.high), (q.low, q.high))
+                            && over((p.near, p.far), (q.near, q.far))
+                    })
+            })
+            .collect()
     }
 }
 

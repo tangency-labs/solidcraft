@@ -773,24 +773,26 @@ pub fn faces_about_axis(b: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Resul
     solidcore_ops::axial_section::spread_about_axis(arr(on), arr(dir), &points, &normals).ok_or_else(|| fail("an axis or point that is not usable"))
 }
 
-/// Whether face `part` was a part of one turn of face `whole` it was merged into (each a body and
-/// a face of it, both where they are in the model): both revolved about one axis, as far along it
-/// and from it, the part less of the way round (solidcore's
-/// [`solidcore_ops::axial_section::AxisSpread::is_part_of_turn`], over what [`faces_about_axis`]
-/// samples). `false` for faces that share no axis of their own (planes and spheres).
+/// Which of `parts` (each a body and a face of it, all merged into face `whole` and where they are
+/// in the model) were parts of one turn of it: revolved about one axis, each less of the way
+/// round than the whole and beside another of them (solidcore's
+/// [`solidcore_ops::axial_section::AxisSpread::parts_of_turn`], over what [`faces_about_axis`]
+/// samples). None for faces that share no axis of their own (planes and spheres).
 ///
 /// # Errors
 ///
 /// As [`common_axis`] and [`faces_about_axis`].
-pub fn part_of_turn(part: (&Body, usize), whole: (&Body, usize)) -> Result<bool> {
+pub fn parts_of_turn(parts: &[(&Body, usize)], whole: (&Body, usize)) -> Result<Vec<bool>> {
+    let none = || vec![false; parts.len()];
     // Planes are most of what a boolean merges: told by their class, before any body is boxed.
     if matches!(face_surface(whole.0, whole.1), Some(FaceSurface::Plane { .. } | FaceSurface::Sphere { .. })) {
-        return Ok(false);
+        return Ok(none());
     }
-    let CommonAxis::About { origin, axis, .. } = common_axis(&[whole, part])? else { return Ok(false) };
+    let CommonAxis::About { origin, axis, .. } = common_axis(&[&[whole], parts].concat())? else { return Ok(none()) };
     let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     let spread = |(b, face): (&Body, usize)| faces_about_axis(b, &[face], vec(origin), vec(axis));
-    Ok(spread(part)?.is_part_of_turn(&spread(whole)?, whole.0.record().tolerance))
+    let each = parts.iter().map(|part| spread(*part)).collect::<Result<Vec<_>>>()?;
+    Ok(solidcore_ops::axial_section::AxisSpread::parts_of_turn(&each, &spread(whole)?, whole.0.record().tolerance))
 }
 
 /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from

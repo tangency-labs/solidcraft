@@ -102,9 +102,9 @@ pub trait SurfaceAxes: Backend {
     /// How faces `faces` of `body` lie about the line through `on` along `dir`, sampled on their
     /// exact edges and surfaces.
     fn faces_about_axis(&self, body: &Self::Form, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread, Self::Error>;
-    /// Whether face `part` was a part of one turn of face `whole` it was merged into: both
-    /// revolved about one axis, as far along it and from it, the part less of the way round.
-    fn part_of_turn(&self, part: (&Self::Form, usize), whole: (&Self::Form, usize)) -> Result<bool, Self::Error>;
+    /// Which of `parts`, the faces merged into face `whole`, were parts of one turn of it: all
+    /// revolved about one axis, each less of the way round and beside another of them.
+    fn parts_of_turn(&self, parts: &[(&Self::Form, usize)], whole: (&Self::Form, usize)) -> Result<Vec<bool>, Self::Error>;
     /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
     /// `on`, evenly round it. `None` for a number that is not finite or a `dir` of no length.
     fn points_round_axis(&self, on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>>;

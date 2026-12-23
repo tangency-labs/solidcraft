@@ -3065,6 +3065,22 @@ fn piece_for_point(b: &ModelBody, pieces: Vec<usize>, p: Vec3) -> Option<(usize,
     }
 }
 
+/// Of `pieces` (faces of `b`), the one a saved pick `p` was made on, with the point of it nearest `p`
+/// and whether `p` lies on it: the nearest, when every other one is more than twice as far. An edit
+/// that moved the whole wall leaves its pick nearest the same piece. `None` where that is not clear.
+fn piece_picked(b: &ModelBody, pieces: &[usize], p: Vec3) -> Option<(usize, Vec3, bool)> {
+    let reach = (b.body.size() * 1e-3).max(1e-3);
+    let mut by_distance: Vec<(f64, usize, Vec3)> = Vec::with_capacity(pieces.len());
+    for &face in pieces {
+        let near = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?;
+        by_distance.push((near.distance, face, near.to.into()));
+    }
+    by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let &(distance, face, point) = by_distance.first()?;
+    let clear = by_distance.get(1).is_none_or(|(next, ..)| *next > reach && *next > 2.0 * distance);
+    clear.then_some((face, point, distance <= reach))
+}
+
 /// Of `pieces` (faces of `b`), the one nearest `p` on the exact face as trimmed; a piece the solve
 /// gives nothing for is passed over.
 fn nearest_piece(b: &ModelBody, pieces: &[usize], p: Vec3) -> Option<usize> {
@@ -3104,46 +3120,66 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+/// The own name of a face joined from the parts of one turn is also one part's, so a list that picks
+/// all its pieces names every part instead (or keeps its piece names, with too few picks for that).
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let stems: std::collections::BTreeSet<String> =
-        picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
-    let mut whole: Vec<(String, Vec<String>)> = Vec::new();
+        picked.iter().map(|n| crate::history_names::whole_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
+    let mut whole: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for stem in stems {
         let Some((bi, pieces)) = split_face_pieces(st, &stem) else { continue };
         let Some(b) = st.bodies.get(bi) else { continue };
         let own = naming::face_names(b);
         let pieces: Vec<String> = pieces.iter().filter_map(|&f| own.get(f).cloned()).collect();
         if pieces.iter().all(|piece| picked.contains(piece.as_str())) {
-            whole.push((stem, pieces));
+            whole.push((split_face_list_names(b, &stem, names.iter().filter(|name| pieces.contains(name)).count()), pieces));
         }
     }
+    let mut given = vec![0; whole.len()];
     for name in names.iter_mut() {
-        if let Some((stem, _)) = whole.iter().find(|(_, pieces)| pieces.contains(name)) {
-            name.clone_from(stem);
+        let Some(at) = whole.iter().position(|(_, pieces)| pieces.contains(name)) else { continue };
+        let (Some((own, _)), Some(k)) = (whole.get(at), given.get_mut(at)) else { continue };
+        if let Some(next) = own.get(*k % own.len().max(1)) {
+            name.clone_from(next);
+            *k += 1;
         }
     }
 }
 
-/// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
-/// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
-/// a face that is no piece.
-fn split_face_own_name(n: &str) -> String {
-    let (core, instances) = crate::history_names::instance_suffix(n);
-    format!("{}{instances}", naming::strip_piece(core))
+/// The names a list with `picks` picks, one on every piece of the split face `stem` of `b`, holds for
+/// them: the face's own name, or for a face joined from parts of one turn the name of each part.
+/// None (the picks keep their piece names) when there are more parts than picks, or a part was itself
+/// a piece.
+fn split_face_list_names(b: &ModelBody, stem: &str, picks: usize) -> Vec<String> {
+    let names = naming::names(b);
+    let parts: std::collections::BTreeSet<&String> = names.info.iter().filter(|info| info.part_of_turn(stem)).flat_map(|info| &info.parts).collect();
+    if parts.is_empty() {
+        return vec![stem.to_string()];
+    }
+    if parts.len() > picks || parts.iter().any(|part| crate::history_names::whole_name(part) != **part) {
+        return Vec::new();
+    }
+    parts.into_iter().cloned().collect()
 }
 
 /// For a face list's stored name that is the own name of a face now split into pieces
 /// ([`name_whole_split_faces`]): each piece, as `(body index, face index, point)`, with a point
 /// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
-/// whole, or pieces on several bodies.
-pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
-    if split_face_own_name(name) != name {
+/// whole, or pieces on several bodies. `None` too for the name of a part of one turn (one half of
+/// a ring joined from two, [`crate::history_names::FaceInfo::parts`]), which means the piece its
+/// pick lies on, unless the list (`listed`, all its names) names every part: that is the whole wall.
+pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3, listed: &[String]) -> Option<Vec<(usize, usize, Vec3)>> {
+    if crate::history_names::whole_name(name) != name {
         return None;
     }
     let (bi, pieces) = split_face_pieces(st, name)?;
     let b = st.bodies.get(bi)?;
     let names = naming::names(b);
+    let is_listed = |part: &String| listed.contains(part) || listed.contains(&crate::history_names::whole_name(part));
+    if pieces.iter().filter_map(|&f| names.info.get(f)).any(|info| info.part_of_turn(name) && !info.parts.iter().all(is_listed)) {
+        return None;
+    }
     pieces
         .into_iter()
         .map(|face| {
@@ -3330,6 +3366,8 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let p = pick.unwrap_or(Vec3::ZERO);
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
+    // Every face the name names, whether as a part of one turn joined into it (`true`) or not.
+    let mut named: Vec<(usize, &ModelBody, usize, bool)> = Vec::new();
     let wanted = crate::persistent_name::FaceName::parse(name).ok();
     let maker = crate::persistent_name::made_by(name);
     for (bi, b) in bodies.clone() {
@@ -3339,7 +3377,10 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         }
         for face in 0..names.faces.len() {
             match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
-                Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
+                Some(level) if exactly(level) => {
+                    keep_best(&mut best, level, (bi, b, face));
+                    named.push((bi, b, face, names.info.get(face).is_some_and(|info| info.part_of_turn(name))));
+                }
                 Some(Match::Stem) if best.is_none() => stem.push((bi, b, face)),
                 _ => {}
             }
@@ -3352,6 +3393,17 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let Some((level, faces)) = best else {
         return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
     };
+    // The name of a part of one turn (one half of a ring joined from two) was given to that part. On
+    // a wall split since, it means one piece: the one the saved point was picked on.
+    if let [(body, b, ..), _, ..] = named.as_slice()
+        && named.iter().all(|(other, ..)| other == body)
+        && named.iter().any(|(.., part)| *part)
+        && let Some(p) = pick
+    {
+        let pieces: Vec<usize> = named.iter().map(|(_, _, face, _)| *face).collect();
+        let (face, point, on_point) = piece_picked(b, &pieces, p).ok_or(Miss::Several)?;
+        return Ok(FaceHit { body: *body, face, point, verified: naming::names(b).verified(face), on_point });
+    }
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
     }
