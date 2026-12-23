@@ -4,7 +4,7 @@
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
 use cad_geom::det::DetMath;
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::cut_holes;
 use super::{
@@ -1842,9 +1842,8 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
 /// beside it, where a corner that widens towards the bend is trimmed.
 #[test]
 fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
-    let build = |outline: &[Vec2]| {
-        let panel_a =
-            Panel { name: "plate".into(), surface: Surface::Plane, region: Region2 { outer: Loop2::polygon(outline).ccw(), holes: Vec::new() } };
+    let build_of = |region: Region2| {
+        let panel_a = Panel { name: "plate".into(), surface: Surface::Plane, region };
         let panel_b = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -12.0, 100.0, 0.0) };
         let b = Bend {
             angle: FRAC_PI_2,
@@ -1871,6 +1870,7 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
         };
         develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
     };
+    let build = |outline: &[Vec2]| build_of(Region2 { outer: Loop2::polygon(outline).ccw(), holes: Vec::new() });
     // The band is 3 mm deep (radius and thickness): strips 1 mm deep, square, cut slanting at
     // their tip, and running out to a point.
     let past = |strip: &[(f64, f64)]| {
@@ -1883,6 +1883,9 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
         ("square", &[(150.0, 0.0), (150.0, 1.0), (100.0, 1.0)][..]),
         ("slanting", &[(150.0, 0.0), (148.0, 1.0), (100.0, 1.0)][..]),
         ("pointed", &[(150.0, 0.0), (100.0, 1.0)][..]),
+        ("split", &[(150.0, 0.0), (150.0, 0.5), (150.0, 1.0), (125.0, 1.0), (100.0, 1.0)][..]),
+        ("past the tangent line", &[(150.0, 0.0), (150.0, 3.5), (100.0, 3.5)][..]),
+        ("cut into the bend", &[(150.0, 0.0), (150.0, 1.0), (90.0, 1.0), (90.0, 20.0)][..]),
     ] {
         let dev = build(&past(strip));
         assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{what}: {:?}", dev.overhangs);
@@ -1897,4 +1900,41 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
     assert!(corner.trimmed_corners.is_empty(), "nothing to say of a corner closed at the bend's end");
     let reaches = corner.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
     assert!(reaches > 105.0, "the corner goes with the band: {reaches}");
+
+    // A corner whose side runs on into the panel is cut away however its outline is drawn: sharp, with
+    // a point more on its side, chamfered, rounded by 0.5 mm, and with its side crossing the bend's
+    // end inside the band, with a point more too.
+    let corner = |side: &[Seg2]| {
+        let (first, last) = (side.first().unwrap().start(), side.last().unwrap().end());
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let mut segs = vec![line(Vec2::ZERO, first)];
+        segs.extend(side);
+        segs.extend([line(last, Vec2::new(0.0, 40.0)), line(Vec2::new(0.0, 40.0), Vec2::ZERO)]);
+        build_of(Region2 { outer: Loop2 { segs }, holes: Vec::new() })
+    };
+    let lines = |pts: &[(f64, f64)]| -> Vec<Seg2> {
+        pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect()
+    };
+    // A side at 45 degrees from (110, 0) to (70, 40): a 0.5 mm round there touches it and the front
+    // 0.5 (1 + sqrt 2) from the corner.
+    let back = 0.5 * (1.0 + SQRT_2);
+    let on_the_side = Vec2::new(110.0 - back * FRAC_1_SQRT_2, back * FRAC_1_SQRT_2);
+    let round = [
+        Seg2::Arc { center: Vec2::new(110.0 - back, 0.5), radius: 0.5, start: -FRAC_PI_2, sweep: 0.75 * PI },
+        Seg2::Line { a: on_the_side, b: Vec2::new(70.0, 40.0) },
+    ];
+    for (what, side) in [
+        ("sharp", lines(&[(110.0, 0.0), (70.0, 40.0)])),
+        ("split", lines(&[(110.0, 0.0), (109.0, 1.0), (70.0, 40.0)])),
+        ("chamfered", lines(&[(109.0, 0.0), (109.3, 0.7), (70.0, 40.0)])),
+        ("rounded", round.to_vec()),
+    ] {
+        let dev = corner(&side);
+        assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");
+    }
+    for (what, side) in
+        [("crossing", &[(103.0, 0.0), (63.0, 40.0)][..]), ("crossing, split", &[(103.0, 0.0), (101.0, 2.0), (99.0, 4.0), (63.0, 40.0)][..])]
+    {
+        assert_eq!(corner(&lines(side)).overhangs, [(0, 0, 1)], "{what}");
+    }
 }

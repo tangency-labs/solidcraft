@@ -2425,14 +2425,114 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
 
 /// What bounds a panel's material past a bend's end, in the band the bend takes there.
 struct Overhang {
-    /// It is a strip with an end of its own: an edge runs across it with both ends in the band, as
-    /// beside a cut-out next to the bend (#37295). A corner that widens towards the bend has none:
-    /// its side runs on into the panel, or starts at the bend's end on the tangent line.
+    /// It is a strip with an end of its own: the outline runs out past the bend's end and back to it
+    /// inside the band, as round what a cut-out next to the bend left (#37295). A corner that widens
+    /// towards the bend is none, however many edges it has (a chamfer, a round, a split side): its
+    /// side runs on into the panel, or starts at the bend's end on the tangent line.
     strip: bool,
     /// It is a corner closed against another flange: an edge that a rip gave the panel bounds it
     /// towards the panel, or its side starts at the bend's end, which the closing put there. What
     /// goes with the bend there is the closing's, so nothing is said of it.
     closed: bool,
+}
+
+/// How an outline that ran out past a bend's end comes back to it inside the band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Return {
+    /// Round a strip: it turns the way of a cut-out's inner corner before the panel's tangent
+    /// line, or comes back along the bend.
+    Strip,
+    /// Up a side that starts at the bend's end on the panel's tangent line.
+    TangentLine,
+    /// Straight on up a side that crosses the bend's end on its way into the panel.
+    Side,
+}
+
+/// An outline's edges as [`Overhang`] follows them, one after the other round the loop.
+struct Course {
+    /// Each edge's start: its length past the bend's end, and how far into the band it lies.
+    at: Vec<(f64, f64)>,
+    /// How far the outline turns at each edge's start, and along each edge, positive as at a convex
+    /// corner of the panel.
+    turn: Vec<(f64, f64)>,
+}
+
+impl Course {
+    /// Less than this (radians) is no turn: a point put on a straight side, to four decimals.
+    const STRAIGHT: f64 = 1e-3;
+
+    fn of(outline: &[Seg2], at: impl Fn(Vec2) -> (f64, f64)) -> Self {
+        // The ways a curve sets out and comes in. An arc's are square to its radius; any other
+        // curve's are read a thousandth of it in.
+        let ways = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => (b - a, b - a),
+            Seg2::Arc { center, sweep, .. } => ((s.start() - center).perp() * sweep.signum(), (s.end() - center).perp() * sweep.signum()),
+            _ => (s.point_at(1e-3) - s.start(), s.end() - s.point_at(1.0 - 1e-3)),
+        };
+        let between = |a: Vec2, b: Vec2| a.cross(b).det_atan2(a.dot(b));
+        let area: f64 = outline.iter().map(|s| s.start().cross(s.end())).sum();
+        let before = outline.iter().cycle().skip(outline.len().saturating_sub(1));
+        let turn = outline.iter().zip(before).map(|(s, before)| {
+            let (out, home) = ways(s);
+            let along = if let Seg2::Arc { sweep, .. } = *s { sweep } else { between(out, home) };
+            (between(ways(before).1, out) * area.signum(), along * area.signum())
+        });
+        Self { at: outline.iter().map(|s| at(s.start())).collect(), turn: turn.collect() }
+    }
+
+    /// The ways the outline, having run out past the bend's end inside the band (`depth` deep, the
+    /// panel's tangent line `tangent` into it), comes back to the bend's end inside it.
+    fn returns(&self, depth: f64, tangent: f64) -> Vec<Return> {
+        let n = self.at.len();
+        // `i` edges on from `k`, forwards or backwards round the loop.
+        let on = |k: usize, i: usize, fwd: bool| if fwd { (k + i) % n } else { (k + n - i % n) % n };
+        let (past, within) = (|p: (f64, f64)| p.0 > EDGE_TOL, |d: f64| (-EDGE_TOL..=depth + EDGE_TOL).contains(&d));
+        // How deep an edge between a place short of the bend's end and one past it crosses that.
+        let crossing = |p: (f64, f64), q: (f64, f64)| {
+            if (q.0 - p.0).abs() > EDGE_TOL { p.1 + (q.1 - p.1) * ((-p.0 / (q.0 - p.0)).clamp(0.0, 1.0)) } else { p.1 }
+        };
+        let mut found = Vec::new();
+        for (k, &a) in self.at.iter().enumerate() {
+            for fwd in [true, false] {
+                let place = |i: usize| self.at.get(on(k, i, fwd)).copied().unwrap_or_default();
+                // The turns at the place `i` edges on, and along the edge that leads there.
+                let turns = |i: usize| {
+                    let along = self.turn.get(on(k, if fwd { i - 1 } else { i }, fwd)).map_or(0.0, |t| t.1);
+                    (self.turn.get(on(k, i, fwd)).map_or(0.0, |t| t.0), along)
+                };
+                let out = crossing(a, place(1));
+                if past(a) || !past(place(1)) || !within(out) {
+                    continue;
+                }
+                let Some(back) = (2..=n).find(|&i| !past(place(i)) || !within(place(i - 1).1)) else { continue };
+                let home = crossing(place(back), place(back - 1));
+                // Off the band past the bend's end (a corner's side, into the panel), or the same
+                // way seen from its other end.
+                if past(place(back)) || !within(place(back - 1).1) || !within(home) || home <= out {
+                    continue;
+                }
+                // On along what brought it back, to where that turns or leaves the band.
+                let last = (back..back + n).find(|&i| !within(place(i).1) || turns(i).0.abs() > Self::STRAIGHT).unwrap_or(back);
+                let (mut inner_corner, mut sides) = (false, 0);
+                for i in 1..=last {
+                    let ((at, along), (d, before)) = (turns(i), (place(i).1, place(i - 1).1));
+                    inner_corner |= at < -Self::STRAIGHT && within(d) && d < tangent - EDGE_TOL;
+                    inner_corner |= i > 1 && along < -Self::STRAIGHT && before.min(d) < tangent - EDGE_TOL;
+                    sides += usize::from(i < last && at > Self::STRAIGHT)
+                        + usize::from(i > 1 && along > Self::STRAIGHT) * if along > 0.75 * PI { 2 } else { 1 };
+                }
+                let ((u0, d0), (u1, d1)) = (place(back - 1), place(back));
+                let along_the_bend = sides > 1 && (u1 - u0).abs() > (d1 - d0).abs();
+                let on_the_tangent_line = (back..=last).any(|i| within(place(i).1) && place(i).1 > tangent - EDGE_TOL);
+                found.push(match () {
+                    () if inner_corner || along_the_bend => Return::Strip,
+                    () if on_the_tangent_line => Return::TangentLine,
+                    () => Return::Side,
+                });
+            }
+        }
+        found
+    }
 }
 
 impl Overhang {
@@ -2443,33 +2543,26 @@ impl Overhang {
         let depth = (band.0 - band.1).abs();
         // How far into the band a place across the bend lies, from the line away from the panel.
         let inward = |v: f64| (v - band.1) * (band.0 - band.1).signum();
-        let within = |d: f64| (-EDGE_TOL..=depth + EDGE_TOL).contains(&d);
-        let past = |x: f64| (x - u) * out_dir > EDGE_TOL;
-        let (mut ends, mut from_the_end) = (false, false);
-        // How far in the panel's own edges reach, and those a rip made.
+        let outline: Vec<Seg2> = region.outer.segs.iter().map(|s| place.seg(s)).collect();
+        let course = Course::of(&outline, |q| {
+            let (x, v) = frame.coords(q);
+            ((x - u) * out_dir, inward(v))
+        });
+        // How far in the panel's own edges past the end reach, and those a rip made.
         let (mut own, mut rip) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for (k, s) in region.outer.segs.iter().enumerate() {
-            let s = place.seg(s);
-            let ((ua, va), (ub, vb)) = (frame.coords(s.start()), frame.coords(s.end()));
-            let (da, db) = (inward(va), inward(vb));
-            if !(past(ua) || past(ub)) || da.max(db) < -EDGE_TOL || da.min(db) > depth + EDGE_TOL {
+        for (k, (a, b)) in course.at.iter().zip(course.at.iter().cycle().skip(1)).enumerate() {
+            if a.0.max(b.0) <= EDGE_TOL || a.1.max(b.1) < -EDGE_TOL || a.1.min(b.1) > depth + EDGE_TOL {
                 continue;
             }
-            let (inner, inner_u) = if da > db { (da, ua) } else { (db, ub) };
-            if (da - db).abs() > EDGE_TOL && within(da) && within(db) {
-                if inner > inward(line) - EDGE_TOL && !past(inner_u) {
-                    from_the_end = true;
-                } else {
-                    ends = true;
-                }
-            }
             let reach = if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) { &mut rip } else { &mut own };
-            *reach = reach.max(da.max(db).min(depth));
+            *reach = reach.max(a.1.max(b.1).min(depth));
         }
         let by_rip = rip > own + EDGE_TOL;
+        let returns = course.returns(depth, inward(line));
+        let strip = returns.contains(&Return::Strip);
         // A corner is no strip, whatever its edges further out are (a flange set outside the edge
         // carries the panel on square past the corner).
-        Self { strip: ends && !by_rip, closed: by_rip || (from_the_end && !ends) }
+        Self { strip: strip && !by_rip, closed: by_rip || (!strip && returns.contains(&Return::TangentLine)) }
     }
 }
 
