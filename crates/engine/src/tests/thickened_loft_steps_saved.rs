@@ -1,5 +1,6 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
-//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577).
+//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). And a thicken
+//! that 0.69.0 refused, in a design it saved (#38064).
 
 use super::*;
 
@@ -164,4 +165,28 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
         run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 0.4, "body": "Body2"}));
         last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
     });
+}
+
+/// `thicken-walls-leaning-differently-refused-0.69.0.sc`, saved by 0.69.0: a block of 35 x 35 x 10
+/// from (-5, -5, 5), cut by two flat walls, lofted from z = 0 to 20 and thickened 1 outwards. The
+/// first is x = 20, the second y = 20, each to the other. The parameter `lean` then took the first
+/// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
+///
+/// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
+/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
+/// saved, the note says that the block came out differently, and Undo shows it cut.
+#[test]
+fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    let (whole, cut) = (12250.0, 12250.0 - 210.0 * (1.01_f64.sqrt() + 1.0));
+    let mut s = open("thicken-walls-leaning-differently-refused-0.69.0.sc");
+    assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
 }
