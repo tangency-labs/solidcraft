@@ -68,9 +68,11 @@ mesh (`.mesh`) may expand to the STEP and import file limit, 512 MiB by default,
 every other part to the design file limit. All declared expanded parts together, and all
 resolved payloads with repeated references counted, are each capped at the two limits
 added, 768 MiB by default. These limits guard opening a file. A save is written in full
-whatever its size. There are at most 10,000 entries. Duplicate/ambiguous entry names,
-path traversal, ZIP64 and multi-disk packages are refused. Entries are read in memory;
-no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
+whatever its size. There are at most 65,534 entries, one for each
+different embedded mesh among them; 0.70 and earlier read at most 10,000. A
+[signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
+Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 
 Saving retains the existing temporary-file/flush/rename protocol and `.bak` backup.
