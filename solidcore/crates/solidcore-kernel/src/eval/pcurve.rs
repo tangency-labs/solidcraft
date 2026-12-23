@@ -533,7 +533,7 @@ pub fn side_edge(
         } else if (x - hi).abs() <= band(range) {
             hi
         } else {
-            x.clamp(lo, hi)
+            x.max(lo).min(hi)
         }
     };
     let a = snap(*uv.first()?.get(run)?);
@@ -558,8 +558,8 @@ pub fn side_edge(
     };
     let eval = SurfaceEval::new(surface).ok()?;
     for x in uv {
-        let along = x.get(run)?.clamp(lo, hi);
-        let here = [x[0].clamp(u[0], u[1]), x[1].clamp(v[0], v[1])];
+        let along = x.get(run)?.max(lo).min(hi);
+        let here = [x[0].max(u[0]).min(u[1]), x[1].max(v[0]).min(v[1])];
         let off = eval.point(here)?.dist(eval.point(on_side(along))?);
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
         if !(off <= tolerance) {
