@@ -268,7 +268,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_PARAMETER_INTERVAL_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("curve: open polynomial fit-point spline id; span: zero-based span index; interval: positive parameter interval length. Keeps the parameter values before the span and shifts all following values by the interval change. Returns the curve id", sketch_target_doc!())),
+        .params(concat!("curve: open polynomial fit-point spline id; span: zero-based span index; interval: positive parameter interval length; live?: bool for an interactive drag frame. Keeps the parameter values before the span and shifts all following values by the interval change. Later features stay stale until sketch.drag_end during a live drag. Returns the curve id", sketch_target_doc!()))
+        .live(spline_parameter_interval_live),
     CommandSpec::new("sketch.spline.join", "Join Splines", crate::checked!("sketch.spline.join", spline_join))
         .icon("sketch_break")
         .enabled(in_sketch)
@@ -1445,6 +1446,26 @@ fn spline_parameter_interval(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((vec![id.clone()], Vec::new()))
     })?;
     drawn(out, info)
+}
+
+/// One frame of Alt-dragging a spline interval, kept in the gesture's original undo step.
+fn spline_parameter_interval_live(s: &mut Session, p: &Value) -> Result<(Value, Option<crate::LiveEdit>)> {
+    let cmd = "sketch.spline.parameter_interval";
+    let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
+    let span = p
+        .get("span")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| bad(cmd, "`span` must be a nonnegative span index"))?;
+    let interval = p.get("interval").and_then(Value::as_f64).ok_or_else(|| bad(cmd, "`interval` must be a positive number"))?;
+    let sketch = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
+    let (out, report) = super::sketch::edit_solved(s, sketch, false, solidcraft_sketch::Analysis::Full, |sk, _| {
+        let curve = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        sk.set_fit_point_span_parameter_interval(curve, span, interval).map_err(|error| bad(cmd, error.to_string()))?;
+        Ok(((vec![id.clone()], Vec::new()), super::sketch::Left::Unsolved))
+    })?;
+    let reply = drawn(out, report.as_ref().map_or(Value::Null, super::sketch::report_json))?;
+    Ok((reply, report.map(|report| crate::LiveEdit { sketch, report })))
 }
 
 fn spline_join(s: &mut Session, p: &Value) -> Result<Value> {

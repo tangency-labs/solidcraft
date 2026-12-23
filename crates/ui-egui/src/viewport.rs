@@ -5875,6 +5875,8 @@ fn advance_spline_interval_finish_with_budget(app: &mut SolveApp, repaint: &egui
     if advance_spline_interval(app, finish.pointer, finish.local, &mut finish.drag, repaint, true, budget) {
         finish.revision = app.session.revision;
         app.viewport.spline_interval_finish = Some(finish);
+    } else {
+        finish_alt_spline_drag(app, &finish.drag);
     }
 }
 
@@ -6466,7 +6468,11 @@ fn advance_spline_interval(
         && (current - interval).abs() > current.max(interval) * 1e-9
     {
         repaint.request_repaint();
-        if app.session.execute("sketch.spline.parameter_interval", &json!({ "curve": curve, "span": span, "interval": interval })).is_ok() {
+        if app
+            .session
+            .execute("sketch.spline.parameter_interval", &json!({ "curve": curve, "span": span, "interval": interval, "live": true }))
+            .is_ok()
+        {
             app.session.undo.truncate(*depth + 1);
         } else {
             search.reject(interval);
@@ -6488,9 +6494,10 @@ fn release_alt_spline_curve_drag(
     budget: std::time::Duration,
 ) {
     let more = advance_spline_interval(app, pointer, local, &mut drag, repaint, true, budget);
-    finish_alt_spline_drag(app, &drag);
     if more {
         queue_spline_interval_finish(app, drag, pointer, local);
+    } else {
+        finish_alt_spline_drag(app, &drag);
     }
 }
 
@@ -20231,7 +20238,9 @@ mod tests {
         let drag = begin_alt_spline_drag(&mut app, &proj, pointer, depth).expect("the selected C1 spline span can be dragged");
         assert!(matches!(&drag, AltSplineDrag::Curve { .. }));
         let live_interval = initial_interval * 1.25;
-        app.session.execute("sketch.spline.parameter_interval", &json!({"curve": curve.clone(), "span": 0, "interval": live_interval})).unwrap();
+        app.session
+            .execute("sketch.spline.parameter_interval", &json!({"curve": curve.clone(), "span": 0, "interval": live_interval, "live": true}))
+            .unwrap();
         let local = pointer_sketch_local(&app, &proj, release_pointer).expect("release pointer lies on the sketch plane");
         let ctx = crate::fonts::test_context();
         // A zero budget leaves deterministic search work queued; production gets one 4 ms slice.
@@ -20265,6 +20274,18 @@ mod tests {
         assert_eq!(pending.pointer, release_pointer);
         assert!(matches!(&pending.drag, AltSplineDrag::Curve { search, .. } if search.cursor_state() == Some((release_pointer, true))));
         assert_eq!(pending.revision, app.session.revision);
+
+        for _ in 0..4096 {
+            let _ = ctx
+                .run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() }, |ui| {
+                    advance_spline_interval_finish_with_budget(&mut app, ui.ctx(), spline_interval_drag::FRAME_BUDGET)
+                });
+            if app.viewport.spline_interval_finish.is_none() {
+                break;
+            }
+        }
+        assert!(app.viewport.spline_interval_finish.is_none(), "released interval search eventually completes");
+        assert!(!app.session.live_drag_open(), "queued interval refinements close the single live gesture");
         assert_eq!(app.session.undo.len(), depth + 1, "the whole drag remains one undo step");
     }
 

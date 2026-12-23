@@ -361,6 +361,38 @@ fn a_live_drag_keeps_one_undo_step_when_history_is_full() {
     assert!(std::sync::Arc::ptr_eq(&s.doc, &before), "one undo restores the pre-drag sketch");
 }
 
+#[test]
+fn a_live_spline_interval_drag_keeps_one_undo_step_when_history_is_full() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let curve = run(&mut s, "sketch.spline.fit_point_5", json!({"points": [[0.0, 0.0], [10.0, 8.0], [20.0, 0.0]]}))["curves"][0]
+        .as_str()
+        .expect("the fit-point spline")
+        .to_owned();
+    let before = s.doc.clone();
+    s.undo = (0..crate::MAX_UNDO)
+        .map(|index| {
+            let mut snapshot = crate::Snapshot::of(&s, "older work");
+            snapshot.label = format!("older work {index}");
+            snapshot
+        })
+        .collect();
+
+    run(&mut s, "sketch.spline.parameter_interval", json!({"curve": curve, "span": 0, "interval": 1.5, "live": true}));
+    assert!(s.live_drag_open(), "the first interval update opens the gesture");
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert_eq!(s.undo.first().map(|snapshot| snapshot.label.as_str()), Some("older work 1"), "the first update evicts one old entry");
+
+    run(&mut s, "sketch.spline.parameter_interval", json!({"curve": curve, "span": 0, "interval": 2.0, "live": true}));
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert_eq!(s.undo.first().map(|snapshot| snapshot.label.as_str()), Some("older work 1"), "later updates do not evict more history");
+    assert!(std::sync::Arc::ptr_eq(&s.undo.last().expect("the drag's undo step").doc, &before), "all interval updates keep the pre-drag snapshot");
+
+    run(&mut s, "sketch.drag_end", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &before), "one undo restores the pre-drag spline");
+}
+
 fn sketch_of(s: &Session) -> solidcraft_sketch::Sketch {
     s.active_sketch.and_then(|i| s.doc.sketch(i).ok()).cloned().expect("sketch mode")
 }
