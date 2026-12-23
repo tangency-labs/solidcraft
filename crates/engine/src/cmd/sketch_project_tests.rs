@@ -665,6 +665,27 @@ fn project_edges_bodies_sketches_and_origin() {
     assert!(s.execute("sketch.project", &json!({"refs": [{"plane": "XY"}]})).is_err(), "parallel plane projects to nothing");
 }
 
+/// #34442: a sketch made on a selected construction plane, then Project with that plane still in
+/// the selection next to a face. The plane has no line on itself, and it refused the whole
+/// projection ("the Plane1 plane projects to nothing on this sketch plane"), the face too. The
+/// face projects its four edges and the plane is named as left out; picked alone, the plane is
+/// refused as before.
+#[test]
+fn the_sketchs_own_plane_picked_with_a_face_leaves_the_face_projected() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    run(&mut s, "construct.plane.offset", json!({"base": "xy", "offset": "5"}));
+    run(&mut s, "sketch.create", json!({"plane": "Plane1"}));
+    let alone = s.execute("sketch.project", &json!({"refs": [{"plane": "Plane1"}]})).unwrap_err().to_string();
+    assert!(alone.contains("projects to nothing on this sketch plane"), "{alone}");
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"plane": "Plane1"}, {"body": "Body1", "face": [0, 0, 10]}], "projection_link": true}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{r}");
+    assert_eq!(links[0]["curves"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["projects_to_nothing"], json!(["Plane1 plane"]), "{r}");
+    assert!(r.get("already_projected").is_none(), "{r}");
+}
+
 /// A construction axis projects as an origin axis does, as its line in the sketch plane, and stays
 /// linked to it: the projection follows when the axis moves and when it is renamed. The report's
 /// steps (#9324): the axis made after the sketch, then moved before it.
@@ -3228,6 +3249,45 @@ fn project_to_surface_past_the_edge_goes_on_through_a_splines_fit_points() {
         }
         // It turns back past the second point, at x a little over 19.193.
         assert!(w.iter().any(|p| p.x > 19.1), "turned {turned}: {w:?}");
+    }
+}
+
+/// Past the face's edge a spline goes on to the outline where two of its spans meet past the face
+/// and the second leaves the near side there before it comes back onto the face (#34823). The
+/// cylinder of radius 20, z 0..50, and at y = -40 the spline through x, z = (27.521, 36.778),
+/// (7.84, 37.363), (-0.962, 28.102), (-19.961, -5.244) and (20.631, 44.913), projected along y. Its
+/// fourth point lies below the face, 0.04 inside the outline x = -20: the first piece goes on past
+/// it to the outline, and the second starts on the outline too. Both end at x = 20 and -20.
+#[test]
+fn project_to_surface_past_the_edge_goes_on_to_the_outline_past_a_splines_fit_point() {
+    let points = [[27.521, -36.778], [7.84, -37.363], [-0.962, -28.102], [-19.961, 5.244], [20.631, -44.913]];
+    for turned in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 50}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -40}));
+        let mut points = points.to_vec();
+        if turned {
+            points.reverse();
+        }
+        let curve = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let src = s.doc.features.last().unwrap().id;
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -60}));
+        let r =
+            run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": curve}], "face": [0, -20, 20], "past_edge": true}));
+        assert!(r.get("cut_at_edge").is_none(), "turned {turned}: {r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 2, "turned {turned}");
+        for w in &sk.wires {
+            let mut ends = [w.pts[0].x, w.pts[w.pts.len() - 1].x];
+            ends.sort_by(f64::total_cmp);
+            assert!((ends[0] + 20.0).abs() < 1e-3 && (ends[1] - 20.0).abs() < 1e-3, "turned {turned}: {ends:?}");
+            assert!(w.pts.iter().all(|p| p.y < 0.1), "turned {turned}: on the near side");
+        }
     }
 }
 
