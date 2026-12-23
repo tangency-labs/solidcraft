@@ -949,7 +949,8 @@ impl FilletSession<'_> {
         };
         for (index, &id) in edges.iter().enumerate() {
             let edgeuse = self.blendable_edgeuse(k, id)?;
-            let approx_tol = 4.0 * edge::tolerance(self.target(), id)?;
+            let approx_tol =
+                4.0 * edge::tolerance(self.target(), id)? * self.executive.tolerance_factor;
             let chamfer = if chamfers.is_empty() {
                 None
             } else {
