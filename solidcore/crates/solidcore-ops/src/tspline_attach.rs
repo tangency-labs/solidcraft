@@ -197,7 +197,7 @@
 //! radius tells how far the sheet may be thickened there. A sheet whose sides are all Spread is
 //! built call for call as before. Fill and Replace attach every side Spread, at every order.
 //!
-//! **What a fill tells** ([`attached_sheet_following`] with `tell`). Two things a seam's gap and angle
+//! **What a fill tells** ([`attached_sheet_following`] told as a fill). Two things a seam's gap and angle
 //! do not show, read off the finished sheet; neither refuses it or changes it.
 //! - *A tight corner* ([`SideSeam::tight_corners`]): an edge that turns like a corner (the kernel's
 //!   `rounded_corner`), lies between two neighbouring lines of the grid with none inside it, and
@@ -509,7 +509,7 @@ pub struct AttachedSheet {
     /// side's breaks). A corner face has one per tied side.
     pub on_edges: Vec<OnEdge>,
     /// A place where the sheet turns over on itself (module notes, What a fill tells); `None` where it
-    /// does nowhere, and for an attachment and a replacement, which are not asked.
+    /// does nowhere, and for an attachment, which is not asked.
     pub turned_over: Option<[f64; 3]>,
 }
 
@@ -665,10 +665,10 @@ pub fn attached_sheet_banded(
     attached(ts, ties, layouts, orders, bands, Told::Attach)
 }
 
-/// [`attached_sheet_ordered`] as Fill (`tell`) and Replace attach their cages: the same sheet, and
-/// other notes with it. A fill's says where the sheet bends tighter than a rounded corner of its
-/// edges and where it turns over (module notes, What a fill tells); a replacement's says neither, and
-/// neither says where the sheet's points lie back over the faces ([`SideSeam::turned_back`]).
+/// [`attached_sheet_ordered`] as Fill and Replace attach their cages: the same sheet, and
+/// other notes with it (`told`). A fill's says where the sheet bends tighter than a rounded corner of
+/// its edges and where it turns over (module notes, What a fill tells); a replacement's says where it
+/// turns over; neither says where the sheet's points lie back over the faces ([`SideSeam::turned_back`]).
 ///
 /// # Errors
 /// As [`attached_sheet_ordered`].
@@ -677,21 +677,22 @@ pub(crate) fn attached_sheet_of_start(
     ties: &[(usize, Tied<'_>)],
     layouts: &[TieLayout],
     orders: &[EdgeOrders],
-    tell: bool,
+    told: Told,
 ) -> Result<AttachedSheet> {
-    let told = if tell { Told::Fill } else { Told::Replace };
     attached(ts, ties, layouts, orders, &[], told)
 }
 
 /// Whose sheet it is, for what its notes tell beside its seams' measures.
 #[derive(Clone, Copy, PartialEq)]
-enum Told {
+pub(crate) enum Told {
     /// Where the sheet's own points lie back over the faces ([`SideSeam::turned_back`]).
     Attach,
     /// What a fill tells (module notes).
     Fill,
-    /// Nothing more.
+    /// Where it turns over, as a fill's.
     Replace,
+    /// Nothing more: a sheet made on the way to a fill's or a replacement's.
+    Nothing,
 }
 
 /// The attachment ([`attached_sheet_banded`], [`attached_sheet_of_start`]).
@@ -844,7 +845,8 @@ fn attached(
     let (faces, nets, along, in_corner, charts) = assemble(&fitted, &sides, &work, &made)?;
 
     // 7. the seams, the bands and the flips, and what a fill tells
-    let tell = told == Told::Fill && ts.degree().iter().all(|&p| p > 1);
+    let smooth = ts.degree().iter().all(|&p| p > 1);
+    let tell = told == Told::Fill && smooth;
     let mut seams = Vec::new();
     let mut flips = Vec::new();
     for ((((((_, tie), w), on), t), m), back) in ties
@@ -890,7 +892,7 @@ fn attached(
         saved.try_locked_on(&lock_sides)
     };
     let on_edges = on_edges_of(&work, &along)?;
-    let turned_over = if tell {
+    let turned_over = if smooth && matches!(told, Told::Fill | Told::Replace) {
         sheet_turned_over(&fitted, &faces, &nets, &charts)?
     } else {
         None

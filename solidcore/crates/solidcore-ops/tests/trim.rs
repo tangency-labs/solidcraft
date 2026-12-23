@@ -354,7 +354,7 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
 /// solid stays refused, as the body and as the cutter.
 #[test]
 fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
-    let solid = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let solid = make_box([0.0; 3], [10.0; 3]).unwrap();
     let (mut record, _) = solid.to_record().unwrap();
     assert_eq!(record.regions.len(), 2);
     record.regions[1].void = true;
@@ -392,7 +392,7 @@ fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
 /// box it is refused, as the body and as the cutter.
 #[test]
 fn an_open_and_a_closed_sheet_in_one_body_trim_and_are_trimmed() {
-    let boxes = [0.0, 20.0].map(|x| solidcore_ops::make_box([x, 0.0, 0.0], [10.0; 3]).unwrap());
+    let boxes = [0.0, 20.0].map(|x| make_box([x, 0.0, 0.0], [10.0; 3]).unwrap());
     let both = solidcore_ops::stitch::gather(&[&boxes[0], &boxes[1]]).unwrap();
     let void = |b: &Body, void: bool| {
         let (mut record, _) = b.to_record().unwrap();

@@ -91,6 +91,27 @@ use cad_values::Vec3;
 /// deterministic work limit, as refinement's `MAX_REFINE_STEPS`.
 const MAX_CLOSE_WORK: usize = 1 << 26;
 
+/// [`MAX_CLOSE_WORK`] for a cage of several charts, whose rebuilds take longer per point (about half
+/// a microsecond each, measured) and whose lines can ask for many ring splits: a few seconds. A line
+/// a thousandth of a square from the star point of an eight-sided cage of 24 spans, 12 ring splits,
+/// counts 6.9 million.
+pub(super) const MAX_ATLAS_WORK: usize = 1 << 23;
+
+/// `points` grid points rebuilt, counted in `work` against `most`; `what` names the job in the
+/// refusal past it.
+fn count_work(work: &mut usize, points: usize, most: usize, what: &str) -> SplineResult<()> {
+    *work = work.saturating_add(points);
+    if *work > most {
+        return Err(SplineError::TooLarge(format!(
+            "{what} needs more than {most} grid points of work"
+        )));
+    }
+    Ok(())
+}
+
+/// The closure's job in [`count_work`]'s refusal.
+const CLOSING: &str = "closing the cage to analysis-suitability";
+
 /// A square of the cage ([`TSpline::cage_squares`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CageSquare {
@@ -370,6 +391,7 @@ impl TSpline {
         let mut out = self.clone();
         let mut refs: Vec<(usize, usize)> = Vec::new();
         let mut closed = Vec::new();
+        let mut work = 0usize;
         for &(chart, [s, t]) in squares {
             let cluster = out.cluster_at(chart, [s, t])?;
             if cluster.is_empty() {
@@ -377,7 +399,7 @@ impl TSpline {
                 continue;
             }
             refs.extend(cluster.iter().filter_map(|&k| out.star_ref(k)));
-            let (done, added, more) = out.ring_split_closed(&cluster)?;
+            let (done, added, more) = out.ring_split_closed(&cluster, &mut work)?;
             out = done;
             closed.extend(added);
             refs.extend(more);
@@ -433,10 +455,13 @@ impl TSpline {
 
     /// A ring split closed in the same edit (module notes, Star rings): only the conflicts of an
     /// extension from a T-junction the edit made are closed (its lines, its closure's, its ring
-    /// splits'), so lines elsewhere stay as they were.
-    fn ring_split_closed(&self, stars: &[usize]) -> SplineResult<Closed> {
+    /// splits'), so lines elsewhere stay as they were. The split and its closure are counted in
+    /// `work`, against [`MAX_ATLAS_WORK`].
+    fn ring_split_closed(&self, stars: &[usize], work: &mut usize) -> SplineResult<Closed> {
         let before = self.vertex_set();
-        self.ring_split(stars)?.close_report(Some(&before))
+        let split = self.ring_split(stars)?;
+        count_work(work, split.grid_points(), MAX_ATLAS_WORK, CLOSING)?;
+        split.closed_in(Some(&before), work)
     }
 
     /// Every cage point by its chart and the bits of its parameters there.
@@ -489,7 +514,7 @@ impl TSpline {
             };
             let again = coarse
                 .stars_by_refs(&refs)
-                .and_then(|k| coarse.ring_split_closed(&k));
+                .and_then(|k| coarse.ring_split_closed(&k, &mut 0));
             if let Ok((again, _, _)) = again {
                 if again.chart_defs() == self.chart_defs() && again.joins() == self.joins() {
                     return Ok(coarse);
@@ -741,8 +766,16 @@ impl TSpline {
         &self,
         own: Option<&BTreeSet<(usize, u64, u64)>>,
     ) -> SplineResult<Closed> {
-        let mut work = 0usize;
-        match self.close_counted(own, &mut work, true)? {
+        self.closed_in(own, &mut 0)
+    }
+
+    /// [`TSpline::close_report`] counted in the caller's `work`.
+    fn closed_in(
+        &self,
+        own: Option<&BTreeSet<(usize, u64, u64)>>,
+        work: &mut usize,
+    ) -> SplineResult<Closed> {
+        match self.close_counted(own, work, true)? {
             Ok(closed) => Ok(closed),
             // With ring splits made in place, the closure never stops for them.
             Err(_) => invalid("a closure stopped for ring splits it was asked to make"),
@@ -750,7 +783,7 @@ impl TSpline {
     }
 
     /// [`TSpline::close_report`] on a work count shared with the caller (`work`, the grid points
-    /// rebuilt, against `MAX_CLOSE_WORK`). With `rings` false it does not make the ring splits
+    /// rebuilt, against `MAX_CLOSE_WORK`, on an atlas `MAX_ATLAS_WORK`). With `rings` false it does not make the ring splits
     /// itself: where a line it carries would cross a cluster it stops, before anything changes, with
     /// the cluster's star points (by their first chart corners) and the number of ring splits that
     /// clear the line, for a caller that must make them on another cage (a refinement's, whose
@@ -764,6 +797,11 @@ impl TSpline {
         let mut out = self.clone();
         let mut added = Vec::new();
         let mut refs = Vec::new();
+        let most = if self.atlas.is_some() {
+            MAX_ATLAS_WORK
+        } else {
+            MAX_CLOSE_WORK
+        };
         // A counted work limit, as refinement's (`MAX_CLOSE_WORK`): each round rebuilds the cage, so
         // it counts the grid points rebuilt. On one chart a round adds at least one of the
         // `2·ns·nt` unit edges and no line, so there are at most `2·ns·nt` rounds of `ns·nt` points
@@ -781,12 +819,7 @@ impl TSpline {
             let Some((chart, from)) = found else {
                 return Ok(Ok((out, added, refs)));
             };
-            *work = work.saturating_add(out.grid_points());
-            if *work > MAX_CLOSE_WORK {
-                return Err(SplineError::TooLarge(format!(
-                    "closing the cage to analysis-suitability needs more than {MAX_CLOSE_WORK} grid points of work"
-                )));
-            }
+            count_work(work, out.grid_points(), most, CLOSING)?;
             if let Some((cluster, k)) = out.forced_ring_splits(chart, from)? {
                 let names: Vec<(usize, usize)> =
                     cluster.iter().filter_map(|&j| out.star_ref(j)).collect();
@@ -796,6 +829,8 @@ impl TSpline {
                 for _ in 0..k {
                     let now = out.stars_by_refs(&names)?;
                     out = out.ring_split(&now).map_err(unclosable)?;
+                    // each rebuilds the whole atlas, so each is counted, not the round alone
+                    count_work(work, out.grid_points(), most, CLOSING)?;
                     refs.extend(names.iter().copied());
                 }
                 continue;
@@ -911,7 +946,7 @@ impl TSpline {
 
     /// The grid points of every chart and, on an atlas, of every extended chart: what a rebuild
     /// makes.
-    fn grid_points(&self) -> usize {
+    pub(super) fn grid_points(&self) -> usize {
         let size = |m: &TMesh| m.grid.ns() * m.grid.nt();
         match self.atlas.as_deref() {
             None => size(&self.mesh),

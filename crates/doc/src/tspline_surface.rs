@@ -558,9 +558,9 @@ fn chain_edge_indices(b: &crate::ModelBody, edges: &[Position], edge_names: &[St
 }
 
 /// `a`'s per-edge orders tied to its chain of `b`'s edges by edge, not by the words of a name: each
-/// found as its edge is now (by its saved name, else the edge at its point) and given the chain's
+/// found as its edge is now (by its saved name; by its point only where it has none yet) and given the chain's
 /// own name for that edge, so a name derived again after an upstream change never parts an order
-/// from its edge. An order on no edge of the chain (a re-pick left it out), or at the side's own
+/// from its edge. An order whose edge is gone or on no edge of the chain (a re-pick left it out), or at the side's own
 /// order, is dropped; of two on one edge, the later is kept.
 fn tie_edge_orders(b: &crate::ModelBody, a: &mut Attachment) {
     let AttachTo::Edges { edges, edge_names, .. } = &a.to else {
@@ -570,8 +570,12 @@ fn tie_edge_orders(b: &crate::ModelBody, a: &mut Attachment) {
     let chain = chain_edge_indices(b, edges, edge_names);
     let mut kept: Vec<EdgeOrder> = Vec::with_capacity(a.edge_orders.len());
     for own in a.edge_orders.iter().filter(|e| e.order != a.order) {
-        let found = if own.edge_name.is_empty() { None } else { crate::naming::locate_edge(b, &own.edge_name, own.edge.0).ok().map(|h| h.edge) };
-        let Some(k) = found.or_else(|| edge_at(b, own.edge.0)).and_then(|i| chain.iter().position(|c| *c == Some(i))) else { continue };
+        let found = if own.edge_name.is_empty() {
+            edge_at(b, own.edge.0)
+        } else {
+            crate::naming::locate_edge(b, &own.edge_name, own.edge.0).ok().map(|h| h.edge)
+        };
+        let Some(k) = found.and_then(|i| chain.iter().position(|c| *c == Some(i))) else { continue };
         let Some(name) = edge_names.get(k) else { continue };
         kept.retain(|e| e.edge_name != *name);
         kept.push(EdgeOrder { edge_name: name.clone(), ..own.clone() });
@@ -1088,8 +1092,12 @@ fn named_rim(shown: &crate::ModelState, rim: &Rim) -> Result<Rim> {
     let chain = chain_edge_indices(b, &out.edges, &out.edge_names);
     let mut kept: Vec<EdgeOrder> = Vec::with_capacity(out.edge_orders.len());
     for own in out.edge_orders.iter().filter(|e| e.order != rim.order) {
-        let found = if own.edge_name.is_empty() { None } else { crate::naming::locate_edge(b, &own.edge_name, own.edge.0).ok().map(|h| h.edge) };
-        let Some(k) = found.or_else(|| edge_at(b, own.edge.0)).and_then(|i| chain.iter().position(|c| *c == Some(i))) else { continue };
+        let found = if own.edge_name.is_empty() {
+            edge_at(b, own.edge.0)
+        } else {
+            crate::naming::locate_edge(b, &own.edge_name, own.edge.0).ok().map(|h| h.edge)
+        };
+        let Some(k) = found.and_then(|i| chain.iter().position(|c| *c == Some(i))) else { continue };
         let Some(name) = out.edge_names.get(k) else { continue };
         kept.retain(|e| e.edge_name != *name);
         kept.push(EdgeOrder { edge_name: name.clone(), ..own.clone() });
@@ -1610,6 +1618,12 @@ fn told_note(seams: &[kt::TSeam], turned_over: Option<Vec3>, start: &Start) -> O
     // Another number of spans was measured to help only where no rounded corner is the cause.
     let over = turned_over.map(|p| {
         let touch = start.rim.as_ref().is_some_and(|r| r.order == Continuity::G0);
+        if start.kind == StartKind::Replace {
+            return format!(
+                "the new surface turns over on itself near {}. Tip: move its points there back, or try another number of spans",
+                point(p)
+            );
+        }
         let tip = match (count, touch) {
             (0, false) => ". Tip: try another number of spans",
             (0, true) => ". Tip: try Tangent with more spans",
@@ -2864,6 +2878,9 @@ mod tests {
             assert!(note.ends_with(tip), "{note}");
         }
         let at = Some(Vec3::new(1.0, 2.0, 3.0));
+        let replaced = Start { kind: StartKind::Replace, rim: None, ..fill(Continuity::G0, 4) };
+        let note = told_note(std::slice::from_ref(&clean), at, &replaced).unwrap_or_default();
+        assert!(note.contains("the new surface turns over on itself near (1, 2, 3). Tip: move its points there back"), "{note}");
         let note = told_note(&[clean], at, &fill(Continuity::G1, 4)).unwrap_or_default();
         assert!(note.contains("turns over on itself near (1, 2, 3)") && note.ends_with("Tip: try another number of spans"), "{note}");
         let note = told_note(&told, at, &fill(Continuity::G1, 3)).unwrap_or_default();

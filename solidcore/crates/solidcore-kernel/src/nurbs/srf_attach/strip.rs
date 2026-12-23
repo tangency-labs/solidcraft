@@ -2056,7 +2056,8 @@ fn from_homogeneous(
 /// ([`crate::eval::normal_section::principal_curvatures`]) at `stations[0] × stations[1]` evenly
 /// spaced stations of that part, its edges included: the tightest bend a thin band's report
 /// gives (measured at stations, no floor). Each station is
-/// read from inside the part (the derivatives from the right, from the left at its upper end).
+/// read from inside the part: on a knot from the span that starts there ([`Side::Left`]), at the
+/// part's upper end from the one that ends there ([`Side::Right`]).
 /// `None` where the face meets `rect` in no area, or the part is flat at every station.
 ///
 /// # Errors
@@ -2079,7 +2080,7 @@ pub fn least_radius(
     }
     let at = |lo: f64, hi: f64, i: usize, n: usize| {
         let x = lo + (hi - lo) * (i as f64 / (n - 1) as f64);
-        let side = if i + 1 == n { Side::Left } else { Side::Right };
+        let side = if i + 1 == n { Side::Right } else { Side::Left };
         (if i + 1 == n { hi } else { x }, side)
     };
     let mut most = 0.0f64;
@@ -2137,9 +2138,9 @@ pub fn turned_over(
     }
     let at = |lo: f64, hi: f64, i: usize, n: usize| {
         if i + 1 == n {
-            (hi, Side::Left)
+            (hi, Side::Right)
         } else {
-            (lo + (hi - lo) * (i as f64 / (n - 1) as f64), Side::Right)
+            (lo + (hi - lo) * (i as f64 / (n - 1) as f64), Side::Left)
         }
     };
     // the last normal met on each line across, and on the line walked

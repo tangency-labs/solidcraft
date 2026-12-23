@@ -1,6 +1,7 @@
 use super::*;
 use crate::basis::local_basis;
 use crate::spline::NurbsSurface;
+use crate::tspline::cage::MAX_ATLAS_WORK;
 use crate::tspline::sheet::{SideCut, Unkeyed};
 use cad_geom::prelude::*;
 
@@ -1406,4 +1407,59 @@ fn a_refinement_whose_closure_reaches_the_rings_splits_them_first() {
     same_surface(&twice, &refined);
     let mesh = refined.chart_mesh(1).unwrap();
     assert!(mesh.t_knots().contains(&1.25) && mesh.s_knots().contains(&1.25));
+}
+
+/// The work limit counts every ring split a refinement makes, not its rounds alone. A line at
+/// t = 0.1 beside the star point of a pentagon whose squares are 1 wide lies inside its rings, two
+/// squares deep, until the spacing has been halved to 1/32 (2/32 < 0.1 < 2/16), so one round makes
+/// five splits. The count is at least the grid points of each of those cages; with less left than
+/// that the refinement is refused, saying so, and with just enough it is made.
+#[test]
+fn every_ring_split_counts_against_the_work_limit() {
+    let ts = polygon(5, 4, 83);
+    let cuts = [(
+        1,
+        Cut::T {
+            t: 0.1,
+            s0: 1.5,
+            s1: 4.0,
+        },
+    )];
+    let mut work = 0;
+    let (refined, _, refs) = ts.refine_counted(&cuts, &mut work).unwrap();
+    assert_eq!(refs.len(), 5, "{refs:?}");
+    // the cages those splits go through, one by one
+    let (mut cage, mut least) = (ts.clone(), 0);
+    for _ in 0..refs.len() {
+        cage = cage.ring_split(&[0]).unwrap();
+        least += cage.grid_points();
+    }
+    assert!(work >= least, "{work} counted, {least} rebuilt");
+    let mut left = MAX_ATLAS_WORK - work;
+    let again = ts.refine_counted(&cuts, &mut left).unwrap().0;
+    assert_eq!(again.homogeneous(), refined.homogeneous());
+    let mut left = MAX_ATLAS_WORK - least + 1;
+    let refused = ts.refine_counted(&cuts, &mut left).unwrap_err();
+    assert!(
+        matches!(&refused, SplineError::TooLarge(m) if m.contains("grid points of work")),
+        "{refused:?}"
+    );
+}
+
+/// A line 1e-60 from a spoke of a triangle's star point, between two squares away from it: carried
+/// to the rings, it needs about `log2(3 / 1e-60)`, some 200, ring splits. The work limit stops it,
+/// by its count, long before.
+#[test]
+fn a_line_that_needs_hundreds_of_ring_splits_is_stopped_by_the_count() {
+    let ts = TSpline::polygon_cage(3, [10.0, 10.0], 6, 3).unwrap();
+    let cut = Cut::T {
+        t: 1e-60,
+        s0: 1.0,
+        s1: 5.0,
+    };
+    let refused = ts.refine_counted(&[(0, cut)], &mut 0).unwrap_err();
+    assert!(
+        matches!(&refused, SplineError::TooLarge(m) if m.contains("grid points of work")),
+        "{refused:?}"
+    );
 }

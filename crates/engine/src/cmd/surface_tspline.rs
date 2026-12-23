@@ -1755,6 +1755,10 @@ fn mark_class(word: &str) -> Option<MarkClass> {
     }
 }
 
+/// How far apart, in mm, two points of a rim are one mark: far above rounding, far below what a user
+/// could mean by two marks.
+const SAME_MARK: f64 = 1e-4;
+
 /// `surface.tspline.mark`: add a mark on a fill's rim where there is none, change the one there,
 /// take it away (`none`), or move it (`to`; a layout's own turn moved becomes a mark). A mark changes the layout, so the fill is laid out again from its rim, its
 /// cage the new start: shaping it had is lost, as filling the opening again loses it.
@@ -1774,10 +1778,9 @@ fn mark(s: &mut Session, p: &Value) -> Result<Value> {
     if !at.is_finite() {
         return Err(bad(cmd, "`at` must be a finite point"));
     }
-    // The mark there: within a hair of `at`, as a click on its marker gives it.
-    let reach = 1e-4 * (1.0 + at.len());
+    // The mark there: within a hair of `at`, as its marker gives it, however far from the origin.
     let mut corners = rim.corners.clone();
-    let there = corners.iter().position(|c| c.at.0.dist(at) <= reach);
+    let there = corners.iter().position(|c| c.at.0.dist(at) <= SAME_MARK);
     // A move (`to`): the mark at `at` goes there, or where `at` has none (a layout's own turn or
     // corner), a new one does; named again by the edge at its new place, as a new mark is.
     if let Some(to) = q.to {
@@ -1788,8 +1791,7 @@ fn mark(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(class) = class else {
             return Err(bad(cmd, "`to` moves a mark, so `as` must be corner or straight. Tip: leave `to` out to take the mark away"));
         };
-        let reach = 1e-4 * (1.0 + to.len());
-        if corners.iter().enumerate().any(|(k, c)| Some(k) != there && c.at.0.dist(to) <= reach) {
+        if corners.iter().enumerate().any(|(k, c)| Some(k) != there && c.at.0.dist(to) <= SAME_MARK) {
             return Err(bad(cmd, "There is a mark at `to` already: two marks can't share a point. Tip: move it somewhere else on the rim"));
         }
         let moved = RimCorner { edge_name: String::new(), at: Position(to), class };

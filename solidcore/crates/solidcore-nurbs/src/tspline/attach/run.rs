@@ -721,7 +721,7 @@ impl TSpline {
             ));
         }
         self.runs_of(sides)?;
-        // One counted budget for the closure and every refinement (the closure's `MAX_CLOSE_WORK`).
+        // One counted budget for the closure and every refinement (`MAX_ATLAS_WORK`).
         let mut work = 0usize;
         let (mut base, mut closed, mut refs) = if self.is_analysis_suitable() {
             (self.clone(), Vec::new(), Vec::new())

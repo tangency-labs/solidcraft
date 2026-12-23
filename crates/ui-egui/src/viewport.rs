@@ -14005,8 +14005,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
                 // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
                 // the marker's: it picks nothing under it and keeps the cage picks.
-            } else if crate::tspline_edit::rim_click(app, &proj, p, add) {
-                // A plain click on a fill's rim in the cage editor marks the rim there.
             } else if crate::dialogs_tspline::click(app, &proj, p, cand.as_ref().map(|(hit, _)| hit), add) {
                 // T-spline Fill's Opening: a click on a rim marker is the marker's, and a plain
                 // click on a rim edge already picked marks the rim at the point clicked, from this

@@ -179,7 +179,7 @@ fn the_schur_solve_of_several_columns_is_the_direct_solve_and_each_one_column_so
     let mut normal = Normal::new(40, 4).unwrap();
     for r in 0..40 {
         for s in r..(r + 5).min(40) {
-            normal.add(r, s, banded.get(r, s));
+            normal.add(r, s, banded.index(r, s).map_or(0.0, |i| banded.a[i]));
         }
     }
     let both = normal.solve_columns(&rhs).unwrap();

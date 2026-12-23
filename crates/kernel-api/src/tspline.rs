@@ -625,8 +625,7 @@ pub struct TFilled<F> {
     pub locked: Vec<bool>,
     /// How each side of the sheet meets the rim, one per run of the layout.
     pub seams: Vec<TSeam>,
-    /// A place where a fill's sheet turns over on itself; `None` where it does nowhere, and on a
-    /// replacing sheet, where it is not asked.
+    /// A place where the sheet turns over on itself; `None` where it does nowhere.
     pub turned_over: Option<Vec3>,
     /// With [`TFill::join`], each rim edge the fill split (the target's edge index) with its pieces'
     /// edge indices in `form`, in increasing parameter along the edge.

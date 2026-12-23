@@ -89,6 +89,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
         "ui.tsplineBandThin50" | "ui.tsplineBandThin25" | "ui.tsplineBandThin10" | "ui.tsplineBandSpread" => crate::tspline_edit::set_band(app, p),
         "ui.tsplineAutomatic" => crate::tspline_edit::automatic(app),
         "ui.tsplineEdgeG0" | "ui.tsplineEdgeG1" | "ui.tsplineEdgeG2" | "ui.tsplineEdgeAsFace" => crate::tspline_edit::set_edge_order(app, p),
+        "ui.tsplineRimMarkHere" => crate::tspline_edit::mark_here(app),
         "ui.tsplineRimCorner" | "ui.tsplineRimStraight" | "ui.tsplineRimRemove" => crate::tspline_rim::menu_act(app, item.id.as_str()),
         "ui.togglePlacementDiameter" => {
             if !crate::dim_view::toggle_radial_placement(app)

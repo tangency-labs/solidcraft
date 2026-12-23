@@ -64,11 +64,14 @@ use super::super::atlas::{extended_with, grown_cuts, line_maps, Atlas, STAND_IN}
 use super::super::refine::{records_onto, Onto};
 use super::super::star_atlas::SplitReport;
 use super::super::{grid_domain, invalid, Cut, SplineError, SplineResult, TSpline};
-use super::{key, missing_line, AtlasEdges, Closed, Edges, MAX_CLOSE_WORK};
+use super::{count_work, key, missing_line, AtlasEdges, Closed, Edges, MAX_ATLAS_WORK};
 use cad_geom::bezier::HPoint;
 
 /// Most cuts one refinement of an atlas takes: refinement's own limit.
 const MAX_ATLAS_CUTS: usize = 1 << 12;
+
+/// The refinement's job in [`count_work`]'s refusal.
+const REFINING: &str = "refining the atlas";
 
 /// What a refinement of an atlas did, for the tests ([`TSpline::refine_traced`]).
 #[derive(Clone, Copy, Debug, Default)]
@@ -105,7 +108,7 @@ impl TSpline {
     }
 
     /// [`TSpline::refine_refs`] on a work count shared with the caller: the grid points every
-    /// round's grids, closures and copies rebuild, against the closure's `MAX_CLOSE_WORK` (one
+    /// round's grids, closures and copies rebuild, against the closure's `MAX_ATLAS_WORK` (one
     /// counted budget, as `close_report` keeps).
     pub(in crate::tspline) fn refine_counted(
         &self,
@@ -149,12 +152,7 @@ impl TSpline {
             let all: Vec<(usize, Cut)> = cuts.iter().chain(&more).copied().collect();
             let (done, grid, closed) = base.refine_round(&all, &mut refs, work)?;
             base = done;
-            *work = work.saturating_add(grid.grid_points());
-            if *work > MAX_CLOSE_WORK {
-                return Err(SplineError::TooLarge(format!(
-                    "refining the atlas needs more than {MAX_CLOSE_WORK} grid points of work"
-                )));
-            }
+            count_work(work, grid.grid_points(), MAX_ATLAS_WORK, REFINING)?;
             match base.points_after(&grid, &mut trace.spread)? {
                 Ok(out) => {
                     out.within_points(refs.first().copied())?;
@@ -240,17 +238,13 @@ impl TSpline {
             let (names, k) = need;
             for _ in 0..k {
                 let now = base.stars_by_refs(&names)?;
-                let (done, _, more) = base.ring_split_closed(&now)?;
+                // each split and its closure count in `work`, so a line that needs many stops there
+                let (done, _, more) = base.ring_split_closed(&now, work)?;
                 base = done;
                 refs.extend(names.iter().copied());
                 refs.extend(more);
             }
-            *work = work.saturating_add(base.grid_points());
-            if *work > MAX_CLOSE_WORK {
-                return Err(SplineError::TooLarge(format!(
-                    "refining the atlas needs more than {MAX_CLOSE_WORK} grid points of work"
-                )));
-            }
+            count_work(work, base.grid_points(), MAX_ATLAS_WORK, REFINING)?;
         }
     }
 

@@ -98,10 +98,11 @@ impl TSpline {
         };
         let mut refs: Vec<(usize, usize)> = Vec::new();
         let mut closed = Vec::new();
+        let mut work = 0usize;
         for names in clusters {
             let cluster = out.stars_by_refs(&names)?;
             refs.extend(cluster.iter().filter_map(|&k| out.star_ref(k)));
-            let (done, added, more) = out.ring_split_closed(&cluster)?;
+            let (done, added, more) = out.ring_split_closed(&cluster, &mut work)?;
             out = done;
             closed.extend(added);
             refs.extend(more);

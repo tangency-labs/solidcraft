@@ -2,8 +2,9 @@
 //! the cage editor of a fill (`tspline_edit`): each place the grid turns or the rim has a corner is
 //! a handle on the rim. A user's mark is filled (a diamond for a corner or turn, a square for a
 //! corner made straight); a turn or corner the layout chose is hollow. A turn or mark drags along
-//! the rim (a rim corner stays where the rim turns), a plain click on the rim marks it there, and a
-//! right-click on a marker offers Corner, Straight and Remove.
+//! the rim (a rim corner stays where the rim turns), and a right-click on a marker offers Corner,
+//! Straight and Remove. In the Opening tool a plain click on the rim marks it there; in the cage
+//! editor, where a click picks and the fill may be shaped, Mark Corner Here in the menu does.
 //!
 //! "Along the rim" is screen hit-testing on the rim's display polylines (the edges as the view
 //! draws them), with the kernel's pixel helpers; the mark's exact place on its edge is the
@@ -20,8 +21,8 @@ use crate::{SolveApp, dialogs::Kind, viewport::Proj};
 pub(crate) const HALF: f32 = 5.0;
 /// How near a marker a press or a right-click takes it, on screen.
 pub(crate) const REACH: f32 = HALF + 4.0;
-/// How near the rim a click in the cage editor marks it, on screen (the Opening goes by the view's
-/// own edge pick).
+/// How near the rim a right-click in the cage editor is on it, on screen (the Opening goes by the
+/// view's own edge pick).
 pub(crate) const RIM_REACH: f32 = 6.0;
 
 /// What a marker stands for.

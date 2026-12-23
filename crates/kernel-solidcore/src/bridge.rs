@@ -59,8 +59,9 @@ pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
             number.push(k + 1);
         }
     }
-    let picked = pool.clone();
-    let numbered = |e: usize| picked.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
+    // Each edge once, as the chain is made of them; `picked` stays one per point.
+    let distinct = pool.clone();
+    let numbered = |e: usize| distinct.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
     let ends = |e: usize| r.edges.get(e).map(|x| x.vertices).ok_or_else(|| KernelError::Invalid("an edge reference".into()));
     let first = pool.remove(0);
     let mut chain = vec![(first, true)];
@@ -82,7 +83,7 @@ pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
         chain.insert(0, (e, forward));
     }
     if !pool.is_empty() {
-        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &picked, numbered)));
+        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &distinct, numbered)));
     }
     Ok((chain, picked))
 }
@@ -110,6 +111,10 @@ pub fn open_loop_of_edge(body: &Body, edge: usize) -> Option<Vec<usize>> {
         }
     }
     let [start, mut v] = r.edges.get(edge)?.vertices;
+    // The walk checks each vertex it passes; the one it starts and ends at is checked here.
+    if at.get(&start).is_none_or(|x| x.len() != 2) {
+        return None;
+    }
     let mut out = vec![edge];
     let mut prev = edge;
     // Each step takes a new edge, so the walk ends within the edge count.

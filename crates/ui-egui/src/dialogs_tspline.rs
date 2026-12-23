@@ -144,6 +144,9 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &m
     // Another start picks other things: a plane, or the rim's edges.
     if k.start != was {
         *picks = inputs(k.start);
+        // The marks stood on the rim that was picked.
+        k.marks.clear();
+        (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
     }
     if k.start == OPENING {
         let rim_picked = picks.first().is_some_and(|i| !i.items.is_empty());
@@ -353,10 +356,10 @@ pub fn commands(app: &SolveApp, k: &Tspline, inputs: &[SelInput]) -> Result<Vec<
     Ok(vec![("surface.tspline".into(), params)])
 }
 
-/// Whether two marks are one place: within a hair, as a marker gives the mark's own point.
+/// Whether two marks are one place: within a hair (mm), as a marker gives the mark's own point.
 fn same_place(a: cad_values::Vec3, b: cad_values::Vec3) -> bool {
     let d = a - b;
-    d.x.abs().max(d.y.abs()).max(d.z.abs()) <= 1e-6 * (1.0 + a.x.abs().max(a.y.abs()).max(a.z.abs()))
+    d.x.abs().max(d.y.abs()).max(d.z.abs()) <= 1e-4
 }
 
 /// A point of the reply.

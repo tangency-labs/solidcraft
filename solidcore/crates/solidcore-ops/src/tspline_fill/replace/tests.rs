@@ -155,7 +155,7 @@ fn assert_replaced(made: &ReplaceBody, before: &Body, face: usize, z: f64, area:
 /// `s + (x − s)`, `2u(|x − s| + |x|)`; a free point lifted 1 mm and replaced on
 /// ([`replace_on`] with the cage) gives a closed solid of more volume (the basis functions are not
 /// negative, so the lifted point moves no part of the top down and the part over it up), and its
-/// report measures the lift: above rounding.
+/// report measures the lift: above rounding. Neither turns over.
 ///
 /// Refused: a wall of an open square tube (extruded, not capped), whose top edge
 /// bounds no other face, with the tip to use Fill.
@@ -201,6 +201,8 @@ fn a_box_top_is_replaced_by_a_flat_one_chart_sheet_and_shaped() {
         "the lifted top holds {bulged}, the box 24000"
     );
     assert!(bumped.fit.worst > ROUNDING, "{:?}", bumped.fit);
+    let over = |m: &ReplaceBody| m.fill.filled.sheet.turned_over;
+    assert_eq!((over(&made), over(&bumped)), (None, None));
     // an open tube's wall: its top edge bounds no other face
     let square = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
     let profile: Vec<Profile> = (0..4)
@@ -286,5 +288,55 @@ fn a_plate_top_round_a_hole_is_replaced_by_a_ring() {
         20.0,
         1600.0 - hole,
         (1600.0 - hole) * 20.0,
+    );
+}
+
+/// A flat face with a hole, replaced as it was, that the ring's cage doubles back over in its own
+/// plane: a prism on an irregular hexagon, 160 high, with a hole of radius 32 through it, its top
+/// replaced at the old face's orders on 4 spans. It lies in the plane, closes the solid and meets its
+/// neighbours, so only the sheet's own turning over tells of it, and it is told, on the top.
+#[test]
+fn a_flat_ring_that_doubles_back_is_told() {
+    crate::test_corpus::rig_fixes();
+    let at = [
+        [162.6854, -20.2193],
+        [85.5638, 127.0165],
+        [-34.6710, 109.0974],
+        [-115.8113, 6.5810],
+        [-34.5135, -119.1703],
+        [115.8004, -85.5080],
+    ];
+    let profile: Vec<Profile> = (0..at.len())
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (at[i], at[(i + 1) % at.len()]);
+            Profile::Line {
+                start: [x0, y0, 0.0],
+                end: [x1, y1, 0.0],
+            }
+        })
+        .collect();
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        160.0,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let drill = make_cylinder([0.0, 0.0, -1.0], 32.0, 162.0).unwrap();
+    let body = boolean(prism, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let rec = body.to_record().unwrap().0;
+    let top = faces_where(&rec, |p| (p[2] - 160.0).abs() < 1e-9);
+    assert_eq!(top.len(), 1, "the prism's top");
+    let made = replace(&ReplaceFace {
+        spans: 4,
+        ..replacing(&body, top[0])
+    })
+    .unwrap();
+    let over = made.fill.filled.sheet.turned_over;
+    assert!(
+        over.is_some_and(|p| (p[2] - 160.0).abs() < 1e-6),
+        "{over:?}"
     );
 }
