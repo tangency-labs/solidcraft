@@ -5792,7 +5792,7 @@ fn regrow_on_their_cylinders(k: &mut Kernel, b: &mut Brep, rounds: &[Surface]) -
             for round in rounds {
                 if !same_cylinder(&surface, round, tol)
                     || !outgrows(k, &surface, round, tol)?
-                    || !same_arc(k, &surface, round)?
+                    || !covers_arc(k, &surface, round)?
                 {
                     continue;
                 }
@@ -5914,24 +5914,27 @@ fn outgrows(k: &Kernel, surface: &Surface, round: &Surface, tol: f64) -> Result<
     Ok(lo < ends.lower.1 - tol || hi > ends.upper.1 + tol)
 }
 
-/// Whether the cylinders `a` and `b` (one support) cover the same arc round the axis: the
-/// direction from the axis to the middle of each one's box is the same. Continued along the
-/// axis, a cylinder keeps its arc; the two halves of a hole do not share one.
+/// Whether the cylinder `a` covers the arc of `b` (one support) round the axis: the direction
+/// from the axis to the middle of `b`'s box is within `a`'s arc. Continued along the axis, a
+/// cylinder keeps its arc; joined again after a take-off it may also reach a little further
+/// round (tangency-labs/solidcraft#36806), so the middles need not be the same. The two halves
+/// of a hole have their middles outside each other's arcs.
 ///
 /// # Errors
 ///
 /// Those of [`axial_ends`], the domain queries and the evaluations.
-fn same_arc(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+fn covers_arc(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
     let Some(ends) = axial_ends(k, b)? else {
         return Ok(false);
     };
-    let radial = |s: &Surface| -> Result<Option<crate::math::Vec3>> {
+    let radial = |s: &Surface, at: f64| -> Result<Option<crate::math::Vec3>> {
         let dom = s.natural_uv_domain_with_nurb(k)?;
-        let p = s.evaluate_point(k, dom.evaluate(0.5, 0.5))? - ends.origin;
+        let p = s.evaluate_point(k, dom.evaluate(at, at))? - ends.origin;
         Ok((p - ends.axis * p.dot(ends.axis)).unitize().ok())
     };
-    Ok(match (radial(a)?, radial(b)?) {
-        (Some(x), Some(y)) => x.dot(y) > 1.0 - 1e-9,
+    // (a corner of the box is at one end of the arc, half the arc from its middle)
+    Ok(match (radial(a, 0.5)?, radial(a, 0.0)?, radial(b, 0.5)?) {
+        (Some(middle), Some(end), Some(other)) => middle.dot(other) > middle.dot(end),
         _ => false,
     })
 }
@@ -8716,7 +8719,7 @@ mod tests {
     }
 
     /// Each vertex of `b` with its tolerance.
-    fn vertex_tolerances(b: &Brep) -> std::collections::BTreeMap<VertexId, f64> {
+    fn vertex_tolerances(b: &Brep) -> BTreeMap<VertexId, f64> {
         b.vertex_list()
             .iter()
             .map(|&v| (v, b.vertex(v).unwrap().tolerance))
@@ -8732,7 +8735,7 @@ mod tests {
     #[test]
     fn a_stretch_keeps_every_trim_and_every_vertex_tolerance() {
         use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
-        let check = |b: &Brep, before: &std::collections::BTreeMap<VertexId, f64>, what: &str| {
+        let check = |b: &Brep, before: &BTreeMap<VertexId, f64>, what: &str| {
             assert!(
                 untrimmed_uses(b).is_empty(),
                 "{what}: edge uses without a trim: {:?}",
@@ -8883,6 +8886,99 @@ mod tests {
                 "d {d}: volume {got}, expected {want}"
             );
         }
+    }
+
+    /// The box 60 x 50 x 20 less `cuts` (corner, size), the edges of the face of the first cut at
+    /// `floor` (an axis and a height on it) that lie at `sides` rounded by `radius`, and that
+    /// face moved by `d` along its axis: the result, and the volume before and after.
+    fn pocket_moved(
+        cuts: &[([f64; 3], [f64; 3])],
+        (axis, height): (usize, f64),
+        sides: [(usize, f64); 2],
+        radius: f64,
+        d: f64,
+    ) -> (Result<()>, f64, f64) {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let at = |p: Point3, (axis, x): (usize, f64)| ([p.x, p.y, p.z][axis] - x).abs() < 1e-6;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 50.0, 20.0).unwrap();
+        for &([x, y, z], [l, w, h]) in cuts {
+            let tool = create_box(&mut k, Point3::new(x, y, z), l, w, h).unwrap();
+            b = boolean_difference(&mut k, b, tool).unwrap();
+        }
+        let edges = sides.map(|s| edge_where(&b, |p| at(p, (axis, height)) && at(p, s)));
+        fillet_edges(&mut k, &mut b, &edges, radius, 1, 1, 1.0).unwrap();
+        let v0 = volume(&k, &mut b);
+        let floor = face_where(&b, |p| at(p, (axis, height)));
+        let mut by = [0.0; 3];
+        by[axis] = d;
+        let motion = FaceMotion::new(Vec3::from(by), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let surface = transformed_face_surface(&k, &b, floor, &motion)
+            .unwrap()
+            .unwrap();
+        let r = OffsetFacesExecutive::new()
+            .transform_following(&mut k, &mut b, floor, &motion, surface);
+        let v = volume(&k, &mut b);
+        (r, v0, v)
+    }
+
+    /// Not in the fork: a pocket floor with two rounds that meet, moved exactly onto a face it
+    /// shares no edge with, is refused and the body stays as it was: the floor would lie on that
+    /// face with no thickness between them. A pocket of section 14 x 10 goes onto the bottom of
+    /// the box, onto the roof of a slot under it (wider than the pocket, then narrower, so that
+    /// the two overlap in part), and, cut in from a side, onto the far side. Stopped 0.01 short
+    /// it builds: V = V0 + 140 d, the pocket's section over the walls and rounds that move with
+    /// the floor (reported on #34093).
+    #[test]
+    fn a_pocket_floor_moved_onto_another_face_is_refused() {
+        let down = ([17.0, 20.0, 5.0], [14.0, 10.0, 30.0]);
+        let wide = ([10.0, -5.0, -5.0], [30.0, 60.0, 7.0]);
+        let narrow = ([20.0, -5.0, -5.0], [8.0, 60.0, 7.0]);
+        let across = ([10.0, 20.0, 3.0], [60.0, 10.0, 14.0]);
+        let (floor, end) = ((2, 5.0), (0, 10.0));
+        let (on_floor, on_end) = ([(1, 20.0), (0, 31.0)], [(1, 20.0), (2, 3.0)]);
+        for (what, cuts, face, sides, onto) in [
+            ("bottom", vec![down], floor, on_floor, -5.0),
+            ("wide slot", vec![down, wide], floor, on_floor, -3.0),
+            ("narrow slot", vec![down, narrow], floor, on_floor, -3.0),
+            ("far side", vec![across], end, on_end, -10.0),
+        ] {
+            for radius in [0.5, 1.5, 3.0] {
+                for (d, builds) in [(onto + 0.01, true), (onto, false)] {
+                    let (r, v0, got) = pocket_moved(&cuts, face, sides, radius, d);
+                    let what = format!("{what}, radius {radius}, d {d}");
+                    assert_eq!(
+                        r.is_ok(),
+                        builds,
+                        "{what}: {r:?}, volume {got}, {v0} before"
+                    );
+                    let want = if builds { v0 + 140.0 * d } else { v0 };
+                    assert!(
+                        (got - want).abs() <= 1e-9 * want,
+                        "{what}: volume {got}, expected {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Not in the fork: the pocket floor of
+    /// [`a_pocket_floor_moved_onto_another_face_is_refused`] moved level with the floor of a
+    /// pocket beside it builds: the two lie on one plane but do not overlap. V = V0 - 140 * 3.
+    #[test]
+    fn a_pocket_floor_moved_level_with_another_builds() {
+        let cuts = [
+            ([17.0, 20.0, 5.0], [14.0, 10.0, 30.0]),
+            ([40.0, 20.0, 2.0], [10.0, 10.0, 30.0]),
+        ];
+        let (r, v0, got) = pocket_moved(&cuts, (2, 5.0), [(1, 20.0), (0, 31.0)], 1.5, -3.0);
+        assert!(r.is_ok(), "{r:?}");
+        let want = v0 - 420.0;
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "volume {got}, expected {want}"
+        );
     }
 
     /// Not in the fork: Transform Face moves the top of the box 40 x 30 x 20 with one top edge

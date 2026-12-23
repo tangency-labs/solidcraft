@@ -11,17 +11,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::curve::curve::p8::CurveIntersectOptions;
+use crate::curve::curve::Curve;
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::solution_array::SolutionType;
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::query::api_queries::{face_bounding_box, face_classify_uv};
+use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_internal_point};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -164,9 +168,11 @@ fn detect_breakthrough(
     Ok(false)
 }
 
-/// Whether any face of `moved` crosses the interior of a face of `b` it shares no edge with:
-/// the test of [`moved_breaks_through_non_neighbour`] on one body whose faces were moved in
-/// place. A pair whose intersection cannot be computed counts as not crossing.
+/// Whether any face of `moved` crosses the interior of a face of `b` it shares no edge with
+/// (the test of [`moved_breaks_through_non_neighbour`] on one body whose faces were moved in
+/// place), or is a plane face that lies on such a face and overlaps it ([`plane_faces_overlap`]):
+/// a pocket floor moved exactly onto the bottom leaves no thickness between the two. A pair
+/// whose intersection cannot be computed counts as neither.
 ///
 /// # Errors
 /// Propagates cancellation, unported dependencies, and topology read errors.
@@ -199,23 +205,177 @@ pub(in crate::offset) fn faces_break_through(
             let Some(s2) = b.face(u)?.surface.clone() else {
                 continue;
             };
-            if !surfaces_can_cross_transversally(&s1, &s2, tol)
-                || !surface_can_meet_box(&s2, &bm, tol)
-            {
+            let can_cross = surfaces_can_cross_transversally(&s1, &s2, tol);
+            if !(can_cross || both_planes(&s1, &s2)) || !surface_can_meet_box(&s2, &bm, tol) {
                 continue;
             }
             let Some(bu) = ignored(face_bounding_box(kernel, b, u, false))? else {
                 continue;
             };
-            if boxes_overlap(&bm, &bu, tol)
-                && surface_can_meet_box(&s1, &bu, tol)
-                && faces_cross_transversally_inside(kernel, b, m, &s1, &bm, u, &s2, &bu, tol)?
-            {
+            if !boxes_overlap(&bm, &bu, tol) || !surface_can_meet_box(&s1, &bu, tol) {
+                continue;
+            }
+            // (the planes of two faces that lie on each other cannot cross transversally)
+            let through = if can_cross {
+                faces_cross_transversally_inside(kernel, b, m, &s1, &bm, u, &s2, &bu, tol)?
+            } else {
+                ignored(plane_faces_overlap(
+                    kernel,
+                    b,
+                    [(m, &s1, &bm), (u, &s2, &bu)],
+                    tol,
+                ))?
+                .unwrap_or(false)
+            };
+            if through {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn both_planes(a: &Surface, b: &Surface) -> bool {
+    matches!(
+        (a.kind(), b.kind()),
+        (SurfaceKind::Plane(_), SurfaceKind::Plane(_))
+    )
+}
+
+/// Whether two plane faces whose planes are parallel lie on each other and overlap: some point
+/// is inside both, with the planes within `tol` of each other there. Exact, not sampled: each
+/// face's edges are cut where they meet the other's, so a piece lies wholly inside the other
+/// face, outside it or along its boundary, and its middle says which. Where no piece of either
+/// runs inside the other, each face is wholly inside the other or wholly outside it, and one
+/// point inside each says which (two faces of one outline, or one that fills the other's hole).
+/// Faces that only meet along their edges do not overlap.
+///
+/// # Errors
+/// Those of the edge queries, the curve intersections and the classification.
+fn plane_faces_overlap(
+    kernel: &Kernel,
+    b: &mut Brep,
+    faces: [(FaceId, &Surface, &Extent3d); 2],
+    tol: f64,
+) -> Result<bool> {
+    let [(m, s1, bm), (u, s2, _)] = faces;
+    let (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) = (s1.kind(), s2.kind()) else {
+        return Ok(false);
+    };
+    let (Some((_, n1)), Some((o2, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2)) else {
+        return Ok(false);
+    };
+    let own = edge_curves(b, m)?;
+    let other = edge_curves(b, u)?;
+    // Over the face the distance to the other plane changes by no more than its size times the
+    // sine of the angle between the planes, so one point rejects every pair farther apart.
+    if let Some((c, ivl)) = own.first() {
+        let p = c.evaluate_point(kernel, ivl.min())?;
+        if (p - o2).dot(n2).abs() > tol + n1.cross(n2).length() * bm.size().length() {
+            return Ok(false);
+        }
+    }
+    for (curves, against, target, surface, n, o) in [
+        (&own, &other, u, s2, n2, o2),
+        (&other, &own, m, s1, n1, p1.position().origin()),
+    ] {
+        for (c, ivl) in curves {
+            kernel.check_cancelled(OP_DETECT)?;
+            for p in piece_middles(kernel, c, ivl, against, tol)? {
+                if (p - o).dot(n).abs() <= tol && inside_face(kernel, b, target, surface, p)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    for (face, target, surface, n, o) in
+        [(m, u, s2, n2, o2), (u, m, s1, n1, p1.position().origin())]
+    {
+        let p = face_internal_point(kernel, b, face)?;
+        if (p - o).dot(n).abs() <= tol && inside_face(kernel, b, target, surface, p)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The curves of the edges of `f` with their intervals.
+fn edge_curves(b: &Brep, f: FaceId) -> Result<Vec<(Curve, Extent1d)>> {
+    let mut out = Vec::new();
+    for e in face_edges(b, f)? {
+        if let Some(c) = edge::curve(b, e)? {
+            out.push((c.clone(), edge::interval(b, e)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The middle of each piece of `c` over `ivl` between the places it meets the curves
+/// `against`: neither a piece that runs along one of them, nor one no longer than `2 * tol`.
+fn piece_middles(
+    kernel: &Kernel,
+    c: &Curve,
+    ivl: &Extent1d,
+    against: &[(Curve, Extent1d)],
+    tol: f64,
+) -> Result<Vec<Point3>> {
+    let mut cuts = vec![ivl.min(), ivl.max()];
+    let mut along = Vec::new();
+    for (d, other) in against {
+        let roots = c.global_curve_intersect::<NoObject>(
+            kernel,
+            ivl,
+            d,
+            other,
+            tol,
+            &CurveIntersectOptions {
+                skip_global_coincidence_check: false,
+                handles: [None, None],
+                analytic_handles: [None, None],
+            },
+        )?;
+        for root in roots.as_slice() {
+            let from = root.start.param(0)?;
+            cuts.push(from);
+            if root.solution_type == SolutionType::RangeOfValues {
+                let to = root.end.param(0)?;
+                cuts.push(to);
+                along.push((from.min(to), from.max(to)));
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for (lo, hi) in cuts.iter().zip(cuts.iter().skip(1)) {
+        let t = 0.5 * (lo + hi);
+        if along.iter().any(|&(from, to)| t > from && t < to) {
+            continue;
+        }
+        let (a, p, z) = (
+            c.evaluate_point(kernel, *lo)?,
+            c.evaluate_point(kernel, t)?,
+            c.evaluate_point(kernel, *hi)?,
+        );
+        if a.distance(p) + p.distance(z) > 2.0 * tol {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `p`, dropped onto `surface`, is inside `face`, not on its boundary.
+fn inside_face(
+    kernel: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+    p: Point3,
+) -> Result<bool> {
+    let domain = b.face(face)?.uv_domain;
+    let Some(uv) = curve_uv(kernel, None, surface, &domain, 0.0, p)? else {
+        return Ok(false);
+    };
+    Ok(face_classify_uv(kernel, b, face, uv)? == PointClassType::Face)
 }
 
 fn valid_box(a: &Extent3d) -> Option<(Point3, Point3)> {
@@ -604,7 +764,7 @@ fn plane_plane_cross_inside(
 
 fn curve_uv(
     kernel: &Kernel,
-    uv_curve: Option<&crate::curve::curve::Curve>,
+    uv_curve: Option<&Curve>,
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
     t: f64,
