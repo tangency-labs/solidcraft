@@ -300,7 +300,9 @@ const POLE_AT_VERTEX: f64 = 0.01;
 /// Whether the pole `pole` of face `f`'s surface is one of the face's own vertices: within
 /// [`POLE_AT_VERTEX`] of the tolerance [`point_3d_classify`] gives that vertex (the largest of
 /// the face's, the vertex's and `zone_tol`). A vertex further off, even within that tolerance,
-/// is left to the classification.
+/// is left to the classification, and so is one whose point is undefined: a NaN passes every
+/// distance test (`closer_than` asks that no difference is past the distance), and the
+/// undefined value itself lies at the origin within rounding.
 ///
 /// # Errors
 /// [`crate::error::SolidError::NotFound`] for a dangling id.
@@ -309,7 +311,7 @@ fn pole_at_vertex(b: &Brep, f: FaceId, pole: crate::math::Point3, zone_tol: f64)
     for v in face_vertices(b, f, false, None)? {
         let vertex = b.vertex(v)?;
         let tol = face_tol.max(vertex.tolerance).max(zone_tol);
-        if vertex.point.closer_than(POLE_AT_VERTEX * tol, pole) {
+        if !vertex.point.is_undef() && vertex.point.closer_than(POLE_AT_VERTEX * tol, pole) {
             return Ok(true);
         }
     }
@@ -652,6 +654,33 @@ mod tests {
             "{:?}",
             left.1
         );
+    }
+
+    /// A vertex whose point is not a number, or was never set, marks no pole: on a sphere with
+    /// its one pole at the origin, where the undefined value would lie on it, the pole of the
+    /// vertex that keeps its point is the only one marked.
+    #[test]
+    fn a_vertex_without_a_point_marks_no_pole() {
+        for lost in [Point3::new(f64::NAN, f64::NAN, f64::NAN), Point3::UNDEF] {
+            let mut k = Kernel::default();
+            let mut sphere = create_sphere(&mut k, Point3::new(0.0, 0.0, 4.0), 4.0).unwrap();
+            let at_origin = sphere
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| {
+                    let point = sphere.vertex(v).unwrap().point;
+                    point.closer_than(1e-9, Point3::ZERO)
+                })
+                .unwrap();
+            sphere.vertex_mut(at_origin).unwrap().point = lost;
+            let f = sphere.face_list()[0];
+            let tol = fp2::tolerance(&sphere, f).unwrap();
+            let marked =
+                |z: f64| pole_at_vertex(&sphere, f, Point3::new(0.0, 0.0, z), tol).unwrap();
+            assert!(!marked(0.0), "{lost:?}");
+            assert!(marked(8.0), "{lost:?}");
+        }
     }
 
     /// How many poles [`face`]'s test 24 reports as unmarked, over the faces of `b`.

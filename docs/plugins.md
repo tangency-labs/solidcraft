@@ -428,7 +428,7 @@ slots, except entries that only serve a docked panel: an entry that a panel in `
 (a button, a toolbar item, a form change, a list or table action) is left out of the group and
 the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
 ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
-**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (in the app's File menu, File › Settings › Plugins… opens it; on macOS, choose SolidCraft › Preferences…, then Plugins): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
@@ -2326,6 +2326,13 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+- **Save As, insert and Package.** The data belongs to the design file it is saved in. Save As
+  copies it to the new file. Package with history keeps it, and Package without history
+  (`keep_history: false`) leaves it out and names the plugins in its reply's `left_out`. A design
+  inserted as a linked component keeps its data in its own file: the assembly doesn't receive it,
+  so `storage.get` in the assembly reads only the assembly's own. A plugin that needs to know
+  which item a component is can keep that under its reverse-DNS key in the design's properties
+  (`document.metadata`), which the component does receive (user guide, "Design properties").
 
 
 ## Precompile for repeated CLI imports
