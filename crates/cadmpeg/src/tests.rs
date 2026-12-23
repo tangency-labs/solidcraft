@@ -153,6 +153,60 @@ fn a_freecad_box_reads_as_one_solid() {
     assert_one_box(&imported, 6000.0, "block.FCStd");
 }
 
+/// [`BLOCK_FCSTD`] with a preview picture whose bytes don't match the checksum stored for them.
+fn block_with_damaged_picture() -> Vec<u8> {
+    let (name, picture) = (b"thumbnails/Thumbnail.png", b"not the picture that was saved");
+    // From the version needed to the length of the extra field: stored as it is, its checksum 1.
+    let mut entry = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+    entry.extend([1, picture.len() as u32, picture.len() as u32].map(u32::to_le_bytes).concat());
+    entry.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+    let end = BLOCK_FCSTD.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    let number = |at: usize| u32::from_le_bytes(BLOCK_FCSTD[at..at + 4].try_into().unwrap());
+    let (listed, list) = (number(end + 12), number(end + 16));
+    // The picture goes between the file's own entries and the list of them, and last in the list.
+    let local = [&b"PK\x03\x04"[..], &entry, name, picture].concat();
+    let central = [&b"PK\x01\x02\x14\0"[..], &entry, &[0; 10], &list.to_le_bytes(), name].concat();
+    let mut out = [&BLOCK_FCSTD[..list as usize], &local, &BLOCK_FCSTD[list as usize..end], &central, &BLOCK_FCSTD[end..]].concat();
+    let end = end + local.len() + central.len();
+    out[end + 8] += 1;
+    out[end + 10] += 1;
+    out[end + 12..end + 16].copy_from_slice(&(listed + central.len() as u32).to_le_bytes());
+    out[end + 16..end + 20].copy_from_slice(&(list + local.len() as u32).to_le_bytes());
+    out
+}
+
+/// A damaged preview picture costs a FreeCAD file its picture, with a warning, not its solids.
+#[test]
+fn a_freecad_file_with_a_damaged_picture_still_opens() {
+    let imported = import(&block_with_damaged_picture(), Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap();
+    assert_one_box(&imported, 6000.0, "block.FCStd");
+    assert!(imported.warnings.iter().any(|w| w.contains("thumbnails/Thumbnail.png")), "{:?}", imported.warnings);
+}
+
+/// An entry that could not be read is linked to the document when its span of the archive, which
+/// cadmpeg 0.7.12 links it to, is not listed. A link to anything else that is missing is refused.
+#[test]
+fn an_unread_freecad_entry_is_linked_to_the_document() {
+    let bytes = block_with_damaged_picture();
+    let unread = |ir: &cadmpeg_ir::document::CadIr| {
+        let records = &ir.native.namespace("fcstd").unwrap().arenas()["unknowns"];
+        records.iter().map(|r| (r.id().to_string(), r.field("links").unwrap())).collect::<Vec<_>>()
+    };
+    let checked = |link: &str| {
+        let mut ir = neutral(&bytes, "block.FCStd");
+        let [(id, _)] = unread(&ir).try_into().unwrap();
+        let link = cadmpeg_ir::ids::Identity::new(link).unwrap();
+        assert!(cadmpeg_ir::unknown::part::link_committed(&mut ir, "fcstd", &id, link).unwrap());
+        let result = decode::validated("block.FCStd", "fcstd", &mut ir, &bytes, DEFAULT_MAX_BYTES, &mut Vec::new());
+        let document = ir.native.namespace("fcstd").unwrap().arenas()["document"][0].id().to_string();
+        let [(_, links)] = unread(&ir).try_into().unwrap();
+        (result, links == serde_json::json!([document]))
+    };
+    assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
+    let (refused, relinked) = checked("fcstd:native:object#999");
+    assert!(refused.is_err() && !relinked, "{refused:?}");
+}
+
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.
 #[test]
 fn a_rhino_box_reads_as_one_named_solid() {
