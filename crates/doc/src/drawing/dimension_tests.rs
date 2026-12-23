@@ -288,8 +288,8 @@ fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
 }
 
 /// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
-/// visible edge in line with them (#32542). A drawing saved before then (its `format_pending` without
-/// this change) marks its linear and length dimensions as it opens, but not its angle, so each draws
+/// visible edge in line with them (#32542). A drawing saved before then (format 32 without this change
+/// in its `format_pending`) marks its linear and length dimensions as it opens, but not its angle, so each draws
 /// as it did; the mark is saved and read back.
 #[test]
 fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
@@ -298,6 +298,7 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     assert!(!d.to_json().unwrap().contains("extension_from_point"), "a dimension placed now saves no mark");
     let mut v = file(&d);
     let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    v["format"] = json!(DRAWING.format_string(32));
     v["format_pending"] = json!(before);
     let older = Drawing::from_json(&v.to_string()).unwrap();
     let marked = |id| older.dimension(id).unwrap().extension_from_point;
@@ -1778,12 +1779,18 @@ fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
     dim(&mut older, &ids::encode(linear))["role"] = json!("future_role");
     let mut pending: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
     pending.push("not-a-change-anyone-made".into());
+    older["format"] = json!(DRAWING.format_string(32));
     older["format_pending"] = json!(pending);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     assert!(opened.newer_file.is_some() && opened.dimension(linear).is_none(), "set aside");
     let saved = opened.to_json().unwrap();
     assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "marked");
-    assert_eq!(Drawing::from_json(&saved).unwrap(), opened);
+    // Saving writes this build's number, so only the number the file is noted to say may differ.
+    let mut again = Drawing::from_json(&saved).unwrap();
+    let noted = Arc::make_mut(again.newer_file.as_mut().unwrap());
+    assert_eq!(noted.format, DRAWING.current());
+    noted.format = 32;
+    assert_eq!(again, opened);
 }
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
