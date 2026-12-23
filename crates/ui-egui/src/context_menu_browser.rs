@@ -119,7 +119,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveBodies" => {
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
+            // A refused list leaves the old selection, which must not be moved in its place.
+            if let Err(e) = app.run("select.set", json!({ "items": items })) {
+                app.set_status(e, true);
+                return true;
+            }
+            // Move/Copy adds the bodies of the components picked in the Browser. A group's menu
+            // moves the group alone, so an earlier pick lets go (#36443). A body's menu keeps it:
+            // a body and a component picked together move together.
+            if p.get("only").and_then(Value::as_bool) == Some(true) {
+                app.tree.picked_components.clear();
+            }
             app.start("solid.move");
         }
         "ui.rename" => {
