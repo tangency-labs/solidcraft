@@ -9357,6 +9357,107 @@ mod tests {
         }
     }
 
+    /// Not in the fork: the floor of a round pocket, rounded all round, moved exactly onto a face
+    /// it shares no edge with, is refused and the body stays as it was: onto the bottom of the
+    /// box (reported on #33987), onto the roof of a slot, and onto the roof of a round pocket cut
+    /// from below, smaller than the flat floor, of its very outline, and larger. Stopped 0.01
+    /// short it builds: V = V0 + 25 pi d. The round fills its section, (1 - pi/4) r^2 with its
+    /// centroid (10 - 3 pi) / (12 - 3 pi) r off the corner, carried round the axis (Pappus).
+    #[test]
+    fn a_round_pocket_floor_moved_onto_another_face_is_refused() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::PI;
+        use crate::topology::brep::local_operation::FaceMotion;
+        let (z, r) = (3.72, 0.62);
+        let fill =
+            2.0 * PI * (5.0 - (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * r) * (1.0 - PI / 4.0) * r * r;
+        // what is cut from below, 2 deep: nothing, a slot 4 wide along y, or a round pocket
+        let cases = [
+            ("bottom", None, false),
+            ("slot", None, true),
+            ("smaller", Some(2.0), false),
+            ("same outline", Some(5.0 - r), false),
+            ("larger", Some(8.0), false),
+        ];
+        for (what, below, slot) in cases {
+            let onto = if below.is_some() || slot { 2.0 - z } else { -z };
+            for (d, builds) in [(onto + 0.01, true), (onto, false)] {
+                let mut k = Kernel::default();
+                let mut b =
+                    create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 50.0, 20.0).unwrap();
+                let tool = create_cylinder(&mut k, Point3::new(24.0, 25.0, z), 5.0, 30.0).unwrap();
+                b = boolean_difference(&mut k, b, tool).unwrap();
+                let mut start = 60_000.0 - 25.0 * PI * (20.0 - z) + fill;
+                if let Some(radius) = below {
+                    let tool = create_cylinder(&mut k, Point3::new(24.0, 25.0, -5.0), radius, 7.0)
+                        .unwrap();
+                    b = boolean_difference(&mut k, b, tool).unwrap();
+                    start -= 2.0 * PI * radius * radius;
+                }
+                if slot {
+                    let tool =
+                        create_box(&mut k, Point3::new(22.0, -5.0, -5.0), 4.0, 60.0, 7.0).unwrap();
+                    b = boolean_difference(&mut k, b, tool).unwrap();
+                    start -= 4.0 * 50.0 * 2.0;
+                }
+                let rim = edge_where(&b, |p| (p.z - z).abs() < 1e-6);
+                fillet_edges(&mut k, &mut b, &[rim], r, 1, 1, 1.0).unwrap();
+                let floor = face_where(&b, |p| (p.z - z).abs() < 1e-6);
+                let motion =
+                    FaceMotion::new(Vec3::new(0.0, 0.0, d), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                let moved = move_following(&mut k, &mut b, floor, &motion);
+                let got = volume(&k, &mut b);
+                assert_eq!(
+                    moved.is_ok(),
+                    builds,
+                    "{what}, d {d}: {moved:?}, volume {got}"
+                );
+                let want = if builds { start + 25.0 * PI * d } else { start };
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "{what}, d {d}: volume {got}, expected {want}"
+                );
+            }
+        }
+    }
+
+    /// Not in the fork: the block 42 x 44 x 56 with its vertical edges and its top edges rounded
+    /// 12 in one Fillet (solidcraft#38000), its top moved out 22 and in 5 by Offset Face. The
+    /// rounds follow: V = V0 + d A, A = 42 * 44 - (4 - pi) 12^2 the section.
+    #[test]
+    fn a_top_moves_on_a_block_rounded_in_one_fillet() {
+        for d in [22.0, -5.0] {
+            let mut k = Kernel::default();
+            for name in crate::kernel::UpstreamFixes::NAMES {
+                *k.fixes.flag_mut(name).unwrap() = true;
+            }
+            let mut b =
+                create_box(&mut k, Point3::new(-21.0, -22.0, 0.0), 42.0, 44.0, 56.0).unwrap();
+            let edges: Vec<EdgeId> = b
+                .edges()
+                .ids()
+                .filter(|&e| {
+                    let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                    let z = |v: Option<_>| vertex::point(&b, v.unwrap()).unwrap().z;
+                    z(s).max(z(t)) > 55.0
+                })
+                .collect();
+            assert_eq!(edges.len(), 8);
+            fillet_edges(&mut k, &mut b, &edges, 12.0, 1, 1, 1.0).unwrap();
+            let v0 = volume(&k, &mut b);
+            let top = face_where(&b, |p| (p.z - 56.0).abs() < 1e-6);
+            let r = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[top], d);
+            assert!(r.is_ok(), "d {d}: {r:?}");
+            assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+            let want = v0 + d * (42.0 * 44.0 - (4.0 - crate::math::PI) * 144.0);
+            let got = volume(&k, &mut b);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "d {d}: volume {got}, expected {want}"
+            );
+        }
+    }
+
     /// Not in the fork: the pocket floor of
     /// [`a_pocket_floor_moved_onto_another_face_is_refused`] moved level with the floor of a
     /// pocket beside it builds: the two lie on one plane but do not overlap. V = V0 - 140 * 3.
