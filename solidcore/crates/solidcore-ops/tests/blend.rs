@@ -31402,6 +31402,120 @@ fn a_closed_rim_chamfered_by_two_distances_holds_each_setback_on_its_face() {
     }
 }
 
+/// #38005: the foot of a loft from a circle to a polygon, whose walls meet in creases. Held at
+/// every station its chamfer does not close at any size, and the search for a size that fits
+/// then built up to 22 more; it builds at the size asked, with one offset, as before #30528.
+///
+/// The loft runs 20 up from the circle of radius 10 to the hexagon with corners at (+-6, +-3.6)
+/// and (0, +-7.2), whose sides lie 6 and 43.2 / sqrt(48.96) = 6.17 from the axis. A point P of
+/// the circle and the point Q its ruling runs to lie in one half of one side's sector (each half
+/// at most atan(0.6) = 30.96 degrees: the matching is symmetric about the side's middle), so Q
+/// reaches between 6 cos(30.96) = 5.14 and 7.2 out along P's radius: the wall leans in by 2.8 to
+/// 4.86 over 20, and its wedge w with the foot has tan w >= 20 / 4.86 > 4. The chamfer of
+/// distance d takes a triangle of area s^2 sin(w) / 2 off each section, s its setback:
+/// - at most d, so its volume is less than 2 pi 10 (d^2 / 2) (Pappus, nothing past radius 10);
+/// - at least d tan(a / 2) for the narrowest wedge a (the one offset d tan(a / 2) over
+///   tan(w / 2) < 1), so more than 2 pi (10 - d) (0.78 d)^2 0.97 / 2, with
+///   tan(a / 2) >= (sqrt(17) - 1) / 4 = 0.7807 and sin w >= 4 / sqrt(17) = 0.9701.
+#[test]
+fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+
+    all_fixes();
+    let corners = [
+        [6.0, -3.6],
+        [6.0, 3.6],
+        [0.0, 7.2],
+        [-6.0, 3.6],
+        [-6.0, -3.6],
+        [0.0, -7.2],
+    ];
+    let half = det::atan2(3.6, 6.0);
+    // where each arc ends: the corners' directions
+    let ends = [
+        -half,
+        half,
+        PI / 2.0,
+        PI - half,
+        PI + half,
+        1.5 * PI,
+        2.0 * PI - half,
+    ];
+    let circle: Vec<Curve> = ends
+        .windows(2)
+        .map(|a| Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: a[0],
+            end: a[1],
+        })
+        .collect();
+    let hexagon: Vec<Curve> = (0..6)
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % 6]);
+            Curve::Line {
+                start: [x0, y0, 20.0],
+                end: [x1, y1, 20.0],
+            }
+        })
+        .collect();
+    let loft = solidcore_ops::sweep::loft(&[circle, hexagon], 1, true).unwrap();
+    let foot: Vec<usize> = ends
+        .windows(2)
+        .map(|a| {
+            let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
+            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
+        })
+        .collect();
+    let before = volume(&loft);
+
+    for d in [1.0, 0.2] {
+        // the chamfer as the application makes it: refused, the largest size that fits is
+        // searched for. The work is the count of blends, never a time.
+        let blends = std::cell::Cell::new(0);
+        let chamfer = |size: f64| {
+            blends.set(blends.get() + 1);
+            let (part, order) = loft.copy_with_order(&loft.own_order()).unwrap();
+            blend_ordered(
+                &part,
+                &order,
+                Blend::Chamfer,
+                &foot,
+                &[size],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .map(|_| part)
+        };
+        let made = with_estimated_sizes(|| {
+            chamfer(d).or_else(|refused| {
+                let search = largest_that_fits(d, None, FIT_CANDIDATES, chamfer, |_: &Error| {
+                    FitRefusal::Failed
+                })?;
+                search.found.map(|(_, part)| part).ok_or(refused)
+            })
+        })
+        .unwrap();
+        assert_eq!(blends.get(), 1, "blends built for a chamfer of {d}");
+
+        // two caps, six walls and six bands; the foot's six arcs gave way to two rails each,
+        // and each two bands meet in an edge: 18 - 6 + 12 + 6
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let order = made.own_order();
+        assert_eq!((order.faces.len(), order.edges.len()), (14, 30), "{d}");
+        let removed = before - volume(&made);
+        let least = 2.0 * PI * (10.0 - d) * (0.78 * d) * (0.78 * d) * 0.97 / 2.0;
+        let most = 2.0 * PI * 10.0 * d * d / 2.0;
+        assert!(
+            least < removed && removed < most,
+            "{removed} removed for {d}, not between {least} and {most}"
+        );
+    }
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's

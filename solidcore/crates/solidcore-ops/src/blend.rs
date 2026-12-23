@@ -3914,7 +3914,9 @@ fn blend_impl_tried(
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
-        let verified = build(&copy, mapped.as_ref(), &each);
+        // as the blend asked was built, its retry with one offset included: a size that builds
+        // only so is one that builds
+        let verified = held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each));
         tried.end(&verified);
         match verified {
             // A size named is one the caller keeps: where it judges a result as it keeps it
@@ -10197,13 +10199,15 @@ fn chamfer_sides_impl_in(
     }
 }
 
-/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain or a
-/// single edge station by station (its setback held at every station where its wedge varies),
-/// `attempt` again with those chamfered with one offset for the chain, as before T-7073, whose
-/// answer (its result or its refusal, word for word) is then the blend's. The station solve
+/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a closed
+/// rim or a single edge station by station (its setback held at every station where its wedge
+/// varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
+/// whose answer (its result or its refusal, word for word) is then the blend's. The station solve
 /// does not yet trace every chain main builds: a chain whose end is trimmed by a side face over
 /// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops
-/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
+/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`),
+/// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
+/// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {

@@ -1801,9 +1801,14 @@ impl FilletSession<'_> {
                     _ => false,
                 };
             let mut varying_chain = conflicting_planes;
+            // Counted as the chains below are, so a blend that fails with it held is tried once
+            // more on one offset, the narrowest wedge's, as before #30528: at the foot of a
+            // loft from a circle to a polygon the held bands do not close up where two walls
+            // meet, whatever the size, and the one offset's do (#38005).
             if !conic
                 && equal_chamfer
                 && !varying_chain
+                && !super::open_chains_one_offset()
                 && closed_unanchored.get(index).copied().unwrap_or(false)
                 && unanchored_chain_offsets_vary(
                     &wedges,
@@ -1812,6 +1817,7 @@ impl FilletSession<'_> {
                     0.5 * target.tolerance(),
                 )?
             {
+                super::note_open_chain_stationwise();
                 varying_chain = true;
                 wedge = wedges
                     .get(index)

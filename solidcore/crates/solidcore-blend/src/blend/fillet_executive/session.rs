@@ -129,22 +129,22 @@ mod two_offsets;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many open chains (or single edges) this thread has chamfered station by station
+    /// How many chains (or single edges) this thread has chamfered station by station
     /// ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many open chains or single edges this thread has chamfered station by station (T-7073),
-/// a count that only grows. A caller whose blend failed with the count moved knows the station
-/// solve was in it, and may try the blend again with one offset for those chains
-/// ([`with_open_chains_one_offset`]).
+/// How many open chains, single edges or closed rims without a planar edge this thread has
+/// chamfered station by station (T-7073, #38005), a count that only grows. A caller whose blend
+/// failed with the count moved knows the station solve was in it, and may try the blend again
+/// with one offset for those chains ([`with_open_chains_one_offset`]).
 #[must_use]
 pub fn open_chains_held_stationwise() -> u64 {
     OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
 }
 
-/// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
-/// the chain, as before T-7073, not station by station.
+/// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
+/// one offset for the chain, as before T-7073 and #30528, not station by station.
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -162,7 +162,7 @@ fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 
-/// Count one open chain taken station by station ([`open_chains_held_stationwise`]).
+/// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
 }
