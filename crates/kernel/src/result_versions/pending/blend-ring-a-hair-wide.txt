@@ -1,0 +1,1 @@
+blend: a rail beside an edge meets the edge's vertices as it passes them, or is proved apart from the edge and the narrow face between is kept (#32350)

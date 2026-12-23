@@ -2796,6 +2796,92 @@ fn other_revolutions_leave_their_sides_round_the_axis() {
     }
 }
 
+/// #30027: the shell's offset of a round a hair larger than its wall, at scale 1000, is a
+/// revolved quarter circle of radius 1e-4 far from the origin, and the shell extends it Ruled
+/// by the wall (3000) past every side. The cup's bottom round (about z, 16999.9999 out, at
+/// height 3000.0001) and, at the crown's corner round's place and size (4999.9999 out, at
+/// 21999.9999), the same quarter circle (the crown's sits under the ceiling, mirrored): its sides
+/// round the axis turn on as a torus's, and along the generator each side runs on straight,
+/// 3000 across at its middle, its far ends at the box's middle and both its edges on the arc's
+/// end tangent within the 1e-6 of the distance an exact extension is allowed: up the wall from
+/// the arc's top `(c + r, h)`, out along the floor from its foot `(c, h - r)`.
+#[test]
+fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
+    use crate::curve::curve::Curve;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+    let kk = k();
+    let (r, d) = (1e-4, 3000.0);
+    for (c, h) in [(16999.9999, 3000.0001), (4999.9999, 21999.9999)] {
+        let arc = BSplineCurve::create_arc_from_points(
+            Vec3::new(c, 0.0, h),
+            Vec3::new(c, 0.0, h - r),
+            Vec3::new(c + r, 0.0, h),
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let s = revolved(&kk, Curve::from(arc), 90.0);
+        assert_eq!(round_sides(&s), [BoxSide::UMin, BoxSide::UMax]);
+        let e = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, d)
+            .unwrap();
+        for done in e.sides {
+            let SideExtension::Extended(a) = done else {
+                panic!("({c}, {h}): {:?}", e.sides);
+            };
+            assert!(
+                (a.enclosure.mid() - d).abs() <= 1e-6 * d,
+                "({c}, {h}): {a:?}"
+            );
+        }
+        let grown = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        let out = |x: Vec3| det::hypot(x.x, x.y);
+        // what an exact extension of 3000 is allowed (1e-6 of it), not the code's own bound
+        let near = 1e-6 * d;
+        for u in [0.0, 0.5, 1.0] {
+            let at = |v: f64| e.surface.evaluate_point(&kk, Point2::new(u, v)).unwrap();
+            let (top, foot) = (at(grown.max().y), at(grown.min().y));
+            let at_uv = format!("({c}, {h}) at u = {u}");
+            assert!((out(top) - (c + r)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((top.z - (h + d)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((out(foot) - (c - d)).abs() <= near, "{at_uv}: {foot:?}");
+            assert!((foot.z - (h - r)).abs() <= near, "{at_uv}: {foot:?}");
+        }
+    }
+}
+
+/// Ruled's bound holds against the construction with the rows' largest end weight ratio
+/// itself, not only with that ratio as one division rounds it. Two straight rational rows,
+/// homogeneous `x` from -1 to 0 and weights 0.15 to 0.14, continued Ruled by `e / h = 1e8`: with
+/// the exact ratio 15 / 14 the weight stays 0.14 and each row ends at `x = 1e8 / 0.14`. The
+/// ratio's rounding leaves a weight leg of 2.8e-17, which `1e8` carries to 2.8e-9 of the
+/// weight and 14.16 of `x`; the bound with that rounding counted is 14.161009, without it 6.3.
+#[test]
+fn ruled_bounds_the_rounding_of_its_weight_ratio() {
+    let s = spline(
+        &[
+            vec![[-1.0, 0.0, 0.0, 0.15], [-1.0, 0.0, 0.15, 0.15]],
+            vec![[0.0, 0.0, 0.0, 0.14], [0.0, 0.0, 0.14, 0.14]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let grown = Local::of(&net, BoxSide::UMax).unwrap().ruled(1e8).unwrap();
+    let bound = grown.bound();
+    for (row, z) in grown.rows.iter().zip([0.0, 1.0]) {
+        let h = row.last().unwrap();
+        let at = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        let off = (at - Vec3::new(1e8 / 0.14, 0.0, z)).length();
+        assert!(off > 1.0 && off <= bound, "{off} {bound}");
+    }
+}
+
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup
 /// merges a span shorter than the ends' scaled zero onto its neighbour).
 fn knots_well_formed(s: &BSplineSurface) -> bool {
@@ -3796,30 +3882,69 @@ fn a_ball_side_is_met_only_within_the_bisections_stop() {
         &across(goal * (1.0 + 1e-13), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(!solved_length_met(
         &across(goal * (1.0 - 1e-6), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(
-        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, false),
+        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, 0.0, false),
         "measure too coarse"
     );
     assert!(solved_length_met(
         &across(goal * 1.01, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
     assert!(!solved_length_met(
         &across(goal * 0.99, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
+    // solidcraft#32235: far from the origin (a centre near (100000, -200000, 50000), its
+    // distance and the radius about 2.29e5) a middle 6.5e-12 short of a goal of 3 pi / 4, as
+    // measured on a 60 mm part's corner ball, is within one rounding of the points' coordinates
+    // (5.1e-11) and met; with the points at the origin it is past `MEET` of the goal (2.4e-12)
+    let far_goal = 3.0 * std::f64::consts::FRAC_PI_4;
+    let far = across(far_goal - 6.483702463810914e-12, 6.2e-9);
+    assert!(solved_length_met(&far, 3.36e-10, far_goal, 2.29e5, false));
+    assert!(!solved_length_met(&far, 3.36e-10, far_goal, 0.0, false));
+}
+
+/// A parameter solved on one measure of a length is settled on another that differs from it a
+/// little: the root of `2 e + d` near `e = 1` for the length 2, worked by hand as `1 - d / 2`,
+/// from either side; none where the other measure is past the length at the least step already,
+/// where it stops growing short of it, or where an ask cannot be made.
+#[test]
+fn a_solved_parameter_is_settled_on_the_measured_length() {
+    use super::ball::{settle, Probe};
+    for d in [1.2e-10, -1.2e-10, 3e-7] {
+        let f = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + d)) };
+        let e = settle(&f, 2.0, 1.0, 1e-8).unwrap().unwrap();
+        assert!((2.0 * e + d - 2.0).abs() <= 2.1e-12, "{d}: {e}");
+        assert!((e - (1.0 - 0.5 * d)).abs() <= 1.1e-12, "{d}: {e}");
+    }
+    let past = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + 1.2e-10)) };
+    assert_eq!(settle(&past, 2.0, 1.0, 1.0).unwrap(), None);
+    let flat = |_: f64| -> Result<Probe> { Ok(Probe::Value(1.5)) };
+    assert_eq!(settle(&flat, 2.0, 1.0, 1e-8).unwrap(), None);
+    let ends = |e: f64| -> Result<Probe> {
+        Ok(if e > 1.0 {
+            Probe::WeightVanishes
+        } else {
+            Probe::Value(1.9 * e)
+        })
+    };
+    assert_eq!(settle(&ends, 2.0, 1.0, 1e-8).unwrap(), None);
 }
 
 /// The bilinear sheet of the goldens case `extend_bilinear_huge_scale`, its corners 1e9

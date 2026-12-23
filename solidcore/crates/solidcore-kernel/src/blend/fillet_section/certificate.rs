@@ -2630,26 +2630,52 @@ fn vat(v: &VSer<Ivl>, q: usize, i: usize, k: usize) -> Ivl {
     v.a.get(q).map_or(IZ, |c| c.at(i, k))
 }
 
-/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
-/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
-/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
-/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
-#[allow(clippy::too_many_arguments)]
-pub fn gn_row_terms_over(
-    k: &Kernel,
-    vary: &mut GnVarying,
+/// The equal area thumbweight over a piece: an interval that holds, for every s of the
+/// piece, the root w of `I(w) = Tg(s)` (`tg0`, the target's enclosure over the piece), by
+/// interval Newton about the float root `guess` on intervals of w widened from it; `None`
+/// where no step proves it (from `sm_GnRowTermsOver`, shared with the volume enclosure,
+/// #13644).
+pub(crate) fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
+    let phi = cells.at(k, guess) - tg0;
+    let mut rho = 1.0e-12 * (1.0 + guess.abs());
+    for _ in 0..40 {
+        let w = Ivl::new(guess - rho, guess + rho);
+        if w.hi >= 1.0 {
+            return None;
+        }
+        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
+        // cells' grid the wider one the sum is kept by (#13383), where the root's
+        // interval Newton test is taken: `nn` inside it holds the root for every s
+        let (series, held) = cells.over_held(k, w);
+        let d1 = series.at(1);
+        if d1.hi < 0.0 {
+            let nn = Ivl::from(guess) - phi / d1;
+            if nn.lo > held.lo && nn.hi < held.hi {
+                return Some(nn);
+            }
+        }
+        rho *= 4.0;
+    }
+    None
+}
+
+/// `x = (F1 - V).(F2 - V) / (r1 r2)`, the cosine of the angle between the ball's radii to
+/// its contacts (offsets `r`), as a series in s over a piece, in its Taylor form at the
+/// piece's middle ([`centred`]) over `d`, s less the middle: its coefficients to order
+/// `K - 1` at the middle from the feet's and V's series there (`fm`, `cm`), its coefficient
+/// of order `K = 4 + SM_GN_TAYLOR` from theirs over the piece (`f`, `centre`). Taken about
+/// the middle, the feet and V keep the travel they share along the piece (from
+/// `sm_GnRowTermsOver`, shared with the volume enclosure, #13644).
+#[must_use]
+pub(crate) fn gn_wedge_cos_over(
     f: &[VSer<Ivl>; 2],
     centre: &VSer<Ivl>,
     fm: &[VSer<Ivl>; 2],
     cm: &VSer<Ivl>,
+    r: [f64; 2],
     d: Ivl,
-    guess: f64,
-    bar: &GnSectionFormT<Ivl>,
-    o: [f64; 3],
-    rt: &mut GnRowTerms,
-) -> bool {
+) -> Tay<Ivl> {
     const K: usize = 4 + TAYLOR;
-    let n = vary.n;
     let [f0, f1] = f;
     let [fm0, fm1] = fm;
     // x = (F1 - V).(F2 - V) / (r1 r2): at the middle to order K - 1, over the piece at
@@ -2673,43 +2699,40 @@ pub fn gn_row_terms_over(
             }
         }
     }
-    let [r1, r2] = vary.r;
+    let [r1, r2] = r;
     let inv_rr = Ivl::from(1.0) / (Ivl::from(r1) * Ivl::from(r2));
     for xi in &mut x_mid {
         *xi = *xi * inv_rr;
     }
     x_top = x_top * inv_rr;
-    let u = gn_half_angle(&centred(&x_mid, x_top, K, d));
+    centred(&x_mid, x_top, K, d)
+}
+
+/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
+/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
+/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
+/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn gn_row_terms_over(
+    k: &Kernel,
+    vary: &mut GnVarying,
+    f: &[VSer<Ivl>; 2],
+    centre: &VSer<Ivl>,
+    fm: &[VSer<Ivl>; 2],
+    cm: &VSer<Ivl>,
+    d: Ivl,
+    guess: f64,
+    bar: &GnSectionFormT<Ivl>,
+    o: [f64; 3],
+    rt: &mut GnRowTerms,
+) -> bool {
+    const K: usize = 4 + TAYLOR;
+    let n = vary.n;
+    let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
     let tg = gn_target(&u);
-    let phi = vary.cells.at(k, guess) - tg.at(0);
-    let mut w0 = IZ;
-    let mut root = false;
-    let mut rho = 1.0e-12 * (1.0 + guess.abs());
-    let mut it = 0;
-    while it < 40 && !root {
-        let w = Ivl::new(guess - rho, guess + rho);
-        let below_one = w.hi < 1.0;
-        if !below_one {
-            break;
-        }
-        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
-        // cells' grid the wider one the sum is kept by (#13383), where the root's
-        // interval Newton test is taken: `nn` inside it holds the root for every s
-        let (series, held) = vary.cells.over_held(k, w);
-        let d1 = series.at(1);
-        if d1.hi < 0.0 {
-            let nn = Ivl::from(guess) - phi / d1;
-            if nn.lo > held.lo && nn.hi < held.hi {
-                w0 = nn;
-                root = true;
-            }
-        }
-        it += 1;
-        rho *= 4.0;
-    }
-    if !root {
+    let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
-    }
+    };
     let [w_lo, w_hi] = rt.w;
     rt.w = [cmin(w_lo, w0.lo), cmax(w_hi, w0.hi)];
     let over_w0 = vary.cells.over(k, w0);
@@ -4627,6 +4650,9 @@ pub struct SpanReuse<'a> {
     /// whose pieces would only prove a bound over the target. A caller that takes a proved
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
+    /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
+    /// least values are over the target: no level certifies it.
+    pub deeper: u32,
 }
 
 /// [`gn_certify_span`] taking from and giving to its neighbours ([`SpanReuse`]), not the
@@ -4797,8 +4823,11 @@ pub fn gn_certify_span_reusing(
     }
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL {
+    for level in start..=SPAN_MAX_LEVEL.saturating_add(reuse.deeper) {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
+        if level > SPAN_MAX_LEVEL && lb > target {
+            break;
+        }
         let pieces = 1_usize << level;
         let coarser = match &solved_ends {
             Some((l, e)) if l + 1 == level => Some(e),

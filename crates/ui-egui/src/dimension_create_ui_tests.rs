@@ -261,6 +261,68 @@ fn a_driven_dimension_is_named_from_its_right_click_menu() {
     crate::dim_view::cancel();
 }
 
+/// #35213: a value typed where a driven dimension's name is asked for (`38`, to set its size) was
+/// refused as "not a valid parameter name". The prompt says that the dimension only measures and
+/// which command makes it take a value; it stays open, and a name typed next is taken.
+#[test]
+fn a_value_typed_as_a_driven_dimensions_name_says_how_the_dimension_takes_one() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    let told = |value: &str| {
+        format!(
+            "`{value}` is a value, not a name. A driven dimension only measures. To give it a value, first use Toggle Driven Dimension in its right-click menu."
+        )
+    };
+    h.settle();
+    // From the dimension's right-click menu.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    let menu = items(&h.app, &Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.nameDimension").expect("an unnamed driven dimension offers Name Dimension");
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    for value in ["38", "38 mm", "12.5"] {
+        type_value(&mut h, value);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.widget(&told(value)).is_some(), "{value}: the prompt says what to do instead");
+        assert_eq!(name_of(&h), None, "{value}: nothing is named");
+    }
+    // Text that is no value keeps the reason it had.
+    type_value(&mut h, "2nd");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("2nd")).is_none());
+    assert!(h.widget("Name the driven dimension").is_some(), "a refused name keeps the prompt");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    // From a click on the dimension while another value is typed.
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let param =
+        h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find_map(|c| c.param.clone()).expect("the driving dimension's parameter");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, &param);
+    h.frames(5);
+    type_value(&mut h, "2 * ");
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "38");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("38")).is_some(), "the same prompt says the same");
+    assert_eq!(name_of(&h), None);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "a name typed next is taken: {:?}", h.app.status);
+    crate::dim_view::cancel();
+}
+
 /// A new dimension's value keeps what was typed when a driven dimension is named from it: the
 /// naming changes the design the draft was made on, and the draft was dropped with its value.
 /// Esc in the prompt goes back to the value and names nothing.
@@ -442,6 +504,38 @@ fn double_clicking_leaves_the_original_box_without_a_name_when_it_does_not_apply
     crate::dim_view::cancel();
 }
 
+/// Automatic placement as the tool's user expects it (#29994): after the pick the value is
+/// placed by itself and its box has the keyboard, whatever the pointer does next; a value typed
+/// then is the dimension's, and Enter with nothing typed keeps the measured one. The spot does
+/// not follow the pointer as a manual one does.
+#[test]
+fn automatic_placement_takes_a_typed_value_or_keeps_the_measured_one() {
+    for (typed, expected) in [(Some("30"), 30.0), (None, 25.0)] {
+        crate::dim_view::set_auto_place(true);
+        let mut h = line([25., 0.]);
+        let dims = dimension_count(&h);
+        h.step(&json!({"key":"D"})).unwrap();
+        h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+        for w in [[5.0, 6.0], [20.0, -7.0], [12.0, 4.0]] {
+            h.step(&json!({"move":{"world":[w[0], w[1], 0.0]}})).unwrap();
+            h.frames(2);
+        }
+        assert!(crate::dim_view::editing(), "the value stays open while the pointer moves");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")), "and has the keyboard");
+        if let Some(text) = typed {
+            keys(&mut h, text);
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!(added(&h, dims).len(), 1, "{typed:?}: one dimension");
+        let value = h.app.session.doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((value - expected).abs() < 1e-9, "{typed:?}: {value}");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+        crate::dim_view::cancel();
+    }
+    crate::dim_view::set_auto_place(false);
+}
+
 /// With the Dimension tool on, one click on an existing dimension edits its value, as a
 /// double-click does without a tool. The tool stays on, and geometry still starts a new one.
 #[test]
@@ -513,6 +607,912 @@ fn dimension_tool_click_respects_the_selection_filter() {
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
     assert!(!crate::dim_view::editing(), "a filtered-out dimension opened for editing");
+    crate::dim_view::cancel();
+}
+
+/// A line l1 with dimension d1 at [10, 8], a second line below it, and the Dimension tool on.
+fn dimension_tool_beside_d1() -> (Harness, String) {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    (h, second)
+}
+
+/// Drags d1's value by (40, -30) screen points; returns where its value is drawn before and after.
+fn drag_d1(h: &mut Harness) -> ([f64; 2], [f64; 2]) {
+    drag_value(h, "d1")
+}
+
+/// Drags the value of dimension `name` by (40, -30) screen points; returns where it is drawn
+/// before and after.
+fn drag_value(h: &mut Harness, name: &str) -> ([f64; 2], [f64; 2]) {
+    let from = h.at(&json!({ "dimension": name })).unwrap();
+    h.step(&json!({"drag":[from, [from[0] + 40.0, from[1] - 30.0]], "steps": 6})).unwrap();
+    h.frames(5);
+    (from, h.at(&json!({ "dimension": name })).unwrap())
+}
+
+/// #29997 review: a value drag captured over several frames, whose release opens a frame in
+/// which the view has also been panned and a second value is pressed, dragged and released,
+/// ends at its own release, and the second value moves with its own drag. The pan moves both
+/// values on screen; on the old code the early ending was skipped for a moved view, the batched
+/// gestures waited for the captured drag, and the second drag was lost: d2 stayed put.
+#[test]
+fn a_second_value_drag_batched_after_a_captured_one_moves_after_a_pan() {
+    // dimension_tool_beside_d1's scene, with the second line dimensioned too (d2)
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.dimension", json!({"entities":[second],"value":12,"text_at":[6,-18]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let a0 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b0 = h.at(&json!({"dimension": "d2"})).unwrap();
+    // the screen shift of a 5 mm pan along x, from two sketch points 5 mm apart (top view)
+    let s0 = screen(&mut h, [0.0, 0.0]);
+    let s5 = screen(&mut h, [5.0, 0.0]);
+    let shift = s0 - s5;
+    assert!(shift.x.abs() > 2.0 && shift.y.abs() < 0.5, "a pan along x moves the sketch sideways: {shift:?}");
+    let p = |at: [f64; 2], dx: f32, dy: f32| egui::pos2(at[0] as f32 + dx, at[1] as f32 + dy);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0, 0.0))]);
+    h.frame_with(vec![primary(p(a0, 0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0, -6.0 * k as f32))]);
+    }
+    assert!(crate::dim_view::dragging(), "d1's drag is under way");
+    // the pan, then one frame: d1's release where the pointer stood, and d2's whole drag
+    h.app.cam.target.x += 5.0;
+    let a_release = p(a0, 0.0, -24.0);
+    let b_from = p(b0, shift.x, shift.y);
+    let b_to = b_from + egui::vec2(40.0, 0.0);
+    h.frame_with(vec![
+        primary(a_release, false),
+        egui::Event::PointerMoved(b_from),
+        primary(b_from, true),
+        egui::Event::PointerMoved(b_to),
+        primary(b_to, false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let a1 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b1 = h.at(&json!({"dimension": "d2"})).unwrap();
+    // released where the pointer stood at d1's last step: d1 keeps its place in the sketch, so
+    // on screen it moves with the pan
+    let a_kept = a_release + shift;
+    assert!(
+        (a1[0] - f64::from(a_kept.x)).abs() < 3.0 && (a1[1] - f64::from(a_kept.y)).abs() < 3.0,
+        "d1 ends at its release, panned: {a1:?}, released at {a_release:?}, panned by {shift:?}"
+    );
+    assert!(
+        (b1[0] - f64::from(b_to.x)).abs() < 3.0 && (b1[1] - f64::from(b_to.y)).abs() < 3.0,
+        "d2 moved with its own drag: {b1:?}, from {b_from:?} to {b_to:?}"
+    );
+}
+
+/// #29997 review: two whole value drags batched in one frame, with no press held when it
+/// began (press d1, move 40, release, press d2, move 40, release), move both values, as the same
+/// drags in separate frames do. On the old code only the frame's last press was matched to a
+/// release: d2 moved and d1 stayed put.
+#[test]
+fn two_whole_value_drags_in_one_frame_move_both_values() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.dimension", json!({"entities":[second],"value":12,"text_at":[6,-18]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let a0 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b0 = h.at(&json!({"dimension": "d2"})).unwrap();
+    let p = |at: [f64; 2], dx: f32| egui::pos2(at[0] as f32 + dx, at[1] as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0))]);
+    h.frame_with(vec![
+        primary(p(a0, 0.0), true),
+        egui::Event::PointerMoved(p(a0, 40.0)),
+        primary(p(a0, 40.0), false),
+        egui::Event::PointerMoved(p(b0, 0.0)),
+        primary(p(b0, 0.0), true),
+        egui::Event::PointerMoved(p(b0, 40.0)),
+        primary(p(b0, 40.0), false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let a1 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b1 = h.at(&json!({"dimension": "d2"})).unwrap();
+    assert!((a1[0] - a0[0] - 40.0).abs() < 3.0 && (a1[1] - a0[1]).abs() < 3.0, "d1 moved with its drag: {a0:?} -> {a1:?}");
+    assert!((b1[0] - b0[0] - 40.0).abs() < 3.0 && (b1[1] - b0[1]).abs() < 3.0, "d2 moved with its drag: {b0:?} -> {b1:?}");
+}
+
+/// #29997 review: a value pressed, held a frame, then in one frame moved 40 to the right,
+/// released, pressed again where it now is and moved 40 more, ends 80 to the right, as when a
+/// frame is drawn between the two drags. On the old code the second press was matched against
+/// where the value had been before the first move, missed it, and the value stopped at 40.
+#[test]
+fn a_value_dragged_again_in_the_frame_it_was_dropped_moves_again() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64| egui::pos2((from[0] + dx) as f32, from[1] as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0))]);
+    h.frame_with(vec![primary(p(0.0), true)]);
+    h.frame_with(vec![]);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(p(40.0)),
+        primary(p(40.0), false),
+        primary(p(40.0), true),
+        egui::Event::PointerMoved(p(80.0)),
+        primary(p(80.0), false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 80.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "both drags moved the value: {from:?} -> {to:?}");
+}
+
+/// #29994: with the Dimension tool on and no new dimension under way, a drag on an existing
+/// dimension's value moves it, as with no tool active: one undo step, the tool stays on, and the
+/// release neither opens the value nor starts a dimension where it was let go (#2448's moved
+/// click). On the old code the value stays put: in a tool, the viewport started no value drag.
+#[test]
+fn dimension_tool_drag_moves_an_existing_value_and_keeps_the_tool() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let undo = h.app.session.undo.len();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1] + 30.0).abs() < 3.0, "the value follows the drag: {from:?} -> {to:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(0), "the release picked nothing");
+    assert!(!crate::dim_view::editing(), "the release did not open the value");
+    assert_eq!(h.app.session.doc.next_d_name(), "d2", "no new dimension was made");
+    // A click on the value still edits it, and geometry still starts a new dimension.
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    assert!(crate::dim_view::editing(), "a click on the moved value opens it");
+    crate::dim_view::cancel();
+}
+
+/// bherbruck's review of #29997: with two Model tiles side by side, a value drag in the tile
+/// that edits the sketch follows the pointer in that tile's camera, and while Primary still holds
+/// the value the pointer may cross the other tile: that tile neither takes the value nor ends the
+/// drag. The drag state is kept per window and per tile (`value_drag_in`), which the single-view
+/// tests do not reach. (Only the tile that edits the sketch runs the Dimension tool: the other
+/// shows the sketch, with its values, and starts no value drag of its own.)
+#[test]
+fn a_value_drag_in_one_of_two_model_tiles_follows_that_tile_across_the_other() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    // Two Model views side by side, as the Layout menu arranges them (the second a copy of the
+    // first's angle, the default fill).
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    assert!(crate::view_tiles::shown(&h.app), "two Model tiles");
+    let mut shown = crate::dim_view::text_in_tiles("d1");
+    shown.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    assert_eq!(shown.len(), 2, "d1 is drawn in each tile: {shown:?}");
+    let (left, right) = (shown[0].1, shown[1].1);
+    let undo = h.app.session.undo.len();
+    let to = left + egui::vec2(40.0, -30.0);
+    let in_right = right + egui::vec2(0.0, 40.0);
+    // Held, the pointer crosses into the right tile and comes back: the right tile neither takes
+    // the value nor ends the drag; the value ends where Primary is released in the left tile.
+    h.step(&json!({"drag":[[left.x, left.y], [in_right.x, in_right.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(5);
+    let after = crate::dim_view::text_in_tiles("d1");
+    let moved = after.iter().find(|(tile, _)| *tile == shown[0].0).map(|(_, p)| *p).unwrap();
+    assert!((moved - to).length() < 3.0, "the value follows the pointer in the left tile: {left:?} -> {moved:?}, released at {to:?}");
+    // The offset is stored in sketch units, so the other tile, with the same camera, shows the
+    // value moved by the same amount.
+    let other = after.iter().find(|(tile, _)| *tile == shown[1].0).map(|(_, p)| *p).unwrap();
+    assert!((other - right - (moved - left)).length() < 3.0, "the other tile shows the same move: {right:?} -> {other:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert_eq!(h.app.session.doc.next_d_name(), "d2", "no new dimension was made");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+    crate::dim_view::cancel();
+}
+
+/// bherbruck's review of #29997: a value drag and an automatic spot store the same text offset
+/// in sketch units at pixels_per_point 2.0 as at 1.0. The drag is in screen points and the
+/// placement scores spots in points, while the press memory and the renderer work in pixels:
+/// a conversion that mixed the two would store twice (or half) the offset at 2.0.
+#[test]
+fn a_value_drag_and_an_automatic_spot_store_the_same_offset_at_twice_the_display_scale() {
+    let mut dragged = Vec::new();
+    let mut placed = Vec::new();
+    for scale in [1.0_f32, 2.0] {
+        let (mut h, _) = dimension_tool_beside_d1();
+        h.ctx.set_pixels_per_point(scale);
+        h.frames(5);
+        drag_d1(&mut h);
+        dragged.push(added(&h, 0)[0].text);
+        crate::dim_view::cancel();
+
+        crate::dim_view::set_auto_place(true);
+        let mut h = line([25., 0.]);
+        h.ctx.set_pixels_per_point(scale);
+        h.frames(5);
+        let dims = dimension_count(&h);
+        h.step(&json!({"key":"D"})).unwrap();
+        h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+        h.step(&json!({"move":{"world":[12.0, 4.0, 0.0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        placed.push(added(&h, dims).first().and_then(|c| c.text));
+        crate::dim_view::cancel();
+        crate::dim_view::set_auto_place(false);
+    }
+    for (what, got) in [("drag", &dragged), ("automatic spot", &placed)] {
+        let (Some(a), Some(b)) = (got[0], got[1]) else { panic!("{what}: an offset is stored at both scales: {got:?}") };
+        assert!((a - b).length() < 1e-6, "{what}: the same offset in sketch units at 1.0 and 2.0: {a:?} vs {b:?}");
+    }
+}
+
+/// #29997 review: a Middle click during a value drag (to navigate) does not end it. egui ends
+/// its drag on any button's release, so on the old code the value stopped at the Middle click
+/// and the rest of the Primary drag moved nothing; the drag now ends only when Primary is let go.
+#[test]
+fn a_middle_click_during_a_value_drag_does_not_end_it() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let button = |at: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Primary, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    h.frame_with(vec![button(p(20.0, 0.0), egui::PointerButton::Middle, true)]);
+    h.frame_with(vec![button(p(20.0, 0.0), egui::PointerButton::Middle, false)]);
+    assert!(crate::dim_view::dragging(), "a Middle click leaves the drag under way while Primary is held");
+    for k in 5..=8 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    h.frame_with(vec![button(p(40.0, 0.0), egui::PointerButton::Primary, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "Primary's release ends it");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value follows the whole drag: {from:?} -> {to:?}");
+}
+
+/// #29997 review: the value stays where Primary was released when the same frame then moves the
+/// pointer on. egui's pointer ends the frame at the later motion, and the release frame's step
+/// read it: on the old code the value landed 30 px past the release.
+#[test]
+fn a_value_drag_ends_where_primary_was_released() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false), egui::Event::PointerMoved(p(70.0, 0.0))]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value stays at the release, not the later motion: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag whose motion past a click's reach arrives in the same frame as
+/// the release still moves the value. egui reports no drag for it (its drag needs Primary down,
+/// and the release clears the press origin): on the old code the value stayed put and the
+/// release was a click.
+#[test]
+fn a_value_drag_moved_and_released_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    assert!(!crate::dim_view::editing(), "the release is not a click on the value");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved to the release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag that comes back to its start and is let go, followed with no
+/// idle frame by a whole click elsewhere (press and release in one frame), leaves the value
+/// where it was. egui keeps no press origin for a click batched in one frame, so the press
+/// remembered from the drag stayed and the click's release moved the value towards the click.
+#[test]
+fn a_click_batched_after_a_value_drag_does_not_move_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0)), primary(p(0.0, 0.0), false)]);
+    let far = p(0.0, 120.0);
+    h.frame_with(vec![egui::Event::PointerMoved(far), primary(far, true), primary(far, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!(
+        (to[0] - from[0]).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0,
+        "the value stays where the drag let it go, not towards the later click: {from:?} -> {to:?}"
+    );
+}
+
+/// #29997 review: a value drag released in the same frame as a new Primary press elsewhere ends
+/// at the release; the new press, held and moved, does not carry the value on.
+#[test]
+fn a_press_batched_with_a_value_drag_release_does_not_carry_the_value_on() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    let next = p(40.0, 120.0);
+    h.frame_with(vec![primary(p(40.0, 0.0), false), egui::Event::PointerMoved(next), primary(next, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(40.0 + 10.0 * f64::from(k), 120.0))]);
+    }
+    h.frame_with(vec![primary(p(80.0, 120.0), false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value stays at the first release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag released in the same frame as a fresh press on the value, held
+/// and moved, moves the value again. egui clears the canvas's "pressed on" flag on the release,
+/// though the new press is held: on the old code the new press counted as begun off the canvas
+/// and the value stayed at the first release.
+#[test]
+fn a_value_pressed_again_in_the_frame_of_its_release_drags_again() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    h.frame_with(vec![primary(p(40.0, 0.0), false), primary(p(40.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(40.0 + 10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the second drag is under way");
+    h.frame_with(vec![primary(p(80.0, 0.0), false)]);
+    h.frames(5);
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 80.0).abs() < 3.0, "both drags moved the value: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value pressed and held still for a frame, then moved past a click's reach
+/// and released in a frame that also brings a fresh press elsewhere, moves to the release. The
+/// fresh press took the remembered press's place before the release was matched to it, so on
+/// the old code the value stayed put; without the fresh press the same drag moved it.
+#[test]
+fn a_quick_drag_released_before_a_fresh_press_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![]);
+    let far = p(0.0, 120.0);
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false), egui::Event::PointerMoved(far), primary(far, true)]);
+    h.frame_with(vec![primary(far, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value moved to the first release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a quick value drag whose motion and release arrive in the same frame as a
+/// whole click elsewhere (move, release, press, release) moves the value to its own release.
+/// On the old code only the frame's last press and release were matched, a click with no
+/// motion, and the drag before it was lost: the value stayed put.
+#[test]
+fn a_quick_drag_batched_with_a_whole_click_after_it_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![]);
+    let far = p(0.0, 120.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(p(40.0, 0.0)),
+        primary(p(40.0, 0.0), false),
+        egui::Event::PointerMoved(far),
+        primary(far, true),
+        primary(far, false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value moved to the first release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a Middle click while Primary holds a value does not stop the value following
+/// Primary. egui clears its shared press origin and its drag on the Middle release, and the
+/// drag's start read both, so on the old code the value did not follow the pointer while held.
+#[test]
+fn a_middle_click_while_primary_holds_a_value_keeps_the_drag() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let button = |at: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Primary, true)]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Middle, true)]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Middle, false)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value follows Primary after the Middle click");
+    h.frame_with(vec![button(p(40.0, 0.0), egui::PointerButton::Primary, false)]);
+    h.frames(5);
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved with the drag: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag whose press, motion past a click's reach and release all arrive
+/// in one frame moves the value, as when the press came a frame earlier. egui clears the
+/// canvas's "pressed on" flag on the release, so on the old code the press counted as begun
+/// off the canvas and the value stayed put.
+#[test]
+fn a_value_drag_pressed_moved_and_released_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true), egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    assert!(!crate::dim_view::editing(), "the release is not a click on the value");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved to the release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag's release batched in one frame with a whole click on empty
+/// canvas after it ends at its own release. The last release of the frame is the click's: on
+/// the old code the value's final step read it and moved the value towards the click.
+#[test]
+fn a_click_batched_in_the_frame_of_a_value_drag_release_does_not_move_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    let far = p(40.0, 120.0);
+    h.frame_with(vec![primary(p(40.0, 0.0), false), egui::Event::PointerMoved(far), primary(far, true), primary(far, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value stays at its own release: {from:?} -> {to:?}");
+}
+
+/// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
+/// keeps the measurement the draft showed. The command reads Auto's axis from where the value
+/// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal
+/// distance into the aligned length or the other way round. From pointers all round the line,
+/// the dimension added with the option on measures what the same pointer adds with it off.
+#[test]
+fn automatic_placement_keeps_the_measurement_the_draft_showed() {
+    let kind_at = |auto: bool, at: [f64; 2]| {
+        let mut h = line([20., 20.]);
+        crate::dim_view::set_auto_place(auto);
+        h.frames(5);
+        let name = h.app.session.doc.next_d_name();
+        place(&mut h, &[[10., 10.]], at);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let kind = sk.constraints.iter().find(|c| c.param.as_deref() == Some(name.as_str())).map(|c| std::mem::discriminant(&c.kind));
+        crate::dim_view::cancel();
+        kind
+    };
+    for at in [[10., 32.], [24., 30.], [30., 24.], [32., 10.], [-4., 12.], [12., -4.]] {
+        let off = kind_at(false, at);
+        assert!(off.is_some(), "a dimension is added from {at:?}");
+        assert_eq!(kind_at(true, at), off, "the pointer at {at:?} adds the same measurement with Automatic placement on");
+    }
+}
+
+/// #29994 review: with Automatic placement on, a value typed for an ellipse's half-axis sets the
+/// half-axis the draft shows. The ellipse's major half-axis is drawn as a distance from the
+/// centre, and the automatic spot used to add `orientation: aligned` to it, which the command
+/// reads as a plain distance, so the typed value became the minor radius. From spots by the
+/// major and the minor axis ends, the option adds the constraint the same pointer adds with it
+/// off.
+#[test]
+fn automatic_placement_keeps_the_ellipse_half_axis_the_draft_showed() {
+    let added_at = |auto: bool, at: [f64; 2]| {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.app.cam.target = cad_values::Vec3::new(0.0, 0.0, 0.0);
+        h.settle();
+        crate::dim_view::set_auto_place(auto);
+        h.frames(5);
+        let name = h.app.session.doc.next_d_name();
+        place(&mut h, &[[7.0711, 3.5355]], at);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let kind = sk.constraints.iter().find(|c| c.param.as_deref() == Some(name.as_str())).map(|c| format!("{:?}", c.kind));
+        crate::dim_view::cancel();
+        kind
+    };
+    for at in [[14., 1.], [-14., -1.], [1., 8.], [-1., -8.]] {
+        let off = added_at(false, at);
+        assert!(off.is_some(), "a dimension is added from {at:?}");
+        assert_eq!(added_at(true, at), off, "the pointer at {at:?} adds the same half-axis with Automatic placement on");
+    }
+}
+
+/// #29994 review: Escape pressed while a value is being dragged in the Dimension tool ends the
+/// drag with the tool. The pointer then moves on with the button still down; the value stays
+/// where it was at the Escape. On the old code the drag stayed held after the tool closed and
+/// the value went on following the pointer until the release.
+#[test]
+fn escape_during_a_value_drag_ends_it_with_the_tool() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({ "dimension": "d1" })).unwrap();
+    let a = egui::pos2(from[0] as f32, from[1] as f32);
+    let none = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none });
+    h.frames(2);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(a + egui::vec2(40.0, -30.0) * (k as f32 / 6.0)));
+        h.frames(1);
+    }
+    h.frames(2);
+    let at_escape = h.at(&json!({ "dimension": "d1" })).unwrap();
+    assert!((at_escape[0] - from[0]).abs() > 20.0, "the drag moved the value first: {from:?} -> {at_escape:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::dragged().is_none(), "Escape ended the drag");
+    let b = a + egui::vec2(40.0, -30.0);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + egui::vec2(-60.0, 50.0) * (k as f32 / 6.0)));
+        h.frames(1);
+    }
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: b + egui::vec2(-60.0, 50.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: none,
+    });
+    h.frames(5);
+    let after = h.at(&json!({ "dimension": "d1" })).unwrap();
+    assert!(
+        (after[0] - at_escape[0]).abs() < 1.0 && (after[1] - at_escape[1]).abs() < 1.0,
+        "the value stayed where Escape left it: {at_escape:?} -> {after:?}"
+    );
+    crate::dim_view::cancel();
+}
+
+/// #29994 (review): cancelling the Dimension tool ends a value drag under way at once, so no
+/// drag state outlives the tool. The Escape test above cannot show it, since the viewport stops
+/// feeding moves once the tool is gone; this one calls `cancel()` in the middle of a drag.
+#[test]
+fn cancelling_the_tool_ends_a_value_drag_under_way() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({ "dimension": "d1" })).unwrap();
+    let a = egui::pos2(from[0] as f32, from[1] as f32);
+    let none = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none });
+    h.frames(2);
+    for k in 1..=3 {
+        h.app.synthetic.push(egui::Event::PointerMoved(a + egui::vec2(30.0, -20.0) * (k as f32 / 3.0)));
+        h.frames(1);
+    }
+    assert!(crate::dim_view::dragged().is_some(), "the press and moves started a value drag");
+    crate::dim_view::cancel();
+    assert!(crate::dim_view::dragged().is_none(), "cancel() ended the drag");
+}
+
+/// #29994: while a new dimension is under way (its first line picked), a drag on another
+/// dimension's value leaves that value where it is: the press belongs to the new dimension.
+#[test]
+fn dimension_tool_drag_leaves_values_alone_while_a_dimension_is_under_way() {
+    let (mut h, second) = dimension_tool_beside_d1();
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![second]));
+    h.frames(40);
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "d1 did not move: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: with dimensions off in the selection filter, a drag in the Dimension tool leaves their
+/// values where they are, as a click leaves them unedited.
+#[test]
+fn dimension_tool_drag_respects_the_selection_filter() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    h.app.ui.pick_off.push("dimensions".into());
+    h.frames(5);
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "a filtered-out value moved: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: Undo after a value drag in the Dimension tool puts the value back where it was, in one
+/// step, and leaves the tool on.
+#[test]
+fn dimension_tool_drag_is_undone_in_one_step() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() > 20.0, "the drag moved the value: {from:?} -> {to:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(5);
+    let back = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((back[0] - from[0]).abs() < 1.0 && (back[1] - from[1]).abs() < 1.0, "undo put it back: {from:?} -> {back:?}");
+    crate::dim_view::cancel();
+}
+
+/// #37132: with the undo history full, which drops its oldest step for each new one, a drag is still
+/// one undo step.
+#[test]
+fn a_dimension_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let mut len = 0;
+    for i in 0.. {
+        h.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
+        if h.app.session.undo.len() == len {
+            break;
+        }
+        len = h.app.session.undo.len();
+    }
+    assert!(len > 100, "the history filled up: {len}");
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() > 20.0, "the drag moved the value: {from:?} -> {to:?}");
+    let undo = &h.app.session.undo;
+    assert!(undo.len() <= len && undo.len() + 2 >= len, "{len} steps, then {}", undo.len());
+    assert!(std::sync::Arc::ptr_eq(&undo[undo.len() - 2].doc, &last), "one step on top of the last one before the drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(5);
+    let back = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((back[0] - from[0]).abs() < 1.0 && (back[1] - from[1]).abs() < 1.0, "undo put it back: {from:?} -> {back:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: while a value is open in the editor, a drag on it does not move it: presses then belong
+/// to the editor (a press away closes it).
+#[test]
+fn dimension_tool_drag_waits_while_a_value_is_open() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    assert!(crate::dim_view::editing(), "the click opened d1");
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "an open value moved: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a drag that starts on empty space in the Dimension tool moves no dimension, and right
+/// after a value drag a click on geometry still starts a new dimension.
+#[test]
+fn dimension_tool_drag_elsewhere_moves_nothing_and_the_tool_goes_on() {
+    let (mut h, second) = dimension_tool_beside_d1();
+    let d1 = h.at(&json!({"dimension":"d1"})).unwrap();
+    let empty = h.at(&json!({"sketch":[40, 30]})).unwrap();
+    h.step(&json!({"drag":[empty, [empty[0] + 40.0, empty[1] + 20.0]], "steps": 6})).unwrap();
+    h.frames(5);
+    let still = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((still[0] - d1[0]).abs() < 1.0 && (still[1] - d1[1]).abs() < 1.0, "a drag off every value moved d1: {d1:?} -> {still:?}");
+    drag_d1(&mut h);
+    h.frames(40);
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![second]), "a click on geometry after the drag picks it");
+    crate::dim_view::cancel();
+}
+
+/// Places a dimension on l1 ([0,0]–[20,0]) with the pointer at world [10, -12], well below the
+/// usual spot, accepts its value and returns the new dimension's name and where its value is
+/// drawn (screen).
+fn place_on_l1_below(h: &mut Harness) -> (String, egui::Pos2) {
+    let name = h.app.session.doc.next_d_name();
+    place(h, &[[10., 0.]], [10., -12.]);
+    type_value(h, "20");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{}", h.call("ui.inspect", json!({})));
+    h.frames(5);
+    let at = crate::dim_view::text_at(&name).expect("the new value is drawn");
+    (name, at)
+}
+
+/// #29994: with Automatic placement off (the default), a new value goes exactly where it was
+/// clicked, as before; with it on and nothing in the way, it goes to the usual distance below
+/// the line, on the pointer's side, instead of where the pointer was.
+#[test]
+fn automatic_placement_moves_a_free_value_to_the_usual_spot_on_the_pointers_side() {
+    let mut h = line([20., 0.]);
+    assert!(!crate::dim_view::auto_place(), "off until the checkbox is clicked");
+    let (line_y, pointer) = (screen(&mut h, [10., 0.]), screen(&mut h, [10., -12.]));
+    let (_, off) = place_on_l1_below(&mut h);
+    assert!((off - pointer).length() < 2.0, "off: the value stays where it was clicked: {off:?} {pointer:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::dim_view::set_auto_place(true);
+    h.frames(5);
+    let (_, on) = place_on_l1_below(&mut h);
+    assert!(on.y > line_y.y + 10.0, "on: below the line, the pointer's side: {on:?} line {line_y:?}");
+    assert!(on.y < pointer.y - 10.0, "on: nearer the line than the pointer was: {on:?} pointer {pointer:?}");
+    assert!((on.x - line_y.x).abs() < 2.0, "on: centred on its line: {on:?} {line_y:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a value whose usual spot holds another dimension's value, with that dimension's lines
+/// all round the spots below, goes above the line instead: it overlaps no value, and its
+/// dimension line crosses no other dimension's lines. On the old code the value stays at the
+/// pointer, below the line, inside the other dimension's lines.
+#[test]
+fn automatic_placement_takes_the_free_side_when_the_pointers_side_is_taken() {
+    let mut h = line([20., 0.]);
+    crate::dim_view::set_auto_place(true);
+    h.frames(5);
+    // Where the value goes with nothing in the way, in world units.
+    let (_, free) = place_on_l1_below(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let (y0, y1) = (screen(&mut h, [0., 0.]).y, screen(&mut h, [0., 1.]).y);
+    let free_y = f64::from((free.y - y0) / (y1 - y0));
+    // A line further below, dimensioned with its value at exactly that spot: its dimension line
+    // runs where the new one's would, and its extension lines reach up past it.
+    h.app.run("sketch.line", json!({"points":[[0,-30],[20,-30]],"infer":false})).unwrap();
+    let blocker =
+        h.app.run("sketch.dimension", json!({"entities":["l2"],"value":20,"text_at":[10, free_y]})).unwrap()["param"].as_str().unwrap().to_string();
+    h.settle();
+    let line_y = screen(&mut h, [10., 0.]).y;
+    let (name, at) = place_on_l1_below(&mut h);
+    let rects = crate::dim_view::text_rects();
+    let rect_of =
+        |param: &str| crate::dim_view::text_at(param).and_then(|p| rects.iter().find(|(_, r)| (r.center() - p).length() < 0.5)).map(|(_, r)| *r);
+    let (mine, theirs) = (rect_of(&name).expect("new value drawn"), rect_of(&blocker).expect("blocker drawn"));
+    assert!(!mine.intersects(theirs), "the values do not overlap: {mine:?} {theirs:?}");
+    assert!(at.y < line_y - 10.0, "the free side, above the line: {at:?} line at {line_y}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a value placed automatically is moved by hand as any other, with the Dimension tool
+/// on, and stays where it was dragged: the automatic choice is made once, when it is added.
+#[test]
+fn an_automatically_placed_value_moves_by_hand_and_stays() {
+    let mut h = line([20., 0.]);
+    crate::dim_view::set_auto_place(true);
+    h.frames(5);
+    let (name, _) = place_on_l1_below(&mut h);
+    h.frames(40);
+    let (from, to) = drag_value(&mut h, &name);
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1] + 30.0).abs() < 3.0, "it follows the drag: {from:?} -> {to:?}");
+    h.frames(10);
+    let still = h.at(&json!({ "dimension": name })).unwrap();
+    assert!((still[0] - to[0]).abs() < 1.0 && (still[1] - to[1]).abs() < 1.0, "it stays where it was dragged: {to:?} -> {still:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29997 review (bherbruck): Automatic placement is a mode of the Dimension tool, not a
+/// preference. It is off until its checkbox is clicked, and the tool keeps the last state for
+/// the next time it runs, after another tool, as Project to Surface keeps its direction.
+#[test]
+fn the_tools_checkbox_is_kept_for_the_next_time_the_tool_runs() {
+    let mut h = line([20., 0.]);
+    assert!(!crate::dim_view::auto_place(), "off until the checkbox is clicked");
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    crate::dim_view::set_auto_place(true);
+    h.step(&json!({"start":"sketch.line"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    assert!(crate::dim_view::auto_place(), "the tool runs again with the box still on");
+    crate::dim_view::set_auto_place(false);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    assert!(!crate::dim_view::auto_place(), "and off again once it was switched off");
     crate::dim_view::cancel();
 }
 
@@ -3258,6 +4258,11 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
         let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
             .as_u64()
             .unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached.
+        // An in-place Move retains its naming history instead of detaching it for the cache,
+        // giving the click a genuinely unnamed body while keeping the hole as the wall's maker.
+        let body = crate::open_meshing::still_world(&h.app).bodies.first().unwrap().name.clone();
+        h.app.run("solid.move", json!({"bodies": [body], "translate": [1, 0, 0]})).unwrap();
         (h, hole)
     };
     // The hole's wall, found on a second plate, so nobody asks the first one for its names.
@@ -3272,7 +4277,8 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
     crate::timeline::finish_naming();
     let world = crate::open_meshing::still_world(&h.app);
     let body = world.bodies.first().unwrap();
-    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(34.0, 20.0, 5.0) };
+    assert!(face_names_ready(body).is_none(), "the fixture must be unnamed before the click");
+    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(35.0, 20.0, 5.0) };
     h.app.session.selection = vec![pick.clone()];
     crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
     assert!(face_names_ready(body).is_none(), "the click worked the names out");
@@ -5256,4 +6262,110 @@ fn measure_the_window_held_by_a_shown_dimension_value() {
             crate::dim_view::cancel();
         }
     }
+}
+
+/// Automatic placement is always the first row under the Sketch palette's More, off by default,
+/// with or without the Dimension tool, so it never moves (#29994). A click there before the tool
+/// starts turns placement on for the next Dimension tool.
+#[test]
+fn automatic_placement_is_always_the_first_row_under_more() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::auto_place(), "off by default");
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:dimension_auto_place").is_none(), "folded under More");
+    let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+    h.call("ui.click", json!({"x": more.x, "y": more.y}));
+    h.frames(2);
+    let first_under_more = || {
+        let row = crate::scenario::rect_of("sketch_palette:toggle:dimension_auto_place").expect("the row under More");
+        let fold = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+        let next = crate::scenario::rect_of("sketch_palette:toggle:constraint_glyphs_selected_only").expect("More's next row");
+        assert!(row.top() > fold.y && row.bottom() <= next.top() + 1.0, "row {row:?} is first under More {fold:?}, before {next:?}");
+        row
+    };
+    let row = first_under_more();
+    h.call("ui.click", json!({"x": row.center().x, "y": row.center().y}));
+    assert!(crate::dim_view::auto_place(), "a click before the tool turns placement on");
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    first_under_more();
+}
+
+/// #29994 review: with More folded, a value being typed survives the click that opens More, past
+/// the editor's first frames (`FRESH`, which forgive a lost focus), and the click on Automatic
+/// placement under it: Enter then adds the dimension with the typed value. (Before, the click on
+/// More's folded header lost the focus and cancelled the draft.)
+#[test]
+fn opening_more_keeps_a_value_being_typed() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 15], "radius": 5})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 260.0;
+    h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
+    h.settle();
+    crate::dim_view::set_auto_place(false);
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "picking the circle opens its value");
+    h.step(&json!({"text": "12"})).unwrap();
+    h.frames(8);
+    assert!(crate::dim_view::editing(), "the typed value is open past its first frames");
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:dimension_auto_place").is_none(), "More is folded");
+    let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+    h.call("ui.click", json!({"x": more.x, "y": more.y}));
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "opening More keeps the value");
+    let row = crate::scenario::rect_of("sketch_palette:toggle:dimension_auto_place").expect("Automatic placement under More");
+    h.call("ui.click", json!({"x": row.center().x, "y": row.center().y}));
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "turning placement on keeps the value");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let typed =
+        sketch.constraints.iter().filter_map(|c| c.param.as_deref()).filter(|p| h.app.session.doc.param(p).is_some_and(|x| x.expr == "12")).count();
+    assert_eq!(typed, 1, "Enter adds the dimension with the typed 12");
+    crate::dim_view::set_auto_place(false);
+}
+
+/// #29994: with Automatic placement the value of a dimension being typed sits at the chosen
+/// spot, not under the pointer, so the click that places it lands outside the value's box. That
+/// click places the value; it must not close it. A circle picked for its diameter, then a click
+/// beside it, keeps the value open, and Enter adds the diameter. (Before the fix the box lost
+/// the keyboard on that click and closed: the bracket example's two Ø10 never committed.)
+#[test]
+fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 15], "radius": 5})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 260.0;
+    h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
+    h.settle();
+    crate::dim_view::set_auto_place(true);
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(3);
+    let dims = |h: &Harness| {
+        h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.iter().filter(|c| c.param.is_some()).count()
+    };
+    let before = dims(&h);
+    h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "picking the circle opens its value");
+    h.step(&json!({"click": {"world": [45, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "the placing click keeps the value open");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(dims(&h), before + 1, "Enter adds the diameter");
+    crate::dim_view::set_auto_place(false);
 }

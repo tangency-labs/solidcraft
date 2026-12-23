@@ -1579,7 +1579,9 @@ impl ConstantDistanceFs {
     /// appended, and `surface2_index` becomes the old guess count. Then always:
     /// the radius is nonnegative, bounded above by `10 L` for a chord and free to
     /// take any finite value for equal setbacks. A `false` periodicity is appended
-    /// and the initial radius `L sqrt(2) / 2` sets both offsets (with orientations).
+    /// and the initial radius (`L sqrt(2) / 2`, or the local station offset from the
+    /// base normals at `(uv0, uv1)` when station-wise setbacks are active) sets both
+    /// offsets (with orientations).
     ///
     /// # Errors
     ///
@@ -1648,7 +1650,46 @@ impl ConstantDistanceFs {
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
             Extent1d::from_min_max(0.0, upper);
         periodicities.push(false);
-        let approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        if let Some(setbacks) = self.solver.station_setbacks() {
+            let uv0_idx = if rail_index == 0 {
+                surface1_index
+            } else {
+                surface2_index
+            };
+            let uv1_idx = if rail_index == 0 {
+                surface2_index
+            } else {
+                surface1_index
+            };
+            if let (Ok(uv0), Ok(uv1)) = (uv_at(guess_t, uv0_idx, OP), uv_at(guess_t, uv1_idx, OP)) {
+                let mut inward = [Vec3::ZERO; 2];
+                let mut ok = true;
+                for (rail, (n_slot, uv)) in inward.iter_mut().zip([uv0, uv1]).enumerate() {
+                    let orient = self.solver.orientation(rail)?;
+                    let surf = &mut self.solver.rail_mut(rail)?.surface;
+                    match surf.evaluate_normal_extending(k, uv, Side::Left, Side::Left) {
+                        Ok(n) => *n_slot = orient * n,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let p = inward[0].dot(inward[1]);
+                    if let Ok(([r0, r1], _)) =
+                        crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                            setbacks, p,
+                        )
+                    {
+                        approx_radius = r0;
+                        self.solver.station_ratio = r1 / r0;
+                    }
+                }
+            }
+        }
         self.solver.set_offsets(approx_radius)?;
 
         guess_t.push(approx_radius);
@@ -3057,7 +3098,9 @@ impl ArcCounts {
 /// its weights were 1 where theirs are `cos(a/4)`, and the skin's weights swung between
 /// them (a variable round that ends in a point was 3.4e-4 off its balls, 8.1e-5 with
 /// the circle's).
-fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<()> {
+/// Returns whether a point was replaced.
+fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<bool> {
+    let mut collapsed = false;
     let is_circle = |c: &BSplineCurve| ArcCounts::arcs_of(c).map(|n| n.is_some());
     for i in 0..sections.len() {
         let Some(section) = sections.get(i) else {
@@ -3087,6 +3130,43 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
         }
         if let Some(slot) = sections.get_mut(i) {
             *slot = circle;
+            collapsed = true;
+        }
+    }
+    Ok(collapsed)
+}
+
+/// Two equal quadratic arcs meet with a common tangent, but interpolating
+/// their homogeneous control points along the rails can kink that join as
+/// the section shrinks to a point. Make the join C1 in homogeneous space.
+///
+/// For sections with equal arc weights and a unit join weight, scale the
+/// first arc's homogeneous points by (1, w, w²), the second's
+/// by (w², w, 1). Each geometric progression just reparameterises its arc
+/// (scales t/(1-t)), leaving both rails fixed. The three inner weights
+/// are now all w². The join bisects its neighbours in all four coordinates,
+/// a linear relation preserved by the skin between stations (#3750).
+fn smooth_two_arc_sections(k: &Kernel, sections: &mut [BSplineCurve]) -> Result<()> {
+    const OP: &str = "blend::fillet_standard_solver::p1::smooth_two_arc_sections";
+    let form = ControlPointForm::EuclideanRational;
+    for section in sections.iter() {
+        k.check_cancelled(OP)?;
+        if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+            return Ok(());
+        }
+        let (_, first_weight) = section.control_point(form, 1)?;
+        let (_, join_weight) = section.control_point(form, 2)?;
+        let (_, second_weight) = section.control_point(form, 3)?;
+        if first_weight != second_weight || join_weight != 1.0 {
+            return Ok(());
+        }
+    }
+    for section in sections {
+        k.check_cancelled(OP)?;
+        let (_, w) = section.control_point(form, 1)?;
+        for i in 1..4 {
+            let (point, _) = section.control_point(form, i)?;
+            section.set_control_point(form, i, point, w * w)?;
         }
     }
     Ok(())
@@ -3596,8 +3676,14 @@ impl CircularCrossSectionFsg {
         }
 
         // a point section takes the nearest circle's arcs and weights (WR-711)
-        if arcs.on {
-            collapse_point_sections(&mut sections, &params)?;
+        if arcs.on
+            && collapse_point_sections(&mut sections, &params)?
+            && arcs.most == 2
+            && !ball_radius_varies
+            && !self.mirror
+            && !self.complement
+        {
+            smooth_two_arc_sections(k, &mut sections)?;
         }
 
         // when surface can be constructed as a ruled surface (linear center and rail curves)
@@ -3693,6 +3779,7 @@ impl CircularCrossSectionFsg {
             deriv_surfs: Some([d0.as_ref(), d1.as_ref()]),
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         };
         let fillet_surface = BSplineSurface::create_skinned_surface(k, &sections, opts)?;
 
@@ -3776,8 +3863,17 @@ impl CircularCrossSectionFsg {
                 v2 = p2 - cent;
             }
 
-            // when railCurve samplePoints are close together - make a degenerate cross section curve
-            if p1.distance(p2) < approx_tol_3d {
+            // when railCurve samplePoints are close together - make a degenerate cross section curve.
+            // Not upstream (T-7758): exact arcs are skinned with the rails, which must meet each
+            // section's ends to `MODEL_TOL`; a point section at the first rail's point misses the
+            // second rail by the rails' gap. Where that gap is more than `MODEL_TOL` (a round
+            // fading out at a tangent end, its first steps a few hundredths of a micron to a few
+            // microns wide) the section is the arc, however short; only approximated arcs, which
+            // the skinning does not hold to the rails so, take a point there.
+            let gap = p1.distance(p2);
+            if gap < approx_tol_3d
+                && (gap <= crate::nurbs::math::MODEL_TOL || self.approximate_arcs)
+            {
                 if kkk == 0 {
                     // Create Degenerate Point curve for each dT value on Rail1
                     let arc = BSplineCurve::create_point_curve(p1)?; /* parameterized from 0 to 1 */
@@ -4066,6 +4162,56 @@ mod tests {
             insert_end_span_knots(&mut r1, &mut r2, "test").unwrap_err(),
             expected
         );
+    }
+
+    #[test]
+    fn a_cancelled_runout_stops_before_reading_any_sections() {
+        use crate::kernel::CancelToken;
+
+        let token = CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        let section = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap();
+        assert!(matches!(
+            smooth_two_arc_sections(&k, &mut [section]),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn two_arc_runout_smoothing_keeps_nonmatching_weights_unchanged() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let k = Kernel::default();
+        let section = |weights: &[f64; 5]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Vec3::X,
+                    Vec3::X + Vec3::Y,
+                    Vec3::Y,
+                    Vec3::Y - Vec3::X,
+                    -Vec3::X,
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 2, 3],
+                knots: &[0.0, 0.5, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                trim: None,
+            })
+            .unwrap()
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let equal_arcs = [1.0, w, 1.0, w, 1.0];
+        for other in [[1.0, w, 1.0, 0.5, 1.0], [1.0, w, 0.9, w, 1.0]] {
+            let mut sections = [section(&equal_arcs), section(&other)];
+            smooth_two_arc_sections(&k, &mut sections).unwrap();
+            assert_eq!(sections[0].canonical().unwrap().weights, equal_arcs);
+            assert_eq!(sections[1].canonical().unwrap().weights, other);
+        }
     }
 
     /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its
@@ -4887,6 +5033,89 @@ mod tests {
         assert!(
             rails_match_linear_param(&under1, &under2, tol).expect("under-tol check"),
             "whole-span Bernstein bound must accept a cubic proved within tol everywhere"
+        );
+    }
+
+    /// For a station-wise chamfer (`station_setbacks`), [`ConstantDistanceFs::load_initial_values`]
+    /// seeds the radius unknown from the local base normals at `(uv0, uv1)` instead of the
+    /// middle-wedge constant, and [`FilletSolverOps::first_offset_rate`] supplies the radius
+    /// column of the plane equation so [`FilletSphereSolveEnfo::evaluate`] has an exact Jacobian
+    /// (tangency-labs/solidcraft#32149).
+    #[test]
+    fn constant_distance_station_setbacks_seed_from_local_normals_and_report_offset_rate() {
+        use crate::blend::fillet_solver::p1::FilletSolverOps;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let setback = 4.5;
+        let tilt = 29.0_f64.to_radians();
+        // Reference wedge is 90 degrees (mid-arc), while the local planes meet at 119 degrees
+        // (inward normals dot = -sin(29 deg)).
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), PI / 2.0)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        solver.chamfer = Some(chamfer);
+        solver.orientations = [-1.0, 1.0];
+        // Rail 0 inward normal -Y (normal +Y via Z x X, orient -1);
+        // rail 1 inward normal (0, -sin 29, cos 29) -> dot p = +sin 29 (119 deg convex wedge).
+        let p0 = Plane::new(Vec3::ZERO, Vec3::Z, Vec3::X, Vec2::new(1.0, 1.0), &domain);
+        let p1 = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, det::cos(tilt), det::sin(tilt)),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        for (i, plane) in [p0, p1].into_iter().enumerate() {
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(
+                    &k,
+                    0.0,
+                    Surface::from(plane),
+                    SurfaceId::Free(i as u32),
+                    SS_UNKNOWN,
+                )
+                .unwrap(),
+            });
+        }
+        let mut fs = ConstantDistanceFs { solver, distance };
+
+        // `first_offset_rate` reports the last unknown column with rail 0's orientation.
+        assert_eq!(
+            fs.first_offset_rate(&k, &[0.0; 5], 5).unwrap(),
+            Some((4, -1.0))
+        );
+
+        // `load_initial_values` seeds r = d * tan((90 + 29) / 2), not d * sqrt(2) / 2.
+        let mut intervals = ExtentNd::new(5);
+        let mut periodicities = vec![false; 4];
+        let mut guess_t = vec![0.0, 0.0, 0.0, 0.0];
+        fs.load_initial_values(
+            &k,
+            None,
+            false,
+            0,
+            InitialSurface::Rail(0),
+            0,
+            2,
+            &mut intervals,
+            &mut periodicities,
+            &mut guess_t,
+        )
+        .unwrap();
+        let expected_r = setback * det::tan(0.5 * (PI / 2.0 + tilt));
+        assert!(
+            (guess_t[4] - expected_r).abs() < 1e-12,
+            "seeded radius {} != expected {}",
+            guess_t[4],
+            expected_r
         );
     }
 }
