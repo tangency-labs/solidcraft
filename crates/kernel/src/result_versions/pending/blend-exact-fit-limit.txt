@@ -1,0 +1,1 @@
+blend: blends that take a polygon face whole at its exact limit, and chamfers that meet a part per billion past it, build the face's limiting ridge or apex instead of refusing (exact fit)
