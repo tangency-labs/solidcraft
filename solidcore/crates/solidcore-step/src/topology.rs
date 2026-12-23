@@ -31,7 +31,8 @@
 //! deviations still carry their own allowances; the source's tolerance remains the record's.
 //!
 //! Pcurves are the closed forms the 3D edges have on our surfaces ([`pcurve::exact_pcurves`]); a
-//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims), except
+//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims; with no
+//! maker given, only for an intersection curve on a cylinder, cone, sphere or torus), except
 //! on a face that winds round its axis more than a turn, whose pcurves are its edges' own angle
 //! and height, followed round the axis (`crate::assembly`'s `wound`). The file's own PCURVE
 //! entities are not used.
@@ -50,9 +51,9 @@ use crate::assembly::{
     spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
-use solidcore_ops::pcurve::Trims;
+use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
 use solidcore_record::Vec3;
-use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
+use solidcore_record::brep::{self, Brep, Curve as BCurve, Curve2, Frame, Natural, Surface as BSurface, Vertex};
 
 use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
@@ -253,9 +254,26 @@ impl Index {
 
 /// Read every solid of the file. A solid that cannot be read is listed in
 /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
-/// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
+/// closed-form pcurve is made by [`KernelTrims`] where its edge is an intersection curve (a
+/// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
+/// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, None)
+    read_solids_in(ex, Some(&IntersectionTrims))
+}
+
+/// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
+/// boolean leaves on analytic curved faces.
+struct IntersectionTrims;
+
+impl Trims for IntersectionTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+        KernelTrims.trims(face)
+    }
+
+    fn takes(&self, surface: &BSurface, curve: &BCurve) -> bool {
+        matches!(surface, BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. } | BSurface::Torus { .. })
+            && matches!(curve, BCurve::Spline { .. } | BCurve::RationalSpline { .. } | BCurve::SurfaceIntersection { .. })
+    }
 }
 
 /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
@@ -323,7 +341,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
@@ -391,6 +409,11 @@ const FEATURE_MARGIN: f64 = 0.25;
 /// there, each of its two sides lies within the other's tolerance tube from end to end.
 fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
     let (smallest, _) = smallest_feature(brep);
+    resolving_tolerance(smallest, stated)
+}
+
+/// The tolerance that resolves a feature `smallest` mm across, when `stated` does not.
+fn resolving_tolerance(smallest: f64, stated: f64) -> Option<f64> {
     // An edge of twice the stated tolerance or longer keeps its vertices' balls apart, and a strip
     // that wide at its widest keeps its sides' tubes apart there; the slack keeps a feature of
     // exactly twice it there when its size rounds just below.
@@ -399,6 +422,32 @@ fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
     }
     let fine = (FEATURE_MARGIN * smallest).max(MIN_TOLERANCE);
     (fine < stated).then_some(fine)
+}
+
+/// What a refusal of a face whose loop has no area in its own parameters says
+/// (`solidcore_ops::record_check::Problem::Empty`).
+const NO_AREA: &str = "loop encloses no (u, v) area";
+
+/// The most finer reads of a solid refused for a face of no area, each at the tolerance of the
+/// face the refusal before names; a refusal names one face, so a smaller one shows only then.
+const MAX_FINER_FACE_READS: usize = 4;
+
+/// The shortest distance between the two vertices of an edge of the file's face `face`, in mm;
+/// `None` when no edge has two vertices apart.
+fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f64> {
+    let point = |vertex: &Param| {
+        let vertex = ex.get(vertex.as_ref_id()?)?;
+        reader.point(vertex.params().get(1)?.as_ref_id()?).ok()
+    };
+    face_edge_loops(ex, ex.get(face)?)
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| {
+            let edge = ex.get(edge).filter(|e| e.name() == "EDGE_CURVE")?;
+            let d = v3(point(edge.params().get(1)?)?).dist(v3(point(edge.params().get(2)?)?));
+            (d > 0.0).then_some(d)
+        })
+        .min_by(f64::total_cmp)
 }
 
 /// A solid's smallest feature, and what it is for its notes: its shortest edge
@@ -541,7 +590,51 @@ fn read_with<'a>(
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
+    let first = match read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners) {
+        Ok(solid) => solid,
+        Err(why) => {
+            // The stated read makes no record to measure the part's features on, so the face it
+            // refuses is measured in the file.
+            let after = *budget;
+            let mut refusal = why.clone();
+            let mut tried = stated;
+            for _ in 0..MAX_FINER_FACE_READS {
+                if solidcore_ops::cancel::is_cancelled() || !refusal.contains(NO_AREA) {
+                    break;
+                }
+                let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
+                let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
+                *budget = before;
+                match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
+                    Ok(mut solid) => {
+                        let mut read = fine;
+                        // Its other features set the tolerance as they do after any read.
+                        if let Some(finer) = feature_tolerance(&solid.brep, fine) {
+                            let (smallest, _) = smallest_feature(&solid.brep);
+                            let spent = *budget;
+                            *budget = before;
+                            match read_at(ex, reader, item, finer, stated, budget, trims, left_out, sheets, edge_partners) {
+                                Ok(again) if fine_read_holds(&again.brep, smallest) => (solid, read) = (again, finer),
+                                Err(why) if solidcore_ops::cancel::is_cancelled() => return Err(why),
+                                _ => *budget = spent,
+                            }
+                        }
+                        solid.notes.push(format!(
+                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
+                        ));
+                        return Ok(solid);
+                    }
+                    Err(next) => refusal = next,
+                }
+                tried = fine;
+            }
+            *budget = after;
+            if solidcore_ops::cancel::is_cancelled() {
+                return Err("STEP import cancelled".into());
+            }
+            return Err(why);
+        }
+    };
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     let (smallest, what) = smallest_feature(&first.brep);
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
@@ -588,6 +681,36 @@ fn read_with<'a>(
     }
 }
 
+/// The notes with the faces left out for one reason named together: a part with many narrow
+/// faces says so once, not once for each, so the import's other warnings stay in sight.
+fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
+    /// Faces named by their number; the rest are counted.
+    const NAMED: usize = 10;
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for note in notes {
+        let face = note.strip_prefix("face #").and_then(|rest| rest.split_once(" not imported: ")).map(|(id, why)| (id.to_owned(), why.to_owned()));
+        let Some((id, why)) = face else {
+            out.push((None, vec![note]));
+            continue;
+        };
+        match out.iter_mut().find(|(reason, _)| reason.as_deref() == Some(why.as_str())) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((Some(why), vec![id])),
+        }
+    }
+    out.into_iter()
+        .map(|(why, ids)| match why {
+            None => ids.concat(),
+            Some(why) if ids.len() == 1 => format!("face #{} not imported: {why}", ids.concat()),
+            Some(why) => {
+                let named = ids.iter().take(NAMED).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                let more = if ids.len() > NAMED { format!(" and {} more", ids.len() - NAMED) } else { String::new() };
+                format!("{} faces not imported: {why} (faces {named}{more})", ids.len())
+            }
+        })
+        .collect()
+}
+
 fn read_at<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -608,12 +731,42 @@ fn read_at<'a>(
     let (ids, kind) = item_shells(ex, item)?;
     let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
+    let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
         shells.push(faces);
+        if let Ok((listed, _)) = shell_faces(ex, s) {
+            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+        }
     }
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    // Check provenance after all cleanup, including faces deliberately left out by a
+    // recovery read. A successful build must never hide a missing source face.
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).map(
+        |mut solid| {
+            let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            for (listed, resolved) in expected {
+                let (source, reason) = match resolved {
+                    Ok(source) if imported.contains(&source) => continue,
+                    Ok(source) => {
+                        let reason = if left_out.contains(&listed) || left_out.contains(&source) {
+                            "excluded while recovering the remaining faces"
+                        } else {
+                            "not retained by shell assembly"
+                        };
+                        (source, reason.to_string())
+                    }
+                    Err(error) => (listed, format!("could not resolve listed face: {error}")),
+                };
+                let prefix = format!("face #{source} not imported:");
+                if !solid.notes.iter().any(|note| note.starts_with(&prefix)) {
+                    solid.notes.push(format!("{prefix} {reason}"));
+                }
+            }
+            solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
+            solid
+        },
+    );
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
@@ -688,6 +841,11 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
     let e = entity(ex, item)?;
@@ -710,8 +868,14 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
+            // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
+            // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            match (closed.is_empty(), open.is_empty()) {
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
+                (false, false) => Ok((open, Kind::Model)),
+            }
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.
@@ -1576,7 +1740,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             crate::geom::Surface::Sphere { position, radius } => {
                 self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
             }
-            crate::geom::Surface::BSpline(b) if !loops.is_empty() => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
             _ => Err(unsupported("a face without an edge loop")),
         }
     }
