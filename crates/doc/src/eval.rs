@@ -5085,6 +5085,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Copies of a fillet or chamfer must recheck their picks on open: a cached partial
         // bevel from before this check is not the same result.
         "patterned-blend-matching-edges-27935".hash(&mut h);
+        // Copies whose corners alone are rounded otherwise are blended again.
+        "patterned-blend-other-corners-38136".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
@@ -31933,6 +31935,35 @@ fn copied_pick_fits(
     Ok(cd <= distance + allowed && copied_edges_match(seed, target, ce, at, transform, allowed)?)
 }
 
+/// What the check of one copy of a blend found.
+struct CheckedCopy {
+    /// The copy has no edge for one of the picks: it is skipped.
+    missing: bool,
+    /// Its edges could not be checked: it is blended as it is, with a warning.
+    unchecked: bool,
+    /// The picks, by index, that are taken at another point.
+    repicked: Vec<(usize, Vec3)>,
+    /// By body, where the copy has other corner curves than the original: the picks kept, by index
+    /// and point, and a point on each other edge of the copy's own tangent chain.
+    rechained: Vec<(usize, Vec<(usize, Vec3)>, Vec<Vec3>)>,
+}
+
+/// Whether the straight edges among `edges` run in two directions or more. A copy whose straight
+/// edges all lie on the moved seed's lines is then where the seed's would be: along one direction
+/// alone it could have slid.
+fn sides_fix_the_place(edges: &[&SeedPick<'_>]) -> bool {
+    /// The sine of the least angle between two directions that count as two (about 6 degrees).
+    const APART: f64 = 0.1;
+    let dirs: Vec<Vec3> = edges
+        .iter()
+        .filter_map(|seed| match seed.carrier {
+            Some(cad_geom::vector::EdgeCarrier::Line([a, b])) => (Vec3::from(b) - Vec3::from(a)).normalized(),
+            _ => None,
+        })
+        .collect();
+    dirs.first().is_some_and(|first| dirs.iter().any(|d| first.cross(*d).len() > APART))
+}
+
 /// Apply a replay plan without changing its flattened face instances.
 #[allow(clippy::too_many_arguments)]
 fn replay_planned(
@@ -32644,6 +32675,15 @@ fn replay_planned(
             let own_picks = crate::plain(edges);
             let mut own_found: std::collections::HashMap<usize, Vec<Option<(usize, f64)>>> = std::collections::HashMap::new();
             let mut moved_to_own_pick = false;
+            // With the tangent chain on, a copy may have other corner curves than the original (a
+            // pocket with another corner radius): its own chain is followed there (#38136).
+            let follows_chain = match &src.kind {
+                FeatureKind::Fillet { tangent_chain, style, .. } => {
+                    *tangent_chain && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
+                }
+                FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
+                _ => false,
+            };
             let size = smallest_blend_size(vals, src, r, st.fitted.get(&src.id).map_or(&[][..], Vec::as_slice));
             // Preflight every placement against the input topology before any blend can
             // mutate it. Each target index is built only once for this source evaluation.
@@ -32668,7 +32708,7 @@ fn replay_planned(
                     None => None,
                 };
                 // Each edge's copy, in the frame of the body it lands on.
-                let each: Vec<(Mat, Option<usize>)> = match (instance_body, body.as_deref()) {
+                let mut each: Vec<(Mat, Option<usize>)> = match (instance_body, body.as_deref()) {
                     (Some(names), _) => found
                         .iter()
                         .map(|p| picks.copy(st, m, *p, |b, q| names.contains(&b.name).then(|| edge_through(b, q)).flatten()))
@@ -32766,11 +32806,16 @@ fn replay_planned(
                 }
                 // Only a finished check counts: after an error the copy is unchecked, whatever its
                 // other picks showed. No body changes until every copy has been checked.
-                let mut check = || -> Result<(bool, bool, Vec<(usize, Vec3)>)> {
+                let mut check = || -> Result<CheckedCopy> {
                     let mut missing = false;
                     let mut unchecked = false;
-                    let mut repicked = Vec::new();
+                    let mut repicked: Vec<(usize, Vec3)> = Vec::new();
+                    let mut rechained = Vec::new();
                     for (ti, idx) in &groups {
+                        // The stored points whose edges the copy has, and whether it has other
+                        // curves in the place of some corners.
+                        let mut kept: Vec<(usize, Vec3)> = Vec::new();
+                        let mut other_corners = false;
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
@@ -32790,6 +32835,7 @@ fn replay_planned(
                             };
                             let transform = each.get(*i).map_or(m, |(m, _)| m);
                             if copied_pick_fits(seed, seed.distance, target, boxes, copy_pick, transform, size, false)? {
+                                kept.push((*i, copy_pick));
                                 continue;
                             }
                             // The stored point can lie on a part of the edge this copy does not
@@ -32822,18 +32868,46 @@ fn replay_planned(
                                 }
                             }
                             match moved {
-                                Some(q) => repicked.push((*i, q)),
+                                Some(q) => {
+                                    kept.push((*i, q));
+                                    repicked.push((*i, q));
+                                }
+                                None if follows_chain && !matches!(seed.carrier, Some(cad_geom::vector::EdgeCarrier::Line(_))) => {
+                                    other_corners = true;
+                                }
                                 None => missing = true,
                             }
                         }
+                        if !other_corners || missing {
+                            continue;
+                        }
+                        // Every straight edge matches. Where they fix the copy's place, only its
+                        // corners are other ones: the chain runs on along the copy's own.
+                        let sides: Vec<&SeedPick<'_>> = kept.iter().filter_map(|(i, _)| seed_picks.get(*i)?.as_ref()).collect();
+                        if !sides_fix_the_place(&sides) {
+                            missing = true;
+                            continue;
+                        }
+                        let starts: Vec<Vec3> = kept.iter().map(|(_, p)| *p).collect();
+                        match kernel::tangent_chain(target, &starts) {
+                            Ok(chain) => rechained.push((*ti, kept, chain.get(starts.len()..).unwrap_or_default().to_vec())),
+                            Err(e) => {
+                                let e = DocError::from(e);
+                                if check_stopped(&e) {
+                                    return Err(e);
+                                }
+                                missing = true;
+                            }
+                        }
                     }
-                    Ok((missing, unchecked, repicked))
+                    Ok(CheckedCopy { missing, unchecked, repicked, rechained })
                 };
-                let checked = if seed_unreadable { Ok((false, true, Vec::new())) } else { check() };
-                let (missing, unchecked, repicked) = match checked {
+                let not_checked = || CheckedCopy { missing: false, unchecked: true, repicked: Vec::new(), rechained: Vec::new() };
+                let checked = if seed_unreadable { Ok(not_checked()) } else { check() };
+                let CheckedCopy { missing, unchecked, repicked, rechained } = match checked {
                     Ok(found) => found,
                     Err(e) if check_stopped(&e) => return Err(e),
-                    Err(_) => (false, true, Vec::new()),
+                    Err(_) => not_checked(),
                 };
                 if missing {
                     if first_missing.is_none() {
@@ -32851,7 +32925,22 @@ fn replay_planned(
                         moved_to_own_pick = true;
                     }
                 }
-                approved.push((placement, each, moved_all, groups));
+                // Which of the source's edges each point stands for: its radius is the copy's.
+                let mut stands_for: Vec<usize> = (0..moved_all.len()).collect();
+                for (ti, kept, added) in rechained {
+                    let Some((_, idx)) = groups.iter_mut().find(|(b, _)| *b == ti) else { continue };
+                    let Some(first) = kept.first().map(|(i, _)| *i) else { continue };
+                    let frame = each.get(first).map_or((*m, None), |(m, on)| (*m, *on));
+                    *idx = kept.iter().map(|(i, _)| *i).collect();
+                    for p in added {
+                        idx.push(moved_all.len());
+                        moved_all.push(p);
+                        each.push(frame);
+                        stands_for.push(first);
+                    }
+                    moved_to_own_pick = true;
+                }
+                approved.push((placement, each, moved_all, groups, stands_for));
             }
             // Refuse a replay that blends nothing. A pattern includes its already
             // blended original even when every translated copy is skipped; a mirror
@@ -32882,7 +32971,7 @@ fn replay_planned(
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
             // Blended together, each copy takes the stored points moved: not where one needs the
-            // user's pick instead.
+            // user's pick instead, or the copy's own chain.
             let together = copies_together
                 && !moved_to_own_pick
                 && per_instance.is_none()
@@ -32921,7 +33010,7 @@ fn replay_planned(
                 continue;
             }
             // No mismatched placement reaches a blend, including its radius fit search.
-            for (placement, each, moved_all, groups) in approved {
+            for (placement, each, moved_all, groups, stands_for) in approved {
                 let m = &placement.transform;
                 for (ti, idx) in groups {
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
@@ -32930,7 +33019,7 @@ fn replay_planned(
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
-                            let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
+                            let used: Vec<f64> = idx.iter().map(|i| stands_for.get(*i).and_then(|of| used.get(*of)).copied().unwrap_or(r)).collect();
                             mb.traced()
                                 .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
