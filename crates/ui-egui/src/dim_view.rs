@@ -2917,10 +2917,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
 }
 
 /// The open sketch's curves on screen, as the viewport draws them: from the display cache, or
-/// sampled from `ss` while a typed value redraws the sketch, and for a sheet's sketch: the cache
-/// is the model's.
+/// sampled from `ss` while a typed value redraws the sketch.
 fn curve_lines(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, typed: bool, proj: &Proj) -> Vec<Vec<Pos2>> {
-    let cached = app.session.active_sketch.filter(|_| !typed);
+    let cached = tool_sketch(app).map(InHand::id).filter(|_| !typed);
     let ppp = app.viewport.pixels_per_point();
     let mut budget = solidcraft_engine::render::SamplingBudget::new(4096, 65_536);
     let mut lines = Vec::new();

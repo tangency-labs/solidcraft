@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 /// The sketch open for editing, with its owner. A drawing numbers its sketches apart from the model's
 /// features, so the two can have the same number: never compare or keep the bare number alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum InHand {
     /// A sketch of the model, by its feature.
     Model(u64),
@@ -76,6 +76,23 @@ pub(crate) fn in_hand(app: &SolveApp) -> Option<InHand> {
 pub(crate) fn tool_sketch(app: &SolveApp) -> Option<InHand> {
     let here = || app.session.active_sheet_sketch.as_ref().is_some_and(|entry| entry.view == Some(painted(app)));
     InHand::of(&app.session).filter(|hand| matches!(hand, InHand::Model(_)) || here())
+}
+
+/// The number of the sketch open in the view being painted, whoever owns it: the one its canvas draws,
+/// picks and lights up as its own, in [`canvas_world`].
+pub(crate) fn canvas_sketch(app: &SolveApp) -> Option<u64> {
+    in_hand(app).map(InHand::id)
+}
+
+/// The world the view being painted picks and lights up sketch geometry in: the model as it is shown,
+/// or on a sheet with its sketch open, that sketch alone.
+pub(crate) fn canvas_world(app: &SolveApp) -> Arc<ModelState> {
+    in_hand(app).map_or_else(|| crate::open_meshing::shown_world(app), |hand| hand.shown_world(app))
+}
+
+/// Whether the view being painted is a drawing's sheet with its sketch open.
+pub(crate) fn on_sheet(app: &SolveApp) -> bool {
+    matches!(in_hand(app), Some(InHand::Sheet { .. }))
 }
 
 /// [`tool_sketch`], solved.

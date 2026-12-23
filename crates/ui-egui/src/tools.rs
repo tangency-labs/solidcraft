@@ -284,8 +284,7 @@ fn xy(p: &(Vec2, Option<String>)) -> Value {
 /// A clicked point that is held where it snapped: a midpoint, on-curve, crossing or body-vertex
 /// snap goes as itself, so the command keeps the point there. A snap to an existing point goes as
 /// its place, where the command's `connect` joins the two with a Coincident the sketch shows.
-/// So does every snap in a drawing sheet's sketch, where the commands take no snap yet. A snap
-/// whose curve the Undo button took away does not reach this function as a snap: `run_shape`
+/// A snap whose curve the Undo button took away does not reach this function as a snap: `run_shape`
 /// passes every stored click through `standing` first, which turns it into the place clicked.
 fn held(app: &SolveApp, p: &(Vec2, Option<String>)) -> Value {
     match &p.1 {
@@ -295,13 +294,9 @@ fn held(app: &SolveApp, p: &(Vec2, Option<String>)) -> Value {
 }
 
 /// Whether the snap `id` of a click at `at` still names a point, curve or crossing of the sketch
-/// being edited. None when there is no such sketch to look in, as in a drawing sheet's sketch.
+/// being edited. None when there is no such sketch to look in.
 fn snap_stands(app: &SolveApp, id: &str, at: Vec2) -> Option<bool> {
-    if app.session.sheet_sketching() {
-        return None;
-    }
-    let st = crate::open_meshing::session_world(&app.session);
-    let ss = app.session.active_sketch.and_then(|sid| st.sketch(sid))?;
+    let ss = tool_solved(app)?;
     Some(crate::sketch_line_arc::chain_point(&ss.sketch, id, at).is_some())
 }
 
@@ -823,8 +818,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 {
                     crate::dim_view::note_pick(&id, at);
                 }
-                let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
-                let line = sketch
+                let line = tool_sketch(app)
+                    .and_then(|hand| hand.record(&app.session))
                     .and_then(|sk| sk.curve_index(&id).and_then(|l| sk.shape(l)))
                     .is_some_and(|shape| matches!(shape, solidcraft_engine::sketch::Shape::Line { .. }));
                 Some((id, curve, !curve || line))

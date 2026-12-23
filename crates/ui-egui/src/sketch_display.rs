@@ -93,9 +93,9 @@ fn dash_phase_of(segs: &[cad_values::Seg2], plane: &Plane, piece: &[Vec3]) -> f6
 /// A sketch the design does not hold as it is (one drawn at a typed value) is cut here.
 pub fn stroke_pattern_drawn(app: &SolveApp, id: u64, sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> (u8, f64) {
     let mode = sketch.curves.get(index).map_or(0, |curve| if curve.centerline { 2 } else { u8::from(curve.construction) });
-    let state = crate::open_meshing::session_world(&app.session);
+    let (state, display) = drawn_from(app);
     let held = state.sketch(id).is_some_and(|ss| std::ptr::eq(&ss.sketch, sketch));
-    let cached = held.then(|| app.viewport.display.lock().ok().and_then(|mut cache| cache.pieces(&state, id, index))).flatten();
+    let cached = held.then(|| display.lock().ok().and_then(|mut cache| cache.pieces(&state, id, index))).flatten();
     let phase = match cached {
         Some(segs) => dash_phase_of(&segs, plane, piece),
         None => dash_phase(sketch, index, plane, piece),
@@ -549,19 +549,29 @@ impl DisplayCache {
     }
 }
 
+/// The world the view being painted takes its sketches' samples from, and the cache that keeps them: the
+/// model's, or the sheet sketch open in it. Each has its own cache: a cache holds one world, so a model
+/// view beside the sheet would drop the sheet's samples every frame, and the sheet the model's.
+fn drawn_from(app: &SolveApp) -> (Arc<ModelState>, &std::sync::Mutex<DisplayCache>) {
+    match crate::sketch_view::in_hand(app) {
+        Some(hand @ crate::sketch_view::InHand::Sheet { .. }) => (hand.world(&app.session), &app.viewport.sheet_display),
+        _ => (crate::open_meshing::session_world(&app.session), &app.viewport.display),
+    }
+}
+
 pub fn profile_region(app: &SolveApp, sketch: u64, index: usize, plane: &Plane, proj: &Proj) -> Arc<Option<Region2>> {
-    let state = crate::open_meshing::session_world(&app.session);
+    let (state, display) = drawn_from(app);
     let ppp = app.viewport.pixels_per_point();
-    match app.viewport.display.lock() {
+    match display.lock() {
         Ok(mut cache) => cache.profile(state, sketch, index, plane, proj, ppp),
         Err(_) => Arc::new(None),
     }
 }
 
 pub fn curve_sample(app: &SolveApp, sketch: u64, index: usize, plane: &Plane, proj: &Proj) -> Arc<SampledPath> {
-    let state = crate::open_meshing::session_world(&app.session);
+    let (state, display) = drawn_from(app);
     let ppp = app.viewport.pixels_per_point();
-    match app.viewport.display.lock() {
+    match display.lock() {
         Ok(mut cache) => cache.curve(state, sketch, index, plane, proj, ppp),
         Err(_) => Arc::new(state.sketch(sketch).map_or_else(
             || SampledPath { parts: Vec::new(), quality: SamplingQuality::Invalid, vertex_count: 0 },

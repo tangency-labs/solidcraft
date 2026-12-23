@@ -89,6 +89,15 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
     scene.groups.pop().ok_or_else(|| error(solved, None, "checked sketch disappeared"))
 }
 
+/// Where a view's sketch lies on paper: from its plane's own coordinates through the view's `frame`,
+/// turned `rotation` degrees with the view, to the view's `centre`. The strokes that print
+/// ([`through`]) and the pointer that draws them on the sheet use this one map.
+pub(super) fn placement(frame: &ViewFrame, rotation: f64, centre: Vec2) -> std::result::Result<Similarity2, String> {
+    let map = frame.paper_map();
+    Similarity2::new(map.scale(), map.angle() + rotation.to_radians(), map.apply(Vec2::ZERO) + centre)
+        .ok_or_else(|| "a view's turn is a finite number of degrees".to_string())
+}
+
 /// A view's sketch strokes ([`paper_group`]'s, in the view plane's own coordinates) on paper through
 /// the view's `frame`: its scale and where it puts the plane, centred on the view as the view's lines
 /// are. A view turned `rotation` degrees on its sheet (#13044) draws through its turned basis, so the
@@ -96,9 +105,7 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
 /// widths already, so they stay. [`paper_group`] makes strokes only: any other kind of item is
 /// refused, so none reaches paper in the plane's coordinates.
 pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::Result<Group, String> {
-    let map = frame.paper_map();
-    let turned = Similarity2::new(map.scale(), map.angle() + rotation.to_radians(), map.apply(Vec2::ZERO))
-        .ok_or_else(|| "a view's turn is a finite number of degrees".to_string())?;
+    let turned = placement(frame, rotation, Vec2::ZERO)?;
     let item = |item: &Item| match item {
         Item::Stroke { path, closed, width_mm, pattern } => {
             let path: Vec<_> = path.iter().map(|seg| seg.similar(&turned)).collect();

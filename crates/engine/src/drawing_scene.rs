@@ -104,7 +104,7 @@ use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::paper::{Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb2, ArcMap};
+use solidcraft_geom::{Aabb2, ArcMap, Similarity2};
 use solidcraft_kernel::api::Plane;
 use solidcraft_kernel::hlr::Source;
 use solidcraft_render::job::MAX_PICTURE_PIXEL_TESTS;
@@ -389,6 +389,9 @@ impl SketchStatus {
 pub struct SketchState {
     pub sketch: u64,
     pub status: SketchStatus,
+    /// Where a view's sketch lies on paper, from its own coordinates. None for a sheet's own, which
+    /// has the paper's, and for one whose view isn't drawn.
+    pub place: Option<Similarity2>,
 }
 
 /// What became of a drawing-owned fill. A lost association retains visible
@@ -3271,6 +3274,8 @@ impl Assembly {
         for (sketch, drawn) in sketches {
             let drawn = drawn.borrow();
             let mut status = drawn.status.clone();
+            let on_view = drawn.view.and_then(|view| Some((view, *self.placed.get(&view)?)));
+            let place = on_view.and_then(|(view, (frame, centre))| sketch::placement(&frame, turn(view), centre).ok());
             if let Some(group) = &drawn.group {
                 let admitted = match drawn.view {
                     None => self.admit(group, &[], DrawnFor::Sheet, || group.clone()),
@@ -3293,7 +3298,7 @@ impl Assembly {
                     Err(LeftOut::Invalid(e)) => status = SketchStatus::Failed(format!("sketch {}: {e}", ids::encode(sketch))),
                 }
             }
-            self.sketches.push(SketchState { sketch, status });
+            self.sketches.push(SketchState { sketch, status, place });
         }
     }
 

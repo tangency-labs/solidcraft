@@ -449,6 +449,8 @@ pub struct ViewportState {
     wireframe: crate::wireframe_silhouettes::Outlines,
     physical_scale: f32,
     pub(crate) display: std::sync::Mutex<crate::sketch_display::DisplayCache>,
+    /// The same for the sketch open on a drawing's sheet, which isn't in the model's world.
+    pub(crate) sheet_display: std::sync::Mutex<crate::sketch_display::DisplayCache>,
     failed_sketches: std::sync::Mutex<FailedSketches>,
     pub(crate) hl_slot: SceneSlot,
     pub(crate) hl_key: u64,
@@ -7202,8 +7204,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.session.revision.hash(&mut h);
     app.preview.key.hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
-    (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
-    (app.session.sketching_view, crate::sketch_view::active_sketch(app)).hash(&mut h);
+    (std::sync::Arc::as_ptr(&crate::sketch_view::canvas_world(app)) as usize).hash(&mut h);
+    (app.session.sketching_view, crate::sketch_view::in_hand(app)).hash(&mut h);
     app.tool.as_ref().map(|tool| (tool.cmd, &tool.spline_handles)).hash(&mut h);
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
@@ -7562,8 +7564,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let s = &app.session;
     // A joint drag drawn by moving its bodies shows them where the world it began on has them,
     // moved on the GPU: a pick meanwhile asks for the exact places.
-    let st = if joint_motions::world(app).is_some() { crate::open_meshing::session_world(s) } else { interaction_state(app) };
-    let bounds = body_bounds(app, &st);
+    // On a sheet with its sketch open only that sketch is picked: nothing of the model is there.
+    let sheet = crate::sketch_view::on_sheet(app);
+    let st = if sheet {
+        crate::sketch_view::canvas_world(app)
+    } else if joint_motions::world(app).is_some() {
+        crate::open_meshing::session_world(s)
+    } else {
+        interaction_state(app)
+    };
+    // The bounds' cache keeps one world's: the sheet's, which has no bodies, would drop the model's.
+    let bounds = if sheet { Default::default() } else { body_bounds(app, &st) };
     // Bodies a Move dialog's earlier types moved are picked where they stand, as the preview
     // draws them: their mesh placed, and their box, moved on by that move.
     let chained = crate::dialogs_move::chained(app);
@@ -7586,7 +7597,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         Some(moved)
     };
-    let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
+    let sketches = if sheet || through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
     // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
     // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
     let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
@@ -7597,7 +7608,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if include_midpoints
         && active_tool.is_none()
         && app.dialog.is_none()
-        && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
+        && let Some(ss) = crate::sketch_view::canvas_sketch(app).and_then(|sid| st.sketch(sid))
     {
         let mut mids = Near::new(all).keeping(scope);
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
@@ -7633,9 +7644,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let point_sketches: Vec<u64> = if crate::render_workspace::active(app) {
         Vec::new()
     } else if external_points {
-        sketches.iter().copied().filter(|sid| !(only_other_points && crate::sketch_view::active_sketch(app) == Some(*sid))).collect()
+        sketches.iter().copied().filter(|sid| !(only_other_points && crate::sketch_view::canvas_sketch(app) == Some(*sid))).collect()
     } else {
-        crate::sketch_view::active_sketch(app).into_iter().collect()
+        crate::sketch_view::canvas_sketch(app).into_iter().collect()
     };
     // A face place (the Single hole's) snaps only to points their sketches show, so a nearer
     // point that isn't shown (a letter's outline) neither takes the pick nor hides a shown one.
@@ -7674,7 +7685,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
-                            let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                            let dd = sp.distance(pos) - if crate::sketch_view::canvas_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                             let rank = (dd, false);
                             if dd < 8.0 && best.wants(rank) {
                                 best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
@@ -7689,7 +7700,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     && let Some(&at) = wire.pts.first()
                     && let Some(sp) = proj.to_screen(at)
                 {
-                    let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                    let dd = sp.distance(pos) - if crate::sketch_view::canvas_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                     let rank = (dd, false);
                     if dd < 8.0 && best.wants(rank) {
                         best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:0", wire.id), at });
@@ -7697,7 +7708,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 }
             }
         }
-        let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        let active = crate::sketch_view::canvas_sketch(app) == Some(sid);
         let (_, selected_handles) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let locked_points = ss.sketch.locked_points();
@@ -7710,7 +7721,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                let dd = sp.distance(pos) - if crate::sketch_view::canvas_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
@@ -7730,7 +7741,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(mirror)) {
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                let dd = sp.distance(pos) - if crate::sketch_view::canvas_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                 let rank = (dd, prefer_free && locked_points.get(index).copied().unwrap_or(false));
                 if dd < 8.0 && best.wants(rank) {
                     best.offer(rank, Hit::SketchPoint { sketch: sid, id: point.id.clone(), at: mirror });
@@ -7775,8 +7786,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             .collect(),
         _ => Vec::new(),
     };
-    let construction =
-        construction_points_in(&shown_session).into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
+    let construction_points = if sheet { Vec::new() } else { construction_points_in(&shown_session) };
+    let construction = construction_points.into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
     for (hit, point, reach) in construction.chain(rings) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
@@ -7804,7 +7815,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut curve_near = f32::INFINITY;
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
         let Some(ss) = st.sketch(sid) else { continue };
-        let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        let active = crate::sketch_view::canvas_sketch(app) == Some(sid);
         let bonus = if active { 2.0 } else { 0.0 };
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
@@ -7907,6 +7918,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && !hits.iter().any(|h| matches!(h, Hit::SketchPoint { .. }))
     {
         hits.push(far);
+    }
+    if sheet {
+        return Some(hits);
     }
     // A section hides the material on the side any plane's normal points at: nothing there is
     // picked, and where the cut crosses a body its cap hides what lies behind it (#6328), as
@@ -8182,7 +8196,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // the sketch behind it (#24368). A tool or dialog keeps the whole pick (Hole places a hole by
     // the sketch point a face hides), as do the active sketch, Preferences' reference geometry
     // through bodies and wireframe, which has no faces to hide them.
-    let active_sketch = crate::sketch_view::active_sketch(app);
+    let active_sketch = crate::sketch_view::canvas_sketch(app);
     let selecting = app.tool.is_none() && app.dialog.is_none();
     if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
         // What counts as lying on the face in front is that body's own mesh error, as its edges
@@ -8257,7 +8271,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
     let mut far_axes = Near::new(all).keeping(scope);
-    let axis_wanted = crate::sketch_view::active_sketch(app).is_some() || app.picking_axis();
+    let axis_wanted = crate::sketch_view::canvas_sketch(app).is_some() || app.picking_axis();
     if app.preferences.origin_axes_across_view && axis_wanted {
         let axes_through = through || wireframe || app.picking_plane() || app.picking_axis() || app.preferences.reference_geometry_through_bodies;
         for (name, dir) in origin_axes(app) {
@@ -8289,7 +8303,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
         // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
-        if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
+        if scope.is_some() && crate::sketch_view::canvas_sketch(app) != Some(sid) {
             continue;
         }
         let Some(ss) = st.sketch(sid) else { continue };
@@ -8304,7 +8318,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         let lp = ss.plane.to_local(o + d * t);
         // Show Profile off: the sketch being edited offers no profiles.
-        let profiles = if ss.sketch.view.hide_profile && crate::sketch_view::active_sketch(app) == Some(sid) { &[][..] } else { &ss.profiles[..] };
+        let profiles = if ss.sketch.view.hide_profile && crate::sketch_view::canvas_sketch(app) == Some(sid) { &[][..] } else { &ss.profiles[..] };
         for (pi, p) in profiles.iter().enumerate() {
             if !p.contains(lp) {
                 continue;
@@ -9783,18 +9797,18 @@ pub(crate) fn snap_allowed(app: &SolveApp, snaps: bool, h: &Hit) -> bool {
 fn hit_candidate(app: &SolveApp, h: &Hit, asked: For) -> Option<(Hit, Sel)> {
     match h {
         Hit::SketchCurve { sketch, id, .. }
-            if crate::sketch_view::active_sketch(app) != Some(*sketch)
-                || crate::brush_3d::ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some() =>
+            if crate::sketch_view::canvas_sketch(app) != Some(*sketch)
+                || crate::brush_3d::ink_wire(&crate::sketch_view::canvas_world(app), *sketch, id).is_some() =>
         {
             Some((h.clone(), Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }))
         }
-        Hit::SketchPoint { sketch, id, .. } if crate::sketch_view::active_sketch(app) != Some(*sketch) => {
+        Hit::SketchPoint { sketch, id, .. } if crate::sketch_view::canvas_sketch(app) != Some(*sketch) => {
             Some((h.clone(), Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }))
         }
         // A closed zone of another sketch is that sketch's shape, not a pick of the one being
         // edited: selecting it painted the zone solid blue over its own tint (#16197). The
         // engine keeps a profile to its sketch as well (a profile goes with its sketch).
-        Hit::Profile { sketch, .. } if crate::sketch_view::active_sketch(app).is_some_and(|active| active != *sketch) => None,
+        Hit::Profile { sketch, .. } if crate::sketch_view::canvas_sketch(app).is_some_and(|active| active != *sketch) => None,
         Hit::Face { body, index, .. } if crate::selection_mode::picks(app).whole() => {
             crate::selection_mode::whole_pick(app, body, *index, asked).map(|s| (h.clone(), s))
         }
@@ -15262,7 +15276,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         crate::pattern_skip::apply_picks(app, handles, !add || allow_toggle);
         return;
     }
-    let st = crate::open_meshing::shown_world(app);
+    let st = crate::sketch_view::canvas_world(app);
     let mut out: Vec<Sel> = Vec::new();
     let mut ink_paths = Vec::new();
     let to2 = |pts: &[Vec3]| -> Vec<Pos2> { pts.iter().filter_map(|p| proj.to_screen(*p)).collect() };
@@ -15283,7 +15297,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     let sketch_dialog = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchModify(_)));
     let accepts = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
     if (app.dialog.is_none() || sketch_dialog)
-        && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
+        && let Some(ss) = crate::sketch_view::canvas_sketch(app).and_then(|sid| st.sketch(sid))
     {
         // What the selection filter lets through (window: wholly inside; crossing: touching).
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
@@ -16058,13 +16072,13 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let previewed = crate::dim_view::previewed_sketch(app);
     let t = Tokens::get();
-    let st = crate::open_meshing::shown_world(app);
+    let st = crate::sketch_view::canvas_world(app);
     let hover = app.viewport.hover.as_ref().filter(|h| {
         !matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchMidpoint { sketch, .. } | Hit::SketchPoint { sketch, .. } if previewed == Some(*sketch))
     });
     // Geometry from another sketch is a reference while drawing in this one. Its hover marks
     // the source in the projected-reference colour without creating a projection.
-    let external = crate::sketch_view::active_sketch(app).is_some_and(|active| {
+    let external = crate::sketch_view::canvas_sketch(app).is_some_and(|active| {
         matches!(hover, Some(Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::SketchMidpoint { sketch, .. } | Hit::SketchPoint3d { sketch, .. } | Hit::PlacedSketchPoint { sketch, .. }) if *sketch != active)
     });
     let col = if external { t.sketch_projected } else { t.hover_profile_edge };
@@ -16267,12 +16281,12 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
 /// that centre) puts it back to sleep, as does leaving the sketch, taking the pointer past the
 /// circle's own size from the centre, and clicking empty space (#16346).
 fn wake_centre(app: &mut SolveApp, hits: &[Hit], pointer: Option<Pos2>, proj: &Proj) {
-    let Some(active) = crate::sketch_view::active_sketch(app) else {
+    let Some(active) = crate::sketch_view::canvas_sketch(app) else {
         app.viewport.woken_centre = None;
         return;
     };
     let first = hits.iter().find(|h| matches!(h, Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } if *sketch == active));
-    let st = crate::open_meshing::shown_world(app);
+    let st = crate::sketch_view::canvas_world(app);
     match first {
         Some(Hit::SketchCurve { id, .. }) => {
             let centre = st.sketch(active).and_then(|ss| {
@@ -16518,9 +16532,16 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
     }
-    let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
+    open_sketch_overlay(app, painter, proj);
+}
+
+/// The points, spline handles and selected midpoints of the sketch open in the view being painted, a
+/// model's or a sheet's.
+fn open_sketch_overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let Some(sid) = crate::sketch_view::canvas_sketch(app) else { return };
+    let t = Tokens::get();
     // While a dimension's value is typed, its points where that value puts them.
-    let st = crate::dim_view::preview_world(app).unwrap_or(st);
+    let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::sketch_view::canvas_world(app));
     let Some(ss) = st.sketch(sid) else { return };
     let sk = &ss.sketch;
     let locked = sk.locked_points();
