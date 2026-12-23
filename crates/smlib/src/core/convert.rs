@@ -2282,7 +2282,7 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
 /// thin wall at x = 100000); such a face keeps its NURBS form, which passes.
 fn checked_cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Some(cylinder) = cylinder_on_written_form(k, f, j, form)? else { return Ok(None) };
-    match cylinder.assert_valid(k, None, 0, ObjectKey(0)) {
+    match cylinder.assert_valid(k, None, 0, solidcore::geom::assert_array::ObjectKey(0)) {
         Ok(valid) => Ok(valid.then_some(cylinder)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("SmCylinder::AssertValid")(e)),
         Err(_) => Ok(None),
