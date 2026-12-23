@@ -1122,6 +1122,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         outputs: outputs.clone(),
         distance: 0.5,
         closed: true,
+        free_ends: false,
         topology: None,
     });
     sketch.refresh_offsets().unwrap();
@@ -1227,6 +1228,7 @@ fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
             outputs: vec![lug.curves[offset].id.clone()],
             distance: -1.0,
             closed: false,
+            free_ends: false,
             topology: None,
         });
     }

@@ -41,3 +41,27 @@ fn a_chamfered_holes_wall_delete_0_69_0_refused_runs_the_cone_to_its_apex_when_o
     run(&mut s, "timeline.roll_to", json!({"feature": "Bevel"}));
     assert!(rel(volume(&mut s), chamfered) < 1e-6, "the chamfered plate is as saved: {}", volume(&mut s));
 }
+
+/// `delete-face-cone-past-floor-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): a 40 x 30 x 5 plate, a hole of radius 10 and 4 deep in its top, its rim chamfered 1,
+/// and a Delete Face on the hole's wall and floor. 0.69.0 closed the chamfer's cone at its apex,
+/// 6 below the plate, and saved that with no error: 6000 - π · 11² · 11 / 3 (#36310). Opened,
+/// it is shown as saved; the rebuild trims the cone by the underside (radius 6 there, so
+/// 6000 - 5π (11² + 11 · 6 + 6²) / 3), says the plate came out differently and keeps the saved
+/// one, and Undo shows the right plate.
+#[test]
+fn a_blind_holes_cone_0_69_0_ran_through_the_underside_is_trimmed_when_opened() {
+    use std::f64::consts::PI;
+    let through = 6000.0 - PI * 1331.0 / 3.0;
+    let trimmed = 6000.0 - 5.0 * PI * 223.0 / 3.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-cone-past-floor-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), through) < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), through) < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), trimmed) < 1e-6, "the rebuild: {} vs {trimmed}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
