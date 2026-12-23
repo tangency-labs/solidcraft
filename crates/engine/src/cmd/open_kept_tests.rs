@@ -838,6 +838,61 @@ fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
     crate::wait_for_kept_designs();
 }
 
+/// 0.69.0 saved a 40 x 30 x 5 plate with a chamfered blind hole of radius 10 (`d4`) and a Delete
+/// Face on its wall and floor, and ran the chamfer's 45 degree cone to its apex: the plate
+/// 6000 - pi 11^3 / 3. This build trims the cone by the underside. The radius set to 8 before the
+/// rebuild ends stays in the model and in the saved file: the cone then has radius 9 at the top
+/// and 4 at the underside, 5 below, so the plate is 6000 - pi 5 (9^2 + 9 x 4 + 4^2) / 3 =
+/// 6000 - 5 pi 133 / 3, and Undo gives radius 10 back as rebuilt, 6000 - 5 pi 223 / 3. A block
+/// added elsewhere instead leaves the plate alone, which is kept as saved.
+#[test]
+fn an_edit_made_before_the_rebuild_ends_stays_in_the_model_and_the_file() {
+    use std::f64::consts::PI;
+    let saved = 6000.0 - PI * 1331.0 / 3.0;
+    let edited = 6000.0 - 5.0 * PI * 133.0 / 3.0;
+    let undone = 6000.0 - 5.0 * PI * 223.0 / 3.0;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/delete-face-cone-past-floor-0.69.0.sc")).unwrap();
+    let open = |path: &std::path::Path| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+    let radius = json!({"name": "d4", "expression": "8 mm"});
+    let near = |s: &Session, want: f64| (volume(s, "Plate") - want).abs() < 1e-6 * want;
+
+    let mut s = open(&path);
+    assert!(s.rechecking() && near(&s, saved), "{:?}", volumes(&s));
+    s.execute("parameters.change", &radius).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("edited before that was known"), "{said}");
+    assert!(near(&s, edited) && s.kept_as_saved().is_empty(), "{:?}", volumes(&s));
+    let again = dir.path().join("again.sc");
+    s.execute("file.save_as", &json!({"path": again})).unwrap();
+    let reread = open(&again);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(&s, undone), "{:?}", volumes(&s));
+
+    // Saved while the rebuild still runs.
+    let mut s = open(&path);
+    s.execute("parameters.change", &radius).unwrap();
+    let early = dir.path().join("early.sc");
+    s.execute("file.save_as", &json!({"path": early})).unwrap();
+    let reread = open(&early);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+
+    // An edit that leaves the plate as it was.
+    let mut s = open(&path);
+    s.execute("solid.box", &json!({"body_name": "Beside", "length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("The body as it was saved is kept"), "{said}");
+    assert!(near(&s, saved) && (volume(&s, "Beside") - 1.0).abs() < 1e-9, "{:?}", volumes(&s));
+    assert_eq!(s.kept_as_saved().len(), 1);
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {
