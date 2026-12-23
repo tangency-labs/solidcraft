@@ -12822,6 +12822,8 @@ impl Model {
                                                 refused_faces = Some(Arc::new((**faces).clone()));
                                             }
                                             let e = crate::parting_draft::name_body_choices(eval_doc, f, &next, e);
+                                            let left = |id: u64| out.iter().find(|r| r.id == id && r.error.is_none()).map(|r| &*r.state);
+                                            let e = crate::pattern_pieces::explain_lost_piece(eval_doc, f, &left, e);
                                             kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
                                         }
                                     })?;
