@@ -428,7 +428,7 @@ slots, except entries that only serve a docked panel: an entry that a panel in `
 (a button, a toolbar item, a form change, a list or table action) is left out of the group and
 the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
 ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
-**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (in the app's File menu, File › Settings › Plugins… opens it; on macOS, choose SolidCraft › Preferences…, then Plugins): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
@@ -1206,10 +1206,12 @@ budgets are at most 10,000,000 fuel, 16 MiB memory and 250 ms, further capped by
 Compilation and execution happen on the command worker, outside the window thread.
 
 The dialog debounces changes for 120 ms. It remains interactive while waiting and drops replies
-from older generations. Run uses the current fields: valid inputs remain runnable while the hook
-is pending, and an invalid or missing value keeps Run off. A user's edited field is
-never overwritten by the hook's `value` or `default`. A timeout, trap or error leaves the
-declarative fields in place with a quiet note.
+from older generations. Run pressed while the hook is pending waits for its reply and then sends
+the fields with the hook's values in them; Cancel gives up that run. An invalid or missing value
+keeps Run off. A user's edited field is never overwritten by the hook's `value` or `default`. A
+timeout, trap or error leaves the declarative fields in place with a quiet note. Run then says
+that the plugin did not send its values and runs nothing; pressed again, it sends the fields as
+shown.
 
 Scripts, `plugin.run` and namespaced MCP plugin tools call the same hook once before executing
 the entry. Tool schemas accept omitted keys for hook defaults; the original required fields are
@@ -1747,8 +1749,8 @@ The host keeps one failure per plugin, in memory only, and forgets it when the a
 
 With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
 controls, drawn by the same functions as the built-in panels. The design is in
-[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
-[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is in the JSON Schema
+[crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json).
 
 ```json
 {"widget": {"controls": {"root":
@@ -1760,14 +1762,19 @@ controls, drawn by the same functions as the built-in panels. The design is in
 ```
 
 For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
-`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`controls` case yet, so a component's `ui-provider.describe` can't return one, and the entries of a
+plugin with such a panel don't run (#36013). Each node has a
 `control` and an `id` that is unique in the panel. A prop is a flag, a number,
 text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
 naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
-Rust plugins can build the tree with the generated `panel!` macro in
+Rust plugins can build the tree with the `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+`"ui_version": 3` is not available yet: its panels show "This panel needs a newer SolidCraft". It will
+take a tree of calls to the kit's own functions, listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md).
 
 ## Live screens on a face
 
