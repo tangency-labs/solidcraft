@@ -7160,7 +7160,7 @@ mod tests {
                     .evaluate_point(&k, domain.evaluate(u, v))
                     .unwrap()
             };
-            let up = crate::math::Vec3::new(0.0, 0.0, 1.0);
+            let up = Vec3::new(0.0, 0.0, 1.0);
             let o = corner(0.0, 0.0) + up * (2.0 + lift - tilt);
             let x = corner(1.0, 0.0) + up * (2.0 + lift + tilt) - o;
             let y = corner(0.0, 1.0) - corner(0.0, 0.0);
