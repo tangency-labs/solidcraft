@@ -111,7 +111,7 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
 
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
 fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
-    let sorted = sort(cut, motion)?;
+    let sorted = sort(cut, motion, true)?;
     if !sorted.front.contains(&true) {
         return Err(Error::Exception);
     }
@@ -459,8 +459,9 @@ fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
 struct Sorted {
     /// The cut body's record.
     record: Record,
-    /// The same body moved to the motion's end, in the same order.
-    moved: Record,
+    /// The same body moved to the motion's end, in the same order, where it was asked for
+    /// (only [`assemble`] reads it).
+    moved: Option<Record>,
     /// Whether each face leaves the solid.
     front: Vec<bool>,
     /// Each face's shell and side in it.
@@ -471,18 +472,26 @@ struct Sorted {
     order: solidcore_convert::brep::Order,
 }
 
-/// `cut` (every face moving one way) sorted under `motion`.
-fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
+/// `cut` (every face moving one way) sorted under `motion`; with the body moved to the
+/// motion's end when `with_moved` (what [`assemble`] builds from). Moving a body proves its
+/// trims again after the move, so a caller that never assembles (the screw cut by the
+/// shadow) does not ask for it.
+fn sort(cut: &Body, motion: &Motion, with_moved: bool) -> Result<Sorted> {
     let (record, order) = cut.to_record()?;
-    let moved_body = cut.copy()?;
-    moved_body.transform(&motion.end_matrix())?;
-    let (moved, _) = moved_body.to_record()?;
-    if moved.faces.len() != record.faces.len()
-        || moved.edges.len() != record.edges.len()
-        || moved.vertices.len() != record.vertices.len()
-    {
-        return Err(Error::Exception);
-    }
+    let moved = if with_moved {
+        let moved_body = cut.copy()?;
+        moved_body.transform(&motion.end_matrix())?;
+        let (moved, _) = moved_body.to_record()?;
+        if moved.faces.len() != record.faces.len()
+            || moved.edges.len() != record.edges.len()
+            || moved.vertices.len() != record.vertices.len()
+        {
+            return Err(Error::Exception);
+        }
+        Some(moved)
+    } else {
+        None
+    };
     // each face's side, at an interior point by its outward normal
     let points = cut.face_internal_points(&order)?;
     let shell_side = face_sides(&record);
@@ -682,7 +691,7 @@ fn assemble(
     one_shell: bool,
 ) -> Result<Body> {
     let record = &s.record;
-    let moved = &s.moved;
+    let moved = s.moved.as_ref().ok_or(Error::Exception)?;
     let ne = record.edges.len();
     let nv = record.vertices.len();
     let (mut edge_kept, mut edge_carried) = (vec![false; ne], vec![false; ne]);
@@ -1795,7 +1804,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
         return Ok(None);
     };
     let (cut, _) = cut_at_characteristics(tool, motion)?;
-    let sorted = sort(&cut, motion)?;
+    let sorted = sort(&cut, motion, false)?;
     let record = &sorted.record;
     // the angles the tool spans, from one of its points on
     let Some(first) = record
