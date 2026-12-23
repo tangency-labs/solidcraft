@@ -3635,6 +3635,7 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
 /// The round takes `(1 - pi / 4) r^2` per length of its edge and no more. The same solid made with
 /// the round first has the same volume and faces. A slab that covers the whole end, and a round no
 /// wider than the slab reaches, built before and still do.
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
 #[test]
 fn a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it() {
     use solidcore_ops::boolean::boolean;
