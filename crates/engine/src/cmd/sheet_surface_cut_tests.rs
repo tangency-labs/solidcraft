@@ -186,6 +186,65 @@ fn an_edge_flange_picked_near_the_end_of_an_edge_a_flat_cut_across_a_bend_leaves
     flanged_on_the_cut_edge(&mut s, v0, c0);
 }
 
+/// An 80 x 50 base with a flange along y = 0, its end past x = 70 cut off through the base, the
+/// bend and the flange at once, or both ends (x 10 ... 70). A flange added then on the far edge is as
+/// long as what is left of that edge, wherever along it the pick lies. It ran on to x = 80.
+#[test]
+fn an_edge_flange_is_as_long_as_the_edge_a_cut_across_a_bend_beside_it_left() {
+    for (from, pick) in [(0.0, 35.0), (0.0, 69.0), (10.0, 35.0), (10.0, 11.0)] {
+        let what = format!("cut to x {from} ... 70, picked at {pick}");
+        let mut s = session();
+        rule(&mut s, "AL2", T, 0.44, 2.0, T);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, T]], "height": 15, "position": "inside"}));
+        let whole = exact_volume(&s);
+        let long = 70.0 - from;
+        run(&mut s, "solid.box", json!({"corner": [70, -10, -10], "length": 20, "width": 80, "height": 40, "operation": "cut"}));
+        if from > 0.0 {
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 10.0 + from, "width": 80, "height": 40, "operation": "cut"}));
+        }
+        let v0 = exact_volume(&s);
+        assert!((v0 - whole * long / 80.0).abs() < 1e-6 * v0, "{what}: cut to {v0}");
+        run(&mut s, "sheet.flange", json!({"edges": [[pick, 50, T]], "height": 15, "position": "inside"}));
+        let bends = flat(&mut s)["bends"].as_array().cloned().unwrap_or_default();
+        let lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
+        assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - long).abs() < 1e-9), "{what}: {bends:?}");
+        // Inside, the base gives up the bend's outside setback (R + T) = 4 along the edge, and the
+        // flange adds its leg, 15 - 4, and its bend, a quarter of the ring between R and R + T.
+        let want = v0 + long * (T * (11.0 - 4.0) + PI / 4.0 * ((2.0 + T) * (2.0 + T) - 4.0));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}: {} vs {want}", exact_volume(&s));
+        for command in ["sheet.unfold", "sheet.refold"] {
+            run(&mut s, command, json!({}));
+        }
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-flange-edge-shortened-by-cut-0.70.0.sc` was saved by the released SolidCraft 0.70.0
+/// (`solidcraft-cli run --save`): an 80 x 50 base with a flange along y = 0, everything past x = 60
+/// cut off with a box, and a flange on the edge at y = 50, which that release built 80 long on the
+/// 60 that are left. It opens as saved, the rebuild says the plate came out differently, and Undo
+/// shows the flange as long as its edge.
+#[test]
+fn an_edge_flange_past_a_cut_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-edge-shortened-by-cut-0.70.0.sc");
+    let far = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][0].as_f64().unwrap_or(f64::NAN);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((far(&mut opened) - 80.0).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((far(&mut opened) - 60.0).abs() < 1e-6, "rebuilt: {}", far(&mut opened));
+    let bends = flat(&mut opened)["bends"].as_array().cloned().unwrap_or_default();
+    assert!(bends.len() == 2 && bends.iter().all(|b| b["length"].as_f64().is_some_and(|l| (l - 60.0).abs() < 1e-9)), "{bends:?}");
+}
+
 /// 30 high, the flange lies flat from its bend's start at y = 80 - 4 out past its allowance
 /// π/2 (R + K T) and its leg, 30 - 4, to y = 106.5, across the wall's bend, which starts at
 /// y = 100 - 4 = 96: where the cut took the wall's material, which would come back. It is refused.
