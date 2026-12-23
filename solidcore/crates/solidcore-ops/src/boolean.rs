@@ -33,6 +33,7 @@ use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
@@ -167,6 +168,29 @@ fn take(b: &Body) -> (Brep, Proof) {
     b.take_held()
 }
 
+/// Sets how the spheres of `b`'s faces take a point's latitude
+/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis)).
+fn latitudes_from_axis(b: &mut Brep, on: bool) -> KernelResult<()> {
+    for f in b.face_list().to_vec() {
+        if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+            if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+                if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
+                    sphere.set_latitude_from_axis(on);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `done` with its body's spheres taking a point's latitude as every other body's do.
+fn latitudes_put_back(mut done: Done) -> KernelResult<Done> {
+    if let Done::Body(b, _) = &mut done {
+        latitudes_from_axis(b, false)?;
+    }
+    Ok(done)
+}
+
 fn operation(op: BooleanOp) -> BooleanOperation {
     match op {
         BooleanOp::Union => BooleanOperation::Union,
@@ -206,11 +230,16 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
+    let from_axis = crate::session::latitude_from_axis();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
+        if from_axis {
+            latitudes_from_axis(&mut ca, true)?;
+            latitudes_from_axis(&mut cb, true)?;
+        }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
         let primary_orig_slots = ca
@@ -247,6 +276,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             ) {
                 not_imprinted.set(Some(e.operation()));
             }
+        }
+        if from_axis {
+            return latitudes_put_back(done?);
         }
         done
     });
@@ -882,13 +914,19 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
+    let from_axis = crate::session::latitude_from_axis();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
-        let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let mut breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        if from_axis {
+            for b in &mut breps {
+                latitudes_from_axis(b, true)?;
+            }
+        }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        match sm::union_all_breps_with(k, breps, |kernel, pairs| {
+        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, &booleans)
             })
@@ -914,7 +952,11 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                 Ok(kept.refute(k, done))
             }
             None => Ok(Done::Empty),
+        }?;
+        if from_axis {
+            return latitudes_put_back(done);
         }
+        Ok(done)
     })?;
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }

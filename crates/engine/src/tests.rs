@@ -2257,6 +2257,8 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod turned_ball_parts_saved;
+
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
