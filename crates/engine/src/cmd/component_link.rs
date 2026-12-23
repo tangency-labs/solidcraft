@@ -4194,15 +4194,18 @@ fn inherit_faces(
 fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     let state = s.model.state();
     let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
-    if let Some(r) = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale) {
-        let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
-        made.into_iter().zip(slots).filter(|(name, _)| alive.contains(name.as_str())).collect()
-    } else {
-        let names: Vec<String> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
-        names.into_iter().zip(slots).collect()
-    }
+    made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
+}
+
+/// Every body the link feature `feature` made, a later feature's removals included, each with the
+/// slot of the linked body it came from. (Those still in the model when the feature has no result.)
+fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
+    let state = s.model.state();
+    let result = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale);
+    let bodies = result.map_or(&state.bodies, |r| &r.state.bodies);
+    let made: Vec<String> = bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
+    made.into_iter().zip(slots).collect()
 }
 
 /// Hides each body of a newly linked component whose source body the design saved hidden, as
@@ -6700,11 +6703,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
         // A linked STEP assembly's components and placements follow its file the same way.
         if !step_queue.is_empty() {
-            let state = s.model.state();
             for StepSync { slot, comp, feature, old, import, selected } in step_queue {
-                let made: Vec<&String> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| &b.name).collect();
-                let slots = doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
-                let built: std::collections::BTreeMap<usize, String> = slots.into_iter().zip(made.into_iter().cloned()).collect();
+                let built: std::collections::BTreeMap<usize, String> =
+                    made_body_slots(s, feature).into_iter().map(|(name, slot)| (slot, name)).collect();
                 let was = doc.clone();
                 let notes = super::file::import::sync_step_structure(&mut doc, comp, &old, &import, selected, &built)?;
                 let top_name = doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();

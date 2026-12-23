@@ -1382,6 +1382,56 @@ impl Made {
     }
 }
 
+/// The body of a selected import's kept tree, which is pruned to it, and how many products deep
+/// its own product is (the root: 1).
+fn selected_body(node: &StepNode, depth: usize) -> Option<(usize, usize)> {
+    if let Some(body) = node.bodies.first() {
+        return Some((*body, depth));
+    }
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    node.children.iter().find_map(|child| selected_body(child, depth + 1))
+}
+
+/// Was `root` the import's own component when a selected import last read its file, that is, had
+/// the file one root? The kept tree is pruned to the body's path, so the body says: it sits as
+/// many components below `top` as its product is deep in a file of several roots, and one fewer
+/// under a single root. `None` when the body says nothing (deleted, or moved out of the import).
+fn selected_root_was_top(doc: &Document, top: u64, old: &OldStep, root: &StepNode) -> Option<bool> {
+    let (body, depth) = selected_body(root, 1)?;
+    if old.skip.contains(&(body as u64)) {
+        return None;
+    }
+    let mut component = doc.body_components.get(old.names.get(body)?).copied().unwrap_or(top);
+    let mut levels = 0;
+    while component != top {
+        component = doc.components.iter().find(|c| c.id == component)?.parent;
+        levels += 1;
+        if levels > MAX_DEPTH {
+            return None;
+        }
+    }
+    Some(levels < depth)
+}
+
+/// Does `plan` put slot `inner` somewhere below slot `outer`?
+fn planned_below(plan: &Plan, outer: usize, inner: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![inner];
+    while let Some(slot) = todo.pop() {
+        for parent in plan.places.iter().filter(|p| p.slot == slot).filter_map(|p| p.parent) {
+            if parent == outer {
+                return true;
+            }
+            if seen.insert(parent) {
+                todo.push(parent);
+            }
+        }
+    }
+    false
+}
+
 fn same_placement(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6)
 }
@@ -1389,9 +1439,10 @@ fn same_placement(a: &Mat, b: &Mat) -> bool {
 /// Make the components and placements a linked STEP import made under `top` those a new insert
 /// of the file read now (`imp`) would make, `built` being the feature's bodies now, by body
 /// index. A part the file still has keeps its component and placements (and so its joints and
-/// what the design says of it). Placements and parts the file no longer has are removed, unless
-/// the design has features, components or placements of its own there. Returns what was removed
-/// or left, for warnings. A flattened import has no components and is left as it is.
+/// what the design says of it). Placements and parts the file no longer has are removed; a part
+/// where the design has features, components or placements of its own stays, placed. Returns
+/// what was removed or left, for warnings. A flattened import has no components and is left as
+/// it is.
 pub(crate) fn sync_step_structure(
     doc: &mut Document,
     top: u64,
@@ -1403,14 +1454,22 @@ pub(crate) fn sync_step_structure(
     let mut made = Made::default();
     let roots: Vec<&StepNode> = old.tree.iter().filter(|n| has_bodies(n, 0)).collect();
     let nodes: Vec<&StepNode> = match roots.as_slice() {
-        [root] if !selected || old.tree.len() == 1 => root.children.iter().collect(),
+        [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
         roots => roots.to_vec(),
     };
-    for node in nodes {
+    for node in &nodes {
         made.walk(doc, top, old, node, top, 0);
     }
     if made.products.is_empty() {
-        return Ok(Vec::new());
+        // No component holds a part: either the import made none, and is left as it is, or the
+        // design deleted every one (which skips their bodies), and the file's parts come back.
+        let mut below = Vec::new();
+        for node in &nodes {
+            collect_bodies(node, &mut below, 0);
+        }
+        if below.is_empty() || !below.iter().all(|b| old.skip.contains(b)) {
+            return Ok(Vec::new());
+        }
     }
     let plan = Plan::of(imp, selected);
     let grouped: BTreeSet<u64> = doc.rigid_group_of(top).map(|g| g.members.iter().copied().collect()).unwrap_or_default();
@@ -1490,7 +1549,8 @@ pub(crate) fn sync_step_structure(
                     && o.parent == parent
                     && match pass {
                         0 => there && (named || place.name.is_none()),
-                        1 => there,
+                        // By place alone, never one the user moved there.
+                        1 => there && made.as_filed(o),
                         2 => named,
                         _ => grouped.contains(&o.id) || made.as_filed(o),
                     }
@@ -1501,6 +1561,57 @@ pub(crate) fn sync_step_structure(
             }
         }
     }
+    let mut warnings = Vec::new();
+    // Placements the file no longer has go before new ones are added: where the file now nests two
+    // parts the other way round, the old placement would make the new one a component in itself.
+    let ours = |c: u64| c == top || made.products.contains_key(&c);
+    let slot_of = |c: u64| comps.iter().position(|x| *x == c);
+    let reversed = |o: &solidcraft_doc::Occurrence| {
+        slot_of(o.component).zip(slot_of(o.parent)).is_some_and(|(child, parent)| planned_below(&plan, child, parent))
+    };
+    let mut stale: BTreeSet<u64> = before
+        .iter()
+        .filter(|o| made.products.contains_key(&o.component) && ours(o.parent) && !claimed.contains(&o.id))
+        .filter(|o| grouped.contains(&o.id) || made.as_filed(o) || reversed(o))
+        .map(|o| o.id)
+        .collect();
+    // A part the file no longer has keeps a placement while it holds something of the design's
+    // own, or nothing would show it.
+    let dropped: BTreeSet<u64> = made.products.keys().copied().filter(|c| !taken.contains(c)).collect();
+    let mut holding: BTreeSet<u64> = BTreeSet::new();
+    loop {
+        let more: Vec<u64> = dropped
+            .iter()
+            .copied()
+            .filter(|c| !holding.contains(c))
+            .filter(|c| {
+                doc.features.iter().any(|f| f.component == *c)
+                    || doc.components.iter().any(|x| x.parent == *c && (!dropped.contains(&x.id) || holding.contains(&x.id)))
+                    || doc.occurrences.iter().any(|o| o.parent == *c && (!stale.contains(&o.id) || holding.contains(&o.component)))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        holding.extend(more);
+    }
+    for c in &holding {
+        if before.iter().any(|o| o.component == *c && !stale.contains(&o.id)) {
+            continue;
+        }
+        if let Some(o) = before.iter().find(|o| o.component == *c) {
+            stale.remove(&o.id);
+        }
+    }
+    let joints: Vec<(u64, String)> = doc.assembly.joints.iter().map(|j| (j.id, j.name.clone())).collect();
+    if !stale.is_empty() {
+        let gone: Vec<&str> = before.iter().filter(|o| stale.contains(&o.id)).map(|o| o.name.as_str()).collect();
+        warnings.push(format!("the linked file no longer has these placements, so they were removed: {}", gone.join(", ")));
+        doc.remove_pattern_seeds(&stale)?;
+        doc.remove_occurrences(&stale);
+        names = PlacementNames::new(&doc.occurrences);
+    }
+
     let mut new_members: Vec<u64> = Vec::new();
     for (place, a) in plan.places.iter().zip(&at) {
         let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
@@ -1530,23 +1641,6 @@ pub(crate) fn sync_step_structure(
         group.members.extend(new_members);
     }
 
-    let mut warnings = Vec::new();
-    // Placements the file no longer has.
-    let ours = |c: u64| c == top || made.products.contains_key(&c);
-    let stale: BTreeSet<u64> = before
-        .iter()
-        .filter(|o| made.products.contains_key(&o.component) && ours(o.parent) && !claimed.contains(&o.id))
-        .filter(|o| grouped.contains(&o.id) || made.as_filed(o))
-        .map(|o| o.id)
-        .collect();
-    let joints: Vec<(u64, String)> = doc.assembly.joints.iter().map(|j| (j.id, j.name.clone())).collect();
-    if !stale.is_empty() {
-        let gone: Vec<&str> = before.iter().filter(|o| stale.contains(&o.id)).map(|o| o.name.as_str()).collect();
-        warnings.push(format!("the linked file no longer has these placements, so they were removed: {}", gone.join(", ")));
-        doc.remove_pattern_seeds(&stale)?;
-        doc.remove_occurrences(&stale);
-    }
-
     // Each body to its part's component, in that component's frame.
     let ownable = |doc: &Document, name: &str| doc.body_components.get(name).is_none_or(|c| ours(*c) || comps.contains(c));
     for (b, name) in built {
@@ -1574,7 +1668,7 @@ pub(crate) fn sync_step_structure(
     doc.forget_bodies(&gone);
 
     // Parts the file no longer has, parts inside before what holds them.
-    let mut dropped: Vec<u64> = made.products.keys().copied().filter(|c| !taken.contains(c)).collect();
+    let mut dropped: Vec<u64> = dropped.into_iter().collect();
     let depth = |doc: &Document, mut c: u64| {
         let mut n = 0;
         while n <= MAX_DEPTH {
