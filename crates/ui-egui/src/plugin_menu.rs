@@ -1569,6 +1569,8 @@ pub(crate) struct EntryDialog {
     /// Run was pressed while the dialog hook's values for the form were still to come: it runs
     /// once they are in ([`run_settled`]).
     run_when_settled: bool,
+    /// The [`Self::error`] already scrolled into view: a long form can hide the line it is on.
+    error_seen: Option<String>,
     pub(crate) error: Option<String>,
     /// A read entry's result, as indented JSON.
     pub(crate) result: Option<String>,
@@ -1990,6 +1992,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         running: None,
         hook,
         run_when_settled: false,
+        error_seen: None,
         error: None,
         result: None,
         opens,
@@ -4030,6 +4033,9 @@ fn body(
         render(ui, [ToolField::status("running", tr!(app, "ui.plugin_dialog_running"))]);
     } else if let Some(error) = &dialog.error {
         render(ui, [ToolField::error_status("plugin_error", error)]);
+        if dialog.error_seen.as_ref() != Some(error) {
+            ui.scroll_to_cursor(Some(egui::Align::Max));
+        }
     } else if let Some(why) = why_not
         && dialog.fields.is_some()
         // Said at its field already; a message for no drawn field (an edit form's check of
@@ -4043,6 +4049,7 @@ fn body(
     {
         render(ui, [ToolField::status("cannot_run", why)]);
     }
+    dialog.error_seen.clone_from(&dialog.error);
     if let Some(result) = &dialog.result {
         render(
             ui,

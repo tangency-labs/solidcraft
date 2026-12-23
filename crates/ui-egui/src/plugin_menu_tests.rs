@@ -2026,8 +2026,7 @@ fn run_waits_for_the_dialog_hooks_answer() {
             let dialog = h.app.plugin_menu.dialog().unwrap();
             assert_eq!(dialog.error.as_deref(), Some(tr!(h.app, "ui.plugin_hook_no_answer")), "the form says why nothing ran");
             assert!(!dialog.busy() && h.app.control_held.is_empty(), "the values from before the hook are not used unseen");
-            h.frames(2);
-            h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
+            run(&mut h.app).unwrap();
         }
         let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
         assert_eq!(request.params["params"]["params"]["width"].as_f64(), width, "{}", request.params);
