@@ -760,8 +760,9 @@ fn a_wall_moves_and_drafts_after_a_curvature_corner_in_a_pocket() {
 
 /// A face the curvature corner does touch, the pocket's floor or its wall at x = 45, cannot be
 /// moved: the rounds on it would have to be taken off and put back, and only a circular section
-/// is. Offset Face and Draft say so, Transform Face that the offset is refused, as 0.70.0 did
-/// with its fitted corner, and the design is left as it was.
+/// is. Offset Face and Draft say so, Transform Face that the face can't be moved by this amount.
+/// 0.70.0 refused the same four with its fitted corner (Transform Face in other words, reworded by
+/// #36754). The design is left as it was.
 #[test]
 fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
     let mut s = pocket_corner_rounded();
@@ -771,7 +772,7 @@ fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
         ("solid.offset_face", json!({"body": "Body1", "faces": [floor], "distance": -1}), "to put it back"),
         ("solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 1}), "to put it back"),
         ("solid.draft", json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}), "to put it back"),
-        ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "the offset is refused"),
+        ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "the face can't be moved by this amount"),
     ] {
         let said = s.execute(command, &params).expect_err("a face the rounds roll on").to_string();
         eprintln!("{command} {params}: {said}");
