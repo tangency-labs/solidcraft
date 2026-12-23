@@ -271,12 +271,11 @@ fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work:
     let mut lying = Vec::new();
     for (k, (i, a, own)) in flat.iter().enumerate() {
         for (j, b, other) in flat.iter().skip(k + 1) {
-            if i == j || a.z.cross(b.z).len() > 1e-9 {
+            if i == j {
                 continue;
             }
             // The other panel's two faces, as depths from this one's surface.
-            let s0 = (b.shift - a.shift).dot(a.z);
-            let s1 = s0 + f.t * b.z.dot(a.z);
+            let Some([s0, s1]) = cad_geom::plane_geom::slab_depths((a.shift, a.z), (b.shift, b.z), f.t) else { continue };
             if (s0.min(s1) - f.t).abs() > ONE_FACE && s0.max(s1).abs() > ONE_FACE {
                 continue;
             }

@@ -287,6 +287,20 @@ pub fn gap_to_plane(
     on_plane.is_finite().then_some((h.abs(), on_plane, v))
 }
 
+/// How deep the two faces of a flat slab lie along the normal of `plane`, each plane a point on it
+/// and its unit normal: first the slab's own plane, then the face `thickness` on along its normal.
+/// `None` where the slab leans from the plane by more than 1e-9 (the sine of the angle).
+#[must_use]
+pub fn slab_depths(plane: (Vec3, Vec3), slab: (Vec3, Vec3), thickness: f64) -> Option<[f64; 2]> {
+    let (at, normal) = plane;
+    let (on, along) = slab;
+    if normal.cross(along).len() > 1e-9 {
+        return None;
+    }
+    let near = (on - at).dot(normal);
+    Some([near, near + thickness * along.dot(normal)])
+}
+
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
 /// points within 1e-9 of each other, relative to how far from the origin they lie, and the
 /// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
@@ -989,5 +1003,21 @@ mod same_cut_tests {
         assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
         assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
         assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_depths_of_a_slab_on_a_plane_turned_and_leaning() {
+        let floor = (Vec3::new(5.0, -3.0, 2.0), Vec3::Z);
+        // 2 mm above the plane, 1.5 mm on along its normal, wherever the points lie
+        let on = Vec3::new(40.0, 7.0, 4.0);
+        assert_eq!(slab_depths(floor, (on, Vec3::Z), 1.5), Some([2.0, 3.5]));
+        // turned over, its thickness runs back towards the plane
+        assert_eq!(slab_depths(floor, (on, -Vec3::Z), 1.5), Some([2.0, 0.5]));
+        assert_eq!(slab_depths(floor, (on, Vec3::X), 1.5), None);
     }
 }
