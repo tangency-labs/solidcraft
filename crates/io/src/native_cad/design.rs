@@ -1,7 +1,8 @@
 //! A FreeCAD design's history rebuilt as SolidCraft features: its sketches, the operations that
 //! use them (Pad, Pocket, Revolution, Groove, Fillet, Chamfer) and the bodies they build. A body
 //! that starts from another object's shape (a BaseFeature) starts from that shape as the file
-//! stores it, an Import feature, and its later features are rebuilt on it.
+//! stores it, an Import feature, and its later features are rebuilt on it; the object it copies
+//! is left out when the file hides it.
 //!
 //! cadmpeg decodes the file at full depth into its neutral model (CADIR 11); this module reads
 //! that model's design arenas through their serialised (wire) form, which is stable for a pinned
@@ -221,6 +222,17 @@ impl NotRebuilt {
     }
 }
 
+/// Whether `stored`, the shape a file stores for feature `name`, is one solid, which a body can
+/// start from; else why not.
+pub(super) fn one_solid(name: &str, stored: &solidcraft_kernel::ImportRecords) -> Result<(), String> {
+    match stored.bodies.as_slice() {
+        [] => Err(format!("{name}: its stored shape could not be read")),
+        [shape] if shape.brep.is_some() && !shape.is_open() => Ok(()),
+        [_] => Err(format!("{name}: a copied shape that is not a solid is not rebuilt yet")),
+        more => Err(format!("{name}: a copied shape of {} bodies is not rebuilt yet", more.len())),
+    }
+}
+
 /// The design's history rebuilt as features. `file` is the name of the FreeCAD file, which the
 /// Import feature of a body's base shape shows.
 pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, String> {
@@ -245,6 +257,14 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
         let body = object.and_then(|o| arenas.bodies.get(&format!("fcstd:design:feature#{o}"))).map(|(_, key)| key);
         Some(body.and_then(|k| arenas.placements.get(k)).map_or(p, |m| apply(m, p)))
     };
+    // The objects PartDesign bodies start from: what each body's BaseFeature copies.
+    let copied: std::collections::HashSet<&str> = arenas
+        .features
+        .iter()
+        .filter(|feature| s(feature, "id").is_some_and(|id| arenas.bodies.contains_key(id)))
+        .filter_map(|feature| operation(feature).filter(|(kind, _)| *kind == "extract"))
+        .flat_map(|(_, v)| picked_features(v.get("source")))
+        .collect();
     let mut stops = NotRebuilt::default();
     for feature in &arenas.features {
         let id = s(feature, "id").unwrap_or_default();
@@ -259,6 +279,12 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
         // A PartDesign body's copy of another object's shape, not turned inside out: its
         // BaseFeature.
         let base = kind == "extract" && body.is_some() && v.get("reversed").and_then(Value::as_bool) != Some(true);
+        // An object a body starts from a copy of, hidden in the file (FreeCAD shows the body in
+        // its place): it makes no body, as the file's solids come in without its hidden shapes.
+        if body.is_none() && copied.contains(id) && arenas.stored.hidden(id) {
+            b.warnings.push(format!("{name}: hidden in FreeCAD, where a body starts from a copy of it; left out"));
+            continue;
+        }
         if !suppressed && !rebuilds(kind, linked, base) {
             stops.feature(tag, kind, &name);
             continue;
@@ -455,16 +481,10 @@ impl Builder {
         if self.bodies.contains_key(body) {
             return Err(format!("{name}: a copied shape after its body's first solid is not rebuilt yet"));
         }
-        let stored = arenas.stored.get(id).ok_or_else(|| format!("{name}: the file stores no shape for it"))?;
-        match stored.bodies.as_slice() {
-            [] => return Err(format!("{name}: its stored shape could not be read")),
-            [shape] if shape.brep.is_some() && !shape.is_open() => {}
-            [_] => return Err(format!("{name}: a copied shape that is not a solid is not rebuilt yet")),
-            more => return Err(format!("{name}: a copied shape of {} bodies is not rebuilt yet", more.len())),
-        }
+        let mut records = arenas.stored.after(id).ok_or_else(|| format!("{name}: the file stores no shape for it"))?;
+        one_solid(name, &records)?;
         let object = arenas.placements.get(short(id)).copied().unwrap_or(IDENTITY);
         let placed = solidcraft_doc::mat_mul(&column_major(&self.frame), &column_major(&object));
-        let mut records = stored.clone();
         for shape in &mut records.bodies {
             let at = shape.placement.map_or(placed, |own| solidcraft_doc::mat_mul(&placed, &own));
             shape.placement = (at != solidcraft_doc::IDENTITY).then_some(at);

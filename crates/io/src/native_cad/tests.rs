@@ -38,9 +38,11 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
-/// A PartDesign body that starts from a BaseFeature, a copy of the 40 × 20 × 10 mm Part box
-/// "Blank": a 10 × 10 mm square padded 25 mm through the base, and a 6 mm circle pocketed 4 mm
-/// into the top of the base (`fixtures/make_based_fcstd.py`, FreeCAD 1.0.0).
+/// Two PartDesign bodies that each start from a BaseFeature, a copy of a Part box, saved from
+/// FreeCAD's window: "Bracket" copies the hidden 40 × 20 × 10 mm box "Blank", with a 10 × 10 mm
+/// square padded 25 mm through the base and a 6 mm circle pocketed 4 mm into its top; "Stock"
+/// holds only its BaseFeature, a copy of the shown 10 × 10 × 30 mm box "Bar"
+/// (`fixtures/make_based_fcstd.py`, FreeCAD 1.0.0).
 const BASED_FCSTD: &[u8] = include_bytes!("fixtures/based.FCStd");
 
 /// STEP text, which these importers refuse.
@@ -571,7 +573,7 @@ fn detects_freecad_from_contents() {
 /// The history rebuild reads hostile files without a panic.
 #[test]
 fn hostile_freecad_history_never_panics() {
-    for good in [BRACKET_FCSTD, KNOB_FCSTD] {
+    for good in [BRACKET_FCSTD, KNOB_FCSTD, BASED_FCSTD] {
         for i in (0..good.len()).step_by((good.len() / 40).max(1)) {
             let mut b = good.to_vec();
             b[i] ^= 0x5a;
@@ -598,28 +600,44 @@ fn freecad_patterns_and_mirrors_rebuild() {
     assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
 }
 
+/// `m` has `volume` (mm³) and the bounding box from `lo` to `hi` (mm).
+fn measures(m: &solidcraft_kernel::BodyMeasure, volume: f64, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let (a, b) = (m.bbox.min, m.bbox.max);
+    (m.volume - volume).abs() < 0.05 && [a.x, a.y, a.z, b.x, b.y, b.z].iter().zip(lo.iter().chain(&hi)).all(|(got, want)| (got - want).abs() < 1e-6)
+}
+
 /// A body that starts from a BaseFeature: the base comes in as the solid the file stores for it,
-/// an Import feature, and the pad and the pocket after it are rebuilt on that solid. The body
-/// has the volume FreeCAD built (8000 + 1500 − 36π mm³) where FreeCAD puts it, 30 mm along y,
-/// beside the box the base copies (8000 mm³).
+/// an Import feature, and the pad and the pocket after it are rebuilt on that solid. "Bracket"
+/// has the volume FreeCAD built (8000 + 1500 − 36π mm³) where FreeCAD puts it, 30 mm along y.
+/// "Stock", whose BaseFeature is its last feature, is the 3000 mm³ copy of "Bar" at (60, 30, 0),
+/// beside "Bar" itself. The hidden box "Blank", which "Bracket" copies, is left out with a
+/// warning, as the file's solids come in without it.
 #[test]
 fn freecad_features_rebuild_on_a_base_feature() {
     let d = native_cad_design(BASED_FCSTD, "based.FCStd").unwrap();
     let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["BaseFeature", "PostSketch", "Pad", "HoleSketch", "Pocket", "Blank"]);
-    assert_eq!(types(&d), ["BaseFeature", "Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "BoxFeature"]);
+    assert_eq!(names, ["BaseFeature", "PostSketch", "Pad", "HoleSketch", "Pocket", "BaseFeature001", "Bar"]);
+    assert_eq!(types(&d), ["BaseFeature", "Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "BaseFeature", "BoxFeature"]);
     assert_eq!(d.doc.features[0].body_names, ["Bracket"], "the base makes the body FreeCAD calls Bracket");
+    assert_eq!(d.doc.features[5].body_names, ["Stock"]);
     assert!(matches!(&d.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "based.FCStd"));
-    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
-    let m = measured(&d);
-    assert_eq!(m.len(), 2);
-    let expected = 9500.0 - 36.0 * std::f64::consts::PI;
-    assert!((m[0].volume - expected).abs() < 0.05, "volume {}", m[0].volume);
-    let (lo, hi) = (m[0].bbox.min, m[0].bbox.max);
-    for (got, want) in [(lo.x, 0.0), (lo.y, 30.0), (lo.z, 0.0), (hi.x, 40.0), (hi.y, 50.0), (hi.z, 25.0)] {
-        assert!((got - want).abs() < 1e-6, "{:?}", m[0].bbox);
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    // The base alone is the box the BaseFeature copies, where the body puts it: not the body's
+    // finished shape, which the pad and the pocket would leave as it is.
+    let mut alone = d.doc.clone();
+    for f in alone.features.iter_mut().skip(1) {
+        f.suppressed = true;
     }
-    assert!((m[1].volume - 8000.0).abs() < 1e-6, "volume {}", m[1].volume);
+    let base = design::evaluate(&alone).unwrap();
+    assert_eq!(base.len(), 1);
+    let base = solidcraft_kernel::measure(&base[0]).unwrap();
+    assert!(measures(&base, 8000.0, [0.0, 30.0, 0.0], [40.0, 50.0, 10.0]), "{base:?}");
+    let m = measured(&d);
+    assert_eq!(m.len(), 3, "{m:?}");
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    assert!(m.iter().any(|b| measures(b, bracket, [0.0, 30.0, 0.0], [40.0, 50.0, 25.0])), "Bracket: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 30.0, 0.0], [70.0, 40.0, 30.0])), "Stock: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 0.0, 0.0], [70.0, 10.0, 30.0])), "Bar: {m:?}");
 }
 
 /// A history that cannot be rebuilt says every feature type that stops it, each with its
@@ -656,6 +674,46 @@ fn every_feature_type_that_is_not_rebuilt_is_named() {
     history.features.extend([feature("Pad001", "extrude"), feature("Hole", "hole"), feature("Pad002", "extrude")]);
     let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
     assert_eq!(e, "Pad001: no profile; Hole: FreeCAD feature (hole) is not rebuilt yet");
+    // A feature that is not rebuilt after a base feature that is.
+    let mut history = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    history.features.push(feature("Hole", "hole"));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Hole: FreeCAD feature (hole) is not rebuilt yet");
+}
+
+/// A body starts from its base only when the file stores one solid for the base, and the base is
+/// the body's first solid. What else is refused, saying why.
+#[test]
+fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
+    let based = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    let solid = based.stored.after("fcstd:design:feature#BaseFeature").unwrap();
+    assert_eq!(design::one_solid("Base", &solid), Ok(()));
+    let mut none = solid.clone();
+    none.bodies.clear();
+    assert_eq!(design::one_solid("Base", &none).unwrap_err(), "Base: its stored shape could not be read");
+    let mut two = solid.clone();
+    two.bodies.extend(solid.bodies.first().cloned());
+    assert_eq!(design::one_solid("Base", &two).unwrap_err(), "Base: a copied shape of 2 bodies is not rebuilt yet");
+    let mut open = solid.clone();
+    open.bodies[0].sheet = true;
+    assert_eq!(design::one_solid("Base", &open).unwrap_err(), "Base: a copied shape that is not a solid is not rebuilt yet");
+
+    let copy = |name: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": "extract", "value": {}}}})
+    };
+    // A second copy in the body, after the base.
+    let mut history = based.clone();
+    history.features.insert(1, copy("Later"));
+    history.bodies.insert("fcstd:design:feature#Later".to_string(), ("Bracket".to_string(), "Body".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Later: a copied shape after its body's first solid is not rebuilt yet");
+    // A copy that starts another body, for which the file stores no shape.
+    let mut history = based;
+    history.features.push(copy("Lone"));
+    history.bodies.insert("fcstd:design:feature#Lone".to_string(), ("Other".to_string(), "Other".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Lone: the file stores no shape for it");
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;
