@@ -5537,11 +5537,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
-    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceExtrude { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.extrude"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
@@ -5589,25 +5590,34 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             swapped_revolve_to = true;
         }
     }
-    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
-    if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceSweep { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.sweep"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
-    if let FeatureKind::SurfaceLoft { faced, .. } = &old.kind
+    if let FeatureKind::SurfaceLoft { faced, omit_construction, .. } = &old.kind
         && cid == "surface.loft"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
+    }
+    if let FeatureKind::SurfaceBoundary { omit_construction, .. } = &old.kind
+        && cid == "surface.boundary"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
     // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
     // the sections, so it carries over whatever they become.

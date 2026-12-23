@@ -722,7 +722,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, measured_spacing, omit_construction, .. } => {
             let mut found = Vec::with_capacity(sections.len());
             for (i, sec) in sections.iter().enumerate() {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
@@ -731,7 +731,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                     ));
                 }
                 let raw = super::surface::loft_section_sketch(doc, st, sec)?;
-                let section = super::surface::planar_loft_section_in(doc, raw, component, sec);
+                let section = super::surface::planar_loft_section_in(doc, raw, component, sec, *omit_construction);
                 found.push(section.map_err(|e| super::surface::in_loft_section(e, i, raw))?);
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();

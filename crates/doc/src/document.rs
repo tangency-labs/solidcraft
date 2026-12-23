@@ -4019,6 +4019,10 @@ pub enum FeatureKind {
         /// are. Designs saved before keep a wall per span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the walls. New features save it. Designs saved before
+        /// have none, and still build a wall from a construction curve that was picked by name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
@@ -4091,6 +4095,10 @@ pub enum FeatureKind {
         /// stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the walls. New features save it. Designs saved before
+        /// have none, and still turn a construction curve that was picked by name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// A surface body swept along a chain of sketch curves from open curve chains and the
     /// boundaries of profiles: walls only, no caps.
@@ -4142,6 +4150,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the profile. The path and the guide rails are
+        /// followed either way. New features save it. Designs saved before have none, and still
+        /// sweep a construction curve that was picked as a profile curve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.
@@ -4206,6 +4219,11 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// Leave construction curves out of every planar section. A body's edges and a 3D wire
+        /// are not construction. New features save it. Designs saved before have none, and still
+        /// loft a construction curve that was picked in a section.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4396,6 +4414,10 @@ pub enum FeatureKind {
         /// The stations every boundary carries.
         #[serde(default = "boundary_samples")]
         samples: usize,
+        /// Leave construction curves out: one cannot be a side of the patch. New features save
+        /// it. Designs saved before have none, and still build a side from a construction curve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// One surface through a curve network (`surface.boundary` with `u` and `v`, issue #763): the
     /// curves `u` run one way (two or more: the surface lofts through them) and `v` cross them the

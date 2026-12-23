@@ -682,8 +682,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             st.bodies.push(ModelBody::new(name, made, f.id));
             Ok(())
         }
-        FeatureKind::SurfaceBoundary { sketch, curves, orders, crown, samples } => {
+        FeatureKind::SurfaceBoundary { sketch, curves, orders, crown, samples, omit_construction } => {
             let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
+            let (curves, orders) = boundary_curves(&ss, curves, orders, *omit_construction)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
             // A crown raises its middle as Patch's crown raises a fitted patch's, on the same edges
@@ -898,7 +899,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, whole_curves } => {
+        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, whole_curves, omit_construction } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
                 return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
@@ -926,7 +927,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // offset); the walls lean from there to the far end.
                 let d = val(vals, &extent.distance, Kind::Length)?;
                 let reach = if extent.direction == crate::Direction::Negative { -d } else { d };
-                let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves)?;
+                let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves, *omit_construction)?;
                 let mut notes = Vec::new();
                 let corners = regions
                     .iter()
@@ -943,7 +944,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
                 return Ok(());
             }
-            let chains = sheet_chains(&ss, profiles.as_ref(), curves)?;
+            let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
             let body = match extent.to {
                 Some(to) => sheet_to_object(doc, vals, f, st, &ss, &chains, extent, to.0, off, *whole_curves)?,
                 None if *to_next => sheet_to_next(doc, f, st, &ss, &chains, extent, off, *whole_curves)?,
@@ -956,7 +957,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
             Ok(())
         }
-        FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface, whole_curves } => {
+        FeatureKind::SurfaceRevolve {
+            sketch,
+            profiles,
+            curves,
+            axis,
+            angle,
+            angle2,
+            symmetric,
+            faced,
+            stays_surface,
+            whole_curves,
+            omit_construction,
+        } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let (o, d) = revolve_axis(
                 Some(doc),
@@ -983,7 +996,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 (None, true) => (-a / 2.0, a),
                 (None, false) => (0.0, a),
             };
-            let chains = sheet_chains(&ss, profiles.as_ref(), curves)?;
+            let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
             let body = if *faced && *whole_curves {
                 let one = one_curve(&ss);
                 kernel::revolve_sheet_whole_curves(&ss.plane, &chains, o, d, start, sweep, &|s, t| one.joins(s, t))?
@@ -1060,6 +1073,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             spline_as_samples,
             stays_surface,
             whole_curves,
+            omit_construction,
         } => {
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
@@ -1068,7 +1082,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // `edge_path_segments` reads the path's body (#31386).
                 let profile = super::sketch_in_feature_frame(doc, ss, f.component)?;
                 let ss = &profile;
-                let chains = sheet_chains(ss, profiles.as_ref(), curves)?;
+                let chains = sheet_chains(ss, profiles.as_ref(), curves, *omit_construction)?;
                 // The path runs on from the end nearest the middle of the curves.
                 let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -1092,7 +1106,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let mapped = path_in_frame(doc, ps, f.component)?;
             let ps = mapped.as_ref();
-            let chains = sheet_chains(ss, profiles.as_ref(), curves)?;
+            let chains = sheet_chains(ss, profiles.as_ref(), curves, *omit_construction)?;
             // The path runs on from the end nearest the middle of the curves.
             let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
             let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -1137,6 +1151,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             sampled_sections,
             rails_leaning,
             measured_spacing,
+            omit_construction,
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
@@ -1180,7 +1195,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut joins = Vec::with_capacity(sections.len());
                 for (i, sec) in sections.iter().enumerate() {
                     let raw = loft_section_sketch(doc, st, sec)?;
-                    let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
+                    let (ss, chain) = planar_loft_section(doc, raw, f, sec, *omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
                     joins.push(section_joins(&ss, &chain));
                     secs.push((ss.plane, chain));
                     sketches.push(ss);
@@ -1200,7 +1215,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // before that, with no rails, keeps its sampled blend (`sampled_sections`), so what
             // refers to its faces and edges still finds them; closed sections the blend never
             // built, so they are lofted exactly however the loft was saved.
-            let space = if in_space && sketch_only && *continuity == [G0, G0] { Some(space_loft_sections(doc, st, f, sections)?) } else { None };
+            let space = if in_space && sketch_only && *continuity == [G0, G0] {
+                Some(space_loft_sections(doc, st, f, sections, *omit_construction)?)
+            } else {
+                None
+            };
             let closed = space.as_ref().is_some_and(|(secs, _)| secs.iter().any(kernel::space_loft_section_closed));
             let space_exact = space.is_some() && (!rails.is_empty() || !*sampled_sections || closed);
             let tangent_end = match *continuity {
@@ -1245,7 +1264,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // answer, the blend still builds them, saying why. A stop is passed on.
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
-                        loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                        loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
                         append_warning(
                             warning,
                             format!(
@@ -1262,7 +1281,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Ok(());
             }
             if !plain && tangent_end.is_none() {
-                loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
@@ -1271,7 +1290,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut joins = Vec::with_capacity(sections.len());
             for (i, sec) in sections.iter().enumerate() {
                 let raw = loft_section_sketch(doc, st, sec)?;
-                let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
+                let (ss, chain) = planar_loft_section(doc, raw, f, sec, *omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
                 joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
@@ -1282,7 +1301,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if !pair.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
                     // Open sections still use the frame construction. A closed pair,
                     // on the other hand, must never be rebuilt from sampled points.
-                    loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                    loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
                 }
@@ -2661,18 +2680,90 @@ pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, co
     Ok((!crate::is_identity(&m)).then_some(m))
 }
 
+/// Why a pick of curves built nothing when every one of them is construction geometry.
+const CONSTRUCTION_ONLY: &str = "nothing was built: every picked curve is construction geometry, and a construction curve does not become a surface";
+
+/// Why a boundary was not built when one of its sides is construction geometry. Dropping that
+/// side would pair the ones that remain into a different patch, so the boundary is refused.
+const CONSTRUCTION_BOUNDARY: &str = "nothing was built: a construction curve does not become a surface, so it cannot be a side of this boundary";
+
+/// The curves a surface feature will build from. With `omit`, a planar construction curve is
+/// left out. An unknown id and a 3D wire stay, so the chain builder still reports a missing
+/// curve the way it does when construction curves are kept.
+struct CurvePick {
+    ids: Vec<String>,
+    /// Every named curve exists on the sketch and is construction geometry.
+    all_construction: bool,
+}
+
+fn curve_pick(ss: &SolvedSketch, ids: &[String], omit: bool) -> CurvePick {
+    if !omit {
+        return CurvePick { ids: ids.to_vec(), all_construction: false };
+    }
+    let mut kept = Vec::new();
+    let mut construction = 0;
+    let mut other = 0;
+    for id in ids {
+        match ss.sketch.curve_index(id) {
+            Some(ci) if ss.sketch.curves.get(ci).is_some_and(|curve| curve.construction) => construction += 1,
+            _ => {
+                other += 1;
+                kept.push(id.clone());
+            }
+        }
+    }
+    CurvePick { ids: kept, all_construction: construction > 0 && other == 0 }
+}
+
+fn no_surface_curves(pick: &CurvePick) -> DocError {
+    if pick.all_construction { DocError::Invalid(CONSTRUCTION_ONLY.into()) } else { DocError::Invalid("pick the profiles or curves".into()) }
+}
+
+/// The curves of one loft section after construction curves are left out. A section that names
+/// only those has nothing to loft.
+fn section_curve_ids(ss: &SolvedSketch, curves: &[String], omit: bool) -> Result<Vec<String>> {
+    let pick = curve_pick(ss, curves, omit);
+    if pick.all_construction {
+        return Err(DocError::Invalid(CONSTRUCTION_ONLY.into()));
+    }
+    Ok(pick.ids)
+}
+
+/// The curves and orders of a boundary loop. Construction curves are not sides of a new
+/// boundary: a loop of only those says so, and a loop that mixes them in is refused rather than
+/// rebuilt from the sides that remain.
+fn boundary_curves<'a>(
+    ss: &SolvedSketch,
+    curves: &'a [String],
+    orders: &'a [kernel::Continuity],
+    omit: bool,
+) -> Result<(&'a [String], &'a [kernel::Continuity])> {
+    if !omit {
+        return Ok((curves, orders));
+    }
+    let pick = curve_pick(ss, curves, true);
+    if pick.all_construction {
+        return Err(DocError::Invalid(CONSTRUCTION_ONLY.into()));
+    }
+    if pick.ids.len() != curves.len() {
+        return Err(DocError::Invalid(CONSTRUCTION_BOUNDARY.into()));
+    }
+    Ok((curves, orders))
+}
+
 /// What a surface builder sweeps: the boundary loops of the picked profiles, then the picked
-/// curves chained end to end.
-fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Vec<Seg2>>> {
+/// curves chained end to end. With `omit_construction`, a construction curve is left out.
+fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String], omit_construction: bool) -> Result<Vec<Vec<Seg2>>> {
+    let pick = curve_pick(ss, curves, omit_construction);
     let mut chains: Vec<Vec<Seg2>> = Vec::new();
     if let Some(sel) = profiles {
         for r in solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?) {
             chains.extend(std::iter::once(r.outer).chain(r.holes).map(|lp| lp.segs));
         }
     }
-    chains.extend(curve_chains(ss, curves)?);
+    chains.extend(curve_chains(ss, &pick.ids)?);
     if chains.is_empty() {
-        return Err(DocError::Invalid("pick the profiles or curves".into()));
+        return Err(no_surface_curves(&pick));
     }
     Ok(chains)
 }
@@ -2680,12 +2771,13 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
 /// What a tapered surface extrude sweeps: the picked profiles, then each chain of the picked
 /// curves as a profile of its own. A chain that does not close is refused: its wall would have no
 /// inside to lean from.
-fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Region2>> {
+fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String], omit_construction: bool) -> Result<Vec<Region2>> {
+    let pick = curve_pick(ss, curves, omit_construction);
     let mut regions: Vec<Region2> = Vec::new();
     if let Some(sel) = profiles {
         regions.extend(solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?));
     }
-    for chain in curve_chains(ss, curves)? {
+    for chain in curve_chains(ss, &pick.ids)? {
         if !chain.first().zip(chain.last()).is_some_and(|(first, last)| chain_ends_meet(first.start(), last.end())) {
             return Err(DocError::Invalid(
                 "a taper needs a closed profile: the picked curves do not close into a loop (extrude them without a taper, or close them)".into(),
@@ -2694,7 +2786,7 @@ fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curve
         regions.push(Region2 { outer: cad_values::Loop2 { segs: chain }, holes: Vec::new() });
     }
     if regions.is_empty() {
-        return Err(DocError::Invalid("pick the profiles or curves".into()));
+        return Err(no_surface_curves(&pick));
     }
     Ok(regions)
 }
@@ -2802,18 +2894,30 @@ pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
 }
 
 /// A planar section before any sampling, in the consuming loft's component frame.
-fn planar_loft_section(doc: &Document, raw: &SolvedSketch, f: &Feature, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
-    planar_loft_section_in(doc, raw, f.component, sec)
+fn planar_loft_section(
+    doc: &Document,
+    raw: &SolvedSketch,
+    f: &Feature,
+    sec: &SheetSection,
+    omit_construction: bool,
+) -> Result<(SolvedSketch, Vec<Seg2>)> {
+    planar_loft_section_in(doc, raw, f.component, sec, omit_construction)
 }
 
 /// [`planar_loft_section`] for a loft in `component`.
-pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, component: u64, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
+pub(super) fn planar_loft_section_in(
+    doc: &Document,
+    raw: &SolvedSketch,
+    component: u64,
+    sec: &SheetSection,
+    omit_construction: bool,
+) -> Result<(SolvedSketch, Vec<Seg2>)> {
     let ss = sketch_in_feature_frame(doc, raw, component)?;
     let profiles = match (&sec.profiles, sec.curves.is_empty()) {
         (None, true) => Some(&ProfileSel::All),
         (p, _) => p.as_ref(),
     };
-    let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
+    let mut chains = sheet_chains(&ss, profiles, &sec.curves, omit_construction)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else {
         // One profile and nothing else is more than one chain only by its holes.
         if let (Some(sel), true) = (profiles, sec.curves.is_empty())
@@ -2870,6 +2974,7 @@ fn loft_blend(
     continuity: [kernel::Continuity; 2],
     crown: [f64; 2],
     doc: &Document,
+    omit_construction: bool,
 ) -> Result<()> {
     /// One section: a chain of sketch curves (in its plane, or of a 3D sketch) as its points in
     /// space, or a body's edge chain.
@@ -2897,12 +3002,13 @@ fn loft_blend(
                 return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+            let ids = section_curve_ids(raw, &sec.curves, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
+            let path = path_points(&curves_in(mapped.as_ref(), &ids), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
                 .and_then(|path| path.ok_or_else(loft_section_chain_error))
                 .map_err(|e| in_loft_section(e, i, raw))?;
             kernel::point_path_points(&path)
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
         };
         centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -2977,6 +3083,7 @@ fn space_loft_sections(
     st: &ModelState,
     f: &Feature,
     sections: &[SheetSection],
+    omit_construction: bool,
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
@@ -2987,13 +3094,14 @@ fn space_loft_sections(
                 return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+            let ids = section_curve_ids(raw, &sec.curves, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
+            let path = path_points(&curves_in(mapped.as_ref(), &ids), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
                 .and_then(|path| path.ok_or_else(loft_section_chain_error))
                 .map_err(|e| in_loft_section(e, i, raw))?;
             secs.push(kernel::SpaceLoftSection::Space(path));
             joins.push(Vec::new());
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
             joins.push(section_joins(&ss, &chain));
             secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
         }

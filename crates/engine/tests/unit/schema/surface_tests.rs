@@ -553,6 +553,7 @@ fn surface_loft_contract_and_reply() {
             "faced",
             "leave",
             "name",
+            "omit_construction",
             "participants",
             "rail_fit",
             "rails",
