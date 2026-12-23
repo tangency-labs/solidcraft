@@ -3426,6 +3426,72 @@ fn a_torus_seam_stays_off_a_branch_at_the_outside_of_the_bend() {
     }
 }
 
+/// A torus band (ring radius 10, tube radius 6) between the tube circle at u = 90° and a rim
+/// that runs round the tube at u = 170°, save from v = 0 to 90°, where it steps back to 150°
+/// along the circles about the axis at those two tube angles. The vertices at (170°, 0) and
+/// (90°, 0) line up, but a seam between them runs along the step: it starts at u = 150° instead.
+///
+/// The area is r ∫∫ (R + r cos v) du dv: the whole band, 6 · (4π/9) · 20π, less the step's
+/// 6 · (π/9) · ∫₀^(π/2) (10 + 6 cos v) dv = 6 · (π/9) · (5π + 6), which is 50π² − 4π.
+#[test]
+fn a_torus_seam_does_not_run_along_a_step_in_its_rim() {
+    use std::f64::consts::PI;
+    let at = |u: f64, v: f64| {
+        let (u, v) = (u.to_radians(), v.to_radians());
+        let across = 10.0 + 6.0 * det::cos(v);
+        [across * det::cos(u), across * det::sin(u), 6.0 * det::sin(v)]
+    };
+    let mut w = W::default();
+    // The circle round the tube at longitude `u`, and the circle about the axis at tube angle
+    // `v`, each growing with its own angle.
+    let tube = |w: &mut W, u: f64, a: u64, b: u64| {
+        let (s, c) = (det::sin(u.to_radians()), det::cos(u.to_radians()));
+        let k = w.circle([10.0 * c, 10.0 * s, 0.0], [s, -c, 0.0], [c, s, 0.0], 6.0);
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let ring = |w: &mut W, v: f64, a: u64, b: u64| {
+        let v = v.to_radians();
+        let k = w.circle([0.0, 0.0, 6.0 * det::sin(v)], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0 + 6.0 * det::cos(v));
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let [p, q, m, n, o, f, g] =
+        [(170.0, 0.0), (150.0, 0.0), (150.0, 45.0), (150.0, 90.0), (170.0, 90.0), (90.0, 0.0), (90.0, 45.0)].map(|(u, v)| w.vertex(at(u, v)));
+    let step_low = ring(&mut w, 0.0, q, p);
+    let low = tube(&mut w, 150.0, q, m);
+    let high = tube(&mut w, 150.0, m, n);
+    let step_high = ring(&mut w, 90.0, n, o);
+    let rest = tube(&mut w, 170.0, o, p);
+    let first = tube(&mut w, 90.0, f, g);
+    let second = tube(&mut w, 90.0, g, f);
+    let rim: Vec<u64> = [(step_low, false), (low, true), (high, true), (step_high, true), (rest, true)].map(|(e, way)| w.oe(e, way)).to_vec();
+    let other: Vec<u64> = [second, first].map(|e| w.oe(e, false)).to_vec();
+    // The second circle's use starts at f, at v = 0.
+    let bounds = [w.bound(&rim, true, true), w.bound(&other, false, true)];
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,6.)"));
+    let face = w.face(&bounds, torus, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('step',(#{open}))"));
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+    // The seam: the one edge turning more than 30° about the axis, from u = 150° to 90°.
+    let turns: Vec<f64> = s
+        .brep
+        .edges
+        .iter()
+        .map(|e| {
+            let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
+            (det::atan2(a[1], a[0]) - det::atan2(b[1], b[0])).abs().to_degrees()
+        })
+        .filter(|turn| *turn > 30.0)
+        .collect();
+    let [turn] = turns.as_slice() else { panic!("{turns:?}") };
+    assert!((turn - 60.0).abs() < 1e-6, "{turn}");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let area = body.mass_properties(1e-9).unwrap().area;
+    let exact = 50.0 * PI * PI - 4.0 * PI;
+    assert!((area - exact).abs() < 1e-6 * exact, "{area} vs {exact}");
+}
+
 /// A tube of radius 1.8 swept down the z axis from z = 15, round a corner of radius 2.5 at the
 /// origin, and on along `leg` in the xy plane, written as a sweep writes it: a cylinder, the bend
 /// on a torus, a cylinder and two end disks, each round face with one seam. The seams line up
