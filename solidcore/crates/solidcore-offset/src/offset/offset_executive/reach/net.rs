@@ -182,6 +182,17 @@ pub(super) struct MeetingCircle {
     pub(super) h: Ivl,
 }
 
+/// A surface of revolution's axis: a point of it and its unit direction.
+fn axis_of(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    match surface.kind() {
+        SurfaceKind::SurfOfRevolution(r) => {
+            let z = r.position.z_axis().unitize().ok()?;
+            Some((r.position.origin(), z))
+        }
+        _ => None,
+    }
+}
+
 /// A bare B-spline net (module docs).
 #[derive(Debug, Clone)]
 pub(super) struct Net {
@@ -214,9 +225,9 @@ pub(super) struct Net {
     offset: Option<f64>,
     /// The base B-spline surface's NURB form, kept for boundary-on-quadric certificates.
     nurb: crate::nurbs::srf_basic::Surface,
-    /// For the net of a surface of revolution (or an offset of one): a point of its axis,
-    /// the axis's unit direction, and the parameter direction round it (0 = u, 1 = v).
-    axis: Option<(Vec3, Vec3, usize)>,
+    /// For the net of a surface of revolution (or an offset of one) that says it is one: a
+    /// point of its axis and the axis's unit direction ([`Net::turned_about`]).
+    axis: Option<(Vec3, Vec3)>,
     /// The points of the stations ([`Net::nearest_on_knots`]) the first time they are asked
     /// for: the same for every point looked for, so enclosed once, not once per piece of an
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
@@ -374,15 +385,7 @@ impl Net {
                     .map(|k| hi.x - k),
             ),
         ];
-        let axis = match surface.kind() {
-            SurfaceKind::SurfOfRevolution(r) => r
-                .position
-                .z_axis()
-                .unitize()
-                .ok()
-                .map(|a| (r.position.origin(), a, usize::from(r.swap_uv()))),
-            _ => None,
-        };
+        let axis = axis_of(surface);
         Ok(Some(Self {
             cn,
             axis,
@@ -1120,6 +1123,31 @@ impl Net {
         (finite(pt) && finite(su) && finite(sv)).then_some((pt, su, sv))
     }
 
+    /// The axis the net's surface is turned about, a point of it and its unit direction: the
+    /// surface's own where it says it is a surface of revolution, else the one its control
+    /// net is read as turned about (`AnalyticSupport::derive_revolution`: a plain B-spline
+    /// keeps no such label). `None` for any other net. A candidate only: that a row of the
+    /// net is a circle about it is proved by the caller.
+    ///
+    /// # Errors
+    ///
+    /// A cancel, or those of the derivation that stop the operation.
+    fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
+        if self.axis.is_some() {
+            return Ok(self.axis);
+        }
+        let net = BSplineSurface::from_gw_nurb(&self.nurb);
+        match crate::surface::implicit::AnalyticSupport::derive_revolution(k, &net) {
+            Ok(turned) => Ok(axis_of(&turned)),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Where a surface of revolution closed round its axis crosses a plane, cylinder, cone,
     /// sphere or torus `q` turned about the same line: a circle about that line, the one
     /// nearest `near`. Every point of that circle is a meeting, so the distance of a point
@@ -1127,27 +1155,28 @@ impl Net {
     /// of an edge has to be solved.
     ///
     /// `q` is taken as coaxial where its axis (a plane's normal; a sphere's centre) is the
-    /// net's within [`super::quadric::near_one_line`]'s rounding. The meeting is proved in
-    /// the meridian through `near`'s foot on the net: one equation, `q` of the net's point,
-    /// in the profile's parameter, by Krawczyk's operator, on `q`'s own nappe and on the
-    /// surface's own profile (not past its ends). That the net's row through it is a circle
-    /// about the axis is proved on the row's control points, not taken from the surface's
-    /// label ([`curve_off_bound`] from the plane across the axis and the cylinder about it,
-    /// each within [`Net::tolerance`]); those bounds widen the radius and height.
+    /// net's ([`Net::turned_about`]) within [`super::quadric::near_one_line`]'s rounding.
+    /// Which parameter goes round is not taken from a label either: each closed direction is
+    /// tried, and [`Net::circle_round`] proves the meeting and the circle, which only the
+    /// direction round the axis passes.
     ///
     /// `None` for any other net or `q`, or where a step is not proved.
     ///
     /// # Errors
     ///
-    /// A cancel, or those of the row's extraction and of its Bézier decomposition.
-    #[allow(clippy::too_many_lines)] // the meeting's proof and the circle's
-    pub(super) fn meeting_circle(&self, q: &Implicit, near: I3) -> Result<Option<MeetingCircle>> {
-        let Some((origin, axis, round)) = self.axis else {
-            return Ok(None);
-        };
-        if !self.closed.get(round).is_some_and(|&c| c) {
+    /// A cancel, or those of [`Net::turned_about`] and [`Net::circle_round`].
+    pub(super) fn meeting_circle(
+        &self,
+        k: &Kernel,
+        q: &Implicit,
+        near: I3,
+    ) -> Result<Option<MeetingCircle>> {
+        if !self.is_closed() {
             return Ok(None);
         }
+        let Some((origin, axis)) = self.turned_about(k)? else {
+            return Ok(None);
+        };
         let x = middle(near);
         let reach = (x - origin).cross(axis).length();
         let coaxial = |centre: Vec3, direction: Vec3| {
@@ -1166,6 +1195,35 @@ impl Net {
         if !taken {
             return Ok(None);
         }
+        for (round, _) in self.closed.iter().enumerate().filter(|&(_, &c)| c) {
+            if let Some(circle) = self.circle_round(q, x, (origin, axis), round)? {
+                return Ok(Some(circle));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Net::meeting_circle`]'s proof with the parameter direction `round` (0 = u, 1 = v)
+    /// taken to go round the axis `axis` through `origin`.
+    ///
+    /// The meeting is proved in the meridian through `x`'s foot on the net: one equation, `q`
+    /// of the net's point, in the profile's parameter, by Krawczyk's operator, on `q`'s own
+    /// nappe and on the surface's own profile (not past its ends). That the net's row through
+    /// it is a circle about the axis is proved on the row's control points
+    /// ([`curve_off_bound`] from the plane across the axis and the cylinder about it, each
+    /// within [`Net::tolerance`]); those bounds widen the radius and height.
+    ///
+    /// # Errors
+    ///
+    /// A cancel, or those of the row's extraction and of its Bézier decomposition.
+    #[allow(clippy::too_many_lines)] // the meeting's proof and the circle's
+    fn circle_round(
+        &self,
+        q: &Implicit,
+        x: Vec3,
+        (origin, axis): (Vec3, Vec3),
+        round: usize,
+    ) -> Result<Option<MeetingCircle>> {
         let equation = |p: I3| match *q {
             Implicit::Plane { origin: o, normal } => {
                 Some((dot(sub(p, point(o)), point(normal)), point(normal)))
@@ -3544,6 +3602,67 @@ mod tests {
         )
         .unwrap();
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// #36571: half an ellipsoid of revolution, a = 40 across and c = 48 up about z, met by
+    /// the cone r(z) = 10 − (z − 48) t, t = tan 5°, a boss's drafted wall. They cross on the
+    /// circle where (z / c)² + ((k − t z) / a)² = 1, k = 10 + 48 t: A z² − 2 B z + C = 0 with
+    /// A = 1/c² + t²/a², B = k t / a², C = k²/a² − 1, so z* = (B + √(B² − A C)) / A and
+    /// r* = k − t z*. Found whether the surface says it is a surface of revolution or is its
+    /// bare B-spline net, and whichever of its parameters goes round.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own oracle
+    fn an_ellipsoid_dome_and_a_coaxial_cone_meet_on_the_circle_their_closed_form_says() {
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = Kernel::default();
+        let (a, c, t) = (40.0_f64, 48.0_f64, 0.087_488_663_525_924);
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = crate::nurbs::crv_basic::Curve::new(
+            vec![
+                CPoint::new(a, 0.0, 0.0, 1.0),
+                CPoint::new(a * w, 0.0, c * w, w),
+                CPoint::new(0.0, 0.0, c, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let cone = Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 48.0),
+            axis: Vec3::Z,
+            radius: 10.0,
+            tan_angle: -t,
+        };
+        let big = 10.0 + 48.0 * t;
+        let qa = 1.0 / (c * c) + t * t / (a * a);
+        let qb = big * t / (a * a);
+        let qc = big * big / (a * a) - 1.0;
+        let z = (qb + (qb * qb - qa * qc).sqrt()) / qa;
+        let r = big - t * z;
+        for swap_uv in [false, true] {
+            let profile = Curve::from(BSplineCurve::from_nurb(quarter.clone(), 3, false));
+            let turned =
+                SurfOfRevolution::create_canonical(&k, profile, Vec3::ZERO, Vec3::Z, swap_uv)
+                    .unwrap();
+            let turned = Surface::from(turned);
+            let made = match turned.kind() {
+                SurfaceKind::SurfOfRevolution(rev) => rev.base().gw_nurb(),
+                _ => None,
+            };
+            let bare = Surface::from(BSplineSurface::from_gw_nurb(made.unwrap()));
+            for surface in [&turned, &bare] {
+                let n = Net::of(&k, surface, 1e-6).unwrap().unwrap();
+                // near points of the drafted wall's old edge, on two sides of the dome
+                for near in [[10.0, 0.0, 46.475_8], [-7.071, -7.071, 46.475_8]] {
+                    let near = point(Vec3::new(near[0], near[1], near[2]));
+                    let circle = n.meeting_circle(&k, &cone, near).unwrap().unwrap();
+                    let along = circle.axis.z;
+                    let height = circle.h * Ivl::from(along) + Ivl::from(circle.origin.z);
+                    assert!((circle.rho.mid() - r).abs() < 1e-9, "{:?} {r}", circle.rho);
+                    assert!((height.mid() - z).abs() < 1e-9, "{height:?} {z}");
+                }
+            }
+        }
     }
 
     fn net(k: &Kernel, s: &Surface) -> Net {

@@ -4597,7 +4597,7 @@ pub fn local_extension_reach_across(
                 let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
                     return Ok(None);
                 };
-                let Some(circle) = n.meeting_circle(q, [p.x.v, p.y.v, p.z.v])? else {
+                let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
                     return Ok(None);
                 };
                 let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
