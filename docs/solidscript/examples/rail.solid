@@ -1,0 +1,20 @@
+solidscript 1
+
+part GuideRail {
+    // Keep the sensor ports clear of the stock edge.
+    param span = 120mm
+    param gauge = 8mm
+    param pitch = 24mm
+    param bias = 0mm
+    param qty = 5
+    let port_d = 6mm
+
+    @id(10) stock = box(span, 36mm, gauge)
+    @id(20) ports = hole(
+        stock.top,
+        at: linear(count: qty, pitch: pitch, center: [bias, 0mm]),
+        d: port_d
+    )
+
+    require edge_land: edge_margin(ports, stock) >= 7mm
+}

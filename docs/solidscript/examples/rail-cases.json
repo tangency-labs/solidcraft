@@ -1,0 +1,19 @@
+{
+  "schema": "solidscript-lab/rail-1",
+  "source": "rail.solid",
+  "requirement": "edge_land",
+  "threshold_mm": 7,
+  "stock_mm": [120, 36, 8],
+  "bore_diameter_mm": 6,
+  "axis_y_mm": 0,
+  "cases": [
+    {"id":"R0","params":{},"x_mm":[-48,-24,0,24,48],"margin_mm":9,"expected":"pass","volume_mm3":33429.026644708},
+    {"id":"R1","params":{"bias":"4mm"},"x_mm":[-44,-20,4,28,52],"margin_mm":5,"expected":"fail","volume_mm3":33429.026644708},
+    {"id":"R2","params":{"bias":"2mm"},"x_mm":[-46,-22,2,26,50],"margin_mm":7,"expected":"pass","volume_mm3":33429.026644708},
+    {"id":"R3","params":{"bias":"-4mm"},"x_mm":[-52,-28,-4,20,44],"margin_mm":5,"expected":"fail","volume_mm3":33429.026644708},
+    {"id":"R4","params":{"pitch":"20mm"},"x_mm":[-40,-20,0,20,40],"margin_mm":15,"expected":"pass","volume_mm3":33429.026644708},
+    {"id":"R5","params":{"qty":"4"},"x_mm":[-36,-12,12,36],"margin_mm":15,"expected":"pass","volume_mm3":33655.221315766},
+    {"id":"R6","params":{"qty":"1"},"x_mm":[0],"margin_mm":15,"expected":"pass","volume_mm3":34333.805328942},
+    {"id":"R7","params":{"pitch":"28mm"},"x_mm":[-56,-28,0,28,56],"margin_mm":1,"expected":"fail","volume_mm3":33429.026644708}
+  ]
+}

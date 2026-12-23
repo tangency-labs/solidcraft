@@ -1,0 +1,47 @@
+# Conformance and implementation order
+
+**What counts as implemented** • A feature needs an executable test against the native evaluator and an edit or replay test wherever applicable. The [lab](../../tools/solidscript/README.md) tests source syntax and patching only. The geometric values below are analytical expectations for future integration tests.
+
+## Fixture R • rail
+
+Start with [rail.solid](examples/rail.solid). Each case starts from the same source and changes only the listed parameter values. See [rail-cases.json](examples/rail-cases.json) for machine-readable results. Coordinates are millimeters relative to the center of the stock. Number stations from zero, left to right. There is one solid. Diameter is 6 mm and every bore is through. Each variant with n holes has exact volume `120 × 36 × 8 − n × π × 3² × 8` mm³. Independently measure the cylindrical wall axes and outer stock, as the volume cannot identify a displaced pattern.
+
+| Case | Inputs | Hole center X values in mm | Minimum material at edge | Requirement |
+|---|---|---|---:|---|
+| R0 | Defaults | −48, −24, 0, 24, 48 | 9 mm | Pass |
+| R1 | bias 4 mm | −44, −20, 4, 28, 52 | 5 mm | Fail |
+| R2 | bias 2 mm | −46, −22, 2, 26, 50 | 7 mm | Pass at exact equality |
+| R3 | bias −4 mm | −52, −28, −4, 20, 44 | 5 mm | Fail at left |
+| R4 | pitch 20 mm | −40, −20, 0, 20, 40 | 15 mm | Pass, top and bottom also limit the gap |
+| R5 | qty 4 | −36, −12, 12, 36 | 15 mm | Pass |
+| R6 | qty 1 | 0 | 15 mm | Pass |
+| R7 | pitch 28 mm | −56, −28, 0, 28, 56 | 1 mm | Fail, constructible |
+
+Require the original volume within a declared absolute tolerance of 0.00001 mm³ and locations within 0.000001 mm for this analytic fixture. Measurement tolerances in the test harness do not relax the engineering constraint. An enclosure overlapping the 7 mm threshold without an exact comparison must return indeterminate. Check all Y positions are zero, all diameters and the axial span [0, 8]. Vary the stock length separately and ensure the center rule survives. Refuse a quantity of 2.5, a nonpositive diameter, overlapping holes, or an out-of-stock center in this restricted profile.
+
+## Executable milestones
+
+| Milestone | Required work | Proof before broadening |
+|---|---|---|
+| S0 • parser | Standalone Rust library, CLI syntax report and literal patch preview | Run lab tests on LF, CRLF, UTF-8 comments, malformed and bounded input. Parse the rail. Patch, reparse and restore byte for byte. |
+| S1 • native design | Add a typed expression tree with byte spans, bind units and names, lower the rail to editable native features | Headless cold build of R0 through R7. Check exact references and measured positions. Reopen without cached bodies. No source write on build. |
+| S2 • feedback | Add requirements, diagnostics, revision receipts and file-based CLI | R1 exits 1 and R2 exits 0 with exact evidence. A deliberately unavailable measurement exits 2. An unknown feature is a build error. |
+| S3 • two-way editing | Bind history selection to source, add parameter, center and pitch controls, support undo and external files | Change bias in the UI, edit pitch externally, cancel another preview, detect a stale save and preserve both revisions. Reopen and compare. |
+| S4 • extensibility | Typed construction and measurement catalog, then custom operations | Run the [kernel proposal tests](kernel.md), including ambiguity, cancellation, budget and stale handle cases. |
+| S5 • product parity | Add sketch, assembly, surface, field, drawing, manufacturing, study and host-action profiles against the [coverage plan](coverage.md) | Each new catalog entry has a disposition, typed schema, native test, refusal test and edit or effect test. All unresolved entries are visible. |
+| S6 • persistence | Versioned package, migrations, compatibility, recovery and a comparison corpus | Cold replay, parameter perturbation, stable references and lossless downgrade where supported. No destructive rewrite on failed conversion. |
+
+## Regression families
+
+- **Text.** Keep comments, names, mixed unit spellings, blank lines and unrelated byte ranges. Updating a quantity changes only its numeric token. Recognize a decimal and exponent. Reject unknown versions, suffixes, duplicated IDs or arguments, overlong input, deep nesting and untrusted expansion.
+- **References.** Rename with an ID, reorder independent declarations, split a face, suppress and restore a patterned instance, reduce a count below a referenced station and change component configuration. Resolve by identity or refuse. Check downstream references in the last valid document after every refusal.
+- **Editing.** Compare three equal-position constructions with different controls. An explicit point edit replaces one coordinate. A translation control moves the entire pattern. A pitch control holds its center. A generated sample with no inverse declines the edit. A shared dimension must disclose affected consumers. Attempt a same-file stale write and conflicting imported revisions.
+- **Engineering.** Use exact boundary, violated, strict equality, straddling interval, missing material, stale solver result, omitted body, sampled motion and verified motion cases. Repeat on mixed representations. Report the verified range and witness.
+- **Resource handling.** Reject an import cycle or a path outside the project grant. Interrupt an evaluation, exhaust a declared budget and reopen with a corrupted cache. Confirm no surviving scratch reference or output side effect.
+- **Equivalence.** Run the same source on desktop, CLI and supported web backends. Compare definitions, named selections, dimensions, topology, physical readings, warnings, requirement coverage and cold replay. Record any capability differences.
+
+## First implementation assignment
+
+Start from the checked-in syntax lab. Work on S1 end to end. Read repository instructions and confirm the actual command schemas before binding operations. Keep app defaults, production serialization and existing agent interfaces unchanged. Add only the dependencies needed by each layer. Prefer a minimal verified mapping over broad empty command stubs.
+
+Deliver the native tests, a reproducible command transcript and an example rejection with a source location. Report exact commands run, failures, missing coverage and the revision tested. If the current native pattern command cannot preserve an expression or a role, demonstrate the failing case and extend the narrowest owning layer. Never replace the pattern with unrelated uneditable solids. Keep independent migration and UI work separate from the critical geometry test.
