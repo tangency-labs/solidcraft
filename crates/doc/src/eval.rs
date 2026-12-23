@@ -29387,14 +29387,9 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             })
         } else if matches!(f.kind, FeatureKind::Thread { .. }) {
             crate::name_lookup::locate_thread_face_on_body(input, body, n, from)
-        } else if matches!(
-            f.kind,
-            FeatureKind::Extrude { .. }
-                | FeatureKind::Hole { .. }
-                | FeatureKind::Boss { .. }
-                | FeatureKind::SnapFit { .. }
-                | FeatureKind::Rest { .. }
-        ) {
+        } else if object_extent(&f.kind).is_some()
+            || matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. })
+        {
             // Faces that only locate where a surface lies (an extrude's From/To face, a hole's
             // start or To face, …) stay valid when an unrelated split elsewhere on the same face
             // appears (#22281) or disappears.
@@ -29417,11 +29412,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             (None, ..) if hole_to_slot(&f.kind, k) => crate::name_lookup::coplanar_level_face(input, n, from)
                 .or_else(|| if k == 0 { hole_axis.and_then(|axis| crate::name_lookup::hole_entry_face(input, n, from, axis)) } else { None }),
             (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
-            (None, ..) if matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) => {
+            (None, ..) if object_extent(&f.kind).is_some() || matches!(f.kind, FeatureKind::Revolve { .. }) => {
                 // Or, for an extrude, the edit moved that face off the point (#31231): the one still under it.
-                crate::name_lookup::coplanar_level_face(input, n, from).or_else(|| {
-                    if matches!(f.kind, FeatureKind::Extrude { .. }) { crate::name_lookup::face_moved_along_normal(input, n, from) } else { None }
-                })
+                crate::name_lookup::coplanar_level_face(input, n, from)
+                    .or_else(|| if object_extent(&f.kind).is_some() { crate::name_lookup::face_moved_along_normal(input, n, from) } else { None })
             }
             (hit, ..) => hit,
         };
@@ -29435,7 +29429,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // face's edges, unless the design was built when it was. A face that moved, by any amount, takes
             // the pick with it to the face's exact nearest point: no share of the body's size is "unmoved".
             Some(hit)
-                if let FeatureKind::Extrude { extent, .. } = &f.kind
+                if let Some(extent) = object_extent(&f.kind)
                     && !extent.pick_clamped
                     && let Some(q) = hit.exact_pick(input, *p) =>
             {
@@ -39424,14 +39418,27 @@ pub fn state_in_frame<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     state_in_frame_at(doc, st, comp, doc.component_transform(comp))
 }
 
-/// The model a feature's face points (`FeatureKind::face_points`) are found in. Extrude's To /
-/// From and Revolve's To place geometry, so they are kept in the feature's own component frame
-/// (`comp`): the model as that component sees it, a target in another, moved component where it
-/// is shown (#928). Other face points are picks, kept in the frame of the body they lie on: the
-/// model itself.
-pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKind, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+/// The extent whose To / From picks are found as an extrude's: a solid extrude's, and a surface
+/// extrude's that starts From Object. A surface extrude without one keeps the lookup it had, so a
+/// design saved before surface extrudes could start From Object builds as before (#36979).
+fn object_extent(kind: &FeatureKind) -> Option<&crate::Extent> {
     match kind {
-        FeatureKind::Extrude { extent, .. } => state_in_frame_pinned_to(doc, st, comp, &extent.picked_placements),
+        FeatureKind::Extrude { extent, .. } => Some(extent),
+        FeatureKind::SurfaceExtrude { extent, .. } if extent.from.is_some() => Some(extent),
+        _ => None,
+    }
+}
+
+/// The model a feature's face points (`FeatureKind::face_points`) are found in. Extrude's To /
+/// From (a surface extrude's too, when it starts From Object) and Revolve's To place geometry, so
+/// they are kept in the feature's own component frame (`comp`): the model as that component sees
+/// it, a target in another, moved component where it is shown (#928). Other face points are picks,
+/// kept in the frame of the body they lie on: the model itself.
+pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKind, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+    if let Some(extent) = object_extent(kind) {
+        return state_in_frame_pinned_to(doc, st, comp, &extent.picked_placements);
+    }
+    match kind {
         FeatureKind::Revolve { .. } | FeatureKind::Form { .. } => state_in_frame(doc, st, comp),
         _ => Ok(std::borrow::Cow::Borrowed(st)),
     }
@@ -39446,12 +39453,9 @@ fn plane_along(st: &ModelState, (bi, fi): (usize, usize), n: Vec3) -> bool {
 
 /// The direction an extrude runs along: its sketch plane's normal in the feature's frame.
 fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Option<Vec3> {
-    match kind {
-        FeatureKind::Extrude { sketch, .. } => {
-            st.sketch(sketch.0).and_then(|ss| sketch_in_feature_frame(doc, ss, comp).ok()).map(|ss| ss.plane.normal())
-        }
-        _ => None,
-    }
+    object_extent(kind)?;
+    let (FeatureKind::Extrude { sketch, .. } | FeatureKind::SurfaceExtrude { sketch, .. }) = kind else { return None };
+    st.sketch(sketch.0).and_then(|ss| sketch_in_feature_frame(doc, ss, comp).ok()).map(|ss| ss.plane.normal())
 }
 
 /// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
@@ -39546,7 +39550,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         }
         return Ok(names);
     }
-    if !matches!(kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) {
+    if object_extent(kind).is_none() && !matches!(kind, FeatureKind::Revolve { .. }) {
         let named =
             kind.face_body().map(|n| ModelState { bodies: st.bodies.iter().filter(|b| b.name == n).cloned().collect(), ..ModelState::default() });
         let on_named: Vec<String> = match &named {
@@ -39598,7 +39602,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                 let Some(name) = fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).filter(|n| !n.is_empty()) else {
                     return false;
                 };
-                let hit = if matches!(kind, FeatureKind::Extrude { .. }) {
+                let hit = if object_extent(kind).is_some() {
                     crate::name_lookup::locate_level_face_on_body(&fst, None, &name, *p)
                 } else {
                     crate::name_lookup::locate_face_on_body(&fst, None, &name, *p)

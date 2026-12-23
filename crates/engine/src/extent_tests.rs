@@ -3903,3 +3903,28 @@ fn surface_extrude_from_follows_its_plane_and_old_designs_open_unchanged() {
     let message = refused.map(|_| ()).map_err(|e: EngineError| e.to_string()).unwrap_err();
     assert!(message.contains("curved face"), "{message}");
 }
+
+/// Surface Extrude From Object on a face of another component, moved and turned (#36979): the
+/// start follows that face. A box 8 high at x 20 to 30, y 0 to 10, turned 90 degrees about Z and
+/// moved up 5, stands at x -10 to 0, y 20 to 30, its top at 5 + 8 = 13. A wall 4 high starts
+/// there, and at 5 + 14 = 19 once the box is 14 high.
+#[test]
+fn surface_extrude_from_follows_the_face_of_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "8 mm"}));
+    run(&mut s, "component.create", json!({"name": "Step"}));
+    let step = s.doc.occurrence_of(s.doc.find_component("Step").unwrap()).unwrap().id;
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": "H", "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let moved = json!({"occurrence": step, "translate": [0, 0, 5], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true});
+    run(&mut s, "occurrence.move", moved);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": [-5, 25, 13], "body_name": "Sheet"}));
+    for (height, low) in [("8 mm", 13.0), ("14 mm", 19.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": height}));
+        let (min, max) = sheet_levels(&mut s);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "H {height}: {min} to {max}");
+    }
+}
