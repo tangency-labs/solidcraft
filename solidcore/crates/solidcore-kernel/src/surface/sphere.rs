@@ -2988,9 +2988,19 @@ impl Sphere {
         // from the axis, not `asin(d_z / radius)`. Within sqrt(radius ulp(radius)) of a pole
         // (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the pole
         // itself; off the poles the two agree to a few ulps.
+        // Not upstream (solidcraft#37283): a point no farther from the axis than the reach
+        // within which a vertex is taken to be on a pole (`vertex::poles_at`) is at the pole.
+        // A pole point carries rounding off the axis, so `atan2` puts it a few ulps short of
+        // 90 degrees, which a pole test tighter than that rounding does not take for the pole.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
-        let d_v = det::atan2(d_z, det::hypot(d_x, d_y)) * 180.0 / PI; //  dV range:[-90 to 90]
+        let off_axis = det::hypot(d_x, d_y);
+        let at_pole = (1000.0 * EFF_ZERO).max(EFF_ZERO * (1.0 + point_on_surf.max_dimension()));
+        let d_v = if off_axis <= at_pole {
+            90.0_f64.copysign(d_z)
+        } else {
+            det::atan2(d_z, off_axis) * 180.0 / PI //  dV range:[-90 to 90]
+        };
 
         // set output
         let mut uv = Point2::new(d_u, d_v);
@@ -3932,6 +3942,31 @@ mod tests {
                     "g {g}, side {side}: {back:?} for {p:?}"
                 );
             }
+        }
+    }
+
+    /// solidcraft#37283: a pole point with rounding, or a 1e-10 error, off the axis inverts to
+    /// the pole's own latitude, exactly 90 degrees. A point 1e-10 off the axis of a ball of
+    /// radius 6 stands atan(1e-10 / 6) = 9.5e-10 degrees short of the pole, which the pole
+    /// tests at `SM_EFF_ZERO` = 1e-12 do not take for it. 1e-7 off the axis is past the reach
+    /// (1e-9) and keeps its own latitude, 90 - (1e-7 / 6) * 180 / pi degrees.
+    #[test]
+    fn a_pole_point_off_the_axis_by_rounding_inverts_to_the_pole_latitude() {
+        let k = Kernel::default();
+        let r = 6.0;
+        let s = canonical(&k, r);
+        let o = frame().origin();
+        for side in [1.0, -1.0] {
+            for g in [0.0, 6e-15, 1e-10] {
+                let p = o + Vec3::new(0.6 * g, 0.8 * g, side * r);
+                let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-5, None);
+                assert_eq!(inv.location, LocationType::Pole, "g {g}: {inv:?}");
+                assert_eq!(inv.uv.y, side * 90.0, "g {g}: {inv:?}");
+            }
+            let p = o + Vec3::new(6e-8, 8e-8, side * r);
+            let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-12, None);
+            let want = side * (90.0 - 1e-7 / r * 180.0 / PI);
+            assert!((inv.uv.y - want).abs() < 1e-10, "{inv:?}, want {want}");
         }
     }
 

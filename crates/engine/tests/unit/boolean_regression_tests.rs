@@ -7581,3 +7581,42 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
         near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
     }
 }
+
+/// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
+/// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
+/// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both
+/// cuts take, `w` degrees of them: a wedge of the ball whose volume is `w / 360` of it.
+/// - quarters at 60 and 160 degrees: 60..150 and 160..250 do not meet, so the whole ball,
+///   4/3 pi 6^3 = 288 pi = 904.778684.
+/// - quarters at 45 and 120 degrees: 45..135 and 120..210 share 15 degrees, so
+///   288 pi (1 - 15 / 360) = 276 pi = 867.079572.
+#[test]
+fn turned_balls_cut_through_their_poles_join() {
+    for (turns, quarters, want) in
+        [([90, 90, 40], [60, 160], 288.0 * std::f64::consts::PI), ([210, 90, 200], [45, 120], 276.0 * std::f64::consts::PI)]
+    {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{turns:?} {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [[0, 0, 1], [0, 1, 0], [0, 0, 1]].into_iter().zip(turns) {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for ((body, tool), angle) in [("A", "QA"), ("B", "QB")].into_iter().zip(quarters) {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{turns:?}");
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{turns:?}: {:?}", b.body.validity());
+        }
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{turns:?}: {got} expected {want}");
+    }
+}
