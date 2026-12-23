@@ -70,7 +70,8 @@ pub struct TrimExtension {
     /// Its face, on a copy of the old face's plane.
     pub face: FaceId,
     /// Each old edge of the face and its edge in the new body (the picked edge's is the moved
-    /// edge; a straight neighbour's the lengthened edge).
+    /// edge; a straight neighbour's the lengthened edge). A neighbour the moved edge ran along to
+    /// its other end is gone, and has no entry.
     pub edges: Vec<(EdgeId, EdgeId)>,
     /// The straight edges added along a curved neighbour's tangent.
     pub added: Vec<EdgeId>,
