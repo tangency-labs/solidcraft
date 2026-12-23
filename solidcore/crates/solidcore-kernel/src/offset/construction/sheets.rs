@@ -3916,7 +3916,8 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+            wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
                 .ok_or_else(|| invalid("offset u Greville point"))?;
@@ -9815,5 +9816,51 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn offset_net_polls_cancel_per_v_patch_and_grid_row() {
+        use crate::kernel::CancelToken;
+        // 1 u-span x 6 v-spans cubic-linear curved surface: only 1 outer u row (`gp.len() == 1`),
+        // so polling only once per u row would miss all 6 inner v patches and the Greville grid.
+        let ku = vec![0.0, 0.0, 1.0, 1.0];
+        let kv = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+        ];
+        let v_pts: [(f64, f64); 9] = [
+            (0.0, 0.0),
+            (1.0, 0.6),
+            (2.0, 1.4),
+            (3.0, 1.8),
+            (4.0, 1.5),
+            (5.0, 0.9),
+            (6.0, 0.3),
+            (7.0, 0.1),
+            (8.0, 0.0),
+        ];
+        let row = |x: f64| -> Vec<CPoint> {
+            v_pts
+                .iter()
+                .map(|&(y, z)| CPoint::new(x, y, z, 1.0))
+                .collect()
+        };
+        let s = Nurb::new(vec![row(0.0), row(10.0)], 1, 3, ku, kv).unwrap();
+
+        let probe = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::default();
+        k.set_cancel_token(probe.clone());
+        let built = certified_offset(&k, &s, 0.25, 1e-3).unwrap();
+        assert!(built.bound <= 1e-3);
+        let total_polls = probe.polls().unwrap();
+        // Round 0 alone has 1 round poll + >=4 Greville u-rows + >=6 v-patches = >=11 polls.
+        assert!(
+            total_polls >= 11,
+            "expected per-row and per-v-patch cancel polling, saw only {total_polls} polls"
+        );
+
+        let cut = CancelToken::after_polls(4);
+        k.set_cancel_token(cut);
+        let err = certified_offset(&k, &s, 0.25, 1e-3).unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
     }
 }
