@@ -1675,6 +1675,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let comp = s.active_component;
+    let piece_face_names = solidcraft_doc::names_some_pieces(&s.model.state(), &kind, &face_names);
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
@@ -1688,7 +1689,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
-        f.piece_face_names = false;
+        f.piece_face_names = piece_face_names;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);

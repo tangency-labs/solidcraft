@@ -134,3 +134,43 @@ fn an_offset_face_0_69_0_put_on_a_taller_walls_end_moves_the_part_above_its_neig
         opens(file, (saved, 20), (walls + by * (30.0 - c), 22));
     }
 }
+
+/// #34134: a wall 40 high beside one 10 high has its end in two faces, 8 + c high beside the shorter
+/// wall and 30 - c above it, each 1 thick. An Offset Face moves the ones picked, also where only the
+/// lower one is, which goes by the whole end's name: made, edited, picked again, saved and opened.
+#[test]
+fn an_offset_face_moves_the_part_of_a_taller_walls_end_it_was_picked_on() {
+    let c = 0.5_f64.sqrt();
+    let walls = 98.0 * 58.0 + (98.0 + 58.0) * BEND + (59.0 - c) * 38.0 + 8.0 * (99.0 - c) + (1.0 + c) * (30.0 - c);
+    let (low, high) = (json!([99.5, 1.0 + c, 6]), json!([99.5, 0, 25]));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    for (what, faces, high_by) in [
+        ("the lower", json!([low]), 8.0 + c),
+        ("the upper", json!([high]), 30.0 - c),
+        ("both", json!([low, high]), 38.0),
+        ("both, the upper first", json!([high, low]), 38.0),
+    ] {
+        let mut s = Session::default();
+        let rule = json!({"name": "T1", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": "0.5", "gap": "1 mm", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "P"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 10}));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 1]], "height": 40}));
+        run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": 1, "name": "Out"}));
+        let check = |s: &mut Session, when: &str, by: f64| {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, {when}: {:?}", s.model.results);
+            let (got, want) = (volume(s), walls + by * high_by);
+            assert!(rel(got, want) < 1e-9, "{what}, {when}: {got} against {want}");
+        };
+        check(&mut s, "made", 1.0);
+        run(&mut s, "timeline.edit", json!({"feature": "Out", "set": {"distance": "0.5"}}));
+        check(&mut s, "at half the distance", 0.5);
+        run(&mut s, "timeline.edit", json!({"feature": "Out", "set": {"faces": faces}}));
+        check(&mut s, "picked again", 0.5);
+        let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&mut opened, "opened", 0.5);
+    }
+}

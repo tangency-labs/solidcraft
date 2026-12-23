@@ -1404,7 +1404,7 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
 fn free_edge_piece(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let body = st.body(&sk.body)?;
     let whole = crate::naming::strip_edge_piece(name);
-    let mesh = body.mesh();
+    let ends = body.body.edge_ends(body.display_tol()).ok()?;
     let (mut past, mut nearest): (bool, Option<(f64, bool, crate::sheet_surface_features::FreeEdge)>) = (false, None);
     for (i, own) in crate::naming::edge_names(body).iter().enumerate() {
         if crate::naming::strip_edge_piece(own) != whole {
@@ -1412,8 +1412,7 @@ fn free_edge_piece(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: 
         }
         let Some(away) = solidcraft_kernel::edge_distance(&body.body, i, near).ok().flatten() else { continue };
         // It runs past the point where neither of its ends is its nearest point.
-        let ends = mesh.edges.get(i).and_then(|e| Some([*e.first()?, *e.last()?]));
-        let runs_past = ends.is_some_and(|ends| ends.iter().all(|end| away < end.dist(near) - 1e-9));
+        let runs_past = ends.get(i).is_some_and(|ends| ends.iter().all(|end| away < end.dist(near) - 1e-9));
         past |= runs_past;
         let middle = solidcraft_kernel::edge_middle(&body.body, i).ok().flatten();
         let Some(edge) = middle.and_then(|mid| sk.free_edge_at(mid).ok().flatten()) else { continue };

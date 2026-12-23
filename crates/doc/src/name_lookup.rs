@@ -2596,7 +2596,8 @@ fn stepped_end_piece(st: &ModelState, hit: &FaceHit, name: &str, p: Vec3) -> Opt
     let normal = named.normal();
     let beside = |face: usize| {
         let plane = b.body.planar_face(face)?;
-        on_face(b, face, p + normal * (plane.origin - p).dot(normal))
+        let (_, foot, _) = cad_geom::plane_geom::gap_to_plane(plane.origin, normal, [[p; 3]])?;
+        on_face(b, face, foot)
     };
     if beside(hit.face).is_some() {
         return None;
@@ -2606,12 +2607,10 @@ fn stepped_end_piece(st: &ModelState, hit: &FaceHit, name: &str, p: Vec3) -> Opt
         if face == hit.face || naming::strip_piece(own) != name {
             return None;
         }
-        let plane = b.body.planar_face(face)?;
-        let out = (plane.origin - named.origin).dot(normal).abs();
-        if plane.normal().cross(normal).len() > 1e-9 || out <= saved_point_tolerance(b) {
-            return None;
+        match cad_geom::plane_geom::face_onto_plane(named.origin, normal, &b.body.planar_face(face)?)? {
+            cad_geom::plane_geom::FaceOntoPlane::Offset(out) if out.abs() > saved_point_tolerance(b) => beside(face),
+            _ => None,
         }
-        beside(face)
     });
     let (face, point) = found.next().filter(|_| found.next().is_none())?;
     Some(FaceHit { body: hit.body, face, point, verified: names.verified(face), on_point: true })
@@ -3159,8 +3158,7 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
-    let stems: std::collections::BTreeSet<String> =
-        picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
+    let stems: std::collections::BTreeSet<String> = picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty()).collect();
     let mut whole: Vec<(String, Vec<String>)> = Vec::new();
     for stem in stems {
         let Some((bi, pieces)) = split_face_pieces(st, &stem) else { continue };
@@ -3169,6 +3167,10 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
         let pieces: Vec<String> = pieces.iter().filter_map(|&f| own.get(f).cloned()).collect();
         if pieces.iter().all(|piece| picked.contains(piece.as_str())) {
             whole.push((stem, pieces));
+        } else if picked.contains(stem.as_str()) {
+            // One piece goes by the face's own name and is picked without the others: the list
+            // names pieces ([`names_some_pieces`]), so no name in it may stand for a whole face.
+            return;
         }
     }
     for name in names.iter_mut() {
@@ -3176,6 +3178,20 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
             name.clone_from(stem);
         }
     }
+}
+
+/// Whether an Offset Faces list with the stored names `names` ([`name_whole_split_faces`]) picks a
+/// piece of a split face that goes by the face's own name, without the other pieces: nothing
+/// around that piece tells it apart, as the part of a flange's end beside a shorter neighbour
+/// (#19758). The list then means the pieces it names ([`crate::Feature::piece_face_names`]).
+pub fn names_some_pieces(st: &ModelState, kind: &crate::FeatureKind, names: &[String]) -> bool {
+    if !matches!(kind, crate::FeatureKind::OffsetFace { .. }) {
+        return false;
+    }
+    let mut on_named = ModelState::default();
+    on_named.bodies.extend(kind.face_body().and_then(|body| st.body(body)).cloned());
+    let st = if on_named.bodies.is_empty() { st } else { &on_named };
+    names.iter().any(|name| split_face_pieces(st, name).is_some_and(|(_, pieces)| names.iter().filter(|n| *n == name).count() < pieces.len()))
 }
 
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
