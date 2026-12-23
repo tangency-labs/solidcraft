@@ -135,6 +135,7 @@ use crate::geom::assert_array::{
 };
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_point_distance, plane_point_distance};
 use crate::geom::geom_utility::p2::ContinuityType;
@@ -142,8 +143,8 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
     approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
-    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d_of_curve, SmallTopoType,
-    ANG_TOL_DEG, ZONE_TOL_3D,
+    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
+    SmallTopoType, ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
 use crate::kernel::Kernel;
@@ -2123,8 +2124,200 @@ fn plane_of(s: &Surface) -> Result<&Plane> {
     }
 }
 
+/// Certified O(1), zero-allocation validity proof for a clean `Plane` that already carries
+/// its 2×2 clamped degree-(1,1) non-rational NURB (`p.base().gw_nurb().is_some()`).
+///
+/// Returns `Ok(true)` only when every test of `SmSurface::AssertValid`,
+/// `SmBSplineSurface::AssertValid`, `SmAxis2Placement::AssertValid`, and
+/// `SmPlane::AssertValid` is mathematically guaranteed to pass without mutation; otherwise
+/// returns `Ok(false)` so the caller runs the full validator verbatim.
+fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<bool> {
+    let Some(nurb) = p.base().gw_nurb() else {
+        return Ok(false);
+    };
+    // SmSurface test 0: owner type
+    let owner_ok = s.owner().is_none_or(|o| {
+        matches!(
+            o.type_code,
+            FACE_TYPE
+                | OFFSET_SURFACE_TYPE
+                | CRV_ON_SURF_TYPE
+                | TANGENT_FIELD_TYPE
+                | SRF_IN_VOLUME_TYPE
+        )
+    });
+    if !owner_ok {
+        return Ok(false);
+    }
+
+    // SmAxis2Placement tests 0..=2: finite orthonormal x/y axes
+    let pos = p.position();
+    let origin = pos.origin();
+    let x = pos.x_axis();
+    let y = pos.y_axis();
+    let finite_bounded = |v: Vec3| {
+        v.x.is_finite()
+            && v.y.is_finite()
+            && v.z.is_finite()
+            && v.x.abs() < 1.0e140
+            && v.y.abs() < 1.0e140
+            && v.z.abs() < 1.0e140
+    };
+    if !finite_bounded(origin) || !finite_bounded(x) || !finite_bounded(y) {
+        return Ok(false);
+    }
+    if x.dot(y).abs() >= EFF_ZERO
+        || (x.dot(x) - 1.0).abs() >= EFF_ZERO
+        || (y.dot(y) - 1.0).abs() >= EFF_ZERO
+    {
+        return Ok(false);
+    }
+
+    // SmPlane tests 0, 1, 3, 4: positive finite analytic domain and UV scales
+    let anal = p.step_uv_domain();
+    let scale = p.uv_scale();
+    let anal_u_len = anal.x_length();
+    let anal_v_len = anal.y_length();
+    if !(anal.u_min().is_finite()
+        && anal.u_max().is_finite()
+        && anal.v_min().is_finite()
+        && anal.v_max().is_finite()
+        && anal_u_len.is_finite()
+        && anal_v_len.is_finite()
+        && anal_u_len > EFF_ZERO
+        && anal_v_len > EFF_ZERO
+        && scale.x.is_finite()
+        && scale.y.is_finite()
+        && scale.x > EFF_ZERO
+        && scale.y > EFF_ZERO)
+    {
+        return Ok(false);
+    }
+
+    // Single-span clamped degree-(1,1) 2×2 non-rational NURB ->
+    //   * SmBSplineSurface test 0 (has NURB), test 1 (knot mult <= deg+1, no interior knots),
+    //     test 2 (no interior knots -> no internal pole), test 3 (2×2 -> no interior row/col),
+    //     test 5 (2×2 open net -> 1 step per line -> strictly monotone) all pass.
+    //   * SmSurface test 4 (no interior knots -> C_inf >= G1) passes.
+    if nurb.p() != 1 || nurb.q() != 1 || nurb.n() != 1 || nurb.m() != 1 {
+        return Ok(false);
+    }
+    let u_knots = nurb.u_knots();
+    let v_knots = nurb.v_knots();
+    let (&[u0, u0b, u1a, u1], &[v0, v0b, v1a, v1]) = (u_knots, v_knots) else {
+        return Ok(false);
+    };
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u0 == u0b
+        && u1a == u1
+        && u0 < u1
+        && v0 == v0b
+        && v1a == v1
+        && v0 < v1)
+    {
+        return Ok(false);
+    }
+
+    // SmPlane test 2: natural NURB domain matches analytic domain within EFF_ZERO
+    let natural = Extent2d::from_bounds(u0, v0, u1, v1);
+    if !natural.are_equal(&anal, EFF_ZERO) {
+        return Ok(false);
+    }
+
+    // All 4 control points: non-rational, finite, bounded, matching analytic corners within
+    // scaled_zero (SmPlane test 5 checks (u0,v0) and (u1,v1); checking all 4 also certifies
+    // exact rectangle geometry for SmSurface tests 1, 2, 3, 5, 6 and closure in test 5/6).
+    let (Ok(c00), Ok(c01), Ok(c10), Ok(c11)) = (
+        nurb.cpt(0, 0),
+        nurb.cpt(0, 1),
+        nurb.cpt(1, 0),
+        nurb.cpt(1, 1),
+    ) else {
+        return Ok(false);
+    };
+    let mut max_coord = 0.0_f64;
+    let corners = [
+        (Point2::new(u0, v0), c00),
+        (Point2::new(u0, v1), c01),
+        (Point2::new(u1, v0), c10),
+        (Point2::new(u1, v1), c11),
+    ];
+    for (uv, cp) in corners {
+        if cp.w != crate::nurbs::math::NOW {
+            return Ok(false);
+        }
+        let nurb_pt = Point3::new(cp.x, cp.y, cp.z);
+        if !finite_bounded(nurb_pt) {
+            return Ok(false);
+        }
+        let anal_pt = p.evaluate_point(uv);
+        if !finite_bounded(anal_pt) {
+            return Ok(false);
+        }
+        let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+        if !anal_pt.closer_than(scaled_zero, nurb_pt) {
+            return Ok(false);
+        }
+        max_coord = max_coord
+            .max(nurb_pt.max_dimension())
+            .max(anal_pt.max_dimension());
+    }
+
+    // Conservative tolerance floor covering SmSurface tests 1, 2, 3, 5, 6 and
+    // SmBSplineSurface closure/degeneracy queries: every side must strictly exceed 100× it.
+    let face_z = s.face_zone_tol_3d()?.unwrap_or(0.0);
+    let a_tol = surface_approx_tol(k, s)?;
+    let z_sys = zone_tol_3d(k, SmallTopoType::NormalSize);
+    let x_tol = xsect_tol_3d_from_zones(k, z_sys, z_sys);
+    if !(face_z.is_finite()
+        && face_z >= 0.0
+        && a_tol.is_finite()
+        && z_sys.is_finite()
+        && x_tol.is_finite())
+    {
+        return Ok(false);
+    }
+    let safe_tol = EFF_ZERO_DEG
+        .max(ZONE_TOL_3D)
+        .max(z_sys)
+        .max(x_tol)
+        .max(face_z)
+        .max(a_tol);
+    let min_side = 100.0 * (safe_tol + EFF_ZERO * (1.0 + max_coord));
+    let u_len_3d = anal_u_len * scale.x;
+    let v_len_3d = anal_v_len * scale.y;
+    if !(u_len_3d.is_finite() && v_len_3d.is_finite() && u_len_3d > min_side && v_len_3d > min_side)
+    {
+        return Ok(false);
+    }
+    let p00 = Point3::new(c00.x, c00.y, c00.z);
+    let p01 = Point3::new(c01.x, c01.y, c01.z);
+    let p10 = Point3::new(c10.x, c10.y, c10.z);
+    let p11 = Point3::new(c11.x, c11.y, c11.z);
+    if p00.distance(p10) <= min_side
+        || p01.distance(p11) <= min_side
+        || p00.distance(p01) <= min_side
+        || p10.distance(p11) <= min_side
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// `SmPlane::AssertValid`.
 fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
+    let p = plane_of(s)?;
+    if k.memoize_curve_caches && r.bases() && clean_plane_with_nurb_valid(k, s, p)? {
+        k.check_cancelled("surface::surface::assert_valid")?;
+        if let Some(l) = r.list.as_deref_mut() {
+            l.set_last_add(false);
+        }
+        return Ok(true);
+    }
+
     let mut rtn = true;
 
     rtn &= if r.bases() {
@@ -2133,7 +2326,6 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         true
     };
 
-    let p = plane_of(s)?;
     rtn &= placement_assert_valid(p.position(), r)?;
 
     let anal = p.step_uv_domain();
@@ -5550,5 +5742,130 @@ mod curve_bounded_tests {
         assert!(surface
             .assert_valid_with_walk(&k, None, 0, ObjectKey(1), &mut walk, None)
             .is_err());
+    }
+
+    #[test]
+    fn plane_certified_fast_path_matches_full_validator() {
+        let k = Kernel::default();
+        let make_plane = |size: f64, nurb: bool| -> Surface {
+            let dom = Extent2d::from_bounds(0.0, 0.0, size, size);
+            let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &dom);
+            if nurb {
+                p.make_nurb().unwrap();
+            }
+            Surface::from(p)
+        };
+
+        // 1. Clean plane with NURB: fast path certifies valid, clears last_add, and matches
+        //    the reference validator (`memoize_curve_caches = false`) in verdict and reports.
+        let clean = make_plane(10.0, true);
+        let SurfaceKind::Plane(clean_p) = clean.kind() else {
+            panic!("expected plane");
+        };
+        assert!(clean_plane_with_nurb_valid(&k, &clean, clean_p).unwrap());
+        let mut list = AssertArray::new();
+        list.set_last_add(true);
+        let fast_ok = clean
+            .assert_valid(&k, Some(&mut list), 2, ObjectKey(1))
+            .unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut full_list = AssertArray::new();
+        full_list.set_last_add(true);
+        let full_ok = clean
+            .assert_valid(&k_full, Some(&mut full_list), 2, ObjectKey(1))
+            .unwrap();
+        assert!(fast_ok);
+        assert_eq!(fast_ok, full_ok);
+        assert!(list.is_empty());
+        assert_eq!(list.len(), full_list.len());
+        assert!(!list.last_add());
+        assert_eq!(list.last_add(), full_list.last_add());
+
+        // 1b. Cancellation is propagated before clearing last_add or returning valid.
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        let mut cancel_list = AssertArray::new();
+        cancel_list.set_last_add(true);
+        assert!(matches!(
+            clean.assert_valid(&k_cancel, Some(&mut cancel_list), 2, ObjectKey(1)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(cancel_list.last_add());
+
+        // 2. Plane without NURB: fast path declines so lazy NURB creation still runs.
+        let no_nurb = make_plane(10.0, false);
+        let SurfaceKind::Plane(no_nurb_p) = no_nurb.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &no_nurb, no_nurb_p).unwrap());
+        assert!(no_nurb.assert_valid(&k, None, 2, ObjectKey(2)).unwrap());
+        assert!(no_nurb_p.base().gw_nurb().is_some());
+
+        // 3. Tiny plane: fast path declines; full validator runs.
+        let tiny = make_plane(1.0e-7, true);
+        let SurfaceKind::Plane(tiny_p) = tiny.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &tiny, tiny_p).unwrap());
+        let mut tiny_list = AssertArray::new();
+        let _ = tiny
+            .assert_valid(&k, Some(&mut tiny_list), 2, ObjectKey(3))
+            .unwrap();
+
+        // 4. Invalid owner type: fast path declines and full validator reports test 0.
+        let mut bad_owner = make_plane(10.0, true);
+        bad_owner.set_owner(Some(ObjectRef {
+            type_code: 999_999,
+            key: crate::geom::attribute::ObjectKey(7),
+        }));
+        let SurfaceKind::Plane(bad_owner_p) = bad_owner.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &bad_owner, bad_owner_p).unwrap());
+        let mut bad_list = AssertArray::new();
+        assert!(!bad_owner
+            .assert_valid(&k, Some(&mut bad_list), 2, ObjectKey(4))
+            .unwrap());
+        assert!(!bad_list.is_empty());
+
+        // 5. Negative UV scale: fast path declines and full validator fails test 3.
+        let neg_dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let mut neg_plane =
+            Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(-1.0, 1.0), &neg_dom);
+        neg_plane.make_nurb().unwrap();
+        let neg_scale = Surface::from(neg_plane);
+        let SurfaceKind::Plane(neg_p) = neg_scale.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &neg_scale, neg_p).unwrap());
+        assert!(!neg_scale.assert_valid(&k, None, 2, ObjectKey(5)).unwrap());
+
+        // 6. Mismatched NURB corner (translated NURB): fast path declines and full validator fails test 5.
+        let mut shifted_plane = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        shifted_plane.make_nurb().unwrap();
+        shifted_plane
+            .base_mut()
+            .transform(
+                &Axis2Placement::new(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y),
+                None,
+            )
+            .unwrap();
+        let shifted = Surface::from(shifted_plane);
+        let SurfaceKind::Plane(shifted_p) = shifted.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &shifted, shifted_p).unwrap());
+        assert!(!shifted.assert_valid(&k, None, 2, ObjectKey(6)).unwrap());
     }
 }
