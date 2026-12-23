@@ -10645,3 +10645,52 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
 }
+
+/// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
+/// by the panel's choice (#35223). A doorstop 40 wide, 30 high and round above that with radius 20:
+/// from the bottom edge the centre reads 30 and the far side 50. The near side, the circle's lowest
+/// point, isn't on the arc, so it is refused before the click.
+#[test]
+fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
+    use crate::drawing_workspace::dimension::{RoundEnd, picked_shapes, refusal, set_round_end};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 30, "body_name": "Stop"})).unwrap();
+    let top = json!({"radius": 20, "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    h.app.run("solid.cylinder", top).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let click = |h: &mut Harness, x: f64, y: f64| {
+        let at = on_screen(x, y);
+        h.step(&json!({"move": at})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    };
+    // At 1:1 the part (x 0..40, z 0..50) is centred on (140, 150): its bottom edge at y = 125 and the
+    // round top's centre at (140, 155). The arc is picked 60 degrees up from there.
+    for (end, value) in [(RoundEnd::Centre, 30.0), (RoundEnd::Far, 50.0)] {
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        click(&mut h, 130.0, 125.0);
+        click(&mut h, 150.0, 155.0 + 10.0 * 3.0_f64.sqrt());
+        assert_eq!(picked_shapes(&h.app).len(), 2, "{end:?}: {:?}", status(&h));
+        assert!(set_round_end(&mut h.app, RoundEnd::Near), "the choice is offered");
+        h.step(&json!({"move": on_screen(220.0, 150.0)})).unwrap();
+        h.frames(2);
+        assert!(refusal(&h.app).is_some(), "the arc doesn't reach its near side");
+        assert!(set_round_end(&mut h.app, end));
+        click(&mut h, 220.0, 150.0);
+        let added = h.app.session.drawing("drawing.inspect").unwrap().dimensions.clone();
+        let newest = added.iter().map(|d| d.id).find(|&id| {
+            let id = solidcraft_engine::doc::ids::encode(id);
+            let read = h.app.run("drawing.dimension.inspect", json!({"dimension": id})).unwrap();
+            (read["value"].as_f64().unwrap() - value).abs() < 1e-6
+        });
+        assert!(newest.is_some(), "{end:?}: a dimension reading {value} was placed: {:?}", status(&h));
+    }
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
+}

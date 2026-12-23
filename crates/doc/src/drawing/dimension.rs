@@ -1100,6 +1100,43 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
+    /// circle or arc edge `pick` names on a body placed through `path`: the point a dimension
+    /// measured that way ends at (#35223), found as the dimension finds it again. `None` when the
+    /// edge is no circle or arc, or doesn't reach that point.
+    pub fn edge_extreme_point(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Option<Vec3> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick).ok()?;
+        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let point = BodyPoint {
+            body,
+            origin_feature,
+            edges,
+            centre: false,
+            end_of_first: None,
+            extreme: Some(side),
+            extreme_along: Some([along.x, along.y, along.z]),
+            path: path.to_vec(),
+        };
+        Lookup::new(self, model).extreme(&point, side, Some(along)).ok().map(|(at, _)| at)
+    }
+
+    /// The flat face beside edge `pick` (on a body placed through `path`) that is square to the unit
+    /// direction `along` of the design's frame, by its index among the body's faces: what a
+    /// dimension from that edge to a round face's tangent measures from (#35223).
+    pub fn edge_face_square_to(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3) -> Option<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick).ok()?;
+        let b = picker.state.bodies.get(body)?;
+        let frame = self.body_frame_at(b, path).ok()?;
+        b.body.topology().edge_faces(edge).into_iter().find(|&face| {
+            b.body.planar_face(face).is_some_and(|plane| {
+                let normal = apply_vector(&frame, plane.normal());
+                solidcraft_kernel::direction_cosine(normal.into(), along.into()).is_some_and(|c| c.abs() > SAME_WAY)
+            })
+        })
+    }
+
     /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
     /// tool can mark. Read the placed curve directly: a hover need not name or mesh any edges.
     pub fn can_mark_open_arc(&self, model: &Model, body: &str, index: usize, path: &[u64], basis: &Plane) -> bool {

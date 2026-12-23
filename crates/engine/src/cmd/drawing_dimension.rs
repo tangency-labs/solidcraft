@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing, DimensionTolerance, EdgePick,
-    LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view,
-    check_chain_length, check_set_targets,
+    Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace,
+    along_view, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
@@ -2068,6 +2068,27 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
     Some(PickedOutline { round, outline, ends })
+}
+
+/// The outermost point of circle or arc edge `edge` of body `body` (placed through `path`) along
+/// `axis`, a direction on view `view`'s own axes: the farthest that way with `high`, else the least
+/// far. What a dimension across that edge ends at (#35223). `None` when the view can't be placed or
+/// the edge doesn't reach that point.
+pub fn picked_extreme(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], axis: Vec2, high: bool) -> Option<Vec3> {
+    let basis = s.drawing(ADD).ok()?.resolve_view(view).ok()?.basis;
+    let along = along_view(&basis, LinearDirection::Along(axis))?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: edge };
+    s.doc.edge_extreme_point(&s.model, &pick, path, along, if high { Extreme::High } else { Extreme::Low })
+}
+
+/// The flat face beside edge `edge` of body `body` that is square to `axis`, a direction on view
+/// `view`'s own axes, by its index among the body's faces
+/// ([`solidcraft_doc::Document::edge_face_square_to`]).
+pub fn picked_face_across(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], axis: Vec2) -> Option<usize> {
+    let basis = s.drawing(ADD).ok()?.resolve_view(view).ok()?.basis;
+    let along = along_view(&basis, LinearDirection::Along(axis))?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: edge };
+    s.doc.edge_face_square_to(&s.model, &pick, path, along)
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
