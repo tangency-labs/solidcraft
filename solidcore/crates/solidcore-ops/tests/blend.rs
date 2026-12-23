@@ -32317,6 +32317,77 @@ fn a_chamfer_of_a_step_s_foot_keeps_the_piece_of_a_short_boss_that_stands_out() 
     }
 }
 
+/// #36808: a boss or a hole across an edge of the chamfer itself. On the foot of a post of
+/// radius 6 the chamfer of 2.5 is one ring closed on a seam, at the side the boss of radius 0.4
+/// stands on, 7 from the axis: the fill is `2.5 - (d - 6)` high at `d` from the axis and
+/// `2 pi (6 + 2.5 / 3) 2.5^2 / 2` in all, and the mean of `d` over a disc of radius s about D is
+/// `D + s^2 / (8 D) + s^4 / (192 D^3)`, the next term under 1e-9. On the feet of a square post 14
+/// across the chamfers meet in a mitre over a square boss from 0.5 to 1.5 out from both sides: at
+/// each corner the fill is `2.5^3 / 3`, and over the boss it is 2 less the larger of the two
+/// distances in from its near corner, `2 - 2/3` in all.
+#[test]
+fn a_chamfer_keeps_a_boss_and_a_hole_across_its_seam_and_its_mitre() {
+    all_fixes();
+    let plate = || make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let with = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = solidcore_ops::BooleanOp::Union;
+    let mean = 7.0 + 0.16 / 56.0 + 0.0256 / (192.0 * 343.0);
+    let ring = 2.0 * PI * (6.0 + 2.5 / 3.0) * 3.125 - PI * 0.16 * (8.5 - mean);
+    let square = 56.0 * 3.125 + 4.0 * 2.5_f64.powi(3) / 3.0 - 4.0 / 3.0;
+    for op in [union, solidcore_ops::BooleanOp::Subtract] {
+        let from = if op == union { 10.0 } else { 6.0 };
+        for (what, part, feet, want) in [
+            (
+                "ring",
+                with(
+                    with(
+                        plate(),
+                        make_cylinder([0.0, 0.0, 10.0], 6.0, 12.0).unwrap(),
+                        union,
+                    ),
+                    make_cylinder([7.0, 0.0, from], 0.4, 7.0).unwrap(),
+                    op,
+                ),
+                vec![[-6.0, 0.0, 10.0]],
+                ring,
+            ),
+            (
+                "square",
+                with(
+                    with(
+                        plate(),
+                        make_box([-7.0, -7.0, 10.0], [14.0, 14.0, 12.0]).unwrap(),
+                        union,
+                    ),
+                    make_box([7.5, 7.5, from], [1.0, 1.0, 7.0]).unwrap(),
+                    op,
+                ),
+                vec![
+                    [7.0, 0.0, 10.0],
+                    [0.0, 7.0, 10.0],
+                    [-7.0, 0.0, 10.0],
+                    [0.0, -7.0, 10.0],
+                ],
+                square,
+            ),
+        ] {
+            let edges: Vec<usize> = feet.iter().map(|&p| edge_at(&part, p)).collect();
+            let before = volume(&part);
+            blend(&part, Blend::Chamfer, &edges, &[2.5], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what} {op:?}: {e:?}"));
+            assert!(
+                part.check(CheckLevel::All).unwrap().is_valid(),
+                "{what} {op:?}"
+            );
+            let added = volume(&part) - before;
+            assert!(
+                (added - want).abs() < 1e-6,
+                "{what} {op:?}: {added} for {want}"
+            );
+        }
+    }
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
