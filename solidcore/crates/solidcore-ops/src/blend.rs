@@ -8305,6 +8305,17 @@ pub enum RimBound {
     },
 }
 
+/// A plane the floor of a [`FillPastRim`] meets past the chain's ends (the kernel's
+/// [`solidcore::blend::fill_past_rim::End`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RimEnd {
+    /// What lies behind it.
+    pub behind: RimBound,
+    /// Whether the whole floor lies behind it: only then is what the chamfer adds cut back to
+    /// it.
+    pub holds_floor: bool,
+}
+
 /// Where a concave chamfer of a chain of edges fills past its walls' rims, and the solids
 /// that build it, clipped at the outside surface (the kernel's
 /// [`solidcore::blend::fill_past_rim::FillPastRim`], its faces by index): the groove's column
@@ -8312,7 +8323,7 @@ pub enum RimBound {
 /// walls' direction) less `below` is the groove carried on past the walls' rims; the body with
 /// the column's part in `inside` and the box (`bounds`) less `inside` joined to it, the groove
 /// cut from that, carries each wall on as one face; the chamfer built on it, of what it adds,
-/// keeps what lies in `inside`.
+/// keeps what lies in `inside` and behind each of `ends` that holds the whole floor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FillPastRim {
     /// The face the edges share.
@@ -8338,7 +8349,7 @@ pub struct FillPastRim {
     pub below: RimBound,
     /// What lies behind each plane the floor meets past the chain's ends: the box is cut back
     /// to these.
-    pub ends: Vec<RimBound>,
+    pub ends: Vec<RimEnd>,
 }
 
 /// Where a concave chamfer of `body`'s edges at indices `edges` (through `order`), reaching
@@ -8454,7 +8465,14 @@ pub fn fill_past_rim_ordered(
             bounds: [a(p.bounds[0]), a(p.bounds[1])],
             inside: bound(p.inside),
             below: bound(p.below),
-            ends: p.ends.into_iter().map(bound).collect(),
+            ends: p
+                .ends
+                .into_iter()
+                .map(|e| RimEnd {
+                    behind: bound(e.behind),
+                    holds_floor: e.holds_floor,
+                })
+                .collect(),
         })))
     })?
 }

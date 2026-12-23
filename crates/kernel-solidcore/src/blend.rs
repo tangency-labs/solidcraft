@@ -2809,6 +2809,59 @@ mod tests {
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
     }
 
+    /// #37903: a wall 4 thick on a plate, its top dipping from 14 at its ends to a point in the
+    /// middle or beside it, its sides leaning out by a hair, chamfered 7 along its foot. The
+    /// chamfer's top, at 7, is below the whole of the wall's, so it adds its triangle over the
+    /// wall's length, 7 x 7 / 2 = 24.5 for each mm, whatever the lean. Each side leans out by
+    /// less than the hair, so what that adds is within 24.5 of the hair at each end. Built with
+    /// the wall's foot carried on, it lost what stands past the plane of each slope of the top
+    /// beside the other slope: at a dip to 8 in the middle of 20, two corners 5 x 5 x 8.3333 / 6.
+    #[test]
+    fn a_chamfer_at_the_foot_of_a_v_topped_wall_is_whole_at_every_lean() {
+        let across = Plane { origin: Vec3::new(-4.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        // the wall's length, where its top dips and to what height, and the hair; that of
+        // 0.00015 beside 0.0001 is the last before the wall itself is refused, and from 0.0003
+        // on the wall and the plate have sides apart
+        let cases = [
+            (20.0, 0.0, 8.0, 0.0),
+            (20.0, 0.0, 8.0, 0.00003),
+            (20.0, 0.0, 8.0, 0.00008),
+            (20.0, 0.0, 8.0, 0.0001),
+            (20.0, 0.0, 8.0, 0.00015),
+            (20.0, 0.0, 8.0, 0.0003),
+            (20.0, 0.0, 7.5, 0.0001),
+            (20.0, 3.0, 8.0, 0.0001),
+            (40.0, 0.0, 8.0, 0.0001),
+            (40.0, 5.0, 8.0, 0.0001),
+            (40.0, -6.0, 8.0, 0.00015),
+        ];
+        let mut wrong = Vec::new();
+        for (length, at, dip, hair) in cases {
+            let h = length / 2.0;
+            let plate = crate::box_solid(Vec3::new(-4.0, -h, -2.0), Vec3::new(16.0, h, 0.0)).unwrap();
+            let corners = [[-h, -1.0], [h, -1.0], [h + hair, 14.0], [at, dip], [-h - hair, 14.0]].map(|[y, z]| Vec2::new(y, z));
+            let sides = corners.iter().zip(corners.iter().cycle().skip(1));
+            let outer = Loop2 { segs: sides.map(|(&a, &b)| Seg2::Line { a, b }).collect() };
+            let wall = crate::build::extrude(&across, &[Region2 { outer, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+            let body = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+            let out = match chamfer_carrying_face(&body, &[Vec3::new(0.0, 0.0, 0.0)], 7.0) {
+                Ok(out) => out,
+                Err(e) => {
+                    wrong.push(format!("{length} long, dip to {dip} at {at}, lean {hair}: {e}"));
+                    continue;
+                }
+            };
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            let m = crate::measure(&out).unwrap();
+            let added = m.volume - crate::measure(&body).unwrap().volume;
+            let want = 24.5 * length;
+            if m.shells != 1 || !(want - 1e-6..=want + 2.0 * 24.5 * hair + 1e-6).contains(&added) {
+                wrong.push(format!("{length} long, dip to {dip} at {at}, lean {hair}: added {added}, want {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s slot, and
     /// the same slot cut into the other side of the rod (its floor facing −x), their floor edges
     /// chamfered by two distances, each edge alone and both together. The floor and the walls run

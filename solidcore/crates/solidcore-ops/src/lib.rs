@@ -237,6 +237,7 @@ pub use blend::FitSearch;
 pub use blend::Hole;
 pub use blend::HoleEdge;
 pub use blend::RimBound;
+pub use blend::RimEnd;
 pub use blend::Room;
 pub use blend::RoundSection;
 pub use blend::SetBack;

@@ -450,8 +450,9 @@ pub fn carry_on_loop<O: CarryOnOps>(
 /// [`super::fill_past_rim_ordered`] measures it): the groove filled, the box past the outside
 /// surface (cut back to any plane the floor meets past the chain's ends) joined on and the groove
 /// cut again as one column down to the floor, so each wall is one face from the floor up; then
-/// `blend` on that body, and of what it adds, what lies inside the outside surface, joined to
-/// `body`. `Ok(None)` where the blend fails on the body with the walls carried on.
+/// `blend` on that body, and of what it adds, what lies inside the outside surface and behind the
+/// planes that hold the whole floor, joined to `body`. `Ok(None)` where the blend fails on the
+/// body with the walls carried on.
 ///
 /// # Errors
 /// The step that failed after the blend built.
@@ -508,29 +509,41 @@ pub fn fill_past_rim<O: CarryOnOps>(
                 .map_err(failed(what)),
         }
     };
-    let what = "building the box the walls are carried on within";
-    let mut block = ops
-        .box_solid(v(plan.bounds[0]), v(plan.bounds[1]))
-        .map_err(failed(what))?;
-    for end in &plan.ends {
-        let behind = solid("building the solid behind a face the chain ends on", end)?;
-        block = bool_op(
-            "cutting the box back to a face the chain ends on",
-            &block,
-            &behind,
-            CarryOnBool::Intersect,
+    // the box cut back to the planes the chain ends on: all of them, or only those that hold
+    // the whole floor
+    let boxed = |all: bool| -> Result<O::Body, StepFailure<O::Error>> {
+        let what = "building the box the walls are carried on within";
+        let mut block = ops
+            .box_solid(v(plan.bounds[0]), v(plan.bounds[1]))
+            .map_err(failed(what))?;
+        for end in plan.ends.iter().filter(|e| all || e.holds_floor) {
+            let behind = solid(
+                "building the solid behind a face the chain ends on",
+                &end.behind,
+            )?;
+            block = bool_op(
+                "cutting the box back to a face the chain ends on",
+                &block,
+                &behind,
+                CarryOnBool::Intersect,
+            )?;
+        }
+        Ok(block)
+    };
+    let within = |block: &O::Body| -> Result<O::Body, StepFailure<O::Error>> {
+        let inside = solid(
+            "building the solid inside the outside surface",
+            &plan.inside,
         )?;
-    }
-    let inside = solid(
-        "building the solid inside the outside surface",
-        &plan.inside,
-    )?;
-    let inside = bool_op(
-        "taking the solid inside the outside surface within the box",
-        &inside,
-        &block,
-        CarryOnBool::Intersect,
-    )?;
+        bool_op(
+            "taking the solid inside the outside surface within the box",
+            &inside,
+            block,
+            CarryOnBool::Intersect,
+        )
+    };
+    let block = boxed(true)?;
+    let inside = within(&block)?;
     let outside = bool_op(
         "taking what lies outside the outside surface within the box",
         &block,
@@ -587,10 +600,17 @@ pub fn fill_past_rim<O: CarryOnOps>(
         &carried,
         CarryOnBool::Cut,
     )?;
+    // where the floor's outline turns in (a V-shaped end), the floor and the chamfer go on past
+    // the plane of one side beside the other: that plane does not bound what the chamfer adds
+    let unbounded = if plan.ends.iter().all(|e| e.holds_floor) {
+        None
+    } else {
+        Some(within(&boxed(false)?)?)
+    };
     let kept = bool_op(
         "keeping what the chamfer adds inside the outside surface",
         &fill,
-        &inside,
+        unbounded.as_ref().unwrap_or(&inside),
         CarryOnBool::Intersect,
     )?;
     let joined = bool_op(

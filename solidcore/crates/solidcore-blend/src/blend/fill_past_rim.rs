@@ -31,8 +31,11 @@
 //!    part's rim edge being looser than the faces);
 //! 3. chamfers the edges on that body: the walls go on past where the chamfer reaches, and it
 //!    builds as on unbounded walls;
-//! 4. keeps, of what the chamfer adds, what lies inside the outside surface, and joins it to
-//!    the body.
+//! 4. keeps, of what the chamfer adds, what lies inside the outside surface and behind each of
+//!    those end planes that holds the whole floor ([`End::holds_floor`]), and joins it to the
+//!    body. Where the floor's outline turns in (the two slopes of a V-shaped end), the floor
+//!    goes on past each slope's plane beside the other slope, and so does the chamfer: such a
+//!    plane bounds the box, never what the chamfer adds.
 //!
 //! The walls' ruling, the floor and the outside surface are read from the surfaces' kinds,
 //! exact, or, for a B-spline surface, from the plane or cylinder it is within its face's
@@ -122,7 +125,43 @@ pub enum Piece {
     },
 }
 
+/// A plane the floor meets past the chain's ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct End {
+    /// What lies behind it, within the bounds.
+    pub behind: Bound,
+    /// Whether the whole floor lies behind it. Not so where the floor's outline turns in at an
+    /// end of the plane's face: the floor then goes on in front of the plane further along.
+    pub holds_floor: bool,
+}
+
 impl Piece {
+    /// The furthest the piece reaches along the direction `n` of the profile's frame.
+    fn furthest(&self, n: [f64; 2]) -> f64 {
+        let along = |p: [f64; 2]| n[0] * p[0] + n[1] * p[1];
+        let (a, z) = self.ends();
+        let at_ends = along(a).max(along(z));
+        match *self {
+            Self::Line { .. } => at_ends,
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                // the arc's own furthest point, where it passes the direction's angle
+                let tau = 2.0 * crate::math::PI;
+                let from = if sweep < 0.0 { start + sweep } else { start };
+                let turn = (det::atan2(n[1], n[0]) - from).rem_euclid(tau);
+                if turn <= sweep.abs() {
+                    at_ends.max(along(center) + radius * det::hypot(n[0], n[1]))
+                } else {
+                    at_ends
+                }
+            }
+        }
+    }
+
     pub(crate) fn ends(&self) -> ([f64; 2], [f64; 2]) {
         match *self {
             Self::Line { a, b } => (a, b),
@@ -208,8 +247,9 @@ pub struct FillPastRim {
     pub below: Bound,
     /// What lies behind each plane the floor meets past the chain's ends (a slot's end on the
     /// part's end face): the box is cut back to these, so nothing is carried on past the part
-    /// there. Only planes that hold the whole chain behind them.
-    pub ends: Vec<Bound>,
+    /// there. Only planes that hold the whole chain behind them; what the chamfer adds is cut
+    /// back only to those that hold the whole floor too ([`End::holds_floor`]).
+    pub ends: Vec<End>,
 }
 
 fn invalid(why: &'static str) -> SolidError {
@@ -316,6 +356,22 @@ impl Outside {
                     && (radius - r).abs() <= tol
             }
             _ => false,
+        }
+    }
+
+    /// Whether a floor of outline `profile`, seen in `frame`, lies behind the surface, a plane
+    /// holding the frame's normal, within `slack`.
+    fn holds(&self, profile: &[Vec<Piece>], frame: &[Vec3; 3], slack: f64) -> bool {
+        match *self {
+            Self::Plane { origin, normal } => {
+                let n = [normal.dot(frame[1]), normal.dot(frame[2])];
+                let level = (origin - frame[0]).dot(normal);
+                profile
+                    .iter()
+                    .flatten()
+                    .all(|p| p.furthest(n) <= level + slack)
+            }
+            Self::Cylinder { .. } => false,
         }
     }
 
@@ -953,6 +1009,15 @@ fn plan_with_floor(
         levels = [levels[0].min(l), levels[1].max(l)];
     }
     let margin = size * 1e-3 + reach;
+    let ends = ends
+        .iter()
+        .map(|e| {
+            Ok(End {
+                behind: e.bound(lo, hi, diag)?,
+                holds_floor: e.holds(&profile, &frame, 1e3 * tol),
+            })
+        })
+        .collect::<Result<_>>()?;
     Ok(Some(FillPastRim {
         floor,
         walls,
@@ -964,10 +1029,7 @@ fn plan_with_floor(
         bounds: [lo, hi],
         inside: surface.bound(lo, hi, diag)?,
         below: floor_surface.bound(lo, hi, diag)?,
-        ends: ends
-            .iter()
-            .map(|e| e.bound(lo, hi, diag))
-            .collect::<Result<_>>()?,
+        ends,
     }))
 }
 
@@ -1084,6 +1146,56 @@ mod tests {
         };
         let down = Outside::of(plane, origin, axis * -1.0).unwrap();
         assert!((down.depth(Vec3::new(0.0, 0.0, 2.0)) - 2.0).abs() < 1e-15);
+    }
+
+    /// The V-topped wall (20 wide, 14 high, its top dipping to 8 in the middle) goes on past the
+    /// plane of each slope beside the other: that of the slope rising to the right,
+    /// z = 8 + 0.6 y, is at 2 at the left side, where the wall is 14 high. Its sides hold it all,
+    /// and so does the top of the same wall with a flat top. An arc reaches its radius past its
+    /// centre where it passes the direction, and only as far as its ends where it does not.
+    #[test]
+    fn a_slope_of_a_v_shaped_end_does_not_hold_the_floor() {
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let frame = [o, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let outline = |points: &[[f64; 2]]| -> Vec<Vec<Piece>> {
+            let next = points.iter().cycle().skip(1);
+            vec![points
+                .iter()
+                .zip(next)
+                .map(|(&a, &b)| Piece::Line { a, b })
+                .collect()]
+        };
+        let plane = |x: f64, y: f64, normal: Vec3| Outside::Plane {
+            origin: Vec3::new(x, y, 0.0),
+            normal: normal.unitize().unwrap(),
+        };
+        let vee = outline(&[
+            [-10.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 14.0],
+            [0.0, 8.0],
+            [-10.0, 14.0],
+        ]);
+        let flat = outline(&[[-10.0, 0.0], [10.0, 0.0], [10.0, 14.0], [-10.0, 14.0]]);
+        for side in [-1.0, 1.0] {
+            let slope = plane(0.0, 8.0, Vec3::new(-0.6 * side, 1.0, 0.0));
+            assert!(!slope.holds(&vee, &frame, 1e-5));
+            assert!(plane(10.0 * side, 0.0, Vec3::new(side, 0.0, 0.0)).holds(&vee, &frame, 1e-5));
+        }
+        assert!(plane(0.0, 14.0, Vec3::new(0.0, 1.0, 0.0)).holds(&flat, &frame, 1e-5));
+
+        let quarter = Piece::Arc {
+            center: [1.0, 2.0],
+            radius: 3.0,
+            start: -crate::math::PI / 4.0,
+            sweep: crate::math::PI / 2.0,
+        };
+        for arc in [quarter, quarter.reversed()] {
+            // to the right 1 + 3, through its middle; up only 2 + 3 / sqrt(2), its upper end
+            assert!((arc.furthest([1.0, 0.0]) - 4.0).abs() < 1e-14);
+            let up = 2.0 + 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+            assert!((arc.furthest([0.0, 1.0]) - up).abs() < 1e-14);
+        }
     }
 
     /// A stadium (two lines 20 long, two half circles r 6), its pieces' signed areas summing to
