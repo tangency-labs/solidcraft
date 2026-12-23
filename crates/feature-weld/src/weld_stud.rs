@@ -28,6 +28,8 @@
 //! welding position PA) at the stud's diameter, between its rows by straight lines and past its
 //! ends in proportion (Q203). ISO 13918 gives no collar for short-cycle (784) or tip-ignition
 //! (786) studs, which are flanged: those take proportions of the diameter, not from a standard.
+//! Capacitor discharge drawn arc (785) is built as short-cycle: ISO 14555:2017 A.2.1.2 c) calls
+//! it similar to the short-cycle process, for studs of 3 to 10 mm.
 
 use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
@@ -95,7 +97,8 @@ fn bad<T>(why: &'static str) -> Result<T> {
 pub enum StudProcess {
     /// 783: drawn arc stud welding with a ceramic ferrule or shielding gas.
     DrawnArc,
-    /// 784: short-cycle drawn arc stud welding.
+    /// 784: short-cycle drawn arc stud welding; also 785, capacitor discharge drawn arc, which
+    /// ISO 14555:2017 A.2.1.2 c) calls similar to it.
     ShortCycle,
     /// 786: capacitor discharge stud welding with tip ignition.
     TipIgnition,
