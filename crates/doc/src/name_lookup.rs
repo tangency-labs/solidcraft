@@ -143,6 +143,21 @@ impl BodyEdges {
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
 /// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let found = locate_edge_by_name(b, name, near);
+    // Lost, it may still be an edge of a part of one turn (one half of a ring joined from two) or of a
+    // piece of that part, which the joined wall no longer has a name for.
+    if found.is_err()
+        && legacy_name(name).is_none()
+        && let Some((edge, on_point)) = edge_of_turn_part(b, &LookupEdges::of(b), &WantedEdge::read(strip_edge_number(name)), near, false)
+        && let Some(point) = if on_point { Some(near) } else { LookupEdges::of(b).middle(edge) }
+    {
+        return Ok(EdgeHit { edge, point, verified: false, on_point });
+    }
+    found
+}
+
+/// [`locate_edge`] by the names the body's edges and faces answer to.
+fn locate_edge_by_name(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
     }
@@ -161,9 +176,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     };
     let wanted = strip_edge_number(name);
     let read = WantedEdge::read(wanted);
-    if faces.info.iter().any(|info| !info.parts.is_empty())
-        && let Some((i, on)) = edge_of_turn_part(b, lookup.faces(), &faces, &read, near)
-    {
+    if let Some((i, on)) = edge_of_turn_part(b, &lookup, &read, near, true) {
         return exact(i, on);
     }
     if let Some(i) = edges.find_exact(name) {
@@ -218,26 +231,41 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
 }
 
 /// The edge a stored edge name (`read`) meant when one of its faces is named as a part of one turn (one
-/// half of a ring joined from two, [`crate::history_names::FaceInfo::parts`]) and several edges answer
-/// to it, as the joined wall has been cut in pieces: that part's edge, told by the reference's point as
-/// [`nearest_clearly`] does, and whether the point lies on it. `None` where that is not clear, where one
-/// edge at most answers, and for every other name.
-fn edge_of_turn_part(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, read: &WantedEdge, near: Vec3) -> Option<(usize, bool)> {
-    if b.body.is_mesh() || !near.is_finite() {
+/// half of a ring joined from two, [`crate::history_names::FaceInfo::parts`]), and whether the
+/// reference's point lies on it: of the edges that answer to the name, the one that point was picked on,
+/// as [`nearest_clearly`] tells it. With `named` those are the edges it names exactly, two or more of
+/// them, as the joined wall has been cut in pieces; otherwise every edge whose faces it names or has
+/// the part named joined into them. `None` where that is not clear, and for every other name.
+fn edge_of_turn_part(b: &ModelBody, lookup: &LookupEdges, read: &WantedEdge, near: Vec3, named: bool) -> Option<(usize, bool)> {
+    let faces = naming::names(b);
+    if b.body.is_mesh() || !near.is_finite() || faces.info.iter().all(|info| info.parts.is_empty()) {
         return None;
     }
     let is_part = |f: usize, name: &str| faces.info.get(f).is_some_and(|info| info.part_of_turn(name));
+    let is_named = |f: usize, (name, parsed): &(&str, Option<crate::persistent_name::FaceName>)| {
+        crate::history_names::matches_read(&faces, f, name, parsed.as_ref()).is_some_and(exactly)
+    };
     let mut cands: Vec<usize> = Vec::new();
     let mut of_part = false;
-    for (i, fs) in edge_faces.iter().enumerate() {
+    for (i, fs) in lookup.faces().iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
         let (fa, fb) = (*fa as usize, *fb as usize);
-        if read.matches(faces, fa, fb).is_some_and(exactly) {
+        let mut answers = false;
+        for [x, y] in &read.splits {
+            for (p, q) in [(fa, fb), (fb, fa)] {
+                let part = is_part(p, x.0) || is_part(q, y.0);
+                let answer = |f, side: &(&str, _)| is_named(f, side) || (!named && is_part(f, side.0));
+                if (named || part) && answer(p, x) && answer(q, y) {
+                    answers = true;
+                    of_part = of_part || part;
+                }
+            }
+        }
+        if answers {
             cands.push(i);
-            of_part = of_part || read.splits.iter().any(|[(x, _), (y, _)]| [fa, fb].iter().any(|&f| is_part(f, x) || is_part(f, y)));
         }
     }
-    if !of_part || cands.len() < 2 {
+    if !of_part || (named && cands.len() < 2) {
         return None;
     }
     let distances: Option<Vec<(f64, usize)>> =
@@ -3213,8 +3241,14 @@ pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3, list
     let b = st.bodies.get(bi)?;
     let names = naming::names(b);
     let is_listed = |part: &String| listed.contains(part) || listed.contains(&crate::history_names::whole_name(part));
-    if pieces.iter().filter_map(|&f| names.info.get(f)).any(|info| info.part_of_turn(name) && !info.parts.iter().all(is_listed)) {
-        return None;
+    let mut pieces = pieces;
+    for (face, info) in names.info.iter().enumerate().filter(|(_, info)| info.part_of_turn(name)) {
+        if !info.parts.iter().all(is_listed) {
+            return None;
+        }
+        if !pieces.contains(&face) {
+            pieces.push(face);
+        }
     }
     pieces
         .into_iter()
@@ -3402,7 +3436,8 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let p = pick.unwrap_or(Vec3::ZERO);
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
-    // Every face the name names, whether as a part of one turn joined into it (`true`) or not.
+    // Every face the name names, and every one with the part of one turn it names joined into it
+    // (`true`), a piece of that part included.
     let mut named: Vec<(usize, &ModelBody, usize, bool)> = Vec::new();
     let wanted = crate::persistent_name::FaceName::parse(name).ok();
     let maker = crate::persistent_name::made_by(name);
@@ -3412,11 +3447,13 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
             continue;
         }
         for face in 0..names.faces.len() {
-            match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
-                Some(level) if exactly(level) => {
-                    keep_best(&mut best, level, (bi, b, face));
-                    named.push((bi, b, face, names.info.get(face).is_some_and(|info| info.part_of_turn(name))));
-                }
+            let level = crate::history_names::matches_read(&names, face, name, wanted.as_ref());
+            let part = names.info.get(face).is_some_and(|info| info.part_of_turn(name));
+            if part || level.is_some_and(exactly) {
+                named.push((bi, b, face, part));
+            }
+            match level {
+                Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
                 Some(Match::Stem) if best.is_none() => stem.push((bi, b, face)),
                 _ => {}
             }
@@ -3426,19 +3463,37 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
-    let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
-    };
-    // The name of a part of one turn (one half of a ring joined from two) was given to that part. On
-    // a wall split since, it means one piece: the one the saved point was picked on.
-    if let [(body, b, ..), _, ..] = named.as_slice()
-        && named.iter().all(|(other, ..)| other == body)
-        && named.iter().any(|(.., part)| *part)
-        && let Some(p) = pick
-    {
+    // The name of a part of one turn (one half of a ring joined from two), or of a piece of it, was
+    // given to that part. On the joined wall, and on one cut in pieces since, it means the piece the
+    // saved point was picked on: `None` for every other name.
+    let of_turn = || -> Option<Result<FaceHit, Miss>> {
+        let (body, b, ..) = *named.first()?;
+        let p = pick.filter(|p| p.is_finite())?;
+        if !named.iter().all(|(other, ..)| *other == body) || !named.iter().any(|(.., part)| *part) {
+            return None;
+        }
         let pieces: Vec<usize> = named.iter().map(|(_, _, face, _)| *face).collect();
-        let (face, point, on_point) = piece_picked(b, &pieces, p).ok_or(Miss::Several)?;
-        return Ok(FaceHit { body: *body, face, point, verified: naming::names(b).verified(face), on_point });
+        let hit = piece_picked(b, &pieces, p).map(|(face, point, on_point)| FaceHit {
+            body,
+            face,
+            point,
+            verified: naming::names(b).verified(face),
+            on_point,
+        });
+        Some(hit.ok_or(Miss::Several))
+    };
+    let Some((level, faces)) = best else {
+        return resuffixed_face(&stem, name, pick, found)
+            .map(Ok)
+            .or_else(of_turn)
+            .unwrap_or_else(|| recover_numbered_sphere_face(bodies, name, pick));
+    };
+    // A piece's own name that one face alone answers to says which piece it is.
+    if (!qualified(name) || faces.len() > 1)
+        && named.len() > 1
+        && let Some(hit) = of_turn()
+    {
+        return hit;
     }
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
