@@ -172,6 +172,11 @@ fn side_schema(_: &mut SchemaGenerator) -> Schema {
         "description": "A side of the cage: s0 the first grid line along s, s1 the last; t0 and t1 the same along t."})
 }
 
+/// [`side_schema`] where the side may be left out, or be null.
+fn optional_side_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["s0", "s1", "t0", "t1", null]})
+}
+
 /// The orders an attached side may meet its chain at. The schema is fixed, so it lists every
 /// order the attachment means; the command takes those the active kernel builds
 /// (`Construction::TsplineAttach`, through `built_by`), and G0 only across a linear side.
@@ -322,7 +327,7 @@ pub struct EdgeOrderParams {
     /// The attached side whose chain holds the edge. On a fill or a replacement, given without
     /// `edge`, every edge along that side changes; left out with `edge`, all of them do.
     #[serde(default)]
-    #[schemars(schema_with = "side_schema")]
+    #[schemars(schema_with = "optional_side_schema")]
     pub side: Option<String>,
     /// The chart whose side it is (default 0; any chart side of the side of the sheet, as for
     /// attach).

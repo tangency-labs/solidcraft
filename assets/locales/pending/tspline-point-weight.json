@@ -3,7 +3,7 @@
     "cmd.surface.tspline.weight": "Weight T-spline Points",
     "cmd.surface.tspline.weight_range": "Read T-spline Weight Range",
     "ui.tspline.weight_clamped": "The weights can't go further here: the surface next to its edge or a star point holds them.",
-    "ui.tspline.weight_hint": "Drag out to pull the surface towards this point, in to loosen it. It snaps to 1. Double-click to reset to 1.",
+    "ui.tspline.weight_hint": "Drag out to pull the surface toward this point, in to loosen it. It snaps to 1. Double-click to reset to 1.",
     "ui.tspline.weight_limit": "Weights go from 1/8 to 8.",
     "ui.tspline.weight_locked": "This point follows the attached side, so its weight is fixed. Detach the side to change it.",
     "ui.tspline.weight_value": "Weight {weight}"
