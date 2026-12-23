@@ -6502,7 +6502,7 @@ mod tests {
         use crate::surface::plane::Plane;
 
         let k = Kernel::default();
-        let slope = 3f64.to_radians().tan();
+        let slope = 0.0524; // tan 3 degrees
         let rows: Vec<Vec<CPoint>> = [0.0, 5.0, 10.0]
             .iter()
             .map(|&u| {
