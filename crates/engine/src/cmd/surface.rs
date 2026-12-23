@@ -5282,6 +5282,32 @@ mod tests {
         }
     }
 
+    /// `surface-sweep-part-way-0.70.0.sc` was saved by SolidCraft 0.70.0, which swept a curve drawn
+    /// part way along the path off its end (#2816): along a path from x = 0 to 20, `Near`, drawn at
+    /// 5, ran to 25, and `Far`, drawn at 15, back to -5. The design opens as saved, says that both
+    /// came out differently, and Undo shows them on the path.
+    #[test]
+    fn surface_sweeps_saved_by_0_70_0_off_their_path_open_as_saved_and_say_they_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-sweep-part-way-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let spans = |s: &mut Session, near: [f64; 2], far: [f64; 2]| {
+            let measured = run(s, "inspect.measure", json!({}));
+            for (name, want) in [("Near", near), ("Far", far)] {
+                let b = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap();
+                let x = |end: &str| b["bbox"][end][0].as_f64().unwrap();
+                assert!((x("min") - want[0]).abs() < 1e-6 && (x("max") - want[1]).abs() < 1e-6, "{name} for {want:?}: {}", b["bbox"]);
+            }
+        };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        spans(&mut s, [5.0, 25.0], [-5.0, 15.0]);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Near came out differently") && said.contains("Far came out differently"), "{said}");
+        assert!(said.contains("Undo shows the rebuilt one"), "{said}");
+        spans(&mut s, [5.0, 25.0], [-5.0, 15.0]);
+        run(&mut s, "edit.undo", json!({}));
+        spans(&mut s, [0.0, 20.0], [0.0, 20.0]);
+    }
+
     /// A profile drawn in a 3D sketch is refused when the sweep is asked for, naming the curve
     /// and what to draw instead, not as a curve the sketch does not have (#35740).
     #[test]
