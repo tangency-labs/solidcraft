@@ -116,6 +116,17 @@ pub enum Refusal {
     OutOfPlane,
     /// A path or an envelope that no curve fits within the tolerance.
     Fit,
+    /// A path to carry a frame along that is no curve: malformed, or a weight not above zero.
+    Path,
+    /// A path that leaves the plane square to the frame's z axis.
+    PathOutOfPlane,
+    /// A path whose tangent vanishes somewhere (a cusp), or is not shown not to: the frame has no
+    /// direction there.
+    PathStops,
+    /// A path with a gap or a corner: the frame would jump there.
+    PathCorner,
+    /// A motion that turns further than the most intervals it is cut into can follow.
+    TurnsTooMuch,
     /// A section, its motion or its plane so far from the origin that rounding hides what is no
     /// smaller than the tolerance.
     FarFromOrigin,
@@ -152,6 +163,19 @@ impl Refusal {
             Refusal::OutOfPlane => "swept volume: the motion leaves the plane of the section",
             Refusal::Fit => {
                 "swept volume: a path the section's boundary runs along does not fit within the tolerance"
+            }
+            Refusal::Path => "swept volume: the path is not a curve with weights above zero",
+            Refusal::PathOutOfPlane => {
+                "swept volume: the path leaves the plane square to the frame's z axis"
+            }
+            Refusal::PathStops => {
+                "swept volume: the path has a cusp, or a place its direction there is not shown to exist"
+            }
+            Refusal::PathCorner => {
+                "swept volume: the path has a gap or a corner, where the frame would jump"
+            }
+            Refusal::TurnsTooMuch => {
+                "swept volume: the motion turns further than is followed yet (some 170 turns)"
             }
             Refusal::FarFromOrigin => {
                 "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
