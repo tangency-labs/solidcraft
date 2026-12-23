@@ -193,6 +193,8 @@ fn a_block_resting_beside_a_wall_slides_to_it_without_searching_its_depth_in_ful
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(by_parts(&r["stopped_by"], "Plate:1", "Block:1") && r["budget_ran_out"].is_null(), "{r}");
     assert!((49.99..=50.001).contains(&num(&r["stopped_at"])), "{r}");
+    // The plate's faces are all flat, those the wall was joined to as well.
+    assert_eq!(num(&r["gap_tolerance_mm"]), 0.0, "{r}");
     assert!(work < 65_536, "about 20 positions took {work}");
 
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10}));
@@ -223,7 +225,7 @@ fn a_block_sliding_over_a_hole_beside_a_wall_stops_at_it() {
     let work = counts::take_depth_work();
     let (_, max, _, max_by) = limits(&r);
     assert!(by_parts(&max_by, "Plate:1", "Block:1") && (49.98..=50.001).contains(&max), "{r}");
-    assert!(work < 16 * 65_536, "{work}");
+    assert!(work < 12 * 65_536, "{work}");
 }
 
 /// A plate of 156 flat faces and no wall: the plane between the two answers at once, before any search, so
@@ -256,14 +258,16 @@ fn a_block_resting_beside_a_wall_does_not_sink_into_its_plate() {
     assert!(by_parts(&min_by, "Plate:1", "Block:1") && (-0.001..=0.0).contains(&min), "{r}");
 }
 
-/// Sunk 2 mm into the plate at the start, its depth there is still measured and reported, and sliding
-/// along at that depth does not stop it.
+/// Sunk 2 mm into the plate at the start, that depth is still searched in full and reported; going
+/// deeper stops the block at once, and lifting it out does not.
 #[test]
 fn a_block_sunk_beside_a_wall_still_reports_its_depth() {
-    let mut s = block_on_a_walled_plate(8.0, [1.0, 0.0, 0.0], false);
-    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 1, "step": 1}));
+    let mut s = block_on_a_walled_plate(8.0, [0.0, 0.0, 1.0], false);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 5, "refine": 0.5}));
     let depth = num(&r["overlapping_at_start"][0]["depth_mm"]);
-    assert!((1.9..=2.0 + 1e-9).contains(&depth) && r["stopped_by"].is_null(), "{r}");
+    assert!((1.9..=2.0 + 1e-9).contains(&depth), "{r}");
+    let (min, _, min_by, max_by) = limits(&r);
+    assert!(by_parts(&min_by, "Plate:1", "Block:1") && (-0.5..=0.0).contains(&min) && max_by == "range", "{r}");
 }
 
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to

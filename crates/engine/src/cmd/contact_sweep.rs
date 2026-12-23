@@ -302,10 +302,11 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     if !thickness.is_finite() || thickness <= 1e-9 {
         return Err(setup.refused("body is too thin for a bounded contact sweep", "body is too thin for a bounded route check"));
     }
-    // Flat faces tessellate exactly; only planes known from how the face was
-    // made count (an unknown face is taken as curved).
+    // Flat faces tessellate exactly: those whose plane is known from how they were made, or whose
+    // surface is one (a face a join or a cut merged keeps no record of its making). Any other is
+    // taken as curved.
     let faces = body.body.face_count();
-    let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).is_some());
+    let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).or_else(|| body.body.planar_face(i)).is_some());
     let chord = if flat { 0.0 } else { tolerance };
     Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, outlines: Outlines::default() })
 }
