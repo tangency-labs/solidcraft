@@ -41,7 +41,7 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::offset_box::offset_of_base;
-use crate::blend::fillet_section::series::{v_add, v_hull, v_scale, v_sub, V3};
+use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
 use crate::blend::fillet_section::station::{Nurbs, Partials};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
@@ -100,28 +100,24 @@ fn v_neg(a: V3<Ivl>) -> V3<Ivl> {
     }
 }
 
-/// A single collapsed boundary side of a NURBS net, its pole point, and whether every
-/// boundary control point obeys `p == w * point` in exact real arithmetic.
+/// A single exact collapsed boundary side of a NURBS net (`p == w * point` in exact real
+/// arithmetic for every boundary control point, so the boundary tangent is identically zero).
 #[derive(Clone, Copy)]
 struct CollapsedPole {
     side: PoleSide,
     point: [f64; 3],
-    exact_zero: bool,
 }
 
-/// Detects a single collapsed boundary side of `net` whose clamped boundary control points
-/// coincide at one point (within the same `gamma(32)` rounding bound as
-/// `offset::construction::sheets::detect_pole`), returning [`CollapsedPole`] where
-/// `exact_zero` is `true` when every homogeneous control point on that boundary
-/// obeys `p == w * pole` in exact real arithmetic (so the boundary tangent is identically zero).
+/// Detects a single exact collapsed boundary side of `net` whose clamped boundary control
+/// points satisfy `p == w * pole` in exact real arithmetic (so the boundary tangent vanishes
+/// identically and the FTC pole-division identity holds everywhere on the domain). Non-exact
+/// short boundaries (such as the `#28777` surface whose actual normal `+Z` opposes its
+/// derivative limit `-Z`) return `None`, so they can only be enclosed via their actual
+/// proved-nonzero cross product `B_u x B_v`.
 fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
     if net.nu < 2 || net.nv < 2 || net.p < 1 || net.q < 1 {
         return None;
     }
-    let gamma_32 = {
-        let g = 32.0 * 0.5 * f64::EPSILON;
-        g / (1.0 - g)
-    };
     let clamped = |knots: &[f64], start: usize, end: usize| -> bool {
         let Some(slice) = knots.get(start..=end) else {
             return false;
@@ -142,7 +138,7 @@ fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
         }
         Some((Vec3::new(x, y, z), w))
     };
-    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<([f64; 3], bool)> {
+    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<[f64; 3]> {
         let (p_ref, w_ref) = coords
             .iter()
             .copied()
@@ -152,18 +148,14 @@ fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
         if !(pole.x.is_finite() && pole.y.is_finite() && pole.z.is_finite()) {
             return None;
         }
-        let mut exact = true;
         for &(p, w) in &coords {
             for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
-                let size = pc.abs() + cc.abs() * w;
-                let off = (-cc).mul_add(w, pc).abs();
-                if off > gamma_32 * size + f64::MIN_POSITIVE {
+                if (-cc).mul_add(w, pc) != 0.0 {
                     return None;
                 }
-                exact &= off == 0.0;
             }
         }
-        Some(([pole.x, pole.y, pole.z], exact))
+        Some([pole.x, pole.y, pole.z])
     };
 
     let candidates = [
@@ -197,15 +189,11 @@ fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
         if !is_clamped {
             continue;
         }
-        if let Some((point, exact_zero)) = pts.and_then(check_line) {
+        if let Some(point) = pts.and_then(check_line) {
             if found.is_some() {
                 return None;
             }
-            found = Some(CollapsedPole {
-                side,
-                point,
-                exact_zero,
-            });
+            found = Some(CollapsedPole { side, point });
         }
     }
     found
@@ -265,23 +253,6 @@ fn add_shift(v: V3<Ivl>, shift: [f64; 3]) -> V3<Ivl> {
     }
 }
 
-/// Limit unit normal box from `B_uv` and the non-collapsed tangent on a collapsed boundary
-/// `side`, matching L'Hôpital's rule `lim (B_u x B_v) / |B_u x B_v|` as the parameter
-/// approaches the pole from inside the domain.
-fn offset_limit_normal(b2: &Partials<Ivl>, side: PoleSide) -> Option<V3<Ivl>> {
-    let raw = match side {
-        PoleSide::V1 => v_cross(v_neg(b2.at(1, 1)), b2.at(0, 1)),
-        PoleSide::V0 => v_cross(b2.at(1, 1), b2.at(0, 1)),
-        PoleSide::U1 => v_cross(b2.at(1, 0), v_neg(b2.at(1, 1))),
-        PoleSide::U0 => v_cross(b2.at(1, 0), b2.at(1, 1)),
-    };
-    let len = v_dot(raw, raw).sqrt();
-    if !(len.lo > 0.0 && len.hi.is_finite()) {
-        return None;
-    }
-    Some(v_scale(raw, Ivl::from(1.0) / len))
-}
-
 #[inline]
 fn v_width(a: V3<Ivl>) -> f64 {
     (a.x.hi - a.x.lo) + (a.y.hi - a.y.lo) + (a.z.hi - a.z.lo)
@@ -289,12 +260,13 @@ fn v_width(a: V3<Ivl>) -> f64 {
 
 /// Outward-rounded enclosure of an offset surface `Q(u, v) = B(u, v) + d * n(u, v)` over
 /// `[ua, ub] x [va, vb]` inside `dom`, handling both regular regions (`|B_u x B_v| >= EFF_ZERO`)
-/// and a collapsed pole boundary `pole`. For an exact collapsed pole (`exact_zero`), the
-/// FTC identity factors out the vanishing distance to the pole identically on every box so
-/// the normal enclosure stays tight all the way to the pole; where the direct cross product
-/// is also proved nonzero (`|B_u x B_v| >= EFF_ZERO`, e.g. at a single interior midpoint),
-/// the narrower of the two proved enclosures is kept. Returns `Ok(None)` when the box is
-/// too coarse and needs bisection (never guesses).
+/// and an exact collapsed pole boundary `pole`. For an exact collapsed pole, the FTC identity
+/// factors out the vanishing distance to the pole identically on every box so the normal
+/// enclosure stays tight all the way to the pole; where the direct cross product is also
+/// proved nonzero (`|B_u x B_v| >= EFF_ZERO`, e.g. at a single interior midpoint), the
+/// narrower of the two proved enclosures is kept. Non-exact boundaries never fall back to a
+/// derivative limit and require `|B_u x B_v| >= EFF_ZERO`. Returns `Ok(None)` when the box
+/// cannot be enclosed (never guesses).
 fn enclose_offset_box(
     net: &Nurbs,
     d: f64,
@@ -321,12 +293,7 @@ fn enclose_offset_box(
         (m_len.lo > 0.0 && m_len.hi.is_finite()).then(|| v_scale(c, Ivl::from(1.0) / m_len));
 
     let mut n_ftc: Option<V3<Ivl>> = None;
-    if let Some(CollapsedPole {
-        side,
-        exact_zero: true,
-        ..
-    }) = pole
-    {
+    if let Some(CollapsedPole { side, .. }) = pole {
         let ext = extend_box_to_pole(side, dom, uv_box);
         if let Some((b2_ext, _)) = partials_over_box_shifted(net, ext, 2, 1, about)? {
             let d_int = b2_ext.at(1, 1);
@@ -355,31 +322,14 @@ fn enclose_offset_box(
     if let Some(nf) = n_ftc {
         return Ok(Some(v_add(pos, v_scale(nf, Ivl::from(d)))));
     }
-    if let Some(CollapsedPole { side, .. }) = pole {
-        if let Some((b2, _)) = partials_over_box_shifted(net, uv_box, 2, 1, about)? {
-            if let Some(nl) = offset_limit_normal(&b2, side) {
-                let collapsed_deriv = match side {
-                    PoleSide::V1 | PoleSide::V0 => bu,
-                    PoleSide::U1 | PoleSide::U0 => bv,
-                };
-                let collapsed_len = v_dot(collapsed_deriv, collapsed_deriv).sqrt();
-                if m_len.hi < EFF_ZERO && collapsed_len.hi < EFF_ZERO {
-                    return Ok(Some(v_add(pos, v_scale(nl, Ivl::from(d)))));
-                }
-                if let Some(nd) = n_direct {
-                    return Ok(Some(v_add(pos, v_scale(v_hull(nd, nl), Ivl::from(d)))));
-                }
-            }
-        }
-    }
     Ok(None)
 }
 
 /// Outward-rounded enclosure of the first partials `(Q_u, Q_v)` of `Q(u, v) = B(u, v) + d n`
-/// over `uv_box` where `Q` is proved `C^1`. For an exact collapsed pole (`exact_zero`),
-/// differentiates the FTC-divided normal `N = (-D) x B_v` (with `D = int_0^1 B_uv dtheta`,
-/// `D_v in 0.5 * B_uvv`, `D_u in B_uuv`, and symmetrically for V0/U1/U0), keeping `Q_u` and
-/// `Q_v` strictly `O(1)` right up to the pole with zero `1/(v_1 - v)` blowup.
+/// over `uv_box` where `Q` is proved `C^1`. For an exact collapsed pole, differentiates the
+/// FTC-divided normal `N = (-D) x B_v` (with `D = int_0^1 B_uv dtheta`, `D_v in 0.5 * B_uvv`,
+/// `D_u in B_uuv`, and symmetrically for V0/U1/U0), keeping `Q_u` and `Q_v` strictly `O(1)`
+/// right up to the pole with zero `1/(v_1 - v)` blowup.
 fn enclose_offset_first_partials(
     net: &Nurbs,
     d: f64,
@@ -397,12 +347,7 @@ fn enclose_offset_first_partials(
     let Some((b2, _)) = partials_over_box_shifted(net, uv_box, 2, 2, about)? else {
         return Ok(None);
     };
-    if let Some(CollapsedPole {
-        side,
-        exact_zero: true,
-        ..
-    }) = pole
-    {
+    if let Some(CollapsedPole { side, .. }) = pole {
         let ext = extend_box_to_pole(side, dom, uv_box);
         if let Some((b3_ext, _)) = partials_over_box_shifted(net, ext, 3, 2, about)? {
             let half = Ivl::from(0.5);
@@ -1412,6 +1357,155 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "bulging lone pole span must be rejected by proved bound"
+        );
+    }
+
+    /// Issue #36079 / #28777 review: a non-exact short boundary whose actual normal `+Z`
+    /// opposes its derivative limit `-Z` (`S(u, v) = (1 + u f(v), v, 0)` with
+    /// `f(v) = 2^-48 - 2^-23 v + 4 v^2`, offset by `+1`) must NEVER fall back to the limit
+    /// normal: `detect_net_pole` rejects it and `proved_span_gap_bound` refuses both a bogus
+    /// curve placed on the wrong `-Z` (`z = -1`) side and any unenclosed span touching `v = 0`
+    /// where `|B_u x B_v| < EFF_ZERO`, while proving a true `+Z` span away from `v = 0`.
+    #[test]
+    fn non_exact_short_boundary_never_uses_limit_normal() {
+        use crate::math::det;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let k = Kernel::default();
+        let (a, b, c) = (det::powi(2.0_f64, -48), -(det::powi(2.0_f64, -23)), 4.0);
+        let f = [a, a + 0.5 * b, a + b + c];
+        let y = [0.0, 0.5, 1.0];
+        let rows = vec![
+            (0..3).map(|j| CPoint::new(1.0, y[j], 0.0, NOW)).collect(),
+            (0..3)
+                .map(|j| CPoint::new(1.0 + f[j], y[j], 0.0, NOW))
+                .collect(),
+        ];
+        let base_bs = BSplineSurface::from_data(
+            1,
+            2,
+            1,
+            2,
+            3,
+            5,
+            &rows,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let net = exact_nurbs_surface_data(&base_bs).unwrap();
+        assert!(
+            detect_net_pole(&net).is_none(),
+            "non-exact short boundary must not be classified as an exact collapsed pole"
+        );
+
+        let mut off = OffsetSurface::new(
+            &k,
+            1.0,
+            Surface::from(base_bs),
+            true,
+            crate::surface::offset_surface::SS_UNKNOWN,
+        )
+        .unwrap();
+        off.set_allow_extension(true);
+        let srf = Surface::from(off);
+
+        let line_c3 = |v0: f64, v1: f64, z: f64| {
+            let dv = v1 - v0;
+            curve_of(
+                3,
+                &[0.0, 1.0],
+                &[
+                    Point3::new(1.0, v0, z),
+                    Point3::new(1.0, v0 + dv / 3.0, z),
+                    Point3::new(1.0, v0 + 2.0 * dv / 3.0, z),
+                    Point3::new(1.0, v1, z),
+                ],
+            )
+            .unwrap()
+        };
+        let line_uv = |v0: f64, v1: f64| {
+            let dv = v1 - v0;
+            curve_of(
+                2,
+                &[0.0, 1.0],
+                &[
+                    Point3::new(0.0, v0, 0.0),
+                    Point3::new(0.0, v0 + dv / 3.0, 0.0),
+                    Point3::new(0.0, v0 + 2.0 * dv / 3.0, 0.0),
+                    Point3::new(0.0, v1, 0.0),
+                ],
+            )
+            .unwrap()
+        };
+
+        let tol = 1e-4;
+        // Touching v = 0 on the bogus `-Z` limit side (`z = -1`): must be rejected.
+        let uv_near = line_uv(0.0, 1e-6);
+        let wrong_z = line_c3(0.0, 1e-6, -1.0);
+        assert!(
+            proved_span_gap_bound(
+                &k,
+                &srf,
+                &wrong_z,
+                &uv_near,
+                [0.0, 1.0],
+                tol,
+                [0.0, 0.0, 0.0, 1e-6]
+            )
+            .unwrap()
+            .is_none(),
+            "wrong -Z limit side on non-exact short boundary must be rejected"
+        );
+        // Touching v = 0 on the `+Z` side where `|B_u x B_v| = 2^-48 < EFF_ZERO`: also rejected
+        // because the actual normal cannot be proved nonzero above EFF_ZERO without fallback.
+        let right_z_near = line_c3(0.0, 1e-6, 1.0);
+        assert!(
+            proved_span_gap_bound(
+                &k,
+                &srf,
+                &right_z_near,
+                &uv_near,
+                [0.0, 1.0],
+                tol,
+                [0.0, 0.0, 0.0, 1e-6]
+            )
+            .unwrap()
+            .is_none(),
+            "unenclosed non-exact short boundary touching v = 0 must be rejected"
+        );
+        // Strictly away from v = 0 (`v in [0.1, 0.2]`, `|B_u x B_v| >= 0.04 >> EFF_ZERO`):
+        // actual `+Z` normal is enclosed, so `z = +1` is proved and `z = -1` is rejected.
+        let uv_far = line_uv(0.1, 0.2);
+        let right_z_far = line_c3(0.1, 0.2, 1.0);
+        let wrong_z_far = line_c3(0.1, 0.2, -1.0);
+        let proved = proved_span_gap_bound(
+            &k,
+            &srf,
+            &right_z_far,
+            &uv_far,
+            [0.0, 1.0],
+            tol,
+            [0.0, 0.0, 0.1, 0.2],
+        )
+        .unwrap()
+        .expect("actual +Z normal away from v = 0 must be proved");
+        assert!(proved <= tol);
+        assert!(
+            proved_span_gap_bound(
+                &k,
+                &srf,
+                &wrong_z_far,
+                &uv_far,
+                [0.0, 1.0],
+                tol,
+                [0.0, 0.0, 0.1, 0.2],
+            )
+            .unwrap()
+            .is_none(),
+            "wrong -Z curve away from v = 0 must be rejected"
         );
     }
 }
