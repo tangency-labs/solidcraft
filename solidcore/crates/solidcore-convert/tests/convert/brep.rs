@@ -265,6 +265,8 @@ fn a_pcurve_support_may_extend_past_its_edge_interval() {
 /// (`EFF_ZERO (1 + |t|)`, the scaled zero of its end knots) goes round: the kernel takes knots
 /// that close as one, so the span is empty and its control point bears on no parameter of the
 /// curve's domain. It is dropped, so no knot of the record repeats more than degree + 1 times.
+/// What is left ends at knot 1, short of its edge's end `1 + d`, so its end knots are moved to the
+/// edge's end: a pcurve that does not cover its edge cannot be read over the edge's interval.
 /// The span is the one a STEP import cut onto the parameter it computed for a vertex at a knot
 /// of a circle's form (NIST `nist_ftc_09_asme1_rd.stp` #5384: edge end `2 + 1.2785e-12` on the
 /// form's knot 2; solidcore#3387).
@@ -299,7 +301,7 @@ fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
     assert_eq!(
         *pcurve,
         Curve2::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
+            knots: vec![0.0, 0.0, 1.0 + d, 1.0 + d],
             points: vec![[0.0, 0.0], [1.0, 0.0]],
         }
     );
