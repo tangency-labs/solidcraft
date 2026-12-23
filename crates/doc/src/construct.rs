@@ -493,8 +493,10 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
 }
 
 /// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
-/// size) and that edge's persistent name. `None` when `at` is not finite, lies out of reach, or
-/// the edge has no persistent name.
+/// size) and that edge's persistent name. Uses exact B-rep edge boxes and single-edge solves,
+/// falling back to `nearest_edge` + `kernel::edge_distance` only when exact edge boxes are
+/// unavailable (for example on a non-solidcore body). `None` when `at` is not finite, lies out of
+/// reach, or the edge has no persistent name.
 fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !at.is_finite() {
         return None;
@@ -504,12 +506,13 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !b.body.edges_may_reach(at, reach) {
         return None;
     }
-    let (edge, dist) = match b.body.edge_boxes().ok().and_then(|boxes| {
+    let (edge, dist) = match b.body.edge_boxes().and_then(|boxes| {
         let mut solves = 0;
-        b.body.nearest_edge_by_boxes(&boxes, at.into(), &mut solves).ok().flatten()
+        b.body.nearest_edge_by_boxes(&boxes, at.into(), &mut solves)
     }) {
-        Some(hit) => hit,
-        None => {
+        Ok(Some(hit)) => hit,
+        Ok(None) => return None,
+        Err(_) => {
             let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
             let exact = kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(poly_d);
             (edge, exact)
@@ -2369,9 +2372,9 @@ impl GeoRef {
 
     /// [`Self::name_picks`] of a pick made on the body called `picked`: a face or edge is named on
     /// that body when it has one within the pick reach, and a face keeps the body where several
-    /// bodies have a face of the name (#31340, #33219). A body with no face or edge at the point
-    /// names none, so the pick is named as with no body given (for edges, on the body with the
-    /// nearest edge).
+    /// bodies have a face of the name (#31340, #33219; an edge stores only its persistent name). A
+    /// body with no face or edge at the point names none, so the pick is named as with no body
+    /// given (for edges, on the body with the nearest edge).
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {

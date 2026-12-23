@@ -597,6 +597,19 @@ fn a_round_edge_beside_another_body_keeps_its_own_centre() {
         let def = run(&mut s, "timeline.inspect", json!({"feature": "Hub"}))["definition"].to_string();
         assert!(def.contains(cyl_prefix), "cylinder_first={cylinder_first}: {def}");
 
+        if !cylinder_first {
+            // Undo/redo actually removes and restores `Hub` itself, and save/reopen preserves it.
+            run(&mut s, "edit.undo", json!({}));
+            assert!(construction_points(&s).iter().all(|p| p.1 != "Hub"), "undo must remove Hub");
+            run(&mut s, "edit.redo", json!({}));
+            assert!(near(point(&s, "Hub"), want), "redo: {:?}", point(&s, "Hub"));
+            let saved = s.doc.to_json();
+            let mut reopened = crate::session();
+            reopened.doc = solidcraft_doc::Document::from_json(&saved).unwrap().into();
+            reopened.refresh();
+            assert!(near(point(&reopened, "Hub"), want), "reopened: {:?}", point(&reopened, "Hub"));
+        }
+
         // Along-path on the same pick stays on the cylinder rim (radius 5 around `want`), and
         // Axis Through Edge refuses the circular edge instead of taking the plate's straight edge.
         run(&mut s, "construct.point.along_path", json!({"path": pick, "t": 0.5, "name": "OnRim"}));
@@ -604,18 +617,6 @@ fn a_round_edge_beside_another_body_keeps_its_own_centre() {
         assert!((on_rim.z - 10.0).abs() < 1e-3 && (on_rim.dist(want) - 5.0).abs() < 1e-3, "cylinder_first={cylinder_first}: {on_rim:?}");
         let err = s.execute("construct.axis.edge", &json!({"edge": pick, "name": "NotStraight"})).unwrap_err().to_string();
         assert!(err.contains("not straight"), "cylinder_first={cylinder_first}: {err}");
-
-        if !cylinder_first {
-            // Save/reopen and undo/redo preserve the named edge and centre.
-            let saved = s.doc.to_json();
-            let mut reopened = crate::session();
-            reopened.doc = solidcraft_doc::Document::from_json(&saved).unwrap().into();
-            reopened.refresh();
-            assert!(near(point(&reopened, "Hub"), want), "reopened: {:?}", point(&reopened, "Hub"));
-            run(&mut s, "edit.undo", json!({}));
-            run(&mut s, "edit.redo", json!({}));
-            assert!(near(point(&s, "Hub"), want), "undo/redo: {:?}", point(&s, "Hub"));
-        }
     }
 
     // 2. Two cylinders (r=40, then r=5): a pick on the smaller rim 0.5 mm from the larger rim
@@ -654,9 +655,19 @@ fn a_round_edge_beside_another_body_keeps_its_own_centre() {
     run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
     run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 10, "base": [200.02, 50, 0]}));
     let theta = std::f64::consts::PI + 0.05;
-    let at = [200.02 + 100.0 * theta.cos(), 50.0 + 100.0 * theta.sin(), 10.0];
+    let at = [200.02 + 100.0 * theta.det_cos(), 50.0 + 100.0 * theta.det_sin(), 10.0];
     run(&mut s, "construct.point.center", json!({"of": {"edge": at}, "name": "LargeRim"}));
     assert!(near(point(&s, "LargeRim"), Vec3::new(200.02, 50.0, 10.0)), "LargeRim: {:?}", point(&s, "LargeRim"));
+
+    // 5. Editing an earlier feature moves the cylinder and the named centre follows it.
+    let mut s = crate::session();
+    run(&mut s, "parameters.create", json!({"name": "H", "expression": "10"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": "H", "base": [105.5, 50, 0]}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [100.5, 50, 10]}, "name": "Follow"}));
+    assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 10.0)), "before edit: {:?}", point(&s, "Follow"));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "25"}));
+    assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 25.0)), "after edit: {:?}", point(&s, "Follow"));
 }
 
 /// In a moved component, an edit of a point along a path takes the new edge where it is shown.
