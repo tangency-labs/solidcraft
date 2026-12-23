@@ -13371,7 +13371,9 @@ fn total_volume(s: &Session) -> f64 {
 /// - four circles of radius 5 that touch: 2500 - 4 x 25 pi;
 /// - four 12 x 1 strips crossing as a #: 2500 less the strips, 4 x 12 - 4 crossings of 1 x 1 = 44;
 /// - the same circles with a circle of radius 1 in the middle piece, a hole there: less pi more;
-/// - four 10 x 10 squares that touch at their corners: 2500 - 4 x 100.
+/// - four 10 x 10 squares that touch at their corners: 2500 - 4 x 100;
+/// - those squares, and apart from them a 6 x 6 hole drawn split by its diagonal, whose two halves
+///   share a line: 2100 - 36.
 #[test]
 fn default_extrude_profiles_keep_the_piece_between_holes_in_a_plate() {
     let circle = |x: i32, y: i32, r: i32| ("sketch.circle.center", json!({"center": [x, y], "radius": r}));
@@ -13387,7 +13389,11 @@ fn default_extrude_profiles_keep_the_piece_between_holes_in_a_plate() {
         line([[28, 19], [29, 19], [29, 31], [28, 31]]),
     ];
     let squares = vec![square(20, 10), square(30, 20), square(20, 30), square(10, 20)];
-    for (holes, expected) in [(circles, 2500.0 - 100.0 * PI), (ringed, 2500.0 - 101.0 * PI), (strips, 2500.0 - 44.0), (squares, 2100.0)] {
+    let mut and_split = squares.clone();
+    and_split.push(line([[2, 2], [8, 2], [8, 8], [2, 8]]));
+    and_split.push(("sketch.line", json!({"points": [[2, 2], [8, 8]]})));
+    let cases = [(circles, 2500.0 - 100.0 * PI), (ringed, 2500.0 - 101.0 * PI), (strips, 2500.0 - 44.0), (squares, 2100.0), (and_split, 2064.0)];
+    for (holes, expected) in cases {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true}));
@@ -13426,6 +13432,27 @@ fn a_plate_with_touching_holes_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(rel(total_volume(&opened), saved) < 1e-6, "kept as saved: {}", total_volume(&opened));
     run(&mut opened, "edit.undo", json!({}));
     assert!(rel(total_volume(&opened), rebuilt) < 1e-6, "rebuilt: {}", total_volume(&opened));
+}
+
+/// SolidCraft 0.69.0 saved `plate-with-touching-holes-removed-0.69.0.sc`: the plate of
+/// `plate_with_four_touching_holes` as `A`, a 10 x 10 x 1 block `B` beside it, and a Remove of
+/// `A`, so only `B` is left, 100. This build also makes the middle piece, `A (2)`, which the
+/// Remove does not name: (4 - pi) x 25. The saved model has nothing of that Extrude, so opened,
+/// the piece is said to have come out differently and is left out, and Undo shows it.
+#[test]
+fn a_piece_left_over_from_a_removed_plate_saved_by_0_69_0_is_left_out() {
+    let piece = (4.0 - PI) * 25.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-with-touching-holes-removed-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(rel(total_volume(&opened), 100.0) < 1e-6, "shown as 0.69.0 saved it: {}", total_volume(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A (2) came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "as saved");
+    assert!(rel(total_volume(&opened), 100.0) < 1e-6, "as saved: {}", total_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2, "rebuilt");
+    assert!(rel(total_volume(&opened), 100.0 + piece) < 1e-6, "rebuilt: {}", total_volume(&opened));
 }
 
 /// The # of strips drawn on the top face of a block whose corner meets a strip's corner: the

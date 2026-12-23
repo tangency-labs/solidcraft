@@ -31,7 +31,7 @@ use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
@@ -603,6 +603,49 @@ fn more_bodies(saved: &ModelState, rebuilt: &ModelState, body: &ModelBody) -> Ve
     rebuilt.bodies.iter().filter(|b| b.feature == body.feature && saved.body(&b.name).is_none()).map(|b| b.name.clone()).collect()
 }
 
+/// The steps of `design` that built in `saved`: neither left out nor failed there.
+fn built_steps(design: &Document, saved: &SavedModel) -> BTreeSet<u64> {
+    let records = saved.records.get("features").and_then(serde_json::Value::as_array);
+    let flag = |r: &serde_json::Value, key: &str| r.get(key).and_then(serde_json::Value::as_bool);
+    design
+        .features
+        .iter()
+        .zip(records.into_iter().flatten())
+        .filter(|(_, r)| flag(r, "skipped") == Some(false) && flag(r, "errored") != Some(true))
+        .map(|(f, _)| f.id)
+        .collect()
+}
+
+/// The bodies the rebuild makes of steps the saved model has no body of: a later step took away
+/// what such a step made then, by name, and the piece it makes besides now is left (#37589). Only
+/// steps that `built` in the saved model count. An import's or a link's bodies are named by their
+/// file, and a piece split off a saved body, or off one that [`more_bodies`] lists, goes with it.
+fn unsaved_bodies<'a>(saved: &ModelState, rebuilt: &'a ModelState, doc: &Document, built: &BTreeSet<u64>) -> Vec<&'a ModelBody> {
+    rebuilt
+        .bodies
+        .iter()
+        .filter(|b| built.contains(&b.feature) && new_throughout(saved, rebuilt, b) && linked_component(doc, b).is_none())
+        .filter(|b| !doc.feature(b.feature).is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. })))
+        .collect()
+}
+
+/// Whether `body` of the rebuild, and each body it was split off, is one `saved` lacks, of a step
+/// it has no body of.
+fn new_throughout<'a>(saved: &ModelState, rebuilt: &'a ModelState, body: &'a ModelBody) -> bool {
+    let mut at = body;
+    for _ in 0..=rebuilt.bodies.len() {
+        if saved.body(&at.name).is_some() || saved.bodies.iter().any(|s| s.feature == at.feature) {
+            return false;
+        }
+        let Some(whole) = at.split_from.as_deref() else { return true };
+        match rebuilt.body(whole) {
+            Some(b) => at = b,
+            None => return saved.body(whole).is_none(),
+        }
+    }
+    false
+}
+
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
 /// (`saved`), against the rebuild (`rebuilt`): a stud's or standoff's length (#30852). Its body is
 /// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt. The sheets of
@@ -663,7 +706,8 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         return Vec::new();
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
-    keep_bodies(s, &saved_state, None).0
+    let built = built_steps(&s.doc, saved);
+    keep_bodies(s, &saved_state, None, &built).0
 }
 
 /// An edit made while the design was rebuilt beside the window: what that rebuild, of the design
@@ -704,9 +748,10 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     doc.marker = (at < doc.features.len()).then_some(at);
     s.set_doc(doc);
     s.refresh();
-    let (mut said, bases) = keep_bodies(s, &saved, Some(&bodies));
-    let mut doc = if bases.is_empty() { (*edited).clone() } else { (*s.doc).clone() };
-    let added = doc.features.len().saturating_sub(edited.features.len());
+    let (mut said, bases) = keep_bodies(s, &saved, Some(&bodies), &BTreeSet::new());
+    // Nothing added: nothing was kept or taken away.
+    let added = s.doc.features.len().saturating_sub(edited.features.len());
+    let mut doc = if added == 0 { (*edited).clone() } else { (*s.doc).clone() };
     doc.marker = edited.marker.map(|m| if m < at { m } else { m + added });
     s.set_doc(doc);
     s.refresh();
@@ -718,9 +763,15 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
 }
 
 /// Keep the bodies of `saved_state` that the rebuild `s` has differ from: those it finds itself, or
-/// `edited`, the ones (with how they differ) a rebuild before the design was edited found. Returns
-/// what to say, and the base feature of each body kept.
-fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(String, String)]>) -> (Vec<String>, BTreeMap<String, u64>) {
+/// `edited`, the ones (with how they differ) a rebuild before the design was edited found. Bodies
+/// the saved model lacks ([`unsaved_bodies`], of the steps that `built` in it, or those listed in
+/// `edited`) are taken away. Returns what to say, and the base feature of each body kept.
+fn keep_bodies(
+    s: &mut Session,
+    saved_state: &ModelState,
+    edited: Option<&[(String, String)]>,
+    built: &BTreeSet<u64>,
+) -> (Vec<String>, BTreeMap<String, u64>) {
     let rebuilt = s.model.state();
     let changes = match edited {
         None => differing(saved_state, &rebuilt),
@@ -731,7 +782,11 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
     let hardware = hardware_differing(saved_state, &rebuilt, &s.doc, &differing_bodies);
-    if changes.is_empty() {
+    let unsaved: Vec<&ModelBody> = match edited {
+        None => unsaved_bodies(saved_state, &rebuilt, &s.doc, built),
+        Some(bodies) => bodies.iter().filter(|(name, _)| saved_state.body(name).is_none()).filter_map(|(name, _)| rebuilt.body(name)).collect(),
+    };
+    if changes.is_empty() && unsaved.is_empty() {
         return (hardware, BTreeMap::new());
     }
     let clean = !s.document_differs();
@@ -766,13 +821,13 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && unsaved.is_empty() {
         return (warnings, BTreeMap::new());
     }
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
     // stays (its features, its face references).
-    let kept = loop {
+    let (kept, left_out) = loop {
         let mut doc: Document = (*before.doc).clone();
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
@@ -805,7 +860,14 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
                 }
             }
         }
-        if kept.is_empty() {
+        let left_out = match leave_out(&mut doc, &unsaved) {
+            Ok(left_out) => left_out,
+            Err(e) => {
+                warnings.extend(unsaved.iter().map(|b| not_kept(&b.name, "the saved model does not have it", &e.to_string())));
+                None
+            }
+        };
+        if kept.is_empty() && left_out.is_none() {
             s.set_doc((*before.doc).clone());
             s.refresh();
             return (warnings, BTreeMap::new());
@@ -820,7 +882,7 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
             }
         }
         if failed.is_empty() {
-            break kept;
+            break (kept, left_out);
         }
         let mut index = 0;
         candidates.retain(|_| {
@@ -891,6 +953,14 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     s.trim_undo_history();
     let bases = kept.iter().map(|k| (k.body.clone(), k.base_id)).collect();
     let too = if edited.is_some() { ", nor did the ones made before that was known" } else { "" };
+    if let Some(remove) = left_out {
+        warnings.extend(unsaved.iter().map(|b| {
+            format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design (the saved model does not have it). It is left out, as saved, by the feature {remove}; Undo shows it",
+                b.name
+            )
+        }));
+    }
     for k in kept {
         warnings.push(format!(
             "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it{too}; Undo shows the rebuilt one instead",
@@ -911,6 +981,21 @@ struct Kept {
     base: String,
     base_id: u64,
     map: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Take the bodies the saved model lacks away with a Remove feature where the history marker is,
+/// and return its name; `None` when there are none.
+fn leave_out(doc: &mut Document, unsaved: &[&ModelBody]) -> crate::Result<Option<String>> {
+    let Some(first) = unsaved.first() else { return Ok(None) };
+    let taken = |n: &str| doc.features.iter().any(|f| f.name == n);
+    let name = format!("Remove {}", first.name);
+    let name = if taken(&name) { solidcraft_doc::copy_name(&name, taken) } else { name };
+    let bodies = unsaved.iter().map(|b| BodyName(b.name.clone())).collect();
+    let id = doc.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new() }, Some(&name))?;
+    if let Some(f) = doc.feature_mut(id) {
+        f.component = first.component;
+    }
+    Ok(Some(name))
 }
 
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
@@ -1122,10 +1207,19 @@ impl Recheck {
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
-                let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
+                let mut differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
                     .into_iter()
                     .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
                     .collect();
+                if let Some(saved) = &against {
+                    let built = built_steps(&design, saved);
+                    let state = model.state();
+                    differs.extend(
+                        unsaved_bodies(&shown, &state, &design, &built)
+                            .into_iter()
+                            .map(|b| (b.name.clone(), b.feature, "the saved model does not have it".to_string())),
+                    );
+                }
                 // The bodies that differ are kept as saved here, not on the window's thread: the
                 // comparison, freezing each body and evaluating the features that keep it take
                 // seconds on a large design.

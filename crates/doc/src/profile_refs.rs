@@ -383,9 +383,11 @@ fn outer_curve_set(ps: &[solidcraft_sketch::Profile], i: usize) -> Option<BTreeS
 /// The regions that holes touching only at their corners close off inside a plate, as four squares
 /// in a ring do (#37589): four curve ends meet at such a corner, so no drawn loop says which side
 /// is the hole. Such a region lies in a hole of a plate (`around`, the profiles whose holes hold
-/// each profile) and shares no curve with that hole's outline, while each of its curves bounds one
-/// of the regions that do, no two of which share a curve: separate holes all round it. Only whole
-/// curves count, so a region that crossing curves cut out is left to the drawn loops (`gaps`).
+/// each profile) and every curve of it also bounds a region on the outline, one that has a curve no
+/// other region has. Those regions on the outline share no curve among themselves: separate holes
+/// all round it. Regions joined by shared curves are judged together, so one hole drawn split in
+/// two says nothing about another. Only whole curves count, so a region that crossing curves cut
+/// out is left to the drawn loops (`gaps`).
 fn enclosed_between(ps: &[solidcraft_sketch::Profile], around: &[Vec<usize>], gaps: &[bool]) -> Vec<bool> {
     let depth = |i: usize| around.get(i).map_or(0, Vec::len);
     // The regions directly in each plate's holes: a plate is material by nesting alone.
@@ -399,28 +401,58 @@ fn enclosed_between(ps: &[solidcraft_sketch::Profile], around: &[Vec<usize>], ga
         }
     }
     let mut found = vec![false; ps.len()];
-    for (plate, regions) in inside {
-        let Some(plate) = ps.get(plate) else { continue };
-        let outline: BTreeSet<&str> = plate.hole_curves.iter().flatten().map(String::as_str).collect();
-        // The curves of the regions on the outline, while no two of them share one.
-        let mut ring: BTreeSet<&str> = BTreeSet::new();
-        let apart = regions
-            .iter()
-            .filter_map(|i| outer_curve_set(ps, *i))
-            .filter(|c| !c.is_disjoint(&outline))
-            .all(|c| c.into_iter().all(|id| ring.insert(id)));
-        if !apart {
-            continue;
+    for regions in inside.into_values() {
+        // How many of the regions each curve bounds, and which of them are joined by one.
+        let mut joined: Vec<usize> = (0..regions.len()).collect();
+        let mut used: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+        for (k, i) in regions.iter().enumerate() {
+            let curves: BTreeSet<&str> = ps.get(*i).into_iter().flat_map(|p| &p.outer_curves).map(String::as_str).collect();
+            for id in curves {
+                let (first, count) = used.entry(id).or_insert((k, 0));
+                *count += 1;
+                let (a, b) = (root(&mut joined, *first), root(&mut joined, k));
+                if let Some(slot) = joined.get_mut(b) {
+                    *slot = a;
+                }
+            }
         }
-        for i in regions {
-            if outer_curve_set(ps, i).is_some_and(|c| !c.is_empty() && c.is_disjoint(&outline) && c.is_subset(&ring))
-                && let Some(slot) = found.get_mut(i)
+        let outer = |id: &str| used.get(id).is_some_and(|(_, count)| *count == 1);
+        // The curves of the regions on the outline, and the joined sets where two of them share one.
+        let mut ring: BTreeSet<&str> = BTreeSet::new();
+        let mut split: BTreeSet<usize> = BTreeSet::new();
+        for (k, i) in regions.iter().enumerate() {
+            let Some(curves) = outer_curve_set(ps, *i).filter(|c| c.iter().any(|id| outer(id))) else { continue };
+            for id in curves {
+                if !ring.insert(id) {
+                    split.insert(root(&mut joined, k));
+                }
+            }
+        }
+        for (k, i) in regions.iter().enumerate() {
+            if !split.contains(&root(&mut joined, k))
+                && outer_curve_set(ps, *i).is_some_and(|c| !c.is_empty() && c.iter().all(|id| !outer(id) && ring.contains(id)))
+                && let Some(slot) = found.get_mut(*i)
             {
                 *slot = true;
             }
         }
     }
     found
+}
+
+/// The set `k` is joined into, by its first member in `joined`, shortening the way there.
+fn root(joined: &mut [usize], mut k: usize) -> usize {
+    while let Some(&up) = joined.get(k) {
+        if up == k {
+            break;
+        }
+        let above = joined.get(up).copied().unwrap_or(up);
+        if let Some(slot) = joined.get_mut(k) {
+            *slot = above;
+        }
+        k = above;
+    }
+    k
 }
 
 /// What a feature that takes every profile of a sketch says when a closed loop of the sketch
