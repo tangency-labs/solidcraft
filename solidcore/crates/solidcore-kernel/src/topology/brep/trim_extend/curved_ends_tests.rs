@@ -141,13 +141,17 @@ fn frame() -> Axis2Placement {
     Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y)
 }
 
+/// The part of the cylinder of radius 20 about z over `part`, in degrees and in `z` from 0 to 30.
+pub(super) fn cylinder_part(k: &Kernel, part: Extent2d) -> Surface {
+    let mut c = Cone::create_canonical(k, &frame(), 20.0, 20.0, 30.0, false, false).expect("cone");
+    c.adjust_step_uv_domain(k, &part).expect("a part of it");
+    Surface::from(c)
+}
+
 /// The half cylinder of radius 20 about z over y > 0, from z = 0 to 30, or its B-spline form.
 /// Unrolled it is a plane: `h` is z less `z0`, and a strip `d` wide has the area `d` a length.
 fn cylinder(k: &Kernel, z0: f64, spline: bool) -> On {
-    let mut c = Cone::create_canonical(k, &frame(), 20.0, 20.0, 30.0, false, false).expect("cone");
-    c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 30.0))
-        .expect("half of it");
-    let s = Surface::from(c);
+    let s = cylinder_part(k, Extent2d::from_bounds(0.0, 0.0, 180.0, 30.0));
     On {
         name: if spline {
             "spline cylinder"
@@ -520,7 +524,12 @@ fn a_neighbour_never_met_is_refused_as_before() {
     let (b, f) = on.face(&mut k, rounded(&on, [true, true]));
     let e = on.edge(&k, &b, 0.0, 0.0);
     let how = Continuity::Natural;
-    never(extend_trim_carried_on_surface(&mut k, &b, f, e, 1.0, how));
+    let beside = Neighbours {
+        all_carried: true,
+        ..Neighbours::default()
+    };
+    let carried = extend_trim_keeping_on_surface(&mut k, &b, f, e, 1.0, how, beside);
+    never(carried);
     // (the edge between them moves away from the sheet, whose sides close in on it)
     let flat = vec![
         picked(&on),

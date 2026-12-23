@@ -11,25 +11,34 @@
 //!   by piece between its knots (a rational circle's quarters, a cubic's simple knots: the
 //!   offset's interpolant converges slowly across any of them); one whose pieces' offsets do
 //!   not meet (a corner within the edge) is refused.
-//! - Each neighbouring edge that runs along one of the surface's own parameter lines (a side of
-//!   the surface's box, a cone's rim, a loft's section) is carried on along that line
-//!   ([`line_of`], decided once on the face's own surface: [`lies_along`]). It is seldom a
-//!   geodesic, and a geodesic would leave the surface's side by about the cube of the distance.
-//!   Any other is carried on along the geodesic leaving its end along its end
-//!   tangent ([`geodesic_from`]: on a plane a straight line, as [`super::extend_trim`] carries
-//!   it; on a cylinder a ruling, a circle or a helix). Either way it runs to where it meets the
-//!   moved edge carried on past its ends, each end along the geodesic leaving it along its own direction there:
-//!   the moved edge's end where the line touches it, else where the line crosses the moved
-//!   edge, else where it crosses its continuation (the moved edge then carried on to the
-//!   corner). All of them are followed [`REACH`] times the distance, or as far as the
-//!   surface they run on reaches: a corner farther away is not found. A neighbour carried on is
-//!   one longer edge, and so is a moved edge carried on: the parameter line itself, a longer
-//!   line, or the two curves joined into one ([`one_edge`]), so that the side stays one side to
-//!   pick next. Every other edge and every inner loop is kept.
-//!   A grown trim that crosses the face's own outline is refused.
-//! - Where that is refused, the trim is grown again with every neighbour carried on along its
-//!   geodesic and each carried piece an edge of its own ([`Carrying::AsPieces`]): what was
-//!   built so before parameter lines were followed still builds.
+//! - Each neighbouring edge is carried on to where it meets the moved edge, itself carried on past
+//!   its ends, each along the geodesic leaving it along its own direction there: the moved
+//!   edge's end where the neighbour touches it, else where the neighbour crosses the moved edge,
+//!   else where it crosses its continuation (the moved edge then carried on to the corner). How a
+//!   neighbour is carried on is chosen once, before the face is built, by the first of these that
+//!   says ([`Way`], [`ways_of`], [`trimmed`]):
+//!   1. Its corner is another face's too, or this face runs along it twice (a seam): along its
+//!      geodesic, by an edge of its own from that corner (a straight one carried on straight is
+//!      one longer edge). The other face's edges end there, and a shared edge is shared up to
+//!      there.
+//!   2. It runs along one of the surface's parameter lines (a side of the surface's box, a cone's
+//!      rim, a loft's section) and leaves outward from the picked edge, and that line, on the
+//!      continued surface, meets the moved edge or its continuation on both curves, the corners
+//!      then standing in the loop's order and the outline crossing itself nowhere: along that
+//!      line, the whole side one stretch of it. The line is seldom a geodesic, and a geodesic
+//!      would leave the surface's side by about the cube of the distance. A line can fail to meet
+//!      the moved edge where the geodesic does: a small circle near a pole never gets the
+//!      distance away from a meridian, two lines can run together before the moved edge, and a
+//!      line can bend back over the face's own outline.
+//!   3. Any other: along the geodesic leaving its end along its end tangent ([`geodesic_from`]:
+//!      on a plane a straight line, as [`super::extend_trim`] carries it; on a cylinder a ruling,
+//!      a circle or a helix), joined to it as one edge ([`one_edge`]), so that the side stays one
+//!      side to pick next.
+//!
+//!   All of them are followed [`REACH`] times the distance, or as far as the surface they run on
+//!   reaches: a corner farther away is not found. A moved edge carried on is one longer edge.
+//!   Every other edge and every inner loop is kept. A grown trim that crosses the face's own
+//!   outline is refused.
 //! - Where the two neighbours, carried on, do not both meet the moved edge in the loop's order,
 //!   it ends at each corner by how the neighbour runs there, the rule a plane's trim grows by
 //!   (module `ends`): one that leaves outward is still carried; one that runs
@@ -54,8 +63,6 @@
 //!   valid.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-
-use core::cell::Cell;
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -85,6 +92,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p3::new_brep;
+use crate::topology::brep::side_extend::faces_of;
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
 use crate::topology::face::p1 as face_p1;
 use crate::topology::face::p2 as fp2;
@@ -162,6 +170,60 @@ fn unsupported(reason: &'static str) -> SolidError {
     }
 }
 
+/// What a caller says of the edges beside the picked one ([`extend_trim_keeping_on_surface`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Neighbours<'a> {
+    /// The edges whose corner at the picked edge a face of the body this one was taken from has
+    /// too: each stays the edge it was, carried on by an edge of its own.
+    pub kept: &'a [EdgeId],
+    /// Refused unless both neighbours, carried on, meet the moved edge in the loop's order: for a
+    /// caller that has another extension for a face whose corners are not so (one that is its
+    /// surface's whole box).
+    pub all_carried: bool,
+}
+
+/// How a neighbour of the picked edge is carried on (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// Along the parameter line it runs along, on which this parameter is held, as one edge.
+    Line(SurfParamType),
+    /// Along the geodesic leaving its end, joined to it as one edge.
+    Geodesic,
+    /// Along that geodesic by an edge of its own, the neighbour the edge it was (lengthened only
+    /// where both are straight).
+    Piece,
+}
+
+impl Way {
+    fn is_line(self) -> bool {
+        matches!(self, Way::Line(_))
+    }
+
+    /// The way of a neighbour whose line does not make a corner.
+    fn off_its_line(self) -> Self {
+        match self {
+            Way::Line(_) => Way::Geodesic,
+            way => way,
+        }
+    }
+}
+
+/// What is asked of a trim: the picked edge in its face's outer loop, and how it moves.
+struct Asked<'a> {
+    /// The face's surface, and its box.
+    own: &'a Surface,
+    whole: &'a Extent2d,
+    /// The face's outer loop, and the picked edge's place in it.
+    outer: &'a [Use],
+    at: usize,
+    distance: f64,
+    /// Whether the face lies to the loop's left about `own`'s normal.
+    left: bool,
+    /// As [`Neighbours::all_carried`].
+    all_carried: bool,
+    tol: f64,
+}
+
 /// The grown outer loop.
 struct Trim {
     /// The outer loop's curves, in the loop's order, each with whether it was made for it (the
@@ -174,6 +236,8 @@ struct Trim {
     /// The curves of `outer` that are one edge of the new face, in order: the first one's place,
     /// how many they are, and that edge.
     one: Vec<(usize, usize, NewCurve)>,
+    /// How the neighbour before the picked edge, and the one after, is carried on.
+    ways: [Way; 2],
 }
 
 impl Trim {
@@ -183,6 +247,20 @@ impl Trim {
             .iter()
             .filter(|(_, new)| *new)
             .map(|(c, _)| &c.curve)
+    }
+
+    /// Whether a neighbour is carried on along its parameter line.
+    fn on_a_line(&self) -> bool {
+        self.ways.iter().any(|way| way.is_line())
+    }
+
+    /// Whether a new curve crosses the outline but at the loop's own corners.
+    fn crosses(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        if self.carried {
+            crosses_itself(k, &self.outer, tol)
+        } else {
+            ends::crosses(k, &self.outer, tol)
+        }
     }
 
     /// The new face's edges round the outer loop.
@@ -202,15 +280,6 @@ impl Trim {
         }
         edges
     }
-}
-
-/// How the picked edge's neighbours are carried on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Carrying {
-    /// Each along the parameter line it runs along, else along its geodesic, as one edge.
-    AsOneEdge,
-    /// Each along its geodesic, a curved one's carried piece an edge of its own.
-    AsPieces,
 }
 
 /// An extension of the trim refused as too long for the face, `refusal` saying why: no
@@ -237,8 +306,9 @@ fn overran(e: GeodesicError) -> SolidError {
 /// Face `f` of `b`, on a curved surface (not a plane: [`super::extend_trim`] grows a plane's
 /// trim), with its edge `e` (on its outer loop) moved `distance` outward across the surface
 /// and its neighbouring edges carried on along the surface's parameter lines they run along, else
-/// along their geodesics, to meet it, each as one edge, the surface continued past its box as `how` says where the new trim needs it (module docs), as a new one-face body.
-/// `b` is unchanged.
+/// along their geodesics, to meet it, each as one edge (one whose corner another face of `b` has
+/// too by an edge of its own), the surface continued past its box as `how` says where the new trim
+/// needs it (module docs), as a new one-face body. `b` is unchanged.
 ///
 /// # Errors
 ///
@@ -271,89 +341,23 @@ pub fn extend_trim_on_surface(
     distance: f64,
     how: Continuity,
 ) -> Result<TrimExtension> {
-    extended(k, b, f, e, distance, how, false)
+    extend_trim_keeping_on_surface(k, b, f, e, distance, how, Neighbours::default())
 }
 
-/// [`extend_trim_on_surface`] only where both neighbours, carried on, meet the moved edge in the
-/// loop's order, refused otherwise: for a caller that has another extension for a face whose
-/// corners are not so (one that is its surface's whole box).
+/// [`extend_trim_on_surface`] with what the caller says of the neighbours, `beside`.
 ///
 /// # Errors
 ///
-/// As [`extend_trim_on_surface`], and `Unsupported` for any neighbour that never meets the moved
-/// edge.
-pub fn extend_trim_carried_on_surface(
+/// As [`extend_trim_on_surface`], and with [`Neighbours::all_carried`] `Unsupported` for any
+/// neighbour that never meets the moved edge.
+pub fn extend_trim_keeping_on_surface(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
     e: EdgeId,
     distance: f64,
     how: Continuity,
-) -> Result<TrimExtension> {
-    extended(k, b, f, e, distance, how, true)
-}
-
-/// [`extend_trim_on_surface`] with every neighbour that is no straight line kept as the edge it was
-/// and carried on along its geodesic by an edge of its own, from the old corner: for a caller whose
-/// face shares such a neighbour, up to that corner, with another face.
-///
-/// # Errors
-///
-/// As [`extend_trim_on_surface`].
-pub fn extend_trim_in_pieces_on_surface(
-    k: &mut Kernel,
-    b: &Brep,
-    f: FaceId,
-    e: EdgeId,
-    distance: f64,
-    how: Continuity,
-) -> Result<TrimExtension> {
-    let as_pieces = Carrying::AsPieces;
-    let moved = Cell::new(false);
-    extended_as(k, b, f, e, distance, how, false, as_pieces, &moved)
-}
-
-/// [`extend_trim_on_surface`], or with `carried_only` [`extend_trim_carried_on_surface`]: its
-/// neighbours carried on as one edge, or where that is refused as pieces ([`Carrying`]).
-fn extended(
-    k: &mut Kernel,
-    b: &Brep,
-    f: FaceId,
-    e: EdgeId,
-    distance: f64,
-    how: Continuity,
-    carried_only: bool,
-) -> Result<TrimExtension> {
-    let as_one = Carrying::AsOneEdge;
-    let moved = Cell::new(false);
-    match extended_as(k, b, f, e, distance, how, carried_only, as_one, &moved) {
-        Err(refused) => {
-            // a stop or a port defect is no refusal, and an edge that cannot be moved is refused
-            // whatever its neighbours do
-            native_failure::<()>(Err(refused.clone()))?;
-            if !moved.get() {
-                return Err(refused);
-            }
-            let as_pieces = Carrying::AsPieces;
-            extended_as(k, b, f, e, distance, how, carried_only, as_pieces, &moved)
-        }
-        made => made,
-    }
-}
-
-/// [`extended`], the neighbours carried on as `carrying` says; `moved` is set once the picked edge
-/// itself has been moved.
-#[allow(clippy::too_many_arguments)]
-fn extended_as(
-    k: &mut Kernel,
-    b: &Brep,
-    f: FaceId,
-    e: EdgeId,
-    distance: f64,
-    how: Continuity,
-    carried_only: bool,
-    carrying: Carrying,
-    moved: &Cell<bool>,
+    beside: Neighbours<'_>,
 ) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
@@ -400,11 +404,21 @@ fn extended_as(
     // the face lies to its outer loop's left about the surface's normal where the loop winds
     // counter-clockwise about it
     let left = winds_left(k, b, f, old_same)?;
-    // the parameter lines the neighbours run along, read once on the face's own surface
-    let lines = match carrying {
-        Carrying::AsOneEdge => lines_of(k, &own, &whole, outer, at, tol)?,
-        Carrying::AsPieces => [None, None],
+    let asked = Asked {
+        own: &own,
+        whole: &whole,
+        outer,
+        at,
+        distance,
+        left,
+        all_carried: beside.all_carried,
+        tol,
     };
+    let stays = |e: EdgeId| -> Result<bool> {
+        let uses = loops.iter().flatten().filter(|u| u.edge == e).count();
+        Ok(uses > 1 || beside.kept.contains(&e) || faces_of(b, e)?.iter().any(|g| *g != f))
+    };
+    let mut ways = ways_of(k, &asked, stays)?;
 
     // the sides the grown trim crosses, found on the surface continued as itself
     let probe = grown(
@@ -414,58 +428,42 @@ fn extended_as(
         Continuity::Natural,
         GROWTH * distance,
     )?;
-    let grow = |k: &Kernel, on: &Surface| {
-        trimmed(
-            k,
-            on,
-            &own,
-            &whole,
-            outer,
-            at,
-            distance,
-            left,
-            carried_only,
-            carrying,
-            lines,
-            moved,
-            tol,
-        )
-    };
-    let trial = grow(k, &probe)?;
-    let crossed = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
-    let (on, trim) = if crossed.is_empty() {
-        // within the box the continued surface is the face's own, bit for bit
-        (own.clone(), trial)
-    } else {
+    // a neighbour follows its line where that makes a corner both on the surface continued as
+    // itself, which says which sides are crossed, and on the surface continued as asked, which the
+    // trim is built on: one more round for each found not to on the second (two at most)
+    let (on, trim, continued) = loop {
+        let trial = trimmed(k, &probe, None, &asked, ways)?;
+        let crossed = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
+        if crossed.is_empty() {
+            // within the box the continued surface is the face's own, bit for bit
+            break (own.clone(), trial, false);
+        }
         // each side crossed continued as asked as far as the probe's
         let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
-        let trim = if how == Continuity::Natural {
+        if how == Continuity::Natural {
             // continued as itself, the surface past the sides crossed is the probe's
-            trial
-        } else {
-            // the geodesics the corners are found on run on past it: there the surface
-            // continued on as itself (the face does not reach it)
-            let work = grown(
-                k,
-                &on,
-                &BoxSide::ALL,
-                Continuity::Natural,
-                GROWTH * distance,
-            )?;
-            grow(k, &work)?
-        };
-        let on_whole = on.natural_uv_domain_with_nurb(k)?;
-        if !sides_crossed(k, &on, &on_whole, trim.fresh(), tol)?.is_empty() {
-            return Err(too_long(ExtendRefusal::PastContinuation));
+            break (on, trial, true);
         }
-        (on, trim)
+        // the geodesics the corners are found on run on past it: there the surface
+        // continued on as itself (the face does not reach it)
+        let work = grown(
+            k,
+            &on,
+            &BoxSide::ALL,
+            Continuity::Natural,
+            GROWTH * distance,
+        )?;
+        let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
+        if trim.ways == trial.ways {
+            break (on, trim, true);
+        }
+        ways = trim.ways;
     };
-    let crosses = if trim.carried {
-        crosses_itself(k, &trim.outer, tol)?
-    } else {
-        ends::crosses(k, &trim.outer, tol)?
-    };
-    if crosses {
+    if continued && !within(k, &on, &trim, tol)? {
+        return Err(too_long(ExtendRefusal::PastContinuation));
+    }
+    // (one that follows a line crosses nothing: `trimmed`)
+    if !trim.on_a_line() && trim.crosses(k, tol)? {
         return Err(too_long(ExtendRefusal::CrossesOutline));
     }
 
@@ -694,6 +692,12 @@ fn sides_crossed<'a>(
     Ok(crossed)
 }
 
+/// Whether the new curves of `trim` lie over `s`'s own box ([`sides_crossed`]).
+fn within(k: &Kernel, s: &Surface, trim: &Trim, tol: f64) -> Result<bool> {
+    let whole = s.natural_uv_domain_with_nurb(k)?;
+    Ok(sides_crossed(k, s, &whole, trim.fresh(), tol)?.is_empty())
+}
+
 /// Whether a new curve of the grown outer loop crosses another of its curves anywhere but at an
 /// end the two share (the loop's own corners), the two uses of one edge (a seam) apart. `outer`:
 /// the loop's curves, each with whether it is new, its neighbours carried ([`Trim::carried`]).
@@ -802,44 +806,70 @@ impl Line {
     }
 }
 
-/// The parameter held along the line of `own` (over its box `whole`) that the edge before the
-/// picked one (`outer[at]`) runs along, and the one after it: `None` for one that runs along
-/// none, and for a straight one, whose line is its geodesic too.
-fn lines_of(
+/// How the neighbour before the picked edge, and the one after, is to be carried on, from what the
+/// body and the face's own surface say (module docs): `stays` whether an edge keeps its corner
+/// whatever it runs along. A neighbour on a parameter line is still taken off it by [`trimmed`]
+/// where that line, on the continued surface, makes no corner.
+fn ways_of(
     k: &Kernel,
-    own: &Surface,
-    whole: &Extent2d,
-    outer: &[Use],
-    at: usize,
-    tol: f64,
-) -> Result<[Option<SurfParamType>; 2]> {
-    // these kinds' parameter lines are read off a net, which may only approximate them
-    if matches!(
+    asked: &Asked<'_>,
+    stays: impl Fn(EdgeId) -> Result<bool>,
+) -> Result<[Way; 2]> {
+    let (own, whole, tol) = (asked.own, asked.whole, asked.tol);
+    let picked = asked
+        .outer
+        .get(asked.at)
+        .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
+    // the kinds whose parameter lines are the surface's own; a blend's and a ball patch's are read
+    // off a net, which may only approximate them
+    let lined = matches!(
         base_of(own).kind(),
-        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
-    ) {
-        return Ok([None, None]);
-    }
-    let others = outer.len().saturating_sub(1);
-    let along = |u: Option<&Use>, before: bool| -> Result<Option<SurfParamType>> {
-        let Some(u) = u else { return Ok(None) };
-        if is_straight(&u.curve, tol)? {
-            return Ok(None);
+        SurfaceKind::BSpline(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+    );
+    let way = |u: Option<&Use>, before: bool| -> Result<Way> {
+        let u = u.ok_or_else(|| SolidError::invalid_input(OP, "a neighbouring edge"))?;
+        if stays(u.edge)? {
+            return Ok(Way::Piece);
+        }
+        // a straight one's line is its geodesic too
+        if !lined || is_straight(&u.curve, tol)? {
+            return Ok(Way::Geodesic);
+        }
+        let (at, carried) = if before {
+            (u.end(k)?, u.direction(k, true)?)
+        } else {
+            (u.start(k)?, -u.direction(k, false)?)
+        };
+        // the way the picked edge moves at the corner: to the right of its run where the face lies
+        // to its left; none where the surface is singular there
+        let (uv, _) = foot(k, own, whole, at)?;
+        let (su, sv) = tangents(k, own, uv)?;
+        let Ok(right) = picked.direction(k, !before)?.cross(su.cross(sv)).unitize() else {
+            return Ok(Way::Geodesic);
+        };
+        let out = if asked.left { right } else { -right };
+        if !ends::leaves_outward(k, carried.dot(out)) {
+            return Ok(Way::Geodesic);
         }
         let c = ends::Corner {
-            at: if before { u.end(k)? } else { u.start(k)? },
-            out: Vec3::ZERO,
-            carried: Vec3::ZERO,
+            at,
+            out,
+            carried,
             neighbour: u,
             before,
             met: false,
         };
-        // one that cannot be read is carried on along its geodesic
-        Ok(native_failure(lies_along(k, own, whole, &c, tol))?.flatten())
+        Ok(lies_along(k, own, whole, &c, tol)?.map_or(Way::Geodesic, Way::Line))
     };
-    let mut round = outer.iter().cycle().skip(at + 1).take(others);
-    let after = along(round.next(), false)?;
-    Ok([along(round.last(), true)?, after])
+    let others = asked.outer.len().saturating_sub(1);
+    let mut round = asked.outer.iter().cycle().skip(asked.at + 1).take(others);
+    let after = way(round.next(), false)?;
+    Ok([way(round.last(), true)?, after])
 }
 
 /// The parameter held along the line of `s` (over its box `dom`) that the neighbour of corner `c`
@@ -965,6 +995,8 @@ struct Carry {
     /// How far along it a parameter 1 more is, near the corner: negative where the neighbour
     /// is carried on towards lesser parameters.
     rate: f64,
+    /// Whether it is a parameter line, not a geodesic.
+    line: bool,
 }
 
 impl Carry {
@@ -974,6 +1006,7 @@ impl Carry {
             from: curve.natural_interval().min(),
             curve,
             rate: 1.0,
+            line: false,
         }
     }
 
@@ -1010,6 +1043,7 @@ impl Carry {
             curve: piece(k, &line.whole, line.corner, stop)?,
             from: line.corner,
             rate: if grows { speed } else { -speed },
+            line: true,
         }))
     }
 
@@ -1139,9 +1173,11 @@ fn meeting(
 /// lies on the neighbour's line (within the tolerance: the line touches the moved edge's end,
 /// which the intersector need not report as a crossing); else where the line crosses the moved
 /// edge; else where it crosses the moved edge's continuation, which leaves its end away from it,
-/// the moved edge then carried on to the corner; `None` where it meets neither. On
-/// a plane the geodesics are the straight lines [`super::extend_trim`] carries along; on a
-/// cylinder or cone its rulings and helices.
+/// the moved edge then carried on to the corner; `None` where it meets neither. A parameter line
+/// makes a corner only where it meets one of them within the tolerance: a moved edge whose
+/// geodesic runs off the surface at its end, or does not settle there, has no continuation for it
+/// to meet. On a plane the geodesics are the straight lines [`super::extend_trim`] carries along;
+/// on a cylinder or cone its rulings and helices.
 #[allow(clippy::too_many_arguments)]
 fn corner(
     k: &Kernel,
@@ -1178,8 +1214,9 @@ fn corner(
         return Ok(Some(Corner::carried(p, Some(t), along, None)));
     }
     let on = match geodesic(k, s, dom, tip.end, tip.away, reach, tol) {
-        // no continuation, but a meeting as near as the intersector has it
-        Err(e) if beside.is_some() => {
+        // no continuation: no corner for a parameter line, and for a geodesic a meeting as near
+        // as the intersector has it
+        Err(e) if carry.line || beside.is_some() => {
             native_failure::<()>(Err(e))?;
             None
         }
@@ -1204,11 +1241,11 @@ fn corner(
             Ok(Some(Corner::carried(p, None, along, Some(added))))
         }
         // as near as the intersector has them, for the face's check to say
-        (None, Some((p, t, along))) => {
+        (None, Some((p, t, along))) if !carry.line => {
             let along = carry.up_to(k, along)?;
             Ok(Some(Corner::carried(p, Some(t), along, None)))
         }
-        (None, None) => Ok(None),
+        (None, _) => Ok(None),
     }
 }
 
@@ -1674,27 +1711,37 @@ fn offset_by_pieces(
     }
 }
 
-/// The outer loop `outer` grown on surface `on` past its use `at`, moved `distance` (module
-/// docs): its curves in loop order and the new ones among them. `left`: the face lies to the
-/// loop's left about `own`'s normal (`own` the face's surface, `whole` its box). `carried_only`:
-/// refused unless both neighbours, carried on, meet the moved edge. `lines`: the parameter held
-/// along the line each neighbour runs along ([`lines_of`]), the one before the edge first.
-#[allow(clippy::too_many_arguments)]
+/// The outer loop of `asked` grown on surface `on` past its picked edge (module docs), its
+/// neighbours carried on as `ways` says ([`ways_of`]): its curves in loop order and the new ones
+/// among them.
+///
+/// A neighbour follows its parameter line only where that makes a corner: the line meets the moved
+/// edge or its continuation ([`met_on_line`]), the corners then stand in the loop's order, the new
+/// curves lie over `bound` (the surface the face is built on, where `on` runs on past it) and the
+/// outline crosses itself nowhere. All of this is where curves meet, read before any face is
+/// built; [`Trim::ways`] says how each was carried on. The last three are of the outline as a
+/// whole: where one fails neither neighbour follows its line.
+///
+/// # Errors
+///
+/// The corners out of the loop's order, and those of [`extend_trim_on_surface`].
 fn trimmed(
     k: &Kernel,
     on: &Surface,
-    own: &Surface,
-    whole: &Extent2d,
-    outer: &[Use],
-    at: usize,
-    distance: f64,
-    left: bool,
-    carried_only: bool,
-    carrying: Carrying,
-    lines: [Option<SurfParamType>; 2],
-    has_moved: &Cell<bool>,
-    tol: f64,
+    bound: Option<&Surface>,
+    asked: &Asked<'_>,
+    ways: [Way; 2],
 ) -> Result<Trim> {
+    let &Asked {
+        own,
+        whole,
+        outer,
+        at,
+        distance,
+        left,
+        all_carried,
+        tol,
+    } = asked;
     let dom = on.natural_uv_domain_with_nurb(k)?;
     let n = outer.len();
     let picked = outer
@@ -1743,7 +1790,6 @@ fn trimmed(
         geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol).map_err(overran)
     };
     let ((m0, d0), (m1, d1)) = (end(t_start)?, end(t_end)?);
-    has_moved.set(true);
     // the way the moved edge leaves the picked one's start, or its end: to the right of the run
     // where the face lies to its left about `on`'s normal
     let out = |p: Point3, at_end: bool| -> Result<Vec3> {
@@ -1755,8 +1801,8 @@ fn trimmed(
         Ok(if left == flip { -right } else { right })
     };
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
-    // the way the moved edge leaves each corner is found below, where the corner is settled by it
-    let mut c0 = ends::Corner {
+    // the way the moved edge leaves each corner is found where the corner is settled by it
+    let c0 = ends::Corner {
         at: v0,
         out: Vec3::ZERO,
         carried: before.direction(k, true)?,
@@ -1764,7 +1810,7 @@ fn trimmed(
         before: true,
         met: false,
     };
-    let mut c1 = ends::Corner {
+    let c1 = ends::Corner {
         at: v1,
         out: Vec3::ZERO,
         carried: -after.direction(k, false)?,
@@ -1786,18 +1832,16 @@ fn trimmed(
             away: d1 * sense,
         },
     );
-    let [line0, line1] = lines;
     let reach = REACH * distance;
-    let meets = |c: &ends::Corner<'_>,
-                 tip: Tip<'_>,
-                 held: Option<SurfParamType>|
-     -> Result<Option<Corner>> {
-        // along its parameter line, where that meets the moved edge
-        if let Some(held) = held {
-            let met = met_on_line(k, on, &dom, whole, c, held, tip, reach, tol);
-            if let Some(met) = native_failure(met)?.flatten() {
-                return Ok(Some(met));
+    // where the neighbour of `c`, carried on `way`, meets the moved edge; `way` off its line where
+    // that does not
+    let meets = |c: &ends::Corner<'_>, tip: Tip<'_>, way: &mut Way| -> Result<Option<Corner>> {
+        if let Way::Line(held) = *way {
+            let met = met_on_line(k, on, &dom, whole, c, held, tip, reach, tol)?;
+            if met.is_some() {
+                return Ok(met);
             }
+            *way = Way::Geodesic;
         }
         let carry = Carry::geodesic(geodesic(k, on, &dom, c.at, c.carried, reach, tol)?);
         corner(k, on, &dom, c.at, &carry, tip, reach, tol)
@@ -1805,107 +1849,156 @@ fn trimmed(
     // the corners in the loop's order along the moved edge
     let in_order =
         |a: &Corner, z: &Corner| (z.t.unwrap_or(t_end) - a.t.unwrap_or(t_start)) * sense > 0.0;
-    let (e0, e1) = match (meets(&c0, tip0, line0), meets(&c1, tip1, line1)) {
-        (Ok(Some(a)), Ok(Some(z))) if in_order(&a, &z) => (a, z),
-        (a, z) if carried_only => (a?.ok_or_else(never)?, z?.ok_or_else(never)?),
-        (a, z) => {
-            c0.out = out(v0, false)?;
-            c1.out = out(v1, true)?;
-            let (a, z) = (met_by(k, &c0, a)?, met_by(k, &c1, z)?);
-            // met the wrong way round, neither is taken for meeting it
-            let both = a.is_some() && z.is_some();
-            c0.met = a.is_some() && !both;
-            c1.met = z.is_some() && !both;
-            let straight = is_straight(&picked.curve, tol)?;
-            let bend = |c: &ends::Corner<'_>| -> Result<f64> {
-                if straight {
-                    return Ok(0.0);
-                }
-                // the corner before is at the run's start, the other at its end
-                let at_max = picked.same != c.before;
-                let t = if at_max { ivl.max() } else { ivl.min() };
-                ends::curvature(k, &picked.curve, t, at_max, c.out)
-            };
-            (
-                settled(k, on, &dom, &c0, tip0, a, bend(&c0)?, distance, tol)?,
-                settled(k, on, &dom, &c1, tip1, z, bend(&c1)?, distance, tol)?,
-            )
-        }
+    // the two ends of the moved edge, the neighbours carried on `ways`, and whether they stand in
+    // order
+    let ends_by = |mut ways: [Way; 2]| -> Result<(Corner, Corner, [Way; 2], bool)> {
+        let [way0, way1] = &mut ways;
+        let (e0, e1) = match (meets(&c0, tip0, way0), meets(&c1, tip1, way1)) {
+            // (two that meet it the wrong way round along a line are not settled)
+            (Ok(Some(a)), Ok(Some(z)))
+                if in_order(&a, &z) || ways.iter().any(|way| way.is_line()) =>
+            {
+                (a, z)
+            }
+            (a, z) if all_carried => (a?.ok_or_else(never)?, z?.ok_or_else(never)?),
+            (a, z) => {
+                let (mut c0, mut c1) = (c0, c1);
+                c0.out = out(v0, false)?;
+                c1.out = out(v1, true)?;
+                let (a, z) = (met_by(k, &c0, a)?, met_by(k, &c1, z)?);
+                // met the wrong way round, neither is taken for meeting it
+                let both = a.is_some() && z.is_some();
+                c0.met = a.is_some() && !both;
+                c1.met = z.is_some() && !both;
+                let straight = is_straight(&picked.curve, tol)?;
+                let bend = |c: &ends::Corner<'_>| -> Result<f64> {
+                    if straight {
+                        return Ok(0.0);
+                    }
+                    // the corner before is at the run's start, the other at its end
+                    let at_max = picked.same != c.before;
+                    let t = if at_max { ivl.max() } else { ivl.min() };
+                    ends::curvature(k, &picked.curve, t, at_max, c.out)
+                };
+                (
+                    settled(k, on, &dom, &c0, tip0, a, bend(&c0)?, distance, tol)?,
+                    settled(k, on, &dom, &c1, tip1, z, bend(&c1)?, distance, tol)?,
+                )
+            }
+        };
+        let ordered = in_order(&e0, &e1);
+        Ok((e0, e1, ways, ordered))
     };
-    let carried = [&e0, &e1]
+    // the outline with the moved edge ending there
+    let outline = |e0: Corner, e1: Corner, ways: [Way; 2]| -> Result<Trim> {
+        let carried = [&e0, &e1]
+            .iter()
+            .all(|e| matches!(e.side, ends::Side::Carried));
+        let (a, z) = (e0.t.unwrap_or(t_start), e1.t.unwrap_or(t_end));
+        let mut piece = moved.copy(k)?;
+        let mut span = Extent1d::from_raw(a.min(z), a.max(z));
+        piece.trim(k, &mut span, TrimMode::Silent)?;
+
+        // the edges from the one after the picked one round to the one before it, kept
+        let mut new_outer: Vec<(NewCurve, bool)> = Vec::new();
+        let last = round.len().saturating_sub(1);
+        for u in round.iter().take(last).skip(1) {
+            let kept = NewCurve {
+                from: Some(u.edge),
+                curve: u.curve.copy(k)?,
+                orientation: u.orientation(),
+            };
+            new_outer.push((kept, false));
+        }
+        // the curves that are one edge of the new face
+        let mut one: Vec<(usize, usize, NewCurve)> = Vec::new();
+        let [way0, way1] = ways;
+        let as_one =
+            |way: Way, side: &ends::Side| way != Way::Piece && matches!(side, ends::Side::Carried);
+        // the edge before and what joins it to the first corner
+        let first = new_outer.len();
+        let made = ends::joined(k, &c0, e0.point, &e0.side, e0.along, tol)?;
+        if as_one(way0, &e0.side) {
+            let edge = lengthened(k, &c0, &made, e0.whole, tol)?;
+            one.extend(edge.map(|edge| (first, made.len(), edge)));
+        }
+        new_outer.extend(made);
+        // the moved edge carried back from its start to the first corner, run toward it
+        let carried_on = |curve: Curve, orientation: OrientType| {
+            let added = NewCurve {
+                from: None,
+                curve,
+                orientation,
+            };
+            (added, true)
+        };
+        let mut run: Vec<(NewCurve, bool)> = Vec::new();
+        run.extend(e0.added.map(|c| carried_on(c, OrientType::Opposite)));
+        let base = run.len();
+        let moved = NewCurve {
+            from: Some(picked.edge),
+            curve: piece,
+            orientation: picked.orientation(),
+        };
+        run.push((moved, true));
+        run.extend(e1.added.map(|c| carried_on(c, OrientType::Same)));
+        if run.len() > 1 {
+            let edge = one_edge(k, &run, base, tol)?;
+            one.extend(edge.map(|edge| (new_outer.len(), run.len(), edge)));
+        }
+        new_outer.extend(run);
+        // the edge after and what joins it to the last corner
+        let first = new_outer.len();
+        let made = ends::joined(k, &c1, e1.point, &e1.side, e1.along, tol)?;
+        if as_one(way1, &e1.side) {
+            let edge = lengthened(k, &c1, &made, e1.whole, tol)?;
+            one.extend(edge.map(|edge| (first, made.len(), edge)));
+        }
+        new_outer.extend(made);
+        Ok(Trim {
+            outer: new_outer,
+            carried,
+            one,
+            ways,
+        })
+    };
+
+    let (e0, e1, ways, ordered) = ends_by(ways)?;
+    if ways.iter().any(|way| way.is_line()) {
+        if ordered {
+            let trim = outline(e0, e1, ways)?;
+            let over = match bound {
+                Some(bound) => within(k, bound, &trim, tol)?,
+                None => true,
+            };
+            if over && !trim.crosses(k, tol)? {
+                return Ok(trim);
+            }
+        }
+        // the lines make no outline: both neighbours by their geodesics
+        let (e0, e1, ways, ordered) = ends_by(ways.map(Way::off_its_line))?;
+        return if ordered {
+            outline(e0, e1, ways)
+        } else {
+            Err(disorder(&e0, &e1))
+        };
+    }
+    if !ordered {
+        return Err(disorder(&e0, &e1));
+    }
+    outline(e0, e1, ways)
+}
+
+/// The refusal of ends of the moved edge that do not stand in the loop's order.
+fn disorder(e0: &Corner, e1: &Corner) -> SolidError {
+    let carried = [e0, e1]
         .iter()
         .all(|e| matches!(e.side, ends::Side::Carried));
-    if !in_order(&e0, &e1) {
-        return Err(if carried {
-            unsupported("the neighbours meet the moved edge the other way round")
-        } else {
-            too_long(ExtendRefusal::CrossesOutline)
-        });
+    if carried {
+        unsupported("the neighbours meet the moved edge the other way round")
+    } else {
+        too_long(ExtendRefusal::CrossesOutline)
     }
-    let (a, z) = (e0.t.unwrap_or(t_start), e1.t.unwrap_or(t_end));
-    let mut piece = moved.copy(k)?;
-    let mut span = Extent1d::from_raw(a.min(z), a.max(z));
-    piece.trim(k, &mut span, TrimMode::Silent)?;
-
-    // the edges from the one after the picked one round to the one before it, kept
-    let mut new_outer: Vec<(NewCurve, bool)> = Vec::new();
-    let last = round.len().saturating_sub(1);
-    for u in round.iter().take(last).skip(1) {
-        let kept = NewCurve {
-            from: Some(u.edge),
-            curve: u.curve.copy(k)?,
-            orientation: u.orientation(),
-        };
-        new_outer.push((kept, false));
-    }
-    // the curves that are one edge of the new face
-    let as_one = carrying == Carrying::AsOneEdge;
-    let mut one: Vec<(usize, usize, NewCurve)> = Vec::new();
-    // the edge before and what joins it to the first corner
-    let first = new_outer.len();
-    let made = ends::joined(k, &c0, e0.point, &e0.side, e0.along, tol)?;
-    if as_one && matches!(e0.side, ends::Side::Carried) {
-        let edge = lengthened(k, &c0, &made, e0.whole, tol)?;
-        one.extend(edge.map(|edge| (first, made.len(), edge)));
-    }
-    new_outer.extend(made);
-    // the moved edge carried back from its start to the first corner, run toward it
-    let carried_on = |curve: Curve, orientation: OrientType| {
-        let added = NewCurve {
-            from: None,
-            curve,
-            orientation,
-        };
-        (added, true)
-    };
-    let mut run: Vec<(NewCurve, bool)> = Vec::new();
-    run.extend(e0.added.map(|c| carried_on(c, OrientType::Opposite)));
-    let base = run.len();
-    let moved = NewCurve {
-        from: Some(picked.edge),
-        curve: piece,
-        orientation: picked.orientation(),
-    };
-    run.push((moved, true));
-    run.extend(e1.added.map(|c| carried_on(c, OrientType::Same)));
-    if as_one && run.len() > 1 {
-        let edge = native_failure(one_edge(k, &run, base, tol))?.flatten();
-        one.extend(edge.map(|edge| (new_outer.len(), run.len(), edge)));
-    }
-    new_outer.extend(run);
-    // the edge after and what joins it to the last corner
-    let first = new_outer.len();
-    let made = ends::joined(k, &c1, e1.point, &e1.side, e1.along, tol)?;
-    if as_one && matches!(e1.side, ends::Side::Carried) {
-        let edge = lengthened(k, &c1, &made, e1.whole, tol)?;
-        one.extend(edge.map(|edge| (first, made.len(), edge)));
-    }
-    new_outer.extend(made);
-    Ok(Trim {
-        outer: new_outer,
-        carried,
-        one,
-    })
 }
 
 /// The corner where the neighbour of `c`, carried on along the line of `s` (over `dom`) it runs
@@ -1965,7 +2058,7 @@ fn lengthened(
         }));
     }
     let base = if c.before { 0 } else { made.len() - 1 };
-    Ok(native_failure(one_edge(k, made, base, tol))?.flatten())
+    one_edge(k, made, base, tol)
 }
 
 /// What [`corner`] found, `r`, for a corner to be [`settled`]: a neighbour that leaves outward

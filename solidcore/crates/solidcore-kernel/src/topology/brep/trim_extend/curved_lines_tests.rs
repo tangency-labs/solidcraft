@@ -3,7 +3,9 @@
 //! `h` is a circle about z, a parameter line but (away from an equator) no geodesic, and every line
 //! of one `s` a ruling or a meridian, both.
 
-use super::ends_tests::{area, assert_grown, circle, cone, every, sphere, torus, On, PI};
+use super::ends_tests::{
+    area, assert_grown, circle, cone, cylinder_part, every, sphere, torus, On, PI,
+};
 use super::*;
 
 /// The sheet over `s` -7 to 7 and `h` 0 to 10.
@@ -240,6 +242,204 @@ fn a_near_miss_is_no_meeting() {
         if let Some((p, _, _)) = met {
             // the chord's 5e-4 along the tangent: the arc is (5e-4)^2 / 40 below it
             assert!((p - foot).length() < 1e-6, "{off}: {p:?}");
+        }
+    }
+}
+
+/// The side `s` = 7 of the cone's square moved out 2 beside the circle `h` = 0, whose corner a
+/// face of another body has too: that circle stays the edge it was, and its geodesic, straight on
+/// the cone unrolled and square to the side, is an edge of its own to the moved side's end,
+/// sqrt(r^2 + 2^2) from the apex with `r` = 18 sqrt 5. The circle `h` = 10 still runs on as one.
+#[test]
+fn a_neighbour_whose_corner_is_shared_keeps_it() {
+    let mut k = Kernel::default();
+    let on = cone(&k, 1.0);
+    let (b, f) = on.face(&mut k, square(&on));
+    let (side, rim) = (on.edge(&k, &b, 7.0, 5.0), on.edge(&k, &b, 0.0, 0.0));
+    let beside = Neighbours {
+        kept: &[rim],
+        all_carried: false,
+    };
+    let how = Continuity::Natural;
+    let out = extend_trim_keeping_on_surface(&mut k, &b, f, side, 2.0, how, beside);
+    let out = out.unwrap_or_else(|e| panic!("{e:?}"));
+    let counts = (out.brep.edge_list().len(), out.added.len());
+    assert_eq!(counts, (5, 1));
+    let r = 18.0 * 5f64.sqrt();
+    let end = [7.0 + r * det::atan2(2.0, r), r - (r * r + 4.0).sqrt()];
+    on.assert_corners(&out.brep, &[[7.0, 0.0], end]);
+    let top = on.edge(&k, &out.brep, -6.0, 10.0);
+    assert_eq!(top, on.edge(&k, &out.brep, 8.0, 10.0));
+}
+
+/// A circle near a pole never gets far from a meridian: the circle 27.4 up from the equator of the
+/// sphere of radius 20 is about 4 from the pole all round, and a meridian moved out 6 passes the
+/// pole at 6. The circle is carried on along its geodesic instead, square to the meridian, to the
+/// moved side's own end: the sheet gains the whole strip between the meridian and its parallel.
+#[test]
+fn a_line_that_never_meets_the_moved_side_is_not_followed() {
+    let mut k = Kernel::default();
+    let on = sphere(&k);
+    let top = 27.4;
+    let outline = vec![
+        on.line([-7.0, 0.0], [7.0, 0.0]),
+        on.line([7.0, 0.0], [7.0, top]),
+        on.line([7.0, top], [-7.0, top]),
+        on.line([-7.0, top], [-7.0, 0.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let mut out = grown_by(&mut k, &on, (&b, f), [7.0, 5.0], 6.0, Continuity::Natural);
+    let gain = top * (on.strip)(6.0);
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [4, 0]);
+}
+
+/// Lines that bend towards each other can meet the moved side the wrong way round where the
+/// geodesics leaving the same corners do not. On the cone unrolled, `r` = 18 sqrt 5 + h from its
+/// apex, a straight side from (7, -6) to (-3, 4) moves out 8.4 between the ruling `s` = 7 and the
+/// circle `h` = 4: the circle bends in and passes the ruling before the moved side. Its tangent
+/// does not, so the sheet gains the trapezoid between the ruling and that tangent.
+#[test]
+fn lines_that_cross_before_the_moved_side_are_not_followed() {
+    let mut k = Kernel::default();
+    let on = cone(&k, -1.0);
+    let r = 18.0 * 5f64.sqrt();
+    let flat = |[s, h]: [f64; 2]| {
+        let (sin, cos) = det::sin_cos(s / r);
+        [(r + h) * cos, (r + h) * sin]
+    };
+    let (from, to) = (flat([7.0, -6.0]), flat([-3.0, 4.0]));
+    let run = [to[0] - from[0], to[1] - from[1]];
+    let slant = on.curve(move |t| {
+        let (x, y) = (from[0] + run[0] * t, from[1] + run[1] * t);
+        [r * det::atan2(y, x), det::hypot(x, y) - r]
+    });
+    let outline = vec![
+        on.line([-8.0, -10.0], [7.0, -10.0]),
+        on.line([7.0, -10.0], [7.0, -6.0]),
+        slant,
+        on.line([-3.0, 4.0], [-8.0, 4.0]),
+        on.line([-8.0, 4.0], [-8.0, -10.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let middle = [from[0] + 0.5 * run[0], from[1] + 0.5 * run[1]];
+    let at = [
+        r * det::atan2(middle[1], middle[0]),
+        det::hypot(middle[0], middle[1]) - r,
+    ];
+    let d = 8.4;
+    let mut out = grown_by(&mut k, &on, (&b, f), at, d, Continuity::Natural);
+    // along the side and square to it, out: a unit direction of the unrolled plane that leans by
+    // `a` along the side for each 1 out runs `a d` along it on the way to the moved side
+    let length = det::hypot(run[0], run[1]);
+    let u = [run[0] / length, run[1] / length];
+    let n = [-u[1], u[0]];
+    let lean = |v: [f64; 2]| (v[0] * u[0] + v[1] * u[1]) / (v[0] * n[0] + v[1] * n[1]);
+    let (ruling, tangent) = (
+        [det::cos(7.0 / r), det::sin(7.0 / r)],
+        [det::sin(3.0 / r), det::cos(3.0 / r)],
+    );
+    let moved = length + d * (lean(tangent) - lean(ruling));
+    let gain = 0.5 * d * (length + moved);
+    assert!(moved > 0.0 && moved < 1.0, "{moved}");
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [5, 0]);
+}
+
+/// A line can run into the face's own outline where the geodesic passes it: on the cone unrolled
+/// the circle `h` = 0 past (7, 0) would cross the finger 0.15 above it, 4.5 to 5.5 on, and its
+/// tangent there is t^2 / (2 r) above the circle, 0.25 and more. The sheet gains the rectangle 6
+/// by 3 between the two circles' tangents.
+#[test]
+fn a_line_through_the_outline_is_not_followed() {
+    let mut k = Kernel::default();
+    let on = cone(&k, -1.0);
+    let corners = [
+        [-7.0, -8.0],
+        [12.5, -8.0],
+        [12.5, 0.15],
+        [11.5, 0.15],
+        [11.5, -6.0],
+        [-5.0, -6.0],
+        [-5.0, 0.0],
+        [7.0, 0.0],
+        [7.0, 3.0],
+        [-7.0, 3.0],
+    ];
+    let next = corners.iter().cycle().skip(1);
+    let outline = corners.iter().zip(next).map(|(a, b)| on.line(*a, *b));
+    let outline = outline.collect();
+    let (mut b, f) = on.face(&mut k, outline);
+    let mut out = grown_by(&mut k, &on, (&b, f), [7.0, 1.5], 6.0, Continuity::Natural);
+    assert_grown(&k, on.name, (&mut b, f), &mut out, 18.0, [10, 0]);
+}
+
+/// Lines whose corners lie past the surface the face is built on are not followed: a square's side
+/// moved out 2 to `s` = 9 on the cylinder, over all of it and over a part that ends at 22
+/// degrees from the middle, `s` = 7.68.
+#[test]
+fn lines_past_the_built_surface_are_not_followed() {
+    let mut k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let outline = vec![
+        on.line([-7.0, 5.0], [7.0, 5.0]),
+        on.line([7.0, 5.0], [7.0, 15.0]),
+        on.line([7.0, 15.0], [-7.0, 15.0]),
+        on.line([-7.0, 15.0], [-7.0, 5.0]),
+    ];
+    let (b, f) = on.face(&mut k, outline);
+    let whole = on.surface.natural_uv_domain_with_nurb(&k).expect("a box");
+    let loops = loops_of(&k, &b, f).expect("its loops");
+    let outer = loops.first().expect("an outer loop");
+    let side = on.edge(&k, &b, 7.0, 10.0);
+    let asked = Asked {
+        own: &on.surface,
+        whole: &whole,
+        outer,
+        at: outer.iter().position(|u| u.edge == side).expect("on it"),
+        distance: 2.0,
+        left: winds_left(&k, &b, f, true).expect("its winding"),
+        all_carried: false,
+        tol: 1e-6,
+    };
+    let ways = ways_of(&k, &asked, |_| Ok(false)).expect("read");
+    assert!(ways.iter().all(|way| way.is_line()), "{ways:?}");
+    let part = cylinder_part(&k, Extent2d::from_bounds(68.0, 0.0, 112.0, 30.0));
+    for (bound, along) in [(&on.surface, true), (&part, false)] {
+        let trim = trimmed(&k, &on.surface, Some(bound), &asked, ways).expect("a trim");
+        assert_eq!(trim.on_a_line(), along);
+    }
+}
+
+/// Where the moved edge has no continuation at its end, a line that passes beyond the end makes no
+/// corner: the circle at height 10 passes the ruling `s` = 9 drawn up to 9.5. On the cylinder up to
+/// 30 the ruling runs on to it; on the one that ends at 9.8 it cannot.
+#[test]
+fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
+    let k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let moved = on.line([9.0, 0.0], [9.0, 9.5]);
+    let tip = Tip {
+        moved: &moved,
+        end: (on.at)(9.0, 9.5),
+        t: moved.natural_interval().max(),
+        away: Vec3::Z,
+    };
+    let low = cylinder_part(&k, Extent2d::from_bounds(0.0, 0.0, 180.0, 9.8));
+    for (surface, meets) in [(&on.surface, true), (&low, false)] {
+        let dom = surface.natural_uv_domain_with_nurb(&k).expect("a box");
+        let curve = circle(20.0, 10.0, 7.0, 12.0);
+        let from = curve.natural_interval().min();
+        let speed = curve.evaluate(&k, from, 1, false, true).expect("read");
+        let carry = Carry {
+            rate: speed.get(1).expect("a tangent").length(),
+            curve,
+            from,
+            line: true,
+        };
+        let at = (on.at)(7.0, 10.0);
+        let met = corner(&k, surface, &dom, at, &carry, tip, 4.0, 1e-6).expect("read");
+        assert_eq!(met.is_some(), meets);
+        if let Some(met) = met {
+            assert!((met.point - (on.at)(9.0, 10.0)).length() < 2e-6);
         }
     }
 }

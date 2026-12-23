@@ -118,6 +118,7 @@ enum On {
 }
 
 /// A corner of the picked edge.
+#[derive(Clone, Copy)]
 pub(super) struct Corner<'a> {
     /// The corner's point.
     pub(super) at: Point3,
