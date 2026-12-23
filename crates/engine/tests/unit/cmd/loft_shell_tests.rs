@@ -156,3 +156,29 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
         assert!((got - 670.3364).abs() < 0.01, "{got} mm³");
     }
 }
+
+/// #37584: `loft-shell-wrong-wall-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI, a loft
+/// from a slot through a circle to a pentagon with a 0.4604091 mm wall. 0.70.0 closed the wall
+/// along the wrong one of two crossings, up to 0.089 mm too thick there, and the solid came out
+/// 0.4567 mm³ (0.11%) too large with nothing said. Opened, the part is shown as saved; the rebuild
+/// says it came out differently, and Undo shows the right wall. The right volumes were measured
+/// on the solids: every point of the inside lies one wall from the outside.
+#[test]
+fn a_wall_built_along_the_wrong_crossing_by_0_70_0_is_right_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-wrong-wall-0.70.0.sc");
+    let mut s = crate::session();
+    let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+    let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = volume(&mut s);
+    assert!((saved - 413.3898).abs() < 2e-4, "{saved}");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 412.9331).abs() < 2e-4, "{rebuilt}");
+    // the issue's other walls that came out wrong the first time
+    for (wall, want) in [(0.4536383, 407.1733), (0.4649229, 416.7678)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+    }
+}
