@@ -2312,10 +2312,12 @@ fn written_cylinder_unless_found_is_it(k: &Kernel, f: &In<'_>, j: usize, form: &
     }
 }
 
-/// [`cylinder_on_written_form`] for a cylinder [`analytic_of_nurbs`] does not find, taken only
+/// [`cylinder_on_written_form`] for a cylinder [`analytic_of_nurbs`] does not find, offered only
 /// where it passes its own surface check. The form proves the axis and radius, but the cylinder
 /// measures its angles again on points rounded far from the origin and can fail that check (a
-/// thin wall at x = 100000); such a face keeps its NURBS form, which passes.
+/// thin wall at x = 100000); such a face keeps its NURBS form, which passes. The face on the
+/// cylinder can fail where the cylinder itself does not, so [`brep_from_flat`] takes it only for a
+/// face whose NURBS form fails its seam tests.
 fn checked_cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Some(cylinder) = cylinder_on_written_form(k, f, j, form)? else { return Ok(None) };
     match solidcore_ops::face_surface::passes_its_own_check(k, &cylinder) {
@@ -2488,7 +2490,10 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
 
 /// `FlatToBrepData`: the validated arrays as `SmBrepData`. Edges are `[face edges, wire edges]`,
 /// vertices `[point-shell vertices, vertices]`, edgeuses `[wire edgeuses, face edgeuses]`.
-fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
+/// A cylinder face [`checked_cylinder_on_written_form`] offers a cylinder for is that cylinder
+/// where `take` names the face, and else its NURBS form; the second value names the latter.
+fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, take: &[usize]) -> Result<(BrepData, Vec<usize>)> {
+    let mut offered = Vec::new();
     let xsect = get(f.r(TOLERANCE), 0)?;
     let zone = xsect / 2.0;
     let mut d = BrepData::new(UNSURE, DataSourceType::default());
@@ -2633,7 +2638,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             // was not found: the arrays' own, where the kernel proves the form on it. The test's
             // zero for a cylinder is 1e-10 (1 + the largest coordinates of two corners), 4e-5 at
             // (100000, -200000, 50000), where a wall of radius 2e-5 (4e-5 across) reads as a point.
-            // As its NURBS form that wall failed the body's check at its seam (#32254).
+            // As its NURBS form that wall failed the body's check at its seam (#32254). Other such
+            // faces pass as their NURBS form and fail as the cylinder, so the form comes first.
             let found = if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
                 let j = if ty == SURFACE_SPHERE_I { j_sphere } else { j_torus };
                 surface_of_arrays(k, f, ty, j, &nurbs, found.as_ref())?.or(found)
@@ -2644,7 +2650,14 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 }
             } else if ty == SURFACE_CYLINDER_I {
                 match found {
-                    None => checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?,
+                    None => match checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)? {
+                        Some(cylinder) if take.contains(&i) => Some(cylinder),
+                        Some(_) => {
+                            offered.push(i);
+                            None
+                        }
+                        None => None,
+                    },
                     // a cylinder the test found off its written one by rounding: the written one (#29904)
                     Some(cylinder) if !f.0.preserve_thread_cylinders => Some(written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?),
                     found => found,
@@ -2660,8 +2673,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
                 // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere or
                 // cylinder neither SMLib's test nor the arrays' own numbers give on the form, or whose
-                // cylinder fails its own check: the form is the face exactly, on the range and trims
-                // it carries.
+                // cylinder fails its own check or was not needed: the form is the face exactly, on the
+                // range and trims it carries.
                 None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
@@ -2870,7 +2883,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         d.vertices.push(vd);
     }
     own_tolerances(&mut d, f, &eu_face, &loop_vertices, n_point)?;
-    Ok(d)
+    Ok((d, offered))
 }
 
 /// The B-rep's and each face's tolerance from the edges' and vertices' own, when the arrays carry
@@ -2935,7 +2948,35 @@ pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool)
 }
 
 fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
-    let mut data = flat_to_brep_data(k, f, s)?;
+    let (mut data, offered) = flat_to_brep_data(k, f, s, &[])?;
+    let mut b = brep_from_data(k, f, &mut data)?;
+    let take = faces_failing_seam_tests(k, &mut b, &offered)?;
+    if !take.is_empty() {
+        let (mut data, _) = flat_to_brep_data(k, f, s, &take)?;
+        b = brep_from_data(k, f, &mut data)?;
+    }
+    // Trusted data keeps its region shell lists verbatim (build_regions appends them in
+    // order). Other data can go through the healer before the order is checked.
+    let trusted = f.i(SOURCE).first() == Some(&1);
+    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
+    Ok((b, proven))
+}
+
+/// Which of the `faces` (by their place in the arrays, which is their id in the new B-rep) the
+/// face check's seam tests fail (`SmFace::Test` 29, 31 and 36). A face the healer removed is not
+/// one of them.
+fn faces_failing_seam_tests(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let mut failing = Vec::new();
+    for &i in faces {
+        let face = FaceId::from_index(u32::try_from(i).map_err(|_| bad("face index"))?);
+        if b.face(face).is_ok() && !solidcore_ops::face_surface::passes_its_seam_tests(k, b, face).map_err(sc("SmFace::HasSeamProblem"))? {
+            failing.push(i);
+        }
+    }
+    Ok(failing)
+}
+
+fn brep_from_data(k: &mut Kernel, f: &In<'_>, data: &mut BrepData) -> Result<Brep> {
     // no heal for B-reps SMLib wrote
     let trusted = f.i(SOURCE).first() == Some(&1);
     data.set_healer_version(if trusted { HEALER_VERSION } else { HEALER_VERSION - 2 });
@@ -2952,11 +2993,8 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
         always_heal: false,
         healer_enabled: true,
     };
-    make_topology_from_data(k, &mut b, &mut data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
-    // Trusted data keeps its region shell lists verbatim (build_regions appends them in
-    // order). Other data can go through the healer before the order is checked.
-    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
-    Ok((b, proven))
+    make_topology_from_data(k, &mut b, data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
+    Ok(b)
 }
 
 /// The most `SmShell::IsInnerShellOf` calls one conversion makes; a body that would need more

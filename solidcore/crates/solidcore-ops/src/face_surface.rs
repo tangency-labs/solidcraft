@@ -506,6 +506,20 @@ pub fn passes_its_own_check(
     surface.assert_valid(k, None, 0, solidcore::geom::assert_array::ObjectKey(1))
 }
 
+/// Whether face `f` of `b` passes the tests a body's check makes of it at a periodic surface's
+/// seam (`SmFace::Test` 29, 31 and 36): for a reader that can choose between two surfaces for a
+/// face that is already in its body.
+///
+/// # Errors
+/// The kernel's: those of the seam's classification that the check does not ignore, a cancellation.
+pub fn passes_its_seam_tests(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    Ok(solidcore::topology::face::p4::face_seam_problem(k, b, f)?.is_clear())
+}
+
 /// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
 /// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
 /// writes the same form again and the next read finds the same cone: the kernel's

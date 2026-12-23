@@ -205,11 +205,13 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
 /// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
 /// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
 /// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
-/// 36 on the wall round the axis); the others built.
+/// 36 on the wall round the axis); the others built. At (25000, 0, 0) the 0.00002 row is the
+/// other way round: its wall passes as its NURBS form and fails "Face crosses Seam" as the
+/// cylinder written.
 #[test]
 fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
     let r = 15.0;
-    for at in [[0.0; 3], [1000.0; 3], [100000.0, -200000.0, 50000.0]] {
+    for at in [[0.0; 3], [1000.0; 3], [25000.0, 0.0, 0.0], [100000.0, -200000.0, 50000.0]] {
         for gap in [0.00002, 0.00003, 0.0001] {
             let script = json!({"commands": [
                 {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
