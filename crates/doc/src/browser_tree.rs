@@ -121,9 +121,9 @@ impl Document {
     }
 
     /// What [`Document::browser_pruned`] depends on, cheaply: it can only find something to drop
-    /// after a feature, placement, component or group was added or removed. Ids are never
+    /// after a feature, placement, component, weld or group was added or removed. Ids are never
     /// reused, so a removal followed by an addition still moves `next_id`.
-    pub fn browser_stamp(&self) -> [u64; 6] {
+    pub fn browser_stamp(&self) -> [u64; 7] {
         let n = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
         [
             self.next_id,
@@ -132,13 +132,14 @@ impl Document {
             n(self.components.len()),
             n(self.browser_groups.len()),
             n(self.browser_order.len()),
+            n(self.welds.len()),
         ]
     }
 
     /// The groups and order lists with what they name that is gone dropped, or `None` when
     /// nothing is: groups of a missing component or folder, a parent that is missing, elsewhere
     /// or loops, entries for groups and sketches, construction items and placements that no
-    /// longer exist, repeats, and order lists of missing components. Body names are left alone:
+    /// longer exist (welds too), repeats, and order lists of missing components. Body names are left alone:
     /// only an evaluated model knows them.
     pub fn browser_pruned(&self) -> Option<(Vec<BrowserGroup>, BTreeMap<String, Vec<BrowserEntry>>)> {
         if self.browser_groups.is_empty() && self.browser_order.is_empty() {
@@ -149,10 +150,12 @@ impl Document {
         let placed_in: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect();
         let component_exists = |c: u64| c == 0 || components.contains(&c);
         let placed = |component: u64, key: &str| key.parse::<u64>().ok().and_then(|o| placed_in.get(&o)) == Some(&component);
+        let welds: BTreeSet<u64> = self.welds.iter().map(|w| w.id).collect();
         // Body names cannot be checked here; the other folders hold feature ids.
         let item_exists = |folder: &str, component: u64, key: &str| match folder {
             "bodies" => true,
             "components" => placed(component, key),
+            "welds" | "weld_symbols" => component == 0 && key.parse::<u64>().is_ok_and(|id| welds.contains(&id)),
             _ => key.parse::<u64>().is_ok_and(|id| features.contains(&id)),
         };
         let mut groups = self.browser_groups.clone();

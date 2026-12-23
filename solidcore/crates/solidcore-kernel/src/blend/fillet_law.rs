@@ -15,7 +15,10 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
+mod arc_length;
 mod radii;
+
+pub use arc_length::ArcLengthMap;
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
@@ -84,6 +87,10 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -97,6 +104,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            keeps_parameter: false,
         }
     }
 
@@ -104,6 +112,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 
@@ -306,6 +321,24 @@ impl FilletLaw {
         interval: &Extent1d,
         reverse: bool,
     ) -> Result<[f64; 3]> {
+        self.evaluate_side(parameter, interval, reverse, true)
+    }
+
+    /// [`Self::evaluate`] with the flag upstream sets (`from_left`, `true`) for a B-spline
+    /// law's evaluation at a knot of its curve passed as given (not upstream:
+    /// [`Self::along_arc_length`] reads both sides). The flag set reads the span above the
+    /// knot, unset the span below it (as [`Self::corner_parameters`] reads them).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`].
+    pub fn evaluate_side(
+        &mut self,
+        parameter: f64,
+        interval: &Extent1d,
+        reverse: bool,
+        from_left: bool,
+    ) -> Result<[f64; 3]> {
         let edge_map = self.edge_map;
         match &mut self.kind {
             FilletLawKind::Base => Err(SolidError::blend(OP_EVAL, BlendFailure::LawHasNoValue)),
@@ -330,6 +363,7 @@ impl FilletLaw {
                 parameter,
                 interval,
                 reverse,
+                from_left,
             ),
         }
     }
@@ -399,6 +433,7 @@ fn bspline_evaluate(
     parameter: f64,
     interval: &Extent1d,
     reverse: bool,
+    from_left: bool,
 ) -> Result<[f64; 3]> {
     if interval.length() == 0.0 {
         return Err(SolidError::blend(OP_EVAL, BlendFailure::LawIntervalEmpty));
@@ -443,7 +478,7 @@ fn bspline_evaluate(
             on_curve = Some(curve_ivl.max());
         }
         if let Some(at) = on_curve {
-            return law_values(law_curve, at, param_scale, reverse);
+            return law_values(law_curve, at, param_scale, reverse, from_left);
         }
     }
 
@@ -509,7 +544,7 @@ fn bspline_evaluate(
         }
     }
     let law = extended_law.as_ref().unwrap_or(law_curve);
-    let values = law_values(law, law_t, param_scale, reverse)?;
+    let values = law_values(law, law_t, param_scale, reverse, from_left)?;
 
     // A law continued past its curve's ends is its end span's polynomial (#2706). Where
     // that overflows, the radius is one the solver cannot use: it is refused, naming the
@@ -534,8 +569,14 @@ fn bspline_evaluate(
 /// The radius and its first two derivatives by the edge parameter, from `law` at `law_t`
 /// (`param_scale`: the edge interval's length over the edge map's; `reverse`: the law runs
 /// from the interval's end).
-fn law_values(law: &BSplineCurve, law_t: f64, param_scale: f64, reverse: bool) -> Result<[f64; 3]> {
-    let pv = law.evaluate(law_t, 2, true, true)?;
+fn law_values(
+    law: &BSplineCurve,
+    law_t: f64,
+    param_scale: f64,
+    reverse: bool,
+    from_left: bool,
+) -> Result<[f64; 3]> {
+    let pv = law.evaluate(law_t, 2, from_left, true)?;
     let x = |i: usize| {
         pv.get(i).map(|v| v.x).ok_or_else(|| {
             SolidError::blend(
