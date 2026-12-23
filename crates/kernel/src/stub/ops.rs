@@ -14,6 +14,20 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Fit tools outside the supports and unite them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_and_union<T, S, E: From<crate::KernelError>>(
+    _tools: Vec<T>,
+    _supports: &[S],
+    _cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    _consumed: impl FnOnce(usize, &S) -> E,
+    _unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    refused("trim and union").map_err(E::from)
+}
+
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
 ///
@@ -30,6 +44,14 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
 /// Always, in the stub build.
 pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> {
     refused("fillet chord")
+}
+
+/// Curvature-continuous (G2) fillets of the edges nearest `edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
+    refused("fillet g2")
 }
 
 /// `crate::fillet` whose corners where three or more rounded edges meet are G2 patches, set
@@ -374,6 +396,14 @@ pub fn split_faces_where_crossed(_body: &Body, _faces: &[usize], _tool: &SplitTo
 /// # Errors
 /// Always, in the stub build.
 pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
+/// Bodies that together are [`swept_volume`], not joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_parts(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
     refused("swept volume")
 }
 
@@ -852,13 +882,21 @@ pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(soli
 }
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
-/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
     refused("loft along centerline")
+}
+
+/// The surface of a loft along a centerline, without its ends.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
+    refused("surface loft along centerline")
 }
 
 /// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops

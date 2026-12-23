@@ -11,7 +11,7 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, EndOpening, FieldKind, PieceSides};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -96,6 +96,19 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         Which::Solidcore => Solidcore.cone_face(b, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cone_face", None),
+    }
+}
+
+/// The cone the end of a thread's crest (the circle of `radius` about `axis`, the way out of the
+/// part, at `centre`) runs out into: one rim that circle, the other further out along the axis,
+/// wider in a `bore`, narrower on a shaft. `None` where there is none.
+#[must_use]
+pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<EndOpening> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.end_opening(b, centre, axis, radius, bore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("end_opening", None),
     }
 }
 

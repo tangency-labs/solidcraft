@@ -293,7 +293,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
 
 fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate";
-    let args: EndPlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: EndPlateParams = crate::schema::read(cmd, p)?;
     let allowed = CONTRACT.allowed_keys();
     if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
         return Err(bad(cmd, format!("unknown parameter `{key}`")));
