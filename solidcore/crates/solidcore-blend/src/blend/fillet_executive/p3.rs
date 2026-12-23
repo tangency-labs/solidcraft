@@ -278,7 +278,7 @@ impl<O> ErrorInfo<O> {
 
 /// The executive's independent control switches; p1 setup determines their values.
 #[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)] // five independent upstream controls
+#[allow(clippy::struct_excessive_bools)] // independent controls, five of them upstream's
 pub struct ExecutionOptions {
     /// `m_bDoPiecewiseMerge`.
     pub piecewise_merge: bool,
@@ -290,6 +290,10 @@ pub struct ExecutionOptions {
     pub trimming: bool,
     /// `m_bDoClassification`.
     pub classification: bool,
+    /// Not upstream (solidcraft#36960): keep the pins and holes standing in
+    /// the band of a concave round too
+    /// ([`FilletSession::set_keep_features_in_fills`](super::session::FilletSession::set_keep_features_in_fills)).
+    pub keep_in_fills: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -301,6 +305,7 @@ impl Default for ExecutionOptions {
             global_merge: false,
             trimming: true,
             classification: true,
+            keep_in_fills: false,
         }
     }
 }
@@ -721,6 +726,9 @@ pub struct FilletExecutive<O> {
     /// notch's line, each part of its cap on its own face
     /// (`FilletSession::set_split_ends_at_notches`).
     pub split_ends_at_notches: bool,
+    /// Not upstream (tangency-labs/solidcraft#36577): the solvers' approximation tolerance
+    /// times this, 1 from the constructor (`FilletSession::set_tolerance_factor`).
+    pub tolerance_factor: f64,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
