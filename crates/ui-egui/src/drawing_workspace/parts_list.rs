@@ -120,11 +120,24 @@ fn corner_of(place: Place) -> Option<Corner> {
     }
 }
 
-/// `place` with the list's `corner` on its anchor; a free place as it is.
+/// `place` with the list's `corner` on its anchor; a free place as it is. The offset keeps its
+/// gap: along each axis where the new corner is on the other side, it turns round, so a list 30 mm
+/// down from the top right stands 30 mm up from the bottom right.
 fn with_corner(place: Place, corner: Corner) -> Place {
+    // Whether a corner is on the left, and on the top.
+    let sides = |corner| match corner {
+        Corner::TopLeft => (true, true),
+        Corner::TopRight => (false, true),
+        Corner::BottomLeft => (true, false),
+        Corner::BottomRight => (false, false),
+    };
+    let kept = |was: Corner, [dx, dy]: [f64; 2]| {
+        let ((left, top), (now_left, now_top)) = (sides(was), sides(corner));
+        [if left == now_left { dx } else { -dx }, if top == now_top { dy } else { -dy }]
+    };
     match place {
-        Place::Anchor { offset_mm, .. } => Place::Anchor { corner, offset_mm },
-        Place::OnTitleBlock { point, offset_mm, .. } => Place::OnTitleBlock { point, corner, offset_mm },
+        Place::Anchor { corner: was, offset_mm } => Place::Anchor { corner, offset_mm: kept(was, offset_mm) },
+        Place::OnTitleBlock { point, corner: was, offset_mm } => Place::OnTitleBlock { point, corner, offset_mm: kept(was, offset_mm) },
         Place::At(_) => place,
     }
 }

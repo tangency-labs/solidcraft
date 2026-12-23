@@ -1,10 +1,10 @@
 {
-  "en": {
-    "ui.drawing_panel.anchor_corner": "Anchor corner",
-    "ui.top_left": "Top left",
-    "ui.top_right": "Top right",
-    "ui.bottom_left": "Bottom left",
-    "ui.bottom_right": "Bottom right"
+  "ar": {
+    "ui.drawing_panel.anchor_corner": "زاوية الربط",
+    "ui.top_left": "أعلى اليسار",
+    "ui.top_right": "أعلى اليمين",
+    "ui.bottom_left": "أسفل اليسار",
+    "ui.bottom_right": "أسفل اليمين"
   },
   "de": {
     "ui.drawing_panel.anchor_corner": "Ankerecke",
@@ -12,5 +12,47 @@
     "ui.top_right": "Oben rechts",
     "ui.bottom_left": "Unten links",
     "ui.bottom_right": "Unten rechts"
+  },
+  "en": {
+    "ui.drawing_panel.anchor_corner": "Anchor corner",
+    "ui.top_left": "Top left",
+    "ui.top_right": "Top right",
+    "ui.bottom_left": "Bottom left",
+    "ui.bottom_right": "Bottom right"
+  },
+  "he": {
+    "ui.drawing_panel.anchor_corner": "פינת עיגון",
+    "ui.top_left": "למעלה משמאל",
+    "ui.top_right": "למעלה מימין",
+    "ui.bottom_left": "למטה משמאל",
+    "ui.bottom_right": "למטה מימין"
+  },
+  "ja": {
+    "ui.drawing_panel.anchor_corner": "アンカーの角",
+    "ui.top_left": "左上",
+    "ui.top_right": "右上",
+    "ui.bottom_left": "左下",
+    "ui.bottom_right": "右下"
+  },
+  "ko": {
+    "ui.drawing_panel.anchor_corner": "고정 모서리",
+    "ui.top_left": "왼쪽 위",
+    "ui.top_right": "오른쪽 위",
+    "ui.bottom_left": "왼쪽 아래",
+    "ui.bottom_right": "오른쪽 아래"
+  },
+  "vi": {
+    "ui.drawing_panel.anchor_corner": "Góc neo",
+    "ui.top_left": "Trên trái",
+    "ui.top_right": "Trên phải",
+    "ui.bottom_left": "Dưới trái",
+    "ui.bottom_right": "Dưới phải"
+  },
+  "zh": {
+    "ui.drawing_panel.anchor_corner": "锚定角",
+    "ui.top_left": "左上",
+    "ui.top_right": "右上",
+    "ui.bottom_left": "左下",
+    "ui.bottom_right": "右下"
   }
 }

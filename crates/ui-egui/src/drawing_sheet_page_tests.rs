@@ -8178,6 +8178,30 @@ fn parts_list_tool_puts_a_list_on_the_title_block() {
     assert!((moved[0] - block.max.x).abs() < 1e-9 && (moved[1] - block.max.y).abs() < 1e-9, "{moved:?} on {block:?}");
 }
 
+/// A new Anchor corner keeps the list's gap from its anchor: 30 mm down from the border's top right
+/// is 30 mm up from its bottom right, so the list stays on the sheet.
+#[test]
+fn a_new_anchor_corner_keeps_the_lists_gap() {
+    use solidcraft_engine::doc::drawing::table::{Corner, Place};
+
+    let mut h = assembly_sheet();
+    let sheet = active_sheet(&h.app).unwrap();
+    let place = json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, -30.0]}});
+    let reply = h
+        .app
+        .run("drawing.table.add", json!({"sheet": solidcraft_engine::doc::ids::encode(sheet), "kind": "parts_list", "set": {"place": place}}))
+        .unwrap();
+    let table = reply["table"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", table);
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:corner"}})).unwrap();
+    let bottom_right = format!("dialog:{}:{}", tr!("ui.drawing_panel.anchor_corner"), tr!("ui.bottom_right"));
+    h.step(&json!({"click": {"handle": bottom_right}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, table).place, Place::Anchor { corner: Corner::BottomRight, offset_mm: [0.0, 30.0] });
+}
+
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
 /// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
 /// while the panel is open is what the panel then shows.
