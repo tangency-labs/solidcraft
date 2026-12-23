@@ -6,7 +6,9 @@
 //! the corner.
 //!
 //! The cut lines are dropped onto the face and the face is cut along them, keeping the regions
-//! the points pick (`surface_trim::trim_dropped_curves`, solidcore's `trim_by_dropped_curves`).
+//! the points pick (`surface_trim::trim_faces_by_curves`, solidcore's own). A line that bounds nothing (one in
+//! the band, ending nowhere) is left out there; what is kept is then checked to lie the distance
+//! from the edges all along its boundary ([`lies_the_distance_inside`]).
 //! Each edge's offset is the kernel's geodesic offset (`offset_curve`), cut where it leaves the
 //! face. So that every cut line ends on the face's boundary, each offset is joined back to the
 //! corners at its ends by a spoke: the straight run from the corner to the offset's end, within
@@ -69,6 +71,21 @@ struct Offset {
     of: Use,
 }
 
+impl Offset {
+    /// Whether the offset's first piece starts (`end` 0) or its last ends (1), in the loop's
+    /// direction, at `spoke`'s far end, the offset's own end by the corner: the boundary may have
+    /// cut that end off.
+    fn reaches(&self, end: usize, spoke: Option<(Vec3, Vec3)>) -> Result<bool> {
+        let Some((_, at)) = spoke else { return Ok(false) };
+        // The pieces run the way of the edge's curve: the loop's first is the last of them where
+        // the loop runs against it.
+        let at_low = (end == 0) == self.forward;
+        let Some((c, [lo, hi])) = (if at_low { self.pieces.first() } else { self.pieces.last() }) else { return Ok(false) };
+        let c = solidcore_ops::eval_curve::ExactCurve::read(c).map_err(|e| KernelError::Failed(format!("inset surface: {e}")))?;
+        Ok(c.point(if at_low { *lo } else { *hi }).is_some_and(|p| p.dist(at) <= f64::EPSILON * 64.0 * (1.0 + at.len())))
+    }
+}
+
 /// Face `face` of the one-face sheet `body` trimmed back from its edges by `distance` (mm, > 0)
 /// measured along the face, keeping the regions of what is left that `keep` (points on the
 /// face) lie in; `tolerance` (mm) the offsets' fit. See the module notes.
@@ -118,7 +135,8 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     let chains = cut_lines(body, face, f, planar, distance, tolerance)?;
     keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
     let cut_along = |chains: &[Vec<Curve>]| -> Result<Body> {
-        let cut = crate::surface_trim::trim_dropped_curves(NAME, body, chains, keep, refusal)?;
+        let chains: Vec<(usize, Vec<Curve>)> = chains.iter().map(|c| (face, c.clone())).collect();
+        let cut = crate::surface_trim::trim_faces_by_curves(NAME, body, &chains, keep, refusal)?;
         lies_the_distance_inside(r, size, cut.record(), distance, tolerance, &seams, sheet.as_ref().map(Body::record))?;
         Ok(cut)
     };
@@ -208,8 +226,10 @@ fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], dista
         .collect();
     let sharp = |i: usize| corner[i] && !smooth[i];
     let mut chains: Vec<Vec<Curve>> = Vec::new();
-    // Each use's run in the loop's direction, while its offset is whole (not cut short).
-    let mut runs: Vec<Option<Vec<Curve>>> = Vec::with_capacity(n);
+    // Each use's runs in the loop's direction, one for each piece the face's boundary left of its
+    // offset, and whether the first and the last still reach the offset's own ends.
+    let mut runs: Vec<Vec<Vec<Curve>>> = Vec::with_capacity(n);
+    let mut whole: Vec<[bool; 2]> = Vec::with_capacity(n);
     for (i, o) in offsets.iter().enumerate() {
         let into = o.start.filter(|_| sharp(before(i))).and_then(|(_, end)| Some(Curve::Line { start: arr(o.feet[0]?), end: arr(end) }));
         let out_of = o.end.filter(|_| sharp(i)).and_then(|(_, end)| Some(Curve::Line { start: arr(end), end: arr(o.feet[1]?) }));
@@ -221,31 +241,42 @@ fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], dista
         if !o.forward {
             pieces.reverse();
         }
-        if pieces.len() == 1 {
-            runs.push(Some(into.into_iter().chain(pieces).chain(out_of).collect()));
-        } else {
-            // The pieces meet end to end only when the offset was not cut: else each its own run.
-            chains.extend(into.into_iter().chain(pieces).chain(out_of).map(|c| vec![c]));
-            runs.push(None);
+        // A spoke goes on from the piece that reaches the offset's end there, if one does.
+        let one = pieces.len() == 1;
+        let ends = [o.reaches(0, o.start)?, o.reaches(1, o.end)?];
+        let mut of: Vec<Vec<Curve>> = pieces.into_iter().map(|c| vec![c]).collect();
+        if let (Some(run), Some(spoke)) = (of.first_mut().filter(|_| one || ends[0]), into) {
+            run.insert(0, spoke);
         }
+        if let (Some(run), Some(spoke)) = (of.last_mut().filter(|_| one || ends[1]), out_of) {
+            run.push(spoke);
+        }
+        runs.push(of);
+        whole.push([one || ends[0], one || ends[1]]);
         // The corner at this use's end, shared with the next use in the loop.
         if sharp(i) {
             chains.extend(corner_arc(body, face, planar, o, &offsets[next(i)], distance, tolerance)?.into_iter().map(|arc| vec![arc]));
         }
     }
-    // A run goes on into the next use's across a smooth corner, both offsets whole.
-    let joins: Vec<bool> = (0..n).map(|i| smooth[i] && runs[i].is_some() && runs[next(i)].is_some()).collect();
-    match (0..n).find(|&i| !joins[i]) {
+    // A use's last run goes on into the next use's first across a smooth corner they both reach.
+    let joins: Vec<bool> =
+        (0..n).map(|i| smooth[i] && whole[i][1] && whole[next(i)][0] && !runs[i].is_empty() && !runs[next(i)].is_empty()).collect();
+    match (0..n).find(|&i| !joins[i] || runs[i].len() > 1) {
         None => chains.push(runs.into_iter().flatten().flatten().collect()),
         Some(last) => {
-            let mut chain = Vec::new();
+            // From past a break: a corner not joined, or the last of several pieces of one use.
+            let split = joins[last];
+            let mut chain: Vec<Curve> = if split { runs[last].pop().unwrap_or_default() } else { Vec::new() };
             for k in 1..=n {
                 let i = (last + k) % n;
-                if let Some(run) = runs[i].take() {
+                let of = std::mem::take(&mut runs[i]);
+                let count = of.len();
+                for (piece, run) in of.into_iter().enumerate() {
                     chain.extend(run);
-                }
-                if !joins[i] && !chain.is_empty() {
-                    chains.push(std::mem::take(&mut chain));
+                    let goes_on = piece + 1 == count && joins[i] && !(split && k == n);
+                    if !goes_on {
+                        chains.push(std::mem::take(&mut chain));
+                    }
                 }
             }
         }
@@ -327,23 +358,26 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
 const BESIDE: f64 = 0.1;
 
 /// Where the spoke of an offset of edge `edge` that ends as `spoke` says (the corner and the
-/// offset's end) meets the boundary of the face: the corner; on a curved face, where the offset
-/// ends close by another edge ([`BESIDE`]), that edge's nearest point, and none where it ends on it.
+/// offset's end) meets the boundary of the face: the corner; none where the offset ends on another
+/// edge; on a curved face, where it ends close by one ([`BESIDE`]), that edge's nearest point.
 fn spoke_foot(body: &Body, face: usize, edge: usize, spoke: Option<(Vec3, Vec3)>, distance: f64) -> Result<Option<Vec3>> {
     let Some((corner, end)) = spoke else { return Ok(None) };
     let r = body.record();
-    let Some(f) = r.faces.get(face).filter(|f| !matches!(f.surface, brep::Surface::Plane { .. })) else { return Ok(Some(corner)) };
+    let Some(f) = r.faces.get(face) else { return Ok(Some(corner)) };
     let seams = seams(f);
     let size = body.size().max(1e-9);
-    let mut best = (BESIDE * distance, corner);
+    // The offset is cut within a millionth of the size of the boundary ([`crate::offset_curve`]).
+    let on = 2.0 * (size * 1e-6 + 1e-7);
+    // On a plane the corner, whatever edge is near.
+    let beside = if matches!(f.surface, brep::Surface::Plane { .. }) { on } else { BESIDE * distance };
+    let mut best = (beside, corner);
     for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| *i != edge && !seams.contains(i)) {
         let near = nearest_on_edge(e, end, size)?;
         if near.0 < best.0 {
             best = near;
         }
     }
-    // The offset is cut within a millionth of the size of the boundary ([`crate::offset_curve`]).
-    Ok((best.0 > 2.0 * (size * 1e-6 + 1e-7)).then_some(best.1))
+    Ok((best.1 == corner || best.0 > on).then_some(best.1))
 }
 
 /// The arc about the corner where edge use `a` ends and `b` starts, where the face turns in there,

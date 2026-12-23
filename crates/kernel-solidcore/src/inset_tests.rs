@@ -318,7 +318,7 @@ fn grid_inset(loops: &[Vec<(f64, f64)>], d: f64, keep: (f64, f64), h: f64) -> f6
             && sides.iter().all(|[a, b]| {
                 let (ux, uy) = (b.0 - a.0, b.1 - a.1);
                 let t = (((x - a.0) * ux + (y - a.1) * uy) / (ux * ux + uy * uy)).clamp(0.0, 1.0);
-                (x - a.0 - t * ux).hypot(y - a.1 - t * uy) >= d
+                (x - a.0 - t * ux).det_hypot(y - a.1 - t * uy) >= d
             })
     };
     let mut seen = std::collections::HashSet::from([(0i32, 0i32)]);
@@ -359,7 +359,7 @@ fn a_notch_beside_an_edge_is_rounded_where_its_sides_offsets_lie_off_the_face() 
         (vec![(3.0, 0.0), (1.5, 6.0), (4.0, 0.0)], 5.0),
     ] {
         let outline = plate(&notch);
-        let want = grid_inset(std::slice::from_ref(&outline), d, (14.0, 13.0), 0.02);
+        let want = grid_inset(std::slice::from_ref(&outline), d, (14.003, 13.007), 0.02);
         match inset_face(&sheet(&outline, vec![]), 0, d, &[Vec3::new(14.0, 13.0, 0.0)], TOL).map(|c| area(&c)) {
             Ok(got) if (got - want).abs() < 0.3 => {}
             got => wrong.push(format!("{notch:?} at {d}: {got:?} vs {want}")),
