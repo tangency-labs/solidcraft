@@ -3037,8 +3037,8 @@ mod tests {
     /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose
     /// Surface Fillet failed there: the wall (20 x 10 = 200) and the floor (35 x 35 = 1225) as
     /// they were. It opens showing what it saved, and the rebuild beside the window, where the
-    /// fillet builds, says that the wall came out differently; Undo shows the rebuilt wall, one
-    /// body of 3 faces, 160 + 1010 + 20 pi, the floor sewn into it.
+    /// fillet builds, says so and shows the rebuilt wall, one body of 3 faces, 160 + 1010 + 20 pi, the
+    /// floor sewn into it; Undo shows the two as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_on_a_larger_floor_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-wall-on-larger-floor-0.69.0.sc");
@@ -3046,9 +3046,9 @@ mod tests {
         run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         one_surface(&s, "wall", 1, 200.0, "shown as saved");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("wall came out differently") && said.contains("1 faces saved, 3 rebuilt"), "{said}");
-        one_surface(&s, "wall", 1, 200.0, "kept as saved");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "wall");
+        one_surface(&s, "wall", 1, 200.0, "Undo: as saved");
+        run(&mut s, "edit.redo", json!({}));
         one_surface(&s, "wall", 3, 160.0 + 1010.0 + 20.0 * std::f64::consts::PI, "rebuilt");
         assert!(s.world_state().unwrap().body("floor").is_none(), "{said}");
     }
@@ -3058,8 +3058,8 @@ mod tests {
     /// narrowed (s0 = 2) and saved by SolidCraft 0.69.0, whose Surface Fillet refused it before any
     /// blend (the sheet y 2..10, z -5..10: 120). The rebuilt sheet keeps 8 x 8 above a round 8 long.
     /// It opens showing what it saved, and the rebuild beside the
-    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
-    /// rebuilt, the sheet and one round.
+    /// window, where the fillet builds, says so and shows it rebuilt, the sheet and one round; Undo
+    /// shows it as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_on_a_narrow_sheet_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-narrow-sheet-on-a-box-0.69.0.sc");
@@ -3069,8 +3069,8 @@ mod tests {
         let (faces, shown) = sheet(&s);
         assert!(faces == 1 && (shown - 120.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "S");
+        run(&mut s, "edit.redo", json!({}));
         let (faces, rebuilt) = sheet(&s);
         let want = 64.0 + 8.0 * std::f64::consts::PI;
         assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
@@ -3317,8 +3317,8 @@ mod tests {
     /// the parameter `s0`: made on one half of the top (s0 = 5), then run across both (s0 = 0) and
     /// saved by SolidCraft 0.69.0, whose Surface Fillet failed there (the sheet y 0..10, z -5..10:
     /// 150). It opens showing what it saved, and the rebuild beside the
-    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
-    /// rebuilt, the sheet and one round.
+    /// window, where the fillet builds, says so and shows it rebuilt, the sheet and one round; Undo
+    /// shows it as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_across_a_split_top_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-across-a-split-top-0.69.0.sc");
@@ -3328,8 +3328,8 @@ mod tests {
         let (faces, shown) = sheet(&s);
         assert!(faces == 1 && (shown - 150.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "S");
+        run(&mut s, "edit.redo", json!({}));
         let (faces, rebuilt) = sheet(&s);
         let want = 80.0 + 10.0 * std::f64::consts::PI;
         assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
@@ -8148,8 +8148,7 @@ mod tests {
     /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
     /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has
     /// no tag, so the rebuild tries it again; it extends the trimmed top now (π · 10 · 20 = 200π),
-    /// and the body that came out differently is kept as saved (π · 10 · 15 = 150π) and said, as
-    /// for any result another build made.
+    /// which is shown and said, and Undo shows the body as saved (π · 10 · 15 = 150π).
     #[test]
     fn a_trimmed_extension_0_62_0_refused_is_tried_again_when_opened() {
         let pi = std::f64::consts::PI;
@@ -8160,8 +8159,8 @@ mod tests {
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("Half"), "{said}");
         assert_eq!(error(&s), None, "extended by this build");
-        assert!(s.doc.find_feature("Half Saved Model").is_some(), "{said}");
-        assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "kept as saved: {}", area(&s, "Half"));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Half");
+        assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "Undo: as saved: {}", area(&s, "Half"));
     }
 
     /// `surface-extend-tangent-0.58.0.sc`: the quarter cylinder of

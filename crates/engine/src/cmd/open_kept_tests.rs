@@ -1093,3 +1093,163 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
         assert!((origin.x - expected.x).abs() + (origin.y - expected.y).abs() + (origin.z - expected.z).abs() < 1e-6, "{expected:?}: {origin:?}");
     }
 }
+
+/// Block 10 x 20 x 30 with a round of `r` along an upright edge, Other a cube of `side`.
+fn rounded_block(r: &str, side: &str) -> Session {
+    let mut s = Session::default();
+    for (name, value) in [("r", "2 mm"), ("side", "5 mm")] {
+        s.execute("parameters.add", &json!({"name": name, "expression": value})).unwrap();
+    }
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": "r", "name": "Round"})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Other", "corner": [50, 0, 0], "length": "side", "width": "side", "height": "side"})).unwrap();
+    for (name, value) in [("r", r), ("side", side)] {
+        s.execute("parameters.change", &json!({"name": name, "expression": value})).unwrap();
+    }
+    s
+}
+
+/// The design [`rounded_block`] makes with a round of `r` now, saved by another build in which
+/// Round failed and Other came out 6 mm wide instead of 5.
+fn saved_with_a_failed_round(dir: &std::path::Path, r: &str) -> std::path::PathBuf {
+    let (this_build, other) = (rounded_block(r, "5 mm"), rounded_block("50 mm", "6 mm"));
+    assert!(other.model.results.iter().any(|r| r.name == "Round" && r.error.is_some()));
+    // The other build's model under this design's inputs.
+    let mut saved = other.model.saved(&other.doc).unwrap();
+    let ours: Vec<Value> = this_build
+        .model
+        .saved(&this_build.doc)
+        .map(|own| own.records["features"].as_array().unwrap().iter().map(|f| f["fingerprint"].clone()).collect())
+        .unwrap();
+    for (feature, fingerprint) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(ours) {
+        feature["fingerprint"] = fingerprint;
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    with_stale_model(dir, "failed-round.sc", &this_build.doc, &saved)
+}
+
+/// Block without its round (10 x 20 x 30), and with it: a corner of (1 - pi / 4) r^2 less, 30 tall.
+const SHARP: f64 = 6000.0;
+const ROUND: f64 = SHARP - (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 30.0;
+
+/// The volumes of Block and Other.
+#[track_caller]
+fn holds(s: &Session, block: f64, other: f64, when: &str) {
+    let got = (volume(s, "Block"), volume(s, "Other"));
+    assert!((got.0 - block).abs() < 1e-6 && (got.1 - other).abs() < 1e-6, "{when}: {got:?}, not {:?}", (block, other));
+    assert_eq!(s.model.state().bodies.len(), 2, "{when}");
+}
+
+/// A body the saved model has without a step that failed then and builds now is shown as rebuilt,
+/// which is said, and Undo gives the saved body. A body that came out differently for another
+/// reason is kept as saved all the same (#37848). So for a script's open and for a window's.
+#[test]
+fn a_body_saved_without_a_step_that_builds_now_is_shown_as_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "2 mm");
+    for window in [false, true] {
+        let mut s = Session { open_stale: window.then(|| Box::new(|_: _| ()) as _), ..Session::default() };
+        let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = if window {
+            assert!(s.rechecking(), "{reply}");
+            holds(&s, SHARP, 216.0, "as saved at first");
+            s.settle_recheck(true).join(" ")
+        } else {
+            warnings(&reply)
+        };
+        assert!(said.contains("Round failed when this design was saved") && said.contains("so Block is shown as rebuilt"), "{said}");
+        assert!(said.contains("Undo shows it as it was saved"), "{said}");
+        assert!(said.contains("Other came out differently") && !said.contains("Block came out differently"), "{said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        holds(&s, ROUND, 216.0, "Block rebuilt, Other as saved");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, SHARP, 216.0, "Undo: both as saved");
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, ROUND, 216.0, "Redo: Block rebuilt again");
+        // An edit of the step shows at once.
+        s.execute("parameters.change", &json!({"name": "r", "expression": "4 mm"})).unwrap();
+        holds(&s, SHARP - 4.0 * (SHARP - ROUND), 216.0, "a round of 4");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design edited before its rebuild ended: the edit stays, Block is shown with its round,
+/// and Undo gives the saved body with the edit.
+#[test]
+fn a_step_that_builds_now_shows_in_a_design_edited_before_the_rebuild_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "2 mm");
+    let mut s = Session { open_stale: Some(Box::new(|_| ())), ..Session::default() };
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("parameters.add", &json!({"name": "later", "expression": "7 mm"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("so Block is shown as rebuilt") && said.contains("Undo shows it as it was saved"), "{said}");
+    holds(&s, ROUND, 216.0, "Block rebuilt, Other as saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, SHARP, 216.0, "Undo: both as saved");
+    assert!(s.doc.params.iter().any(|p| p.name == "later"), "the edit stays");
+    crate::wait_for_kept_designs();
+}
+
+/// While a step still fails, every body that came out differently is kept as saved, as before.
+#[test]
+fn a_step_that_still_fails_keeps_every_saved_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "50 mm");
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = warnings(&reply);
+    assert!(said.contains("Other came out differently") && !said.contains("shown as rebuilt"), "{said}");
+    holds(&s, SHARP, 216.0, "as saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, SHARP, 125.0, "Undo: as rebuilt");
+    crate::wait_for_kept_designs();
+}
+
+/// A box with all 12 edges rounded by `r`, whose flat faces leave a core of `core`:
+/// the core, a slab of `r` on each face, a quarter cylinder on each edge, an eighth of a ball
+/// at each corner.
+fn rounded_box(core: [f64; 3], r: f64) -> f64 {
+    let [a, b, c] = core;
+    let pi = std::f64::consts::PI;
+    a * b * c + 2.0 * r * (a * b + b * c + c * a) + pi * r * r * (a + b + c) + 4.0 / 3.0 * pi * r * r * r
+}
+
+/// Two designs with a shell the release that saved them refused and this build makes, so the file
+/// holds the solid body and an error (#37848).
+///
+/// `failed-shell-far-out-0.69.0.sc`: a 20 mm cube rounded by 3 with a 1 mm wall, at
+/// (20000, -30000, 5000). `failed-shell-large-0.70.0.sc`: a 60 x 40 x 25 m block rounded by 5 m
+/// with a 3 m wall. The wall's inner side is the same core rounded by the radius less the wall.
+#[test]
+fn a_shell_older_releases_failed_to_build_shows_when_the_design_opens() {
+    let far = ("failed-shell-far-out-0.69.0.sc", [14.0; 3], 3.0, 1.0);
+    let large = ("failed-shell-large-0.70.0.sc", [50000.0, 30000.0, 15000.0], 5000.0, 3000.0);
+    for (file, core, r, wall) in [far, large] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let solid = rounded_box(core, r);
+        let hollow = solid - rounded_box(core, r - wall);
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = volumes(s);
+            assert!(got.len() == 1 && (got[0].1 - want).abs() < 1e-8 * want, "{file}, {when}: {got:?}, not {want}");
+        };
+        // Twice each way: what an open keeps on this machine does not hide it from the next.
+        for window in [false, false, true, true] {
+            let mut s = Session { open_stale: window.then(|| Box::new(|_: _| ()) as _), ..Session::default() };
+            let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+            // A window may show it rebuilt at once, where the file holds no result for the failed step.
+            let said = if window { s.settle_recheck(true).join(" ") } else { warnings(&reply) };
+            assert!(said.contains("Hollow failed when this design was saved") && said.contains("so B is shown as rebuilt"), "{said}");
+            is(&s, hollow, "rebuilt");
+            assert!(said.contains("Undo shows it as it was saved"), "{file}: {said}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            is(&s, solid, "Undo");
+            crate::wait_for_kept_designs();
+        }
+    }
+    crate::wait_for_kept_designs();
+}
