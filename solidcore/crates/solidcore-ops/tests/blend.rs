@@ -33065,6 +33065,214 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// A ball of radius 17.4 cut off above z = 7, with a leg of radius 3 about the line x = 0, z = 3
+/// standing out of it along +y to y = 29.5: the body, the leg's edge on the ball by its place
+/// in the edge list, and the body's volume. The cut is flat (a box from z = 7 up), or with
+/// `pit` a cone with its apex at the ball's centre through the same rim, square to the ball
+/// there (a socket's mouth).
+fn ball_cut_off_with_a_leg(pit: bool) -> (Body, usize, f64) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    let ball = make_sphere([0.0; 3], 17.4).unwrap();
+    let cap = if pit {
+        // the cone through the rim has radius 20 sqrt(17.4^2 - 7^2) / 7 at 20 from its apex;
+        // built apex up below the centre, then turned over about x
+        let rim = (17.4f64 * 17.4 - 49.0).sqrt();
+        let cone = make_cone([0.0, 0.0, -20.0], 20.0 * rim / 7.0, 0.0, 20.0).unwrap();
+        cone.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        cone
+    } else {
+        make_box([-20.0, -20.0, 7.0], [40.0, 40.0, 20.0]).unwrap()
+    };
+    let cut = boolean(ball, cap, BooleanOp::Subtract).unwrap().unwrap();
+    let leg = make_cylinder([0.0; 3], 3.0, 15.0).unwrap();
+    // z to +y, y to -z, then to (0, 14.5, 3): the leg's axis along +y
+    leg.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 14.5, 3.0, 1.0],
+    ])
+    .unwrap();
+    let body = boolean(cut, leg, BooleanOp::Union).unwrap().unwrap();
+    // the leg's top line z = 6 meets the ball at y = sqrt(17.4^2 - 6^2)
+    let foot = edge_at(&body, [0.0, (17.4f64 * 17.4 - 36.0).sqrt(), 6.0]);
+    let before = volume(&body);
+    (body, foot, before)
+}
+
+/// A round at the foot of a leg on a ball whose contact line on the ball runs past the ball's
+/// rim is built, trimmed by the rim's wall carried on, as it is where the leg stands on a flat
+/// face (#31695). The wall leans over the leg's foot here (the flat cut), or stands square to
+/// the ball (the conical pit).
+///
+/// The ball's contact line reaches the rim z = 7 at the radius where
+/// `(6 + r) / (17.4 + r) = 7 / 17.4`, r = 17.4 / 10.4 = 1.673: 2.5 and 3.0 run past it, and were
+/// refused ("a contact line leaves the face it rolls on").
+///
+/// The volume the round adds is an integral, worked out outside the kernel. With R = 17.4 (the
+/// ball), a = 3 and z0 = 3 (the leg, about the line x = 0, z = z0 along y) and r the radius:
+///
+/// 1. A rolling ball touches the ball and the leg, so its centre is R + r from the origin and
+///    a + r from the leg's axis. The centres are the curve
+///    `G(p) = ((a + r) cos p, sqrt((R + r)^2 - gx^2 - gz^2), z0 + (a + r) sin p)`, with gx and
+///    gz its first and third coordinates.
+/// 2. A rolling ball touches the ball at `G R / (R + r)`. Seen along the leg (in x and z) these
+///    contact points are the circle C with centre `(0, z0 R / (R + r))` and radius
+///    `(a + r) R / (R + r)`: for r = 2.0, centre (0, 2.6907) and radius 4.4845, top at
+///    z = 7.1753, above the rim z = 7; for r = 2.5, centre (0, 2.6231), radius 4.8090, top
+///    7.4322; for r = 3.0, centre (0, 2.5588), radius 5.1176, top 7.6765.
+/// 3. Along the line through (x, z) parallel to the leg, with (x, z) outside the leg's circle
+///    and inside C, the round is the stretch of y from the ball, `ys = sqrt(R^2 - x^2 - z^2)`,
+///    to the first rolling ball, `yb = min over p of (G_y(p) - sqrt(r^2 - d(p)^2))`, where d(p)
+///    is the distance in x and z from (x, z) to G(p), over the p with d(p) < r.
+/// 4. On the whole ball the round is the integral of `yb - ys` over that region, taken in polar
+///    coordinates about the leg's axis (Gauss-Legendre: 24 points in t with
+///    rho = a + r t^2, by 4 points in each of 720 steps of the angle, and the same with 1440
+///    steps, equal to six decimals): W = 10.555089 for r = 2.0, 16.254481 for r = 2.5 and
+///    23.061631 for r = 3.0.
+///    Checked where the round fits its faces and the kernel builds it without this
+///    construction: the integral gives 2.713116 at r = 1.0 and 6.832320 at r = 1.6, the kernel
+///    2.713125 and 6.832373.
+/// 5. The wall takes off the part past it, K. For the flat cut that is the integral of
+///    `yb - ys` over the part of C above z = 7. For the pit it is the integral over the same
+///    part of `min(yb, yc) - ys` where that is positive, with
+///    `yc = sqrt(z^2 ((R / 7)^2 - 1) - x^2)` the cone through the rim (the points with
+///    z = 7 |P| / R). Gauss-Legendre in z from 7 to
+///    the top of C by the chord of C in x, with 16, 32 and 64 points each way: the flat cut
+///    gives 0.0007693, 0.0159669 and 0.0696026 at all three, the pit 0.0007453, 0.0007447,
+///    0.0007448, then 0.014882, 0.014918, 0.014919 and 0.063510, 0.063332, 0.063357.
+/// 6. The round adds W - K: 10.554320, 16.238514 and 22.992028 under the flat cut, 10.554344,
+///    16.239562 and 22.998274 outside the pit.
+///
+/// The bound is 1e-3. Step 4's check puts the kernel within 6e-5 of the integral where the
+/// round fits.
+#[test]
+fn a_legs_foot_round_on_a_ball_is_trimmed_by_the_wall_past_the_balls_rim() {
+    all_fixes();
+    for (pit, radius, added) in [
+        // W - K of the derivation
+        (false, 2.0, 10.555_089 - 0.000_769),
+        (false, 2.5, 16.254_481 - 0.015_967),
+        (false, 3.0, 23.061_631 - 0.069_603),
+        (true, 2.0, 10.555_089 - 0.000_745),
+        (true, 2.5, 16.254_481 - 0.014_919),
+        (true, 3.0, 23.061_631 - 0.063_357),
+    ] {
+        let case = format!("pit {pit}, r = {radius}");
+        let (body, foot, before) = ball_cut_off_with_a_leg(pit);
+        blend(
+            &body,
+            Blend::Round,
+            &[foot],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{case}: the round does not build: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "{case}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{case}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        // the wall carried on trims the round: nothing of the body lies past it
+        if pit {
+            // inside the cone by 0.01 rad, 0.2 above the ball, over the leg and to either side
+            let angle = (7.0f64 / 17.4).acos() - 0.01;
+            for turn in [-0.1f64, 0.0, 0.1] {
+                let (s, c) = (17.6 * angle.sin(), 17.6 * angle.cos());
+                let p = [s * turn.sin(), s * turn.cos(), c];
+                assert_eq!(
+                    body.classify_point(p).unwrap(),
+                    solidcore_ops::PointClass::Outside,
+                    "{case}: the body reaches {p:?} inside the pit"
+                );
+            }
+        } else {
+            let (_, top) = body.bounds().unwrap();
+            assert!(top[2] <= 7.0 + 1e-9, "{case}: the body rises to {top:?}");
+        }
+        let v = volume(&body) - before;
+        assert!(
+            (v - added).abs() <= 1e-3,
+            "{case}: the round adds {v}, not {added}"
+        );
+    }
+}
+
+/// The same past the rim of a hole: the foot of a rod in a round bore, whose contact line on the
+/// bore's wall runs past the plate's top. The top carried on across the bore trims the round.
+/// Both ways round the rim run outside the top's face there, so the way that closes the round is
+/// told by the blended edge's side.
+///
+/// The plate is 60 x 60 x 20 with a bore of radius B = 15 about z through its middle, and the rod
+/// of radius a = 3 lies along y at x = 0, z = 16, so the plate's top is h = 4 above its axis. The
+/// contact line reaches the top at 3 + r = 4, r = 1.
+///
+/// The volume the round adds is an integral, worked out outside the kernel, with z from the rod's
+/// axis. A rolling ball touches the bore's wall from inside and the rod, so its centre is
+/// `G(p) = ((a + r) cos p, sqrt((B - r)^2 - (a + r)^2 cos^2 p), (a + r) sin p)`. Seen along the
+/// rod its contact with the wall is on the ellipse of half axes `(a + r) B / (B - r)` in x and
+/// `a + r` in z. Along y at (x, z), outside the rod and inside the ellipse, the round reaches
+/// from the wall, `sqrt(B^2 - x^2)`, in to the first ball, the largest over p of
+/// `G_y(p) + sqrt(r^2 - d(p)^2)` with d(p) the distance in x and z from (x, z) to G(p). The
+/// integral over the part below z = h, in polar coordinates about the rod's axis (24 Gauss points
+/// in t with rho = a + (its end - a) t^2, by 360 steps of the angle, and the same with 720, equal
+/// to six decimals): 14.654976, 28.102285 and 47.383362 for r = 1.5, 2.0 and 2.5. Without the top
+/// it is 14.684349, 28.372714 and 48.352438.
+#[test]
+fn a_rods_foot_round_in_a_bore_is_trimmed_by_the_top_past_the_bores_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    for (radius, added) in [(1.5, 14.654_976), (2.0, 28.102_285), (2.5, 47.383_362)] {
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], 15.0, 22.0).unwrap();
+        let bored = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rod = make_cylinder([0.0; 3], 3.0, 40.0).unwrap();
+        // z to +y, y to -z, then to (0, -20, 16): the rod's axis along +y
+        rod.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -20.0, 16.0, 1.0],
+        ])
+        .unwrap();
+        let body = boolean(bored, rod, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_at(&body, [0.0, 15.0, 19.0]);
+        let before = volume(&body);
+        blend(
+            &body,
+            Blend::Round,
+            &[foot],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {radius}: the round does not build: {e:?}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "r = {radius}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {radius}: {report}");
+        let (_, top) = body.bounds().unwrap();
+        assert!(
+            top[2] <= 20.0 + 1e-9,
+            "r = {radius}: the body rises to {top:?}"
+        );
+        let v = volume(&body) - before;
+        assert!(
+            (v - added).abs() <= 1e-3,
+            "r = {radius}: the round adds {v}, not {added}"
+        );
+    }
+}
+
 /// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
 /// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
 /// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on
