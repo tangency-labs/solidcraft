@@ -2182,6 +2182,35 @@ fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
     assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
+/// #9267: the wall of a patterned hole was split after it was copied, so its saved name has the copy
+/// before the piece (`F2:side@F3.1#[...]`). It finds the whole wall of that copy, and no other.
+#[test]
+fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 60, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-15, 0, 0], "radius": 5, "height": 10, "operation": "cut", "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    // The rim of the copy at x = 15, away from where its circle starts and ends.
+    let rim = Vec3::new(15., 5., 0.);
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 0]], "distance": 1}));
+    let stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let whole = stored["features"][3]["edge_names"][0].as_str().unwrap().to_string();
+    let wall = whole.split('|').find(|f| f.contains('@')).unwrap().to_string();
+    let saved = whole.replace(&wall, &format!("{wall}#[F9:blend(F2:side|F1:top)]"));
+
+    run(&mut s, "edit.undo", json!({}));
+    s.refresh();
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let locate = |name: &str, at: Vec3| solidcraft_doc::naming::locate_edge(body, name, at);
+    assert_eq!(locate(&saved, rim).unwrap().edge, locate(&whole, rim).unwrap().edge);
+    // Off that rim, on the other hole's rim, or for a copy there isn't: lost, as before.
+    assert!(locate(&saved, Vec3::new(15., 5., 5.)).is_err());
+    assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
+    let (hole, _) = wall.rsplit_once('.').unwrap();
+    assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
+}
+
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
 #[test]
 fn a_negative_face_extrude_cuts_a_filleted_cylinder_cap() {
