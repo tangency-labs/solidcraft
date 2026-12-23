@@ -693,21 +693,13 @@ impl OffsetExecutive {
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
-        let local_faces = &self.local_faces;
-        let moved_faces = &self.moved_faces;
-        // (solidcraft#19904) a band the move closes keeps nothing: its faces' neighbours
-        // are mated across it
-        let collapsed = &self.collapsed_faces;
-        let keeps_surface = |f: &FaceId| {
-            local_faces.contains(f) && !moved_faces.contains(f) && !collapsed.contains(f)
-        };
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
             for v in [start, end].into_iter().flatten() {
                 faces.extend(vertex::faces(original, v)?);
             }
-            if faces.is_empty() || !faces.iter().all(keeps_surface) {
+            if faces.is_empty() || !faces.iter().all(|&f| self.keeps_surface(f)) {
                 continue;
             }
             self.kept_edges.insert(e);
@@ -715,7 +707,7 @@ impl OffsetExecutive {
                 .extend(edge::edgeuses(original, e, None, None)?);
         }
         for f in bp1::faces(original, None)? {
-            if !keeps_surface(&f) {
+            if !self.keeps_surface(f) {
                 continue;
             }
             if !face_edges(original, f)?
@@ -726,7 +718,7 @@ impl OffsetExecutive {
             }
             let mut all_vertices_kept = true;
             for v in face_vertices(original, f)? {
-                if !vertex::faces(original, v)?.iter().all(keeps_surface) {
+                if !self.keeps_vertex(original, v)? {
                     all_vertices_kept = false;
                     break;
                 }
@@ -739,6 +731,30 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
+    /// operation, as [`Self::keep_unmoved_edges`] reads it: the vertex stays where it is.
+    /// `false` for any other operation, and for a vertex with no face.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    pub(super) fn keeps_vertex(&self, original: &Brep, v: VertexId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let faces = vertex::faces(original, v)?;
+        Ok(!faces.is_empty() && faces.iter().all(|&f| self.keeps_surface(f)))
+    }
+
+    /// Not upstream: whether original face `f` is given a copy of its own surface by
+    /// [`Self::set_local_surfaces`], neither moved nor collapsed. (solidcraft#19904) A band the
+    /// move closes keeps nothing: its faces' neighbours are mated across it.
+    fn keeps_surface(&self, f: FaceId) -> bool {
+        self.local_faces.contains(&f)
+            && !self.moved_faces.contains(&f)
+            && !self.collapsed_faces.contains(&f)
     }
 
     /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came

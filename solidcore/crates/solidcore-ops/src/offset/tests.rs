@@ -53,6 +53,83 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// solidcraft#34784: a box of 60 x 40 x 20 with a pocket of 30 x 20 x 10 and curvature rounds of
+/// size 2 on the three edges at one bottom corner of the pocket, set back 3 and filled, whose fill
+/// cannot be extended by 2. An outer wall is moved or drafted: no face at the corner moves, so the fill
+/// stays as it is and the move adds or takes off its slab, or its wedge, exactly. Every such move was refused, since the
+/// corner's faces were extended all the same.
+#[test]
+fn a_wall_moves_away_from_a_curvature_corner_that_cannot_be_extended() {
+    all_fixes();
+    let rounded = || {
+        let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+        let pocket = make_box([15.0, 10.0, 10.0], [30.0, 20.0, 15.0]).unwrap();
+        let b = crate::boolean::boolean(b, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = [[30.0, 30.0, 10.0], [45.0, 20.0, 10.0], [45.0, 30.0, 15.0]];
+        let edges = edges.map(|p| edge_at(&b, p));
+        let corner = Point3::new(45.0, 30.0, 10.0);
+        let vertex = {
+            let b = b.lock();
+            let at = |&v: &_| {
+                let p = b.vertex(v).unwrap().point;
+                [p.x - corner.x, p.y - corner.y, p.z - corner.z]
+                    .iter()
+                    .all(|d| d.abs() < 1e-9)
+            };
+            b.vertex_list().iter().position(at).unwrap()
+        };
+        let setback = crate::SetBack {
+            vertex,
+            distance: 3.0,
+        };
+        let sizes = [2.0; 3];
+        blend(
+            &b,
+            Blend::Curvature,
+            &edges,
+            &sizes,
+            &[setback],
+            Corners::Filled,
+        )
+        .unwrap();
+        b
+    };
+    let wall = |b: &Body, o: &Order| face(b, o, |e| e.max().x < 1e-9);
+    let whole = volume(&rounded());
+    let holds = |b: &Body, want: f64, what: &str| {
+        assert!(
+            (volume(b) - want).abs() < 1e-5,
+            "{what}: {} not {want}",
+            volume(b)
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+    };
+    for by in [2.0, 0.1, -2.0, 10.0] {
+        let b = rounded();
+        let o = order(&b);
+        offset_faces(&b, &o, &[wall(&b, &o)], by).unwrap_or_else(|e| panic!("{by}: {e}"));
+        holds(&b, whole + by * 800.0, "offset");
+    }
+    let b = rounded();
+    let o = order(&b);
+    let up = [0.0, 0.0, 1.0];
+    super::draft(
+        &b,
+        &o,
+        &[wall(&b, &o)],
+        [0.0; 3],
+        up,
+        up,
+        0.099_668_652_491_162_04,
+    )
+    .unwrap();
+    // the wall leans in 1 in 10 from the bottom up: a wedge 2 wide at the top
+    holds(&b, whole - 0.5 * 20.0 * 2.0 * 40.0, "draft");
+}
+
 /// #36844: a ring (radius 10 to 20, 5 high, its walls one full turn each) with a bore of radius 1 through
 /// one side of it at mid height, shelled 1 with its bottom or its outer wall open. The bore's
 /// wall grows to radius 2 and runs out through the cavity's roof (and floor) by half: the outline
@@ -21323,5 +21400,148 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
             "seam {seam}: {} {want}",
             volume(&b)
         );
+    }
+}
+
+/// #19551: two slots through a half-cylinder, with the front end open.
+/// Write A(r,z) for the area of the circular segment above z. The original
+/// volume is 76.62 A(40,0) minus the two slot bands times their width 2.82.
+/// At w >= 5 the expanded slot bands overlap each other and the base inset:
+/// 17.1-w < 10.4+w and 3.9-w < w. In the expanded y strip (width 2.82+2w)
+/// the cavity therefore starts at z=23.5+w; elsewhere it starts at z=w.
+/// Its radius is 40-w and its length is 76.62-w (only the back end moves).
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form volume oracle
+fn slotted_half_cylinder_shell_merges_overlapping_bridges() {
+    all_fixes();
+    let segment = |r: f64, z: f64| r * r * (z / r).acos() - z * (r * r - z * z).sqrt();
+    let original = 76.62 * segment(40.0, 0.0)
+        - 2.82
+            * (segment(40.0, 3.9) - segment(40.0, 10.4) + segment(40.0, 17.1)
+                - segment(40.0, 23.5));
+    let mut failures = Vec::new();
+    for w in [5.0, 6.5, 8.0] {
+        let cylinder = make_cylinder([0.0; 3], 40.0, 76.62).unwrap();
+        // +Z maps to +Y; the bottom end moves to y=-76.62.
+        cylinder
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, -76.62, 0.0, 1.0],
+            ])
+            .unwrap();
+        let mut b = crate::boolean::boolean(
+            cylinder,
+            make_box([-50.0, -78.0, -41.0], [100.0, 80.0, 41.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        for (lo, hi) in [(3.9, 10.4), (17.1, 23.5)] {
+            b = crate::boolean::boolean(
+                b,
+                make_box([-50.0, -21.78, lo], [100.0, 2.82, hi - lo]).unwrap(),
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        assert!(rel(volume(&b), original) < 1e-8);
+        let o = order(&b);
+        let front = face(&b, &o, |bx| {
+            (bx.min().y + 76.62).abs() < 1e-8 && (bx.max().y + 76.62).abs() < 1e-8
+        });
+        let strip = 2.82 + 2.0 * w;
+        let want = original
+            - (76.62 - w - strip) * segment(40.0 - w, w)
+            - strip * segment(40.0 - w, 23.5 + w);
+        // Independently construct the regularised cavity using exact analytic solids.
+        // Extend it 1 mm through the open front, so subtraction leaves no front lid.
+        // The union of the expanded slot bands and the base is z <= 23.5+w
+        // inside the strip; subtracting it keeps both thin bridges as solid material.
+        let cavity = make_cylinder([0.0; 3], 40.0 - w, 77.62 - w).unwrap();
+        cavity
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, -77.62, 0.0, 1.0],
+            ])
+            .unwrap();
+        let cavity = crate::boolean::boolean(
+            cavity,
+            make_box([-50.0, -79.0, -41.0], [100.0, 80.0, 41.0 + w]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let cavity = crate::boolean::boolean(
+            cavity,
+            make_box([-50.0, -21.78 - w, -41.0], [100.0, strip, 64.5 + w]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cavity.is_manifold_solid().unwrap(), "oracle cavity w={w}");
+        assert_eq!(cavity.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let cavity_want =
+            (77.62 - w - strip) * segment(40.0 - w, w) + strip * segment(40.0 - w, 23.5 + w);
+        assert!(rel(volume(&cavity), cavity_want) < 1e-8, "oracle w={w}");
+        if let Err(e) = shell(&b, &o, &[front], -w) {
+            let detail = session::with_body("SmApiShellBrepFull", &b, |k, brep| {
+                let open = super::faces_of(brep, &o, &[front]).unwrap();
+                Ok(super::shell_brep_full(k, brep, -w, &open).err())
+            })
+            .unwrap();
+            failures.push(format!(
+                "w={w}: expected volume {want}, got {e:?}; kernel: {detail:?}"
+            ));
+            continue;
+        }
+        assert!(b.is_manifold_solid().unwrap(), "w={w}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "w={w}: {got} != {want}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #19551 on planes alone: an 80 x 60 x 40 block with two slots 10 wide (x 35..45) through it
+/// along y, at z 8..14 and 20..26, open at x = 0. The bridge between them is 6 high.
+///
+/// - 2 mm: the grown slots (z 6..16 and 18..28) stay 2 apart, two posts across the cavity.
+/// - 3.5 mm: they overlap (4.5..17.5 and 16.5..29.5), one post 25 high; the floor (z = 3.5) is
+///   clear of it.
+/// - 5 mm: they overlap (3..19 and 15..31) and reach below the floor (z = 5), one post 26 high
+///   above it.
+///
+/// The cavity is (80-w)(60-2w)(40-2w) less the posts, each 10+2w by 60-2w by its height.
+#[test]
+fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_solid() {
+    all_fixes();
+    for (w, posts) in [(2.0, 20.0), (3.5, 25.0), (5.0, 26.0)] {
+        let mut b = make_box([0.0; 3], [80.0, 60.0, 40.0]).unwrap();
+        for z in [8.0, 20.0] {
+            b = crate::boolean::boolean(
+                b,
+                make_box([35.0, -1.0, z], [10.0, 62.0, 6.0]).unwrap(),
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            bx.min().x.abs() < 1e-8 && bx.max().x.abs() < 1e-8
+        });
+        shell(&b, &o, &[open], -w).unwrap_or_else(|e| panic!("w={w}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "w={w}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let across = 60.0 - 2.0 * w;
+        let cavity = across * ((80.0 - w) * (40.0 - 2.0 * w) - (10.0 + 2.0 * w) * posts);
+        let want = 80.0 * 60.0 * 40.0 - 2.0 * 10.0 * 60.0 * 6.0 - cavity;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
     }
 }

@@ -84,6 +84,7 @@ pub mod simple_region;
 pub mod simplify;
 pub mod sketch;
 pub mod space_section;
+pub mod split_curve;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
