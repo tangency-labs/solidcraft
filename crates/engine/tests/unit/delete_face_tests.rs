@@ -233,7 +233,10 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     for grow in [true, false] {
         let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B", "grow": grow})).unwrap_err().to_string();
         assert!(e.contains("cannot close: no neighbouring plane extends across it"), "grow {grow}: {e}");
-        assert!(e.ends_with(&format!("(the pick also takes face {other}, which joins it on the same surface)")), "grow {grow}: {e}");
+        assert!(
+            e.ends_with(&format!("(the pick also takes face {} (index {other}), which joins it on the same surface)", other + 1)),
+            "grow {grow}: {e}"
+        );
     }
     // Both triangles picked: the pick took nothing on its own, so the refusal stays as it was.
     let both = json!({"faces": [[7, 3, 10], [10.0 / 3.0, 20.0 / 3.0, 10]], "body": "B"});
