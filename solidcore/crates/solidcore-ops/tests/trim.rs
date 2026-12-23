@@ -822,6 +822,7 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
 /// plane, and the areas are the closed forms: with `A` = |(NX, NY)|, `p` its angle and
 /// z(t) = Z0 - R A cos(t - p), the integral of R |H - z(t)| over the angles where z(t) < H.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_small_corner_a_slanted_plane_cuts_off_a_cylinder_wall_has_a_point_inside() {
     const R: f64 = 200.0;
     const H: f64 = 230.5898;
