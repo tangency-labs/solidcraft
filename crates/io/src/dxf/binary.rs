@@ -204,8 +204,10 @@ pub fn dxf_text_from_bytes(bytes: &[u8]) -> Result<String> {
 /// stores its text in the code page its header declares (`$DWGCODEPAGE`), as a binary one does,
 /// so a line that is not UTF-8 is read in that page (`Müller` in Windows-1252, not `M\u{FFFD}ller`).
 /// A line that is UTF-8 stays as it is, and without a known code page bytes that are not UTF-8
-/// are replaced.
+/// are replaced. A UTF-8 byte order mark in front of the first group code is left out: with it, the
+/// code is no number, and the section it opens is lost.
 fn ascii_to_text(bytes: &[u8]) -> String {
+    let bytes = crate::without_byte_order_mark(bytes);
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
     }
@@ -458,6 +460,24 @@ pub(crate) mod tests {
                 b[at] = (rng >> 32) as u8;
             }
             let _ = binary_to_text(&b);
+        }
+    }
+
+    /// A byte order mark, as Windows editors write, is no part of the first group code: the file
+    /// reads as it does without one, its first section and its units included.
+    #[test]
+    fn an_ascii_dxf_with_a_byte_order_mark_keeps_its_first_section() {
+        let entities = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let inches = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n{entities}");
+        for (plain, length) in [(entities, 2.0), (inches.as_str(), 50.8)] {
+            let text = dxf_text_from_bytes(format!("\u{feff}{plain}").as_bytes()).unwrap();
+            assert_eq!(text, plain);
+            let lines = crate::read_dxf(&text).unwrap();
+            assert!(
+                matches!(lines[..], [crate::sketch2d::Geom2::Line(a, b)] if a.len() == 0.0 && (b.x - length).abs() < 1e-12 && b.y == 0.0),
+                "{lines:?}"
+            );
+            crate::read_dxf_file(&text).unwrap();
         }
     }
 }
