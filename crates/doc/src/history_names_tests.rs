@@ -221,6 +221,57 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
 }
 
+/// Two rounds joined into one face, named after the first and answering to the second.
+fn twin_round() -> (Named, &'static str, &'static str) {
+    let (a, b) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    (merged(named(&[b, a]), 9).unwrap(), a, b)
+}
+
+#[test]
+fn the_inside_of_a_shell_on_a_merged_round_answers_to_both_its_names() {
+    let (round, a, b) = twin_round();
+    let inside = inner_face(&round, 9);
+    assert_eq!((inside.name.as_str(), inside.synonyms.as_slice()), (format!("F9:inner({a})").as_str(), [format!("F9:inner({b})")].as_slice()));
+    let names = qualify(vec![inside], &[]);
+    assert_eq!(matches(&names, 0, &format!("F9:inner({b})")), Some(Match::Exact));
+    // The edge it shares with another face, by either name.
+    let edge = format!("F8:bottom|F9:inner({a})");
+    let other = edge_written_with(&edge, &format!("F9:inner({a})"), &format!("F9:inner({b})"));
+    assert_eq!(other, Some(format!("F8:bottom|F9:inner({b})")));
+    assert!(another_round(&format!("F9:inner({a})"), &format!("F9:inner({b})")));
+    assert!(!another_round(&format!("F9:inner({a})"), &format!("F7:inner({b})")));
+}
+
+#[test]
+fn a_piece_of_a_cut_merged_round_answers_to_both_its_names_and_to_no_other_pieces() {
+    let (round, a, b) = twin_round();
+    for outside in [round.clone(), inner_face(&round, 9)] {
+        let other = outside.synonyms[0].clone();
+        let name = outside.name.clone();
+        let mut faces = vec![outside.clone(), outside];
+        faces.extend(named(&["F8:+x", "F8:-x"]));
+        let names = qualify(faces, &[(0, 2), (1, 3)]);
+        // The pieces' own names are as before; each also answers to the other round's.
+        assert_eq!(names.faces[0], format!("{name}#[F8:+x]"));
+        assert_eq!(names.faces[1], format!("{name}#[F8:-x]"));
+        assert_eq!(matches(&names, 0, &format!("{other}#[F8:+x]")), Some(Match::Exact), "{a} {b}");
+        assert_eq!(matches(&names, 1, &format!("{other}#[F8:-x]")), Some(Match::Exact));
+        assert!(matches!(matches(&names, 1, &format!("{other}#[F8:+x]")), None | Some(Match::Stem)));
+        // A face beside a piece, told apart by it, is found by the other name too.
+        let mut faces = named(&["F1:top", "F1:top", "F8:-x"]);
+        faces.push(round.clone());
+        let beside = qualify(faces, &[(0, 3), (1, 2)]);
+        assert_eq!(beside.faces[0], format!("F1:top#[{a}]"));
+        assert_eq!(matches(&beside, 0, &format!("F1:top#[{b}]")), Some(Match::Exact));
+        assert_ne!(matches(&beside, 1, &format!("F1:top#[{b}]")), Some(Match::Exact));
+    }
+    // Pieces joined again: the face still is each round.
+    let mut pieces = named(&[&format!("{a}#[F8:+x]"), &format!("{a}#[F8:-x]")]);
+    pieces[0].synonyms.push(b.to_string());
+    let whole = merged(pieces, 12).unwrap();
+    assert_eq!((whole.name.as_str(), whole.synonyms.as_slice()), (a, [b.to_string()].as_slice()));
+}
+
 /// A side drawn in two collinear pieces is one face its feature made from both: each piece's role
 /// names that very face, a piece of it once it is split. Joined with another feature's face, it
 /// keeps them, and the other face's names are aliases only.
