@@ -143,27 +143,38 @@ fn dense_loft(s: &mut Session) {
     run(s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
 }
 
-/// T3: the dense loft (112 control points along: its sections on the knots they need within the
-/// kernel's approximation tolerance, tangency-labs/solidcraft#34057; the exact union of their knots
-/// gave 129) rebuilt to
-/// 100 cubic spans along (103 control points) and its one ruled span across, within 0.001 mm.
-/// A cubic spline of span h misses y = 3 sin(2πx/19) by about (5/384) h⁴ max|y⁗|, with
-/// max|y⁗| = 3 (2π/19)⁴ = 0.0359 mm⁻³: 4.7e-4 mm at h = 1 mm, half the tolerance, so the rebuild
-/// is kept with a bound above 0 and within it. At 20 spans (h = 5 mm) the same estimate is
-/// 0.29 mm, and the rebuild is refused, past the tolerance.
+/// The most control points along a new dense loft can have: the exact union of its sections'
+/// knots, 199 and 149 inner ones (one at each fit point between the ends) and the cubic's 4.
+const DENSE_UNION: u64 = 199 + 149 + 4;
+
+/// T3: the dense loft (one face the whole way along, its sections on the knots they need within
+/// the kernel's approximation tolerance, tangency-labs/solidcraft#34057: fewer than their exact
+/// union) rebuilt to 100 cubic spans along (103 control points) and its one ruled span across,
+/// within 0.02 mm. The fit runs by the length along the wave, L = 121.25 mm (its area, 2424.918,
+/// over its height), so a span is h = 1.21 mm. A cubic spline misses a curve c(s) by about
+/// (5/384) h⁴ max|c⁗|; at a crest, where the curvature is κ = a k² (a = 3, k = 2π/19), c⁗ is
+/// κ″ − κ³ = −κ (k² (1 + 3 a² k²) + κ²) = 0.177 mm⁻³. That is 5e-3 mm for a smooth wave, and a
+/// spline through 151 points has steps in its third derivative that the 100 spans don't share, so
+/// the bound may be a few times that: the rebuild is kept with it above 0 and within the tolerance.
+/// At 20 spans (h = 6.06 mm, a third of a wave) it cannot follow the wave: the estimate is far
+/// past the tolerance, and the rebuild is refused.
 #[test]
 fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     let mut s = Session::default();
     dense_loft(&mut s);
     let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
-    let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.001}));
-    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": 2, "v": 112}), "{r}");
+    let (u, v) = count(&mut s, "Wave", on);
+    eprintln!("the new dense loft: {u} x {v} control points in {} faces", face_count(&s, "Wave"));
+    assert_eq!(face_count(&s, "Wave"), 1, "one face the whole way along");
+    assert!(u == 2 && v > 103 && v < DENSE_UNION, "{u} x {v}");
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.02}));
+    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": u, "v": v}), "{r}");
     assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 103}), "{r}");
     let bound = r["faces"][0]["bound_mm"].as_f64().unwrap();
     eprintln!("T3: bound at 100 spans {bound:e} mm in {} ms", r["ms"]);
-    assert!(bound > 0.0 && bound <= 0.001, "{r}");
+    assert!(bound > 0.0 && bound <= 0.02, "{r}");
     run(&mut s, "edit.undo", json!({}));
-    let why = refused(&mut s, json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 20}, "tolerance": 0.001}));
+    let why = refused(&mut s, json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 20}, "tolerance": 0.02}));
     assert!(why.contains("past_tolerance"), "{why}");
 }
 
@@ -174,10 +185,9 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// marked `union_knots` (`format/pending/surface-loft-union-knots.rs`), so it is built on that same
 /// union: the window shows it as saved, the rebuild beside it finds nothing that came out
 /// differently, and the sheet keeps its 2 x 129 net, its 8 faces and its area (the same skin of
-/// the same rows). A new loft of the same sections is skinned on the knots they need, 2 x 112 as
-/// `a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it` has it, in one face,
-/// with the area within 1e-6 of the saved one (each section still on the face within the kernel's
-/// approximation tolerance).
+/// the same rows). A new loft of the same sections is skinned on the knots they need, fewer than
+/// their union ([`DENSE_UNION`]), in one face, with the area within 1e-6 of the saved one (each
+/// section still on the face within the kernel's approximation tolerance).
 ///
 /// The saved sheet keeps its sides too, as 0.69.0 left them: that release judged the way the walls
 /// face at the lower curve's middle (x = 50) and turned the one face there, so the face from
@@ -205,7 +215,8 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
-    assert_eq!(count(&mut fresh, "Wave", on), (2, 112), "a new loft of the same sections");
+    let (u, v) = count(&mut fresh, "Wave", on);
+    assert!(u == 2 && v < DENSE_UNION, "a new loft of the same sections: {u} x {v}");
     assert_eq!(face_count(&fresh, "Wave"), 1);
     assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
     assert!(outward(&mut fresh, "Wave", on)[1] < 0.0, "a new loft faces the way the saved one does at x = 50");
@@ -298,8 +309,141 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
-    assert_eq!(net(&mut fresh, mid), [2, 112], "a new loft");
+    assert_eq!(face_count(&fresh, "Wave"), 1, "a new loft");
+    let [across, along] = net(&mut fresh, mid);
+    assert!(across == 2 && along < DENSE_UNION, "a new loft: {across} x {along}");
     assert!(!fresh.doc.to_json().contains("union_knots"), "a new loft saves no mark");
+}
+
+/// Two sections that are each almost one cubic, lofted into `Wall` by the feature `Loft`. `Low`
+/// (z = 0) is (36 t, 32 t³) as a control-point spline of seven points, whose inner knots are the
+/// quarters: point i is the cubic's blossom at knots i + 1, i + 2, i + 3, x = 12 (a + b + c) and
+/// y = 32 abc. `High` (z = 20) is (36 t, 27 t³) on six points, inner knots 1/3 and 2/3. The
+/// middle point of each is moved 1e-8 mm up in y, so neither knot vector can be left exactly.
+/// `Other` (z = 20) is (36 t, 54 t³) on `High`'s knots, moved alike.
+fn two_near_cubics(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
+    for (name, plane, points) in [
+        ("Low", "XY", json!([[0, 0], [3, 0], [9, 0], [18, 3.000_000_01], [27, 12], [33, 24], [36, 32]])),
+        ("High", "Upper", json!([[0, 0], [4, 0], [12, 0], [24, 6.000_000_01], [32, 18], [36, 27]])),
+        ("Other", "Upper", json!([[0, 0], [4, 0], [12, 0], [24, 12.000_000_01], [32, 36], [36, 54]])),
+    ] {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let curve = run(s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+        assert_eq!(curve, json!("s1"), "{name}");
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "surface.loft", near_cubic_loft("High", json!({"name": "Loft"})));
+}
+
+/// The parameters of the loft of `two_near_cubics` from `Low` to the sketch `top`, with `more`.
+fn near_cubic_loft(top: &str, more: Value) -> Value {
+    let mut p = json!({"sections": [{"sketch": "Low", "curves": ["s1"]}, {"sketch": top, "curves": ["s1"]}], "body_name": "Wall"});
+    p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    p
+}
+
+/// The sections of the surface loft `Loft`, as saved, and whether it is on the exact union of
+/// their knots.
+fn sections_and_union(s: &Session) -> (Value, bool) {
+    match &s.doc.find_feature("Loft").unwrap().kind {
+        FeatureKind::SurfaceLoft { sections, union_knots, .. } => (json!(sections), *union_knots),
+        _ => panic!("a surface loft"),
+    }
+}
+
+/// A loft saved on the exact union of its sections' knots keeps it while its sections stay, so an
+/// Edit Face that moves its lower side still finds the net it was made on; changing a section puts
+/// the loft on the knots its sections need.
+///
+/// The union of the quarters and the thirds is five inner knots, 2 x 9 points. Moving one point by
+/// 1e-8 mm moves the curve by less, so every inner knot can go within the kernel's approximation
+/// tolerance (5e-6 mm) but the first and last, which are always kept: a loft on the knots it needs
+/// has 1/4 and 3/4 only, 2 x 6 points, whichever top section it takes.
+#[test]
+fn a_saved_loft_keeps_its_net_until_its_sections_change() {
+    let at = json!({"index": 0});
+    // The loft at t = 1/2, halfway up: (18, 4) below and (18, 3.375) above.
+    let middle = json!([18, 3.6875, 10]);
+    let along = |s: &mut Session| {
+        let net = run(s, "model.control_net", json!({"body": "Wall", "face": at}));
+        let (u, v) = (net["count"]["u"].as_u64().unwrap(), net["count"]["v"].as_u64().unwrap());
+        [u.min(v), u.max(v)]
+    };
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<String>>();
+    let on_union = |s: &Session| sections_and_union(s).1;
+    let redefine = |s: &mut Session, params: Value| {
+        run(s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    };
+    let mut s = Session::default();
+    two_near_cubics(&mut s);
+    assert!(!on_union(&s));
+    assert_eq!(along(&mut s), [2, 6], "a new loft");
+    // As a design saved before is marked on open.
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"union_knots": true}}));
+    assert_eq!(along(&mut s), [2, 9], "the exact union");
+    let net = run(&mut s, "model.control_net", json!({"body": "Wall", "face": at}));
+    let (rows, z) = (net["count"]["u"].as_u64().unwrap(), net["control_points"][0][0][2].as_f64().unwrap());
+    assert!(rows == 2 && z.abs() < 1e-9, "the first row is Low's: {net}");
+    run(&mut s, "surface.edit_face", json!({"face": middle, "body": "Wall", "moves": [{"at": [0, 4], "by": [0, 0, -2]}], "name": "Dent"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    let dented = area(&s, "Wall");
+
+    // OK in the loft's dialog, with nothing changed and with something else than its sections:
+    // the same net, and the same edit on it.
+    for more in [json!({}), json!({"stays_surface": false})] {
+        redefine(&mut s, near_cubic_loft("High", more));
+        assert!(on_union(&s), "the same sections");
+        assert_eq!(errors(&s), Vec::<String>::new());
+        assert_eq!(along(&mut s), [2, 9]);
+        assert!((area(&s, "Wall") - dented).abs() <= 1e-9 * dented, "{} vs {dented}", area(&s, "Wall"));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"stays_surface": true}}));
+    assert!(on_union(&s), "an edit of something else keeps it too");
+
+    // Another top section, by a redefine or by an edit: the knots it needs.
+    run(&mut s, "timeline.delete", json!({"features": ["Dent"]}));
+    let saved = s.doc.to_json();
+    redefine(&mut s, near_cubic_loft("Other", json!({})));
+    let (sections, on_union_still) = sections_and_union(&s);
+    assert!(!on_union_still, "a new section");
+    assert_eq!(along(&mut s), [2, 6]);
+    let mut edited = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert!(on_union(&edited), "saved with its mark");
+    run(&mut edited, "timeline.edit", json!({"feature": "Loft", "set": {"sections": sections}}));
+    assert!(!on_union(&edited));
+    assert_eq!(along(&mut edited), [2, 6]);
+}
+
+/// The mark goes by what a section picks, not by how the pick is written. Closed splines given as
+/// curve loops are kept as given; the dialog's OK sends the same profile by its index, which is
+/// kept by its whole boundary. The loft keeps its mark, and drops it when the index is another
+/// profile of the same sketch.
+#[test]
+fn a_saved_loft_keeps_its_mark_when_a_section_is_only_reworded() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
+    let ring = |x: i32| json!({"points": [[x + 10, 0], [x, 10], [x - 10, 0], [x, -10]], "periodic": true});
+    for (name, plane, middles) in [("Low", "XY", vec![0, 40]), ("High", "Upper", vec![0])] {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        for x in middles {
+            run(&mut s, "sketch.spline.fit_point", ring(x));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let loft = |low: Value, high: Value| json!({"sections": [{"sketch": "Low", "profiles": low}, {"sketch": "High", "profiles": high}], "body_name": "Tube"});
+    let mut made = loft(json!([["s1"]]), json!([["s1"]]));
+    made["name"] = json!("Loft");
+    run(&mut s, "surface.loft", made);
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"union_knots": true}}));
+    let (given, marked) = sections_and_union(&s);
+    assert!(marked);
+    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": loft(json!([0]), json!([0]))}));
+    let (reworded, marked) = sections_and_union(&s);
+    assert_ne!(given, reworded, "the same profiles, written another way");
+    assert!(marked, "the same sections");
+    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": loft(json!([1]), json!([0]))}));
+    assert!(!sections_and_union(&s).1, "another profile");
 }
 
 /// T4: a solid whose top wall is a 21-point wave (y = 10 + 3 sin(2πx/19), x = 0…100) closed by

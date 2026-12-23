@@ -3,13 +3,16 @@
 //! knots, so its net is lighter. Older builds skinned every loft on the exact union. This step
 //! marks every saved surface loft `union_knots`, so a design saved before keeps the net it was
 //! saved with and what was made on it: an Edit Face's field moves a side only on the net it was
-//! made on, and would otherwise fail on open. A new surface loft has no mark, and a redefine drops
-//! it. The last release opens a design with this change with a warning about the newer format,
-//! skins every loft on the exact union, as it always did, and keeps the field it cannot read when
-//! saving.
+//! made on, and would otherwise fail on open. A new surface loft has no mark. An edit that leaves
+//! the sections as they were keeps it; one that changes them drops it. The last release opens a
+//! design with this change with a warning about the newer format, skins every loft on the exact
+//! union, as it always did, and keeps the field it cannot read when saving.
 use serde_json::Value;
 
 use crate::DocError;
+
+/// Each feature by itself; one it changes has this word (see `README.md`).
+pub const EACH_FEATURE: &[&str] = &["surface_loft"];
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {

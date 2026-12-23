@@ -31,7 +31,10 @@
 //! A knot still as full as the degree is only `C0` by its knots: moving a point beside it, by
 //! however little, turns the tangent there, and a face built on the curves would be cut at it
 //! (a loft main made as one face came out as 43). So a curve that keeps such a knot, a crease or
-//! a jump of speed of its own, gives no result; every other result is `C1` by its knots alone.
+//! a jump of speed of its own, gives no result; every other result is `C1` by its knots alone,
+//! and stays so on a surface: a result with two distinct knots so close that a B-spline
+//! surface's knot fix-up would merge them or move them apart ([`knots_fixup_would_move`]) is
+//! given up, since the surface would not pass through the rows certified here.
 //!
 //! The first and last distinct interior knots of the union are kept. Removing a knot of
 //! multiplicity `s` at index `r` moves only the control points `r - p` to `r - s`, so with the
@@ -46,12 +49,13 @@
 //! a rational or 2D curve gives no result (the caller keeps the exact union).
 
 use crate::error::{Result, SolidError};
+use crate::math::EFF_ZERO_PARAM;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::certified_distance;
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
 use crate::nurbs::geom::Interval;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::nurbs::nurbs_crv::is_clamped;
+use crate::nurbs::nurbs_crv::{is_clamped, knots_fixup_would_move};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
@@ -77,8 +81,9 @@ pub struct CommonKnots {
 ///
 /// `None` where nothing is gained or nothing is proved: a rational or 2D curve, a curve with a
 /// crease or a jump of speed inside (a knot as full as its degree that cannot be thinned), a
-/// union with no knot that can go, a certified bound past `tol`, or a curve whose first two or
-/// last two points moved. The caller then keeps the exact union.
+/// union with no knot that can go, two knots left closer than a surface keeps apart, a
+/// certified bound past `tol`, or a curve whose first two or last two points moved. The caller
+/// then keeps the exact union.
 ///
 /// # Errors
 ///
@@ -168,7 +173,7 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
     u.push(at - 1.0);
     let net = Surface::new(rows, 1, q, u, v)?;
     let reduced = remove_knots_constrained(&net, None, Some(&keep), left, Direction::V)?;
-    if reduced.m() >= full {
+    if reduced.m() >= full || knots_fixup_would_move(reduced.v_knots(), EFF_ZERO_PARAM).is_some() {
         return Ok(None);
     }
     let mut made = Vec::new();

@@ -1161,9 +1161,9 @@ fn eval_kind(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &m
             leave,
             sampled_ends,
             sampled_sections,
-            union_knots: _,
             rails_leaning,
             measured_spacing,
+            union_knots: _,
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;

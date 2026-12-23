@@ -208,6 +208,29 @@ fn a_row_with_a_crease_gives_no_result() {
     assert_eq!(common_knots_within(&given, 1e-6).unwrap(), None);
 }
 
+/// Two knots left closer than a surface keeps apart give no result: one cubic arc cut at 0.5,
+/// at 0.5 + 4e-9 and at 0.5 + 8e-9, beside another cut at 0.5. The one between goes, the first
+/// and the last stay, 8e-9 apart, under the 1.2e-8 a B-spline surface's knot fix-up spreads
+/// distinct knots to: the face would be on other knots than the rows were certified on. Cut at
+/// 0.5 + 8e-3 instead, the same rows come out on `0⁴, 0.5, 0.508, 1⁴`.
+#[test]
+fn knots_a_surface_would_move_give_no_result() {
+    let rows = |gap: f64| {
+        [
+            inserted(&arc(), &[0.5, 0.5 + gap / 2.0, 0.5 + gap]),
+            inserted(&arc(), &[0.5]),
+        ]
+    };
+    assert_eq!(common_knots_within(&rows(8e-9), 1e-6).unwrap(), None);
+    let made = common_knots_within(&rows(8e-3), 1e-6).unwrap().unwrap();
+    for c in &made.curves {
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 0.0, 0.5, 0.5 + 8e-3, 1.0, 1.0, 1.0, 1.0]
+        );
+    }
+}
+
 /// Nothing to gain or nothing proved gives no result: two rows whose union has only the two
 /// kept knots (0.3 and 0.6), and a rational row. Fewer than two rows and a tolerance that is
 /// not a positive number are refused.

@@ -3049,6 +3049,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_scale_thread_records(&f, &mut nf);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
+    if !sets_path(set, "union_knots") {
+        keep_union_knots_for_the_same_sections(s, &f.kind, &mut nf.kind);
+    }
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -5289,7 +5292,38 @@ pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
-/// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
+/// A surface loft saved on the exact union of its sections' knots (`union_knots`, #34057) keeps
+/// it through an edit or a redefine that leaves its sections as they were ([`same_section`]),
+/// whatever else changes (a rail, an end): the knots come from the sections alone, and an Edit
+/// Face that moves a side needs the net it was made on. New sections bring new knots, so those
+/// are the ones they need.
+fn keep_union_knots_for_the_same_sections(s: &Session, before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::SurfaceLoft { sections: saved, union_knots: true, .. }, FeatureKind::SurfaceLoft { sections, union_knots, .. }) =
+        (before, after)
+    {
+        *union_knots = sections.len() == saved.len() && sections.iter().zip(saved.iter()).all(|(now, was)| same_section(s, now, was));
+    }
+}
+
+/// Whether two sections of a surface loft are the same curves: the same pick, or profiles of one
+/// sketch that name the same regions in different words. A command given curve loops keeps them as
+/// given, while the dialog sends a picked profile by its index, which is kept by its whole
+/// boundary ([`super::features::stable_profiles`]), so OK alone can reword a section.
+fn same_section(s: &Session, now: &solidcraft_doc::SheetSection, was: &solidcraft_doc::SheetSection) -> bool {
+    if now == was {
+        return true;
+    }
+    let (Some(now_sel), Some(was_sel)) = (&now.profiles, &was.profiles) else { return false };
+    let reworded = solidcraft_doc::SheetSection { profiles: Some(was_sel.clone()), ..now.clone() };
+    // As evaluation finds them. A sketch that isn't built shows no difference, so nothing drops.
+    reworded == *was
+        && s.model.state().sketch(now.sketch.0).is_none_or(|ss| {
+            let regions = |sel| solidcraft_doc::profile_selection_indices_lenient(ss, sel).ok().map(|(found, _)| found);
+            regions(now_sel) == regions(was_sel)
+        })
+}
+
+/// What an edit that `dropped` the leaning mark says of the loft `id`: its walls follow the rails now.
 /// Nothing where its rails were taken away: with fewer than three it never leant.
 fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
     let loft = s.doc.feature(id).filter(|_| dropped)?;
@@ -6295,6 +6329,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_scale_thread_records(&old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
+    keep_union_knots_for_the_same_sections(s, &old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
