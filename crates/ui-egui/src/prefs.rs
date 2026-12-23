@@ -2976,19 +2976,26 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
+/// cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
-    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
-        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
-        _ => None,
-    })
+    crate::viewport::pick(app, proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+            _ => None,
+        })
+        // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
+        // starts on the cut material does not count as one over empty space.
+        .or_else(|| crate::view_pick::section_cap_point(app, proj, at))
 }
 
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
-/// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
-/// the view's centre when nothing is visible.
+/// one). On a section's cut face, the point of the cut under the cursor. Over empty space: the
+/// centre of the visible bodies and sketches (what Fit frames), or the view's centre when nothing
+/// is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
     if let Some(point) = model_point_under(app, proj, at) {
         return point;
@@ -14488,6 +14495,7 @@ mod tests {
         assert!(!Prefs::default().radial_context_menu);
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks","zoom_reverse":true})).unwrap();
         assert!(!old.radial_context_menu && old.zoom_reverse && old.nav == "solidworks");
+        assert_eq!(old.radial_tools, crate::radial_context::Config::default());
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         for _ in 0..16 {
@@ -14506,11 +14514,14 @@ mod tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(!h.app.preferences.radial_context_menu, "Cancel restores the default-off setting");
         h.call("ui.prefs", json!({"open":"Navigation","radial_context_menu":true}));
+        h.app.preferences.radial_tools.set_tools(false, vec!["undo".into()]);
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert!(!h.app.preferences.radial_context_menu, "Navigation defaults disable the ring");
+        assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(h.app.preferences.radial_context_menu, "Cancel restores the last Apply");
+        assert_eq!(h.app.preferences.radial_tools.tools(false), ["undo"]);
     }
 
     #[test]

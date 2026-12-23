@@ -1,0 +1,31 @@
+{
+  "eu": {
+    "Component bodies": "Osagaiaren gorputzak",
+    "cmd.drawing.dimension.attach": "Erantsi marrazkiaren kota",
+    "cmd.drawing.dimension_spacing.set": "Ezarri koten tartea",
+    "cmd.drawing_dimension_snaps": "Marrazkiaren koten atxikipenak",
+    "cmd.form.extrude": "Estruitu forma",
+    "config.add_suppress_occurrence": "Desaktibatu {name} instantzia",
+    "config.suppress_occurrence": "Desaktibatu instantzia: {name}",
+    "forms.extrude.caps": "Itxi muturrak",
+    "forms.extrude.corner_angle": "Izkinaren angelua",
+    "forms.extrude.create": "Estruitu profil bat…",
+    "forms.extrude.edit_title": "Editatu formaren estrusioa",
+    "forms.extrude.help": "Profila plano bateko kurben begizta itxi bat da, plano horrekiko perpendikularki estruitua. Muturrak itxita daudenean solido bihurtzen da. Izkinaren angeluak (graduetan) baino gehiago biratzen duten izkinek zorrotz jarraitzen dute.",
+    "forms.extrude.layers": "Zehar",
+    "forms.extrude.loop": "Begizta",
+    "forms.extrude.loop_index": "{index}. begizta",
+    "forms.extrude.loop_required": "Bozeto honek begizta itxi bat baino gehiago ditu: aukeratu estruitu beharreko begizta.",
+    "forms.extrude.parametric": "Jatorrizko profila jarraitzen du.",
+    "forms.extrude.regenerate": "Birsortu profiletik",
+    "forms.extrude.sculpted": "Editatutako kaiola gordeta dago. Erabili Estrusio-ezarpenak jatorritik birsortzeko.",
+    "forms.extrude.sculpted_help": "Birsortzean, eskultura-edizioak profilaren estrusio berri batekin ordezkatzen dira.",
+    "forms.extrude.segments": "Inguruan",
+    "forms.extrude.settings": "Estrusio-ezarpenak…",
+    "forms.extrude.summary": "Profila: {source}",
+    "help.form.extrude": "Sortu forma editagarri bat bozeto-profil itxi bat edo CAD ertzen begizta itxi bat estruituz. Erabili marraztutako ingurune batetik forma librea hasteko.",
+    "ui.weld.notice.row_end_gap": "Errenkadako muturreko puntu bat bere ertzaren amaieratik {value} mm-ra dago, {passes} mm baino gutxiagora (1,25 d, {source}).",
+    "ui.weld.notice.row_inset": "Errenkadako puntuak ertzetik {value} mm barrura daude, {passes} mm baino gutxiagora (1,25 d, {source}).",
+    "ui.weld.notice.row_spacing": "Errenkadako puntuen arteko tartea {value} mm da, {passes} mm baino gutxiagokoa (16 t, {source})."
+  }
+}

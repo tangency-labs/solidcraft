@@ -2928,7 +2928,8 @@ pub fn trim_raise_distance(
 ///   holds no trim ([`sampled_other_trims_gap`]), as the proof lowers it only where the proved
 ///   distances are covered; otherwise upstream's raise, which covers `2 s`.
 /// - A raise past the record limit keeps a recordable edge's zone where `2 s` and the other
-///   uses' sampled distances are within it, as the proof keeps it.
+///   uses' sampled distances are within it, as the proof keeps it; elsewhere the proof decides
+///   (`None`): no edge is taken past the record limit on a sample.
 ///
 /// `None` where the trim is not sampled (an evaluation fails): the caller proves it.
 ///
@@ -2982,11 +2983,10 @@ fn sampled_trim_raise_distance(
     if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(Some(distance));
     }
-    Ok(Some(if need <= tol && covers(tol)? {
-        0.0
-    } else {
-        distance
-    }))
+    // (kept on the samples where they fit the zone twice over; else the proof decides, which
+    // keeps the zone where the trim's bound itself fits it: an edge read from a file with a
+    // tolerance between its gap and twice that was raised past what the record holds)
+    Ok((need <= tol && covers(tol)?).then_some(0.0))
 }
 
 /// Not upstream: [`other_trims_bound`] sampled, for [`sampled_trim_raise_distance`]: the
