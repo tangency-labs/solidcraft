@@ -641,8 +641,8 @@ fn an_offset_of_a_projected_face_follows_a_corner_cut_later() {
     let (out, inside) = (json!([-5, -5]), json!([20, 15]));
     let cases = [
         // The legs of the offset's cut are 2 * (2 - sqrt 2) longer outside, and shorter inside.
-        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - (9.0 - 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
-        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - (1.0 + 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - cad_geom::det::powi(9.0 - 2.0 * 2f64.sqrt(), 2) / 2.0)),
+        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - cad_geom::det::powi(1.0 + 2.0 * 2f64.sqrt(), 2) / 2.0)),
         ("solid.fillet", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - round * 49.0)),
         ("solid.fillet", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - round * 9.0)),
         // No room for a copy of the cut inside: the offset keeps its corner.
@@ -670,8 +670,8 @@ fn a_picked_profile_of_an_offset_follows_a_corner_cut_later() {
     let round = 1.0 - std::f64::consts::FRAC_PI_4;
     let (out, inside) = (json!([-5, -5]), json!([20, 15]));
     let cases = [
-        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - (9.0 - 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
-        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - (1.0 + 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - cad_geom::det::powi(9.0 - 2.0 * 2f64.sqrt(), 2) / 2.0)),
+        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - cad_geom::det::powi(1.0 + 2.0 * 2f64.sqrt(), 2) / 2.0)),
         ("solid.fillet", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - round * 49.0)),
         ("solid.fillet", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - round * 9.0)),
         ("solid.chamfer", 1, &inside, 1872.0, 1872.0),
