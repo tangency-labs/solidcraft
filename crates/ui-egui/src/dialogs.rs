@@ -543,6 +543,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// A rib (one wall along open curves) or a web (a wall per curve).
             Rib {
+                new_body: bool,
                 web: bool,
                 thickness: String,
                 depth: String,
@@ -1767,6 +1768,7 @@ impl Dialog {
             }
             "solid.rib" | "solid.web" => Dialog::new(
                 Kind::Rib {
+                    new_body: false,
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
                     depth: String::new(),
@@ -12111,10 +12113,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let rails: Vec<&[Sel]> = (1..targets::own_inputs_end(&d.inputs)).map(|i| sels(d, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             if crate::dialogs_sweep::is_centerline(*rail_type) {
+                // A loft along a centerline takes no connectors or end leaves (it refuses them),
+                // and the canvas shows no handles for them: the ones the dialog holds are left
+                // out.
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+                crate::loft_handles::no_shape_params(&d.extra, &mut p);
+            } else {
+                // Connectors and end leaves set with the canvas handles (#16528).
+                crate::loft_handles::shape_params(&d.extra, count, &mut p);
             }
-            // Connectors and end leaves set with the canvas handles (#16528).
-            crate::loft_handles::shape_params(&d.extra, count, &mut p);
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
             ("solid.loft", p)
@@ -12411,7 +12418,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
+        Kind::Rib { new_body, web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -12426,6 +12433,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
             }
+            p["operation"] = json!(if *new_body { "new" } else { "join" });
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -12790,7 +12798,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
                     places.extend(face_point(x).map(|p| match snapped {
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
-                        None => json!({ "position": kept.unwrap_or(p) }),
+                        None => json!({ "position": kept.or_else(|| curved_face_point(s, x)).unwrap_or(p) }),
                     }));
                 }
                 // Reference edges (#37) place the one hole by its distances from them, from where
@@ -16847,9 +16855,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
+                new_body: *new_body,
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
@@ -18474,6 +18483,22 @@ fn split_tool_body_point(b: &solidcraft_engine::doc::ModelBody) -> Option<Vec3> 
     let reach = b.body.size().max(1e-6);
     let on_face = solidcraft_engine::doc::face_anchor::face_centroid(b, &[0]).and_then(|c| b.body.point_lies_on_face(0, c, reach).ok().flatten());
     on_face.or_else(|| (0..b.body.vertex_count()).find_map(|v| b.body.vertex_point(v)))
+}
+
+/// A pick on a curved face, moved onto the exact face: a click lands on the display mesh, which
+/// on an outside curved face lies inside the material by more than Hole accepts (#36842).
+fn curved_face_point(s: &Session, x: &Sel) -> Option<Value> {
+    let Sel::Face { body, index, point } = x else { return None };
+    let world = crate::open_meshing::session_world(s);
+    let b = world.body(body)?;
+    if *index >= b.body.face_count() || b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    if matches!(solidcraft_kernel::face_surface(&b.body, *index), Some(solidcraft_kernel::FaceSurface::Plane { .. }) | None) {
+        return None;
+    }
+    let on = b.body.point_lies_on_face(*index, *point, crate::viewport::pick_slack(b.body.size())).ok()??;
+    Some(pt(on))
 }
 
 /// Where a face was picked.

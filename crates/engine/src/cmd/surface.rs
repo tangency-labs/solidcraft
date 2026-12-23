@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -675,12 +675,17 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         }
     };
     let (rails, rail_fit) = super::features::guide_rails(s, p, cmd, "loft", None)?;
+    // A centerline the walls follow, as a solid loft's (#7754).
+    let centerline = super::features::loft_centerline(s, p, cmd)?;
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
     let (connectors, leave) = super::features::loft_shape_params(p, cmd, sections.len())?;
+    if centerline.is_some() && (!connectors.is_empty() || solidcraft_doc::LoftEndLeave::any_set(&leave)) {
+        return Err(bad(cmd, "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline"));
+    }
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
@@ -698,6 +703,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         crown,
         rails,
         rail_fit,
+        centerline,
         faced,
         rails_leaning: false,
         measured_spacing: true,
@@ -6828,6 +6834,27 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// The half disc of radius 10 on a 3D sketch's arc and line is a patch with two edges (#36941).
+    /// Its straight side 3 out adds a 20 x 3 strip, the arc carried straight on at both ends:
+    /// 50 pi + 60 = 217.080. Its arc 3 out, the straight side lengthened: the half disc of radius
+    /// 13, 84.5 pi = 265.465.
+    #[test]
+    fn surface_extend_moves_either_edge_of_a_half_disc() {
+        use std::f64::consts::PI;
+        for (at, want) in [([0, 0, 0], 50.0 * PI + 60.0), ([0, 10, 0], 84.5 * PI)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create3d", json!({"name": "S"}));
+            run(&mut s, "sketch.arc3d", json!({"start": [-10, 0, 0], "through": [0, 10, 0], "end": [10, 0, 0]}));
+            run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 0], [-10, 0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [at], "distance": 3}));
+            let got = area(&s, "P");
+            assert!((got - want).abs() < 1e-6 * want, "{at:?}: {got}, not {want}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
@@ -7637,6 +7664,39 @@ mod tests {
         }
     }
 
+    /// #35119, the issue's script: #34464's quarter cylinder with a flat strip beside it (a line
+    /// from (10, 0) to (20, 0) extruded with the arc), one sheet of two faces, 5π · 20 + 10 · 20.
+    /// The quarter cylinder's free edge at (0, 10) extended in Tangent mode grows that face alone,
+    /// as on the one-face strip of [`a_tangent_extension_of_the_issues_strip_builds_flat_at_every_distance`].
+    /// 0.67.1 curled it back through the quarter cylinder from 26 mm on (area 1034.159 at 26 mm,
+    /// the far edge at (9.24, 4.65)). Since #31971 it runs off flat: the plane y = 10, tangent to
+    /// the cylinder there, out to x = −d, which never comes back to the quarter cylinder and stays
+    /// clear of the flat face at y = 0. The grown face is now checked against itself as it was,
+    /// as a one-face sheet is, and finds nothing. Each distance builds two faces, of area
+    /// 5π · 20 + 10 · 20 + d · 20, reaching x = −d, with no warning.
+    #[test]
+    fn a_tangent_extension_of_the_issues_two_face_sheet_builds_flat_at_every_distance() {
+        for distance in [15.0, 26.0, 30.0, 40.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let line = run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}))["created"]["curves"][0].as_str().unwrap().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc, line], "distance": 20, "body_name": "QC"}));
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 2);
+            let got = run(&mut s, "surface.extend", json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance}));
+            assert!(got.get("warning").is_none_or(|w| w.is_null()), "{distance}: {got}");
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 2, "{distance}");
+            let want = 5.0 * std::f64::consts::PI * 20.0 + 200.0 + distance * 20.0;
+            assert!((area(&s, "QC") - want).abs() < want * 1e-6, "{distance}: {} vs {want}", area(&s, "QC"));
+            let bb = bbox(&s, "QC");
+            assert!((bb.min.x + distance).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{distance}: {bb:?}");
+        }
+    }
+
     /// A design saved by a SolidCraft release (its `solidcraft-cli run --save`; 0.62.0's first),
     /// opened in a window as the rebuild beside the window sees it.
     fn opened_0_62_0(name: &str) -> Session {
@@ -7674,6 +7734,41 @@ mod tests {
         assert_eq!(reopened.last_recomputed, 0, "the saved extension is taken, not made again");
     }
 
+    /// `surface-offset-onto-each-other-0.69.0.sc` (#34218): a 100 x 60 x 20 block (Block) and a
+    /// Surface Offset of its top and bottom by the parameter `d` (Offset, making Off), saved by
+    /// 0.69.0 with `d` changed from -9 mm to -10 mm (`solidcraft-cli run --save --allow-errors`).
+    /// There the top (z = 20, normal +z) and the bottom (z = 0, normal -z) both land on z = 10
+    /// with the same outline, and 0.69.0 refused the Offset ("SMLib stitch: SMLib failed (status
+    /// 1001)"). This build puts faces whose sources share no edge side by side where their stitch
+    /// fails, so built fresh Off is two faces of 100 x 60: 2 * 6000 = 12000 mm^2. Opened, the
+    /// design is shown as saved at once (the Offset refused, no Off). A refused feature is saved
+    /// without a result tag, so the rebuild beside the window evaluates it again; the saved
+    /// bodies (Block alone) are what it gives too, and Off is new, so nothing came out
+    /// differently and the rebuild is taken: Off is there, as built fresh.
+    #[test]
+    fn an_offset_onto_each_other_refused_by_0_69_0_builds_when_opened() {
+        let error = |s: &Session| s.model.result(s.doc.find_feature("Offset").unwrap().id).unwrap().error.clone();
+        let is_built = |s: &Session| {
+            assert_eq!(error(s), None);
+            let faces = s.world_state().unwrap().body("Off").unwrap().body.face_count();
+            assert!(faces == 2 && (area(s, "Off") - 12000.0).abs() < 1e-5, "{faces} faces, {}", area(s, "Off"));
+        };
+        let mut fresh = Session::default();
+        run(&mut fresh, "parameters.add", json!({"name": "d", "expression": "-10 mm"}));
+        run(&mut fresh, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+        let faces = json!([[50, 30, 20], [50, 30, 0]]);
+        run(&mut fresh, "surface.offset", json!({"faces": faces, "body": "Block", "distance": "d", "body_name": "Off", "name": "Offset"}));
+        is_built(&fresh);
+
+        let mut s = opened_0_62_0("surface-offset-onto-each-other-0.69.0.sc");
+        let refused = error(&s);
+        assert!(refused.as_deref().is_some_and(|e| e.contains("status 1001")), "0.69.0 refused it: {refused:?}");
+        assert!(s.world_state().unwrap().body("Off").is_none(), "shown as 0.69.0 saved it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        is_built(&s);
+    }
+
     /// #34464's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`): the issue's
     /// quarter cylinder r 10, 20 high, its edge at (0, 10) extended in Tangent mode. 0.67.1 built
     /// both with no warning, one face each, curled back round the axis. 15 mm on: area
@@ -7689,25 +7784,85 @@ mod tests {
     fn a_tangent_extension_saved_curled_by_0_67_1_rebuilds_flat_when_opened() {
         let quarter = 5.0 * std::f64::consts::PI * 20.0;
         for (name, distance) in [("surface-extend-tangent-15-0.67.1.sc", 15.0), ("surface-extend-tangent-26-0.67.1.sc", 26.0)] {
-            let saved = quarter + distance * 20.0;
-            let mut s = opened_0_62_0(name);
-            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
-            assert!(bbox(&s, "QC").min.x > -distance + 1.0, "{name}: saved curled: {:?}", bbox(&s, "QC"));
-            let grow = s.doc.find_feature("Extend1").unwrap().id;
-            let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
-            assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
-            let said = s.settle_recheck(true).join(" ");
-            assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
-            assert_eq!(error(&s), None, "{name}: built flat, not refused");
-            assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
-            assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
-            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
-            run(&mut s, "edit.undo", json!({}));
-            let bb = bbox(&s, "QC");
-            assert!((bb.min.x + distance).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{name}: rebuilt flat: {bb:?}");
-            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
-            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
+            reopened_curled_tangent_extension(name, distance, quarter + distance * 20.0, 1);
         }
+    }
+
+    /// #35119's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`): the sheet of
+    /// two faces of [`a_tangent_extension_of_the_issues_two_face_sheet_builds_flat_at_every_distance`]
+    /// (5π · 20 + 10 · 20), its quarter cylinder's edge at (0, 10) extended in Tangent mode. 0.67.1
+    /// built both with no warning, two faces each, the quarter cylinder curled back round the
+    /// axis: 15 mm on, area 814.15926518619; 26 mm on, 1034.1592650413027, through the face. As
+    /// with the one-face designs, each opens shown as saved and rebuilds once beside the window
+    /// (the offset family's result version went up with the flat run-off, #31971): it now runs off
+    /// flat, so the curled body is kept as saved and said, with no error on the extension, and
+    /// Undo shows the flat run-off, two faces of the same area reaching x = −d.
+    #[test]
+    fn a_tangent_extension_of_two_faces_saved_curled_by_0_67_1_rebuilds_flat_when_opened() {
+        let base = 5.0 * std::f64::consts::PI * 20.0 + 200.0;
+        for (name, distance) in [("surface-extend-tangent-two-faces-15-0.67.1.sc", 15.0), ("surface-extend-tangent-two-faces-26-0.67.1.sc", 26.0)] {
+            reopened_curled_tangent_extension(name, distance, base + distance * 20.0, 2);
+        }
+    }
+
+    /// #35119's hook saved by the 0.69.0 release CLI (`solidcraft-cli run --save`), the sheet of
+    /// the kernel's `a_hooked_face_of_a_two_face_sheet_run_back_through_itself_is_never_passed_in_silence`:
+    /// a line (−10, 0) to (0, 0) and the cubic (0, 0) (15, 0) (4, 12) (4, 6) on XY, extruded as a
+    /// sheet 20 (`Hook`, two faces), the hook's edge at (4, 6, 10) extended 10 mm in Tangent mode
+    /// (`Extend1`). 0.69.0 checked only a one-face sheet against itself, so it built the run-off
+    /// back through the hook with no warning: two faces, area 740.7167944402997, reaching
+    /// y = −4. The offset family's result version goes up with this check, so the design opens
+    /// shown as saved and rebuilds once beside the window, where the extension is now refused.
+    /// The saved body is kept and said, the extension's refusal is shown on it, and Undo shows the
+    /// sheet as the refused extension leaves it: the two faces extruded, 200 less, at y ≥ 0.
+    #[test]
+    fn a_two_face_hook_saved_through_itself_by_0_69_0_is_refused_when_opened() {
+        let saved = 740.716_794_440_299_7;
+        let mut s = opened_0_62_0("surface-extend-tangent-two-face-hook-10-0.69.0.sc");
+        let faces = |s: &Session| s.world_state().unwrap().body("Hook").unwrap().body.face_count();
+        assert!((area(&s, "Hook") - saved).abs() < saved * 1e-9, "shown as saved: {}", area(&s, "Hook"));
+        assert!((bbox(&s, "Hook").min.y + 4.0).abs() < 1e-6, "saved through itself: {:?}", bbox(&s, "Hook"));
+        assert_eq!(faces(&s), 2);
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.69.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "refused: {:?}", error(&s));
+        assert!(said.contains("Hook came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("Hook Saved Model").is_some(), "{said}");
+        assert!((area(&s, "Hook") - saved).abs() < saved * 1e-9, "kept as saved: {}", area(&s, "Hook"));
+        assert!((bbox(&s, "Hook").min.y + 4.0).abs() < 1e-6, "kept as saved: {:?}", bbox(&s, "Hook"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!((area(&s, "Hook") - (saved - 200.0)).abs() < saved * 1e-6, "not extended: {}", area(&s, "Hook"));
+        assert!(bbox(&s, "Hook").min.y.abs() < 1e-6, "not extended: {:?}", bbox(&s, "Hook"));
+        assert_eq!(faces(&s), 2);
+    }
+
+    /// Opens the 0.67.1 release's saved design `name`: sheet `QC` (`saved` its area), its edge at
+    /// (0, 10) extended `distance` in Tangent mode (`Extend1`) and curled back round the axis as
+    /// that release built it. The rebuild beside the window runs it off flat, with no error: the
+    /// curled body is kept as saved and said, and Undo shows the flat run-off, of the same area,
+    /// `faces` faces, reaching x = −`distance` at y = 10.
+    fn reopened_curled_tangent_extension(name: &str, distance: f64, saved: f64, faces: usize) {
+        let mut s = opened_0_62_0(name);
+        assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
+        assert!(bbox(&s, "QC").min.x > -distance + 1.0, "{name}: saved curled: {:?}", bbox(&s, "QC"));
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
+        assert_eq!(error(&s), None, "{name}: built flat, not refused");
+        assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
+        assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
+        assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
+        run(&mut s, "edit.undo", json!({}));
+        let bb = bbox(&s, "QC");
+        assert!((bb.min.x + distance).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{name}: rebuilt flat: {bb:?}");
+        assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
+        assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), faces, "{name}");
     }
 
     /// #35351's script, the hook extended 10 mm in Tangent mode, saved by the 0.68.0 release CLI
