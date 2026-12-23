@@ -1765,6 +1765,58 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
 }
 
+/// Whether every side of every triangle is run the other way by another one, corners at one place
+/// taken as one.
+fn mesh_closes(mesh: &solidcraft_geom::Mesh) -> bool {
+    let key = |i: u32| {
+        let p = mesh.positions[i as usize];
+        [p.x, p.y, p.z].map(|c| (c * 1e6).round() as i64)
+    };
+    let mut open = std::collections::HashMap::new();
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(key);
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            if from != to {
+                *open.entry((from.min(to), from.max(to))).or_insert(0_i32) += if from < to { 1 } else { -1 };
+            }
+        }
+    }
+    !mesh.triangles.is_empty() && open.values().all(|&n| n == 0)
+}
+
+/// A 12 × 8 × 6 box whose one top edge is a cubic B-spline ending at x = 11.74, 0.26 mm short of
+/// its vertex at x = 12, in a file stating 0.01 mm. The curve is carried on straight to the
+/// vertex, so the box is the whole one, 12 × 8 × 6 = 576 mm3 and 2 (96 + 72 + 48) = 432 mm2, and
+/// meshes closed. The same box with the curve reaching the vertex reads as written. A curve
+/// ending at x = 11.5 misses more than 1/32 of its 12 mm edge (0.375 mm) and is left as written,
+/// with the warning.
+#[test]
+fn a_spline_edge_that_stops_short_of_its_vertex_is_carried_on_to_it() {
+    let short = include_str!("../../../../tests/step-regressions/box_edge_short_of_its_vertex.step");
+    let ending = |second: &str, third: &str, last: &str| {
+        short.replace("(3.9133333333333336,", second).replace("(7.826666666666667,", third).replace("(11.74,", last)
+    };
+    let closed = ending("(4.0,", "(8.0,", "(12.0,");
+    for (text, carried) in [(short, true), (closed.as_str(), false)] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let note = "1 B-spline edges that stop short of a vertex carried on straight to it (up to 2.600e-1 mm)";
+        assert_eq!(imp.warnings.iter().any(|w| w.contains(note)), carried, "{:?}", imp.warnings);
+        let m = measure(&body.body).unwrap();
+        assert_eq!(m.faces, 6);
+        assert!(rel(m.volume, 576.0) < 1e-9, "volume {}", m.volume);
+        assert!(rel(m.area, 432.0) < 1e-9, "area {}", m.area);
+        assert!(mesh_closes(&body.body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap()));
+    }
+    let far = ending("(3.8333333333333335,", "(7.666666666666667,", "(11.5,");
+    let imp = step_import(&far).unwrap();
+    assert!(imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("carried on")), "{:?}", imp.warnings);
+}
+
 /// Two cylinders of radius 17.65 and height 10, one on the other, whose axes are 1 um apart, in a
 /// file stating 0.01 mm (#25974). At the step their circles cross and leave two strips, each
 /// between two arcs of one circle and two of the other, at most 1 um wide, like the plane strip in

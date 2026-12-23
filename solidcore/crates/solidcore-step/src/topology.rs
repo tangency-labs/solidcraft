@@ -961,6 +961,18 @@ impl<'b, 'a> Builder<'b, 'a> {
             self.asm.sense_mismatches += 1;
         }
         let vertices = if mapped.with_step { [vs, ve] } else { [ve, vs] };
+        // A spline that stops short of a vertex the file puts straight ahead of it is carried on.
+        if !closed && ps != pe {
+            let [a, z] = vertices;
+            let ends = [v3(self.asm.point(a)?), v3(self.asm.point(z)?)];
+            let stated = self.asm.stated.max(self.asm.tol);
+            if let Some(longer) = carried_to_vertices(&mapped.curve, mapped.interval, ends, stated) {
+                mapped.curve = longer.curve;
+                mapped.interval = longer.interval;
+                self.asm.splines_carried_on += 1;
+                self.asm.widest_carried_gap = self.asm.widest_carried_gap.max(longer.gap);
+            }
+        }
         // The gaps as the record will be read: its curve at its interval's ends.
         let eval = CurveEval::new(&mapped.curve).map_err(|m| format!("edge #{id}: {m}"))?;
         let mut gaps = [0.0; 2];
@@ -2739,6 +2751,114 @@ pub(crate) fn record_edge(curve: BCurve, ps: P3, pe: P3, closed: bool, full: boo
         BCurve::SurfaceIntersection { .. } => return Err(unsupported("an intersection curve without an interval")),
     };
     Ok((mapped.curve, mapped.interval, mapped.with_step))
+}
+
+/// A spline is carried on to a vertex only across a gap over this many times the file's
+/// tolerance. A smaller gap is the file's ordinary looseness, which the vertex's tolerance holds.
+const CARRIED_GAP_OVER_TOLERANCE: f64 = 10.0;
+
+/// The most of an edge's length, vertex to vertex, its spline is carried on across. A curve that
+/// misses more of its edge than this says too little about the shape of what is missing.
+const CARRIED_SHARE_OF_EDGE: f64 = 1.0 / 32.0;
+
+/// A spline carried on to its vertices ([`carried_to_vertices`]), and the widest gap it closed.
+struct Carried {
+    curve: BCurve,
+    interval: [f64; 2],
+    gap: f64,
+}
+
+/// `curve` over `interval` carried on to the vertex points `ends` (in the curve's order) it stops
+/// short of: from an end of its knot range, a straight piece tangent to it, run at the speed the
+/// curve ends with. Only where the vertex lies ahead on that tangent within the `stated`
+/// tolerance, so the piece stays as near the faces as the file's own data does, and the gap is
+/// over [`CARRIED_GAP_OVER_TOLERANCE`] times that tolerance, under [`CARRIED_SHARE_OF_EDGE`] of
+/// the edge and one a vertex's tolerance could hold. `None` when neither end asks for it.
+fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stated: f64) -> Option<Carried> {
+    let Natural::Range(a, b) = curve.natural() else { return None };
+    let eval = CurveEval::new(curve).ok()?;
+    let [first, last] = ends;
+    let longest = CARRIED_SHARE_OF_EDGE * first.dist(last);
+    // How far in parameter the straight piece to `vertex` runs past the knot at `t`, and the gap.
+    let reach = |t: f64, knot: f64, vertex: Vec3, outward: f64| -> Option<(f64, f64, Vec3)> {
+        if !((t - knot).abs() <= 1e-9 * (b - a)) {
+            return None;
+        }
+        let (end, d) = eval.derivs(knot)?;
+        let gap = end.dist(vertex);
+        if !(gap > CARRIED_GAP_OVER_TOLERANCE * stated && gap <= longest && VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+            return None;
+        }
+        let speed = d.len();
+        if !(speed > 0.0 && speed.is_finite()) {
+            return None;
+        }
+        let ahead = d * (outward / speed);
+        let to = vertex - end;
+        let along = to.dot(ahead);
+        if !(along > 0.0 && (to - ahead * along).len() <= stated) {
+            return None;
+        }
+        let span = gap / speed;
+        span.is_finite().then_some((span, gap, vertex))
+    };
+    let [t0, t1] = interval;
+    let head = reach(t0, a, first, -1.0);
+    let tail = reach(t1, b, last, 1.0);
+    if head.is_none() && tail.is_none() {
+        return None;
+    }
+    let (mut knots, mut points, rational) = match curve {
+        BCurve::Spline { knots, points } => (knots.clone(), points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect::<Vec<_>>(), false),
+        BCurve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone(), true),
+        BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } | BCurve::Polyline { .. } | BCurve::SurfaceIntersection { .. } => {
+            return None;
+        }
+    };
+    let degree = knots.len().checked_sub(points.len() + 1).filter(|&p| p > 0)?;
+    let clamped = |run: Option<&[f64]>, at: f64| run.is_some_and(|r| r.iter().all(|&k| k == at));
+    if !(clamped(knots.get(..=degree), a) && clamped(knots.get(points.len()..), b)) {
+        return None;
+    }
+    // The straight piece's control points from the curve's end to the vertex, evenly spaced, at
+    // the end's weight: one more Bezier span, joined by a knot of the curve's degree.
+    let piece = |[x, y, z, w]: [f64; 4], vertex: Vec3| {
+        (1..=degree).map(move |k| {
+            let s = k as f64 / degree as f64;
+            [x + (vertex.x * w - x) * s, y + (vertex.y * w - y) * s, z + (vertex.z * w - z) * s, w]
+        })
+    };
+    let mut interval = interval;
+    let mut widest = 0.0f64;
+    if let Some((span, gap, vertex)) = tail {
+        let end = *points.last()?;
+        points.extend(piece(end, vertex));
+        knots.pop();
+        knots.extend(std::iter::repeat_n(b + span, degree + 1));
+        interval = [interval[0], b + span];
+        widest = widest.max(gap);
+    }
+    if let Some((span, gap, vertex)) = head {
+        let end = *points.first()?;
+        let mut before: Vec<[f64; 4]> = piece(end, vertex).collect();
+        before.reverse();
+        before.append(&mut points);
+        points = before;
+        let mut earlier = vec![a - span; degree + 1];
+        earlier.extend(knots.into_iter().skip(1));
+        knots = earlier;
+        interval = [a - span, interval[1]];
+        widest = widest.max(gap);
+    }
+    if points.len() > MAX_SPLINE_POINTS {
+        return None;
+    }
+    let curve = if rational {
+        BCurve::RationalSpline { knots, homogeneous: points }
+    } else {
+        BCurve::Spline { knots, points: points.into_iter().map(|p| [p[0], p[1], p[2]]).collect() }
+    };
+    Some(Carried { curve, interval, gap: widest })
 }
 
 /// The STEP placement of a record frame: its axis x × y.

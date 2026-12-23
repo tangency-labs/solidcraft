@@ -435,6 +435,10 @@ pub struct Assembly<'t> {
     /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
     /// read as the segment between the vertices, as a line edge is.
     pub(crate) straight_splines_between_vertices: usize,
+    /// Splines that stop short of a vertex, carried on straight to it, and the widest such gap
+    /// (mm).
+    pub(crate) splines_carried_on: usize,
+    pub(crate) widest_carried_gap: f64,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
@@ -495,6 +499,8 @@ impl<'t> Assembly<'t> {
             sense_mismatches: 0,
             lines_between_vertices: 0,
             straight_splines_between_vertices: 0,
+            splines_carried_on: 0,
+            widest_carried_gap: 0.0,
             curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
@@ -1392,6 +1398,12 @@ impl<'t> Assembly<'t> {
             notes.push(format!(
                 "{} straight B-spline edges whose vertices lie off their curve read as the segment between them",
                 self.straight_splines_between_vertices
+            ));
+        }
+        if self.splines_carried_on > 0 {
+            notes.push(format!(
+                "{} B-spline edges that stop short of a vertex carried on straight to it (up to {:.3e} mm)",
+                self.splines_carried_on, self.widest_carried_gap
             ));
         }
         if self.edges_turned > 0 {
