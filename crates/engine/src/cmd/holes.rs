@@ -60,6 +60,9 @@ const CELL_MM: f64 = 1.0;
 /// A diameter is wider than another by more than this share of it, and a hole's widest part is a
 /// counterbore.
 const WIDER: f64 = 1e-3;
+/// Pieces of one cylinder wall have the same diameter to within this (mm), the precision
+/// profiles are grouped by.
+const SAME_WALL_MM: f64 = 1e-3;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspect Holes", crate::checked!("inspect.holes", holes))
     .icon("measure")
@@ -639,7 +642,7 @@ impl Profile {
         runs.sort_by(|a, c| a[0].total_cmp(&c[0]).then(a[2].total_cmp(&c[2])).then(a[1].total_cmp(&c[1])));
         let mut steps: Vec<Step> = Vec::new();
         for [from, to, d] in runs {
-            match steps.iter_mut().find(|s| same_width(s.d, d) && from <= s.to + COAXIAL_MM && to >= s.from - COAXIAL_MM) {
+            match steps.iter_mut().find(|s| (s.d - d).abs() <= SAME_WALL_MM && from <= s.to + COAXIAL_MM && to >= s.from - COAXIAL_MM) {
                 Some(s) => {
                     s.to = s.to.max(to);
                     s.d = s.d.min(d);
