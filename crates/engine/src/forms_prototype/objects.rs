@@ -69,6 +69,23 @@ impl Form {
         let check = same && self.repair.is_none();
         self.adopt_definition(definition, true, check)
     }
+    /// Keep the authored guide positions, including any sculpt, as subdivision
+    /// controls. The new surface no longer interpolates the solid's fixed rim.
+    pub(crate) fn detach_surface(&mut self) -> Result<()> {
+        let mut definition = self.definition();
+        if definition.profile.take().is_none() {
+            return Err(error("select a Form Surface before detaching its guide grid"));
+        }
+        // The cage and its frozen points stay as they are; only the surface's rim stops being held.
+        self.adopt_definition(definition, true, false)?;
+        // Undo brings back the staged operation with the attached surface.
+        if let Some(attached) = self.undo.last_mut() {
+            Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
+        }
+        // A boolean staged before switching to Surface must not cut the support.
+        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None, result: None });
+        Ok(())
+    }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
         self.consumed.keys().copied()
     }
@@ -79,9 +96,15 @@ impl Form {
     /// otherwise `definition` brings its own: none for a new Form, the current ones when the whole
     /// Form or its support moves.
     pub(super) fn adopt_definition(&mut self, mut definition: crate::doc::forms::Definition, checkpoint: bool, check: bool) -> Result<()> {
+        // Edit Face reads the face's net back from the cage by point number: a step that keeps
+        // the points (a whole-cage move or scale) keeps the session; one that changes them can't.
+        if self.edit_face.is_some() && definition.cage.points.len() != self.cage.points.len() {
+            return Err(error("Edit Face keeps the face's control net: move its points (drag, Smooth, Freeze), or Cancel"));
+        }
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
         definition.frozen = self.frozen_for(&definition, check)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
+        candidate.isolated = self.isolated;
         candidate.repair = self.repair.clone();
         if candidate.pipe.as_ref().zip(self.pipe.as_ref()).is_some_and(|(a, b)| a.source == b.source) {
             candidate.pipe_segments = self.pipe_segments.clone();
@@ -98,6 +121,7 @@ impl Form {
         candidate.finish_options = self.finish_options.clone();
         candidate.finish_revision = self.finish_revision;
         candidate.tool_original = self.tool_original.clone();
+        candidate.edit_face = self.edit_face.clone();
         candidate.revision = self.revision.wrapping_add(1);
         *self = candidate;
         Ok(())
