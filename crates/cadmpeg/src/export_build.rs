@@ -95,8 +95,8 @@ pub(crate) struct Writes {
     /// Pcurves on planes kept; `false` leaves them out, for a writer that makes them from the
     /// edges itself and takes no other.
     pub planar_pcurves: bool,
-    /// A component's only body named other than the prim the writer names after its one
-    /// placement is put in a definition of its own, so its name reaches the file.
+    /// The writer keeps the whole name of a placement but only the prim name of a body: a body
+    /// whose name needs more is put in a definition of its own, so its name reaches the file.
     pub named_bodies: bool,
     /// Each pcurve states its own parameter range (its coedge's), and each use whether it is
     /// declared isoparametric (never, as that is only a hint), for a writer that must have both.
@@ -333,14 +333,15 @@ impl<'a> Builder<'a> {
         if let Some(t) = self.tolerance.and_then(PositiveLength::new) {
             self.ir.tolerances.linear = t;
         }
-        if !self.writes.planar_pcurves {
-            without_planar_pcurves(&mut self.ir);
+        // First, while every body still is one: a later step can make a mesh of its component of it.
+        if self.writes.named_bodies {
+            self.keep_body_names()?;
         }
         if self.writes.own_meshes {
             self.own_meshes()?;
         }
-        if self.writes.named_bodies {
-            self.keep_body_names()?;
+        if !self.writes.planar_pcurves {
+            without_planar_pcurves(&mut self.ir);
         }
         if self.writes.stated_pcurves {
             with_stated_pcurves(&mut self.ir);
@@ -476,45 +477,62 @@ impl<'a> Builder<'a> {
     /// Each definition placed once, holding one body and placing nothing, whose body is named
     /// other than the placement: the body moves to a definition of its own named as this one,
     /// placed in that placement with no offset and named after the body.
+    /// The bodies whose names would not reach the file each get a definition of their own, placed
+    /// where they are and named after the body: the writer keeps the whole name of a placement
+    /// (`My Part` as the display name of the prim `My_Part`), of a body only its prim's. Such a
+    /// placement of one body is written as that body's prim, so the file has the same prims.
+    ///
+    /// That is every body of a definition that holds one whose name is no prim name, or that two of
+    /// them share as one (all of them, so they keep their order), and the only body of a definition
+    /// placed once and placing nothing, when it is named other than the placement.
     fn keep_body_names(&mut self) -> Result<(), String> {
         let model = &self.ir.model;
         // Indexed once, so the pass stays linear in the definitions and placements.
         let names: HashMap<&BodyId, &str> = self.ir.geometry.bodies.iter().filter_map(|b| b.name.as_deref().map(|n| (&b.id, n))).collect();
-        let mut placing: HashMap<&ProductDefinitionId, Vec<Option<String>>> = HashMap::new();
+        let mut placing: HashMap<&ProductDefinitionId, Vec<Option<&str>>> = HashMap::new();
         for o in &model.occurrences {
-            placing.entry(&o.prototype).or_default().push(o.name.clone());
+            placing.entry(&o.prototype).or_default().push(o.name.as_deref());
         }
-        let mut moves = Vec::new();
+        let mut moves: Vec<(usize, Vec<String>)> = Vec::new();
         for (index, d) in model.product_definitions.iter().enumerate() {
-            // A definition placing nothing of its own (the root is placed nowhere).
-            let [body] = d.bodies.as_slice() else { continue };
-            let Some(&name) = names.get(body) else { continue };
-            let Some(placements) = placing.get(&d.id) else { continue };
-            let [placed_as] = placements.as_slice() else { continue };
-            if d.occurrences.is_empty() && placed_as.as_deref() != Some(name) {
-                moves.push((index, name.to_string()));
+            let held: Vec<&str> = d.bodies.iter().map(|b| names.get(b).copied().unwrap_or("Body")).collect();
+            // The one placement of a definition of one body is written as the body's prim.
+            let lost = match (d.bodies.as_slice(), placing.get(&d.id).map(Vec::as_slice)) {
+                ([body], Some([placed_as])) if d.occurrences.is_empty() => names.get(body).is_some_and(|name| *placed_as != Some(*name)),
+                _ => {
+                    let mut prims = HashSet::new();
+                    held.iter().any(|name| crate::usd_names::prim_name(name) != *name || !prims.insert(*name))
+                }
+            };
+            if lost {
+                moves.push((index, held.into_iter().map(str::to_string).collect()));
             }
         }
-        for (index, name) in moves {
-            let key = self.ir.model.product_definitions.len();
-            let id: ProductDefinitionId = id("product", key)?;
+        for (index, names) in moves {
             let Some(outer) = self.ir.model.product_definitions.get_mut(index) else { continue };
             let bodies = std::mem::take(&mut outer.bodies);
+            let placed = std::mem::take(&mut outer.occurrences);
             let (owner, source_name) = (outer.id.clone(), outer.source_name.clone());
-            let mut inner = ProductDefinition::new(id.clone(), Storage::Embedded);
-            inner.kind = Some(ProductDefinitionKind::Object);
-            inner.source_name = source_name;
-            inner.bodies = bodies;
-            self.owners.insert(id.clone(), self.ir.model.product_definitions.len());
-            self.ir.model.product_definitions.push(inner);
-            // Placed in the one placement of the definition it came from: in that definition.
-            let key = self.ir.model.occurrences.len();
-            self.occurrence(key, &id, &owner, Transform::identity(), Some(name))?;
+            for (body, name) in bodies.into_iter().zip(names) {
+                let key = self.ir.model.product_definitions.len();
+                let id: ProductDefinitionId = id("product", key)?;
+                let mut inner = ProductDefinition::new(id.clone(), Storage::Embedded);
+                inner.kind = Some(ProductDefinitionKind::Object);
+                inner.source_name = source_name.clone();
+                inner.bodies = vec![body];
+                self.owners.insert(id.clone(), key);
+                self.ir.model.product_definitions.push(inner);
+                let key = self.ir.model.occurrences.len();
+                self.occurrence(key, &id, &owner, Transform::identity(), Some(name))?;
+            }
+            // The bodies stay before what the definition places.
+            if let Some(outer) = self.ir.model.product_definitions.get_mut(index) {
+                outer.occurrences.extend(placed);
+            }
         }
         Ok(())
     }
 
-    /// The mass of a body in its component's frame, independent of export mesh quality.
     /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
     /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
     /// or none. A cylinder is written as the hull, with a warning.
@@ -571,6 +589,7 @@ impl<'a> Builder<'a> {
         Ok(id)
     }
 
+    /// The mass of a body in its component's frame, independent of export mesh quality.
     fn add_mass(&mut self, b: &ExportBody, mass: &Option<Result<Option<BodyMass>, String>>, component: u64) {
         match mass {
             Some(Ok(Some(mp))) => self.masses.entry(component).or_default().push(*mp),
@@ -904,7 +923,14 @@ impl<'a> Builder<'a> {
                 }
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
-                    self.add_collider(b, &id, part.collision, part.contact.as_ref())?;
+                    if part.closed || !hull_of_mesh(part.collision) {
+                        self.add_collider(b, &id, part.collision, part.contact.as_ref())?;
+                    } else {
+                        self.warnings.push(format!(
+                            "{}: not a closed solid: it has no collision (a box, sphere or cylinder can be chosen with body.collision)",
+                            clean(&b.name).unwrap_or_else(|| "a body".into())
+                        ));
+                    }
                 }
                 list.push(id);
             }
@@ -1465,6 +1491,12 @@ impl<'a> Builder<'a> {
         self.ir.model.tessellations.push(t);
         Ok(())
     }
+}
+
+/// Whether a body of collision shape `shape` collides as its mesh's hull because no shape was
+/// chosen for it: an open surface would fill the space it stands around, so it has none.
+fn hull_of_mesh(shape: solidcraft_doc::CollisionShape) -> bool {
+    matches!(shape, solidcraft_doc::CollisionShape::Auto | solidcraft_doc::CollisionShape::Mesh)
 }
 
 pub(crate) use crate::cadir::write_body;

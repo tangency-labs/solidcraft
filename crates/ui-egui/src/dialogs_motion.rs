@@ -889,6 +889,9 @@ pub struct Table {
     pub active: Option<String>,
     /// Placement labels by id, shared by the picker and the headers at this design revision.
     pub occurrence_names: BTreeMap<u64, String>,
+    /// Labels, by name, of the parameters a feature or a sketch dimension made: the name with where
+    /// it comes from ("d7 (ContourFlange1, Distance)").
+    pub parameter_labels: BTreeMap<String, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -917,7 +920,13 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string), occurrence_names: BTreeMap::new() }
+    Table {
+        columns,
+        rows,
+        active: v.get("active").and_then(Value::as_str).map(str::to_string),
+        occurrence_names: BTreeMap::new(),
+        parameter_labels: BTreeMap::new(),
+    }
 }
 
 /// The unit a value of this kind is shown in.
@@ -2438,7 +2447,9 @@ mod tests {
 
     #[test]
     fn configuration_component_and_face_pickers_start_fresh_and_clear_inherited() {
-        for (component, width) in [(true, 1400), (false, 900)] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for (component, width) in [(true, 1400), (false, 1000)] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.resize", json!({"width":width,"height":720}));
             if component {
@@ -2527,7 +2538,9 @@ mod tests {
 
     #[test]
     fn configuration_table_actions_stay_on_one_line_at_normal_and_narrow_widths() {
-        for width in [1400, 900] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for width in [1400, 1000] {
             let mut harness = crate::scenario::Harness::new();
             harness.call("ui.resize", json!({"width": width, "height": 720}));
             harness
