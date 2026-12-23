@@ -1,7 +1,8 @@
 //! Canvas to Sketch: traces a canvas image into a sketch lying exactly on it.
 //!
 //! The image is reduced to the requested resolution (512 pixels by default), the drawing is told from the background
-//! automatically (Otsu threshold; inverted when the border is dark), its outlines are found with
+//! automatically (Otsu threshold; inverted when the border is dark; transparent pixels are the
+//! background, whatever colour the drawing on them has), its outlines are found with
 //! interpolated marching squares, simplified, and written as lines (straight runs, with sharp
 //! corners rebuilt) and cubic Bézier splines (curved runs). Holes stay holes.
 //!
@@ -42,6 +43,10 @@ const WORK_RES: u32 = 512;
 /// The colour tolerance (percent) when `at` is given without one.
 const DEFAULT_TOLERANCE: f64 = 20.0;
 const MAX_LOOPS: usize = 2000;
+/// The faintest ink (0 to 1) the threshold can tell from the background.
+const MIN_INK: f64 = 0.15;
+/// The smallest outline kept, as a share of the picture.
+const MIN_AREA: f64 = 0.0004;
 /// The most points `at` takes in one call.
 const MAX_REGIONS: usize = 64;
 /// The largest image traced, in pixels (decoded as RGBA: 160 MB).
@@ -410,20 +415,50 @@ fn flood(rgb: &[[f64; 3]], w: usize, h: usize, seed: (usize, usize), tolerance: 
     mask
 }
 
+/// How dark an RGBA pixel is on white paper: 0 white (or transparent) … 1 black.
+fn ink_on_white([r, g, b, a]: [u8; 4]) -> f64 {
+    let a = a as f64 / 255.0;
+    let lum = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0 * a + (1.0 - a);
+    1.0 - lum
+}
+
+/// Whether the picture has transparent pixels and a drawing too light to be told from white paper
+/// (#37032): what does show on white is smaller than the smallest outline kept.
+fn vanishes_on_white(img: &image::RgbaImage) -> bool {
+    let (mut transparent, mut shows) = (false, 0u64);
+    for px in img.pixels() {
+        transparent |= px.0[3] < 128;
+        shows += u64::from(ink_on_white(px.0) > MIN_INK);
+    }
+    transparent && (shows as f64) < MIN_AREA * f64::from(img.width()) * f64::from(img.height())
+}
+
+/// The picture laid on black paper, opaque.
+fn lay_on_black(img: &mut image::RgbaImage) {
+    for px in img.pixels_mut() {
+        let [r, g, b, a] = px.0;
+        let over = |c: u8| (f64::from(c) * f64::from(a) / 255.0).round() as u8;
+        px.0 = [over(r), over(g), over(b), 255];
+    }
+}
+
 /// Ink (0 background … 1 drawing) and each pixel's colour at the requested resolution, row-major,
 /// as the canvas shows it ([`shown_picture`], at most `MAX_PIXELS`).
 fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
-    let img = shown_picture(bytes, orientation, limits).ok()?.to_rgba8();
+    let mut img = shown_picture(bytes, orientation, limits).ok()?.to_rgba8();
     let (iw, ih) = img.dimensions();
     if iw == 0 || ih == 0 {
         return None;
     }
+    if vanishes_on_white(&img) {
+        lay_on_black(&mut img);
+    }
     let k = (resolution as f64 / iw.max(ih) as f64).min(1.0);
     let (w, h) = (((iw as f64 * k).round() as u32).max(1), ((ih as f64 * k).round() as u32).max(1));
     let img = if k < 1.0 { image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle) } else { img };
-    // Colour on white paper (transparent counts as white), 0-255 per channel.
+    // Colour on white paper (what is still transparent counts as white), 0-255 per channel.
     let rgb: Vec<[f64; 3]> = img
         .pixels()
         .map(|px| {
@@ -433,16 +468,7 @@ fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
             [over(r), over(g), over(b)]
         })
         .collect();
-    let mut ink: Vec<f64> = img
-        .pixels()
-        .map(|px| {
-            let [r, g, b, a] = px.0;
-            let a = a as f64 / 255.0;
-            // Transparent counts as white paper.
-            let lum = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0 * a + (1.0 - a);
-            1.0 - lum
-        })
-        .collect();
+    let mut ink: Vec<f64> = img.pixels().map(|px| ink_on_white(px.0)).collect();
     let (w, h) = (w as usize, h as usize);
     // A dark border means a light drawing on a dark background.
     let mut border = Vec::new();
@@ -487,7 +513,7 @@ fn otsu(ink: &[f64]) -> f64 {
             best_t = (m0 + m1) / 2.0 / 255.0;
         }
     }
-    best_t.clamp(0.15, 0.85)
+    best_t.clamp(MIN_INK, 1.0 - MIN_INK)
 }
 
 struct Opts {
@@ -501,7 +527,7 @@ struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { threshold: 0.5, blur: 1, tolerance: 1.0, min_area: 0.0004, corner_angle: 50.0, straight_min: 0.04 }
+        Opts { threshold: 0.5, blur: 1, tolerance: 1.0, min_area: MIN_AREA, corner_angle: 50.0, straight_min: 0.04 }
     }
 }
 
@@ -938,6 +964,58 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.doc.find_feature("Pic sketch").is_none());
         assert!(s.execute("canvas.to_sketch", &json!({"canvas": "nope"})).is_err());
+    }
+
+    /// A `size` x `size` PNG, transparent but for a square of `colour` in the middle half.
+    fn square_on_nothing(size: u32, colour: [u8; 3]) -> String {
+        let mut img = image::RgbaImage::new(size, size);
+        let middle = size / 4..size / 4 * 3;
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            if middle.contains(&x) && middle.contains(&y) {
+                *px = image::Rgba([colour[0], colour[1], colour[2], 255]);
+            }
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        image_file(&out.into_inner())
+    }
+
+    /// Transparent pixels are the background whatever colour the drawing has (#37032): a square on
+    /// them, half as wide as the 100 mm canvas, is one 50 x 50 mm outline, traced whole or picked.
+    /// The 1200 pixel pictures are reduced to the working size first.
+    #[test]
+    fn a_drawing_of_any_colour_on_transparency_is_traced() {
+        for size in [200, 1200] {
+            for colour in [[255, 255, 255], [255, 255, 0], [128, 128, 128], [0, 0, 0]] {
+                let mut s = Session::default();
+                s.execute("canvas.insert", &json!({"path": square_on_nothing(size, colour), "plane": "XY", "width": 100})).unwrap();
+                for params in [json!({}), json!({"at": [0.0, 0.0]})] {
+                    let r = s.execute("canvas.to_sketch", &params).unwrap_or_else(|e| panic!("{size} {colour:?} {params}: {e}"));
+                    assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{size} {colour:?} {params}: {r}");
+                    let a = areas(&s, &r);
+                    assert!(a.len() == 1 && (a[0] - 2500.0).abs() < 2500.0 * 0.03, "{size} {colour:?} {params}: {a:?}");
+                }
+            }
+        }
+    }
+
+    /// A black outline round a white fill, on transparency, keeps tracing as the outline: the dark
+    /// drawing decides, and the white inside it stays a hole.
+    #[test]
+    fn a_dark_outline_with_a_white_fill_on_transparency_keeps_its_hole() {
+        let mut img = image::RgbaImage::new(200, 200);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            if (50..150).contains(&x) && (50..150).contains(&y) {
+                let inside = (60..140).contains(&x) && (60..140).contains(&y);
+                *px = image::Rgba(if inside { [255, 255, 255, 255] } else { [0, 0, 0, 255] });
+            }
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        let mut s = Session::default();
+        s.execute("canvas.insert", &json!({"path": image_file(&out.into_inner()), "plane": "XY", "width": 100})).unwrap();
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(1)), "{r}");
     }
 
     /// A white 200x100 PNG with a red disc (centre 50, 50; radius 30) holding a darker red disc
