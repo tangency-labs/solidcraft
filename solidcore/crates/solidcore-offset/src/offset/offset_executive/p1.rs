@@ -342,6 +342,9 @@ pub struct OffsetExecutive {
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
     pub(super) inverted_faces: BTreeSet<FaceId>,
+    /// Not upstream (solidcraft#32440): `resolve_crossing_loops` rebuilt a face with a seam, so
+    /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
+    pub(super) rebuilt_with_seam: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -473,6 +476,7 @@ impl OffsetExecutive {
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
+            rebuilt_with_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
@@ -693,21 +697,13 @@ impl OffsetExecutive {
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
-        let local_faces = &self.local_faces;
-        let moved_faces = &self.moved_faces;
-        // (solidcraft#19904) a band the move closes keeps nothing: its faces' neighbours
-        // are mated across it
-        let collapsed = &self.collapsed_faces;
-        let keeps_surface = |f: &FaceId| {
-            local_faces.contains(f) && !moved_faces.contains(f) && !collapsed.contains(f)
-        };
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
             for v in [start, end].into_iter().flatten() {
                 faces.extend(vertex::faces(original, v)?);
             }
-            if faces.is_empty() || !faces.iter().all(keeps_surface) {
+            if faces.is_empty() || !faces.iter().all(|&f| self.keeps_surface(f)) {
                 continue;
             }
             self.kept_edges.insert(e);
@@ -715,7 +711,7 @@ impl OffsetExecutive {
                 .extend(edge::edgeuses(original, e, None, None)?);
         }
         for f in bp1::faces(original, None)? {
-            if !keeps_surface(&f) {
+            if !self.keeps_surface(f) {
                 continue;
             }
             if !face_edges(original, f)?
@@ -726,7 +722,7 @@ impl OffsetExecutive {
             }
             let mut all_vertices_kept = true;
             for v in face_vertices(original, f)? {
-                if !vertex::faces(original, v)?.iter().all(keeps_surface) {
+                if !self.keeps_vertex(original, v)? {
                     all_vertices_kept = false;
                     break;
                 }
@@ -739,6 +735,30 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
+    /// operation, as [`Self::keep_unmoved_edges`] reads it: the vertex stays where it is.
+    /// `false` for any other operation, and for a vertex with no face.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    pub(super) fn keeps_vertex(&self, original: &Brep, v: VertexId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let faces = vertex::faces(original, v)?;
+        Ok(!faces.is_empty() && faces.iter().all(|&f| self.keeps_surface(f)))
+    }
+
+    /// Not upstream: whether original face `f` is given a copy of its own surface by
+    /// [`Self::set_local_surfaces`], neither moved nor collapsed. (solidcraft#19904) A band the
+    /// move closes keeps nothing: its faces' neighbours are mated across it.
+    fn keeps_surface(&self, f: FaceId) -> bool {
+        self.local_faces.contains(&f)
+            && !self.moved_faces.contains(&f)
+            && !self.collapsed_faces.contains(&f)
     }
 
     /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
@@ -2969,6 +2989,17 @@ impl OffsetExecutive {
                                         )? {
                                             continue;
                                         }
+                                        if self.inset()
+                                            && kernel.inset_crossings.cut()
+                                            && self.planes_cross_again(
+                                                original,
+                                                result,
+                                                [(face, offset_face), (beside, radial_face)],
+                                            )?
+                                        {
+                                            kernel.inset_crossings.note();
+                                            continue;
+                                        }
                                         relate_surface_pair(
                                             result,
                                             &mut no_ssi,
@@ -3147,8 +3178,8 @@ impl OffsetExecutive {
     /// its plane and the edge the two share lies in it, where the other's offset ends; so
     /// an offset with vertices on both sides of the plane crosses it elsewhere too (the
     /// far side of a cylinder lying through an opening's plane), and that cut is not the
-    /// edge the two already share. A plane meets a plane in one line only, so two plane
-    /// faces stay related.
+    /// edge the two already share. Two plane faces are
+    /// [`Self::planes_cross_again`]'s.
     ///
     /// # Errors
     ///
@@ -3177,6 +3208,41 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// (not upstream, solidcraft#37129) Whether the insets of two plane faces of `original` that
+    /// share an edge, each given with its face, can cross on another stretch of that edge's
+    /// line: each passes through the other's plane ([`passes_plane`]). The planes meet in one
+    /// line only, but a face that is not convex can lie on one side of it along the shared edge
+    /// and on both sides further on, as the inset of a slot's floor does past the corner of an
+    /// outer wall's inset. Taken for a pair that needs no intersection, the two stay uncut there
+    /// and the hollow they bound does not close.
+    ///
+    /// The insets' planes are the faces' own, moved in by the wall (an open face's stays): the
+    /// surface of a face that grows in the inset is a net.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    fn planes_cross_again(
+        &self,
+        original: &Brep,
+        offset: &Brep,
+        [(a, inset_a), (b, inset_b)]: [(FaceId, FaceId); 2],
+    ) -> Result<bool> {
+        let moved = |f: FaceId| -> Result<Option<super::consumed::Plane>> {
+            let Some(mut plane) = super::consumed::plane(original, f)? else {
+                return Ok(None);
+            };
+            if !self.shell_faces.contains(&f) {
+                plane.origin -= plane.normal * self.offset_distance();
+            }
+            Ok(Some(plane))
+        };
+        let (Some(on_a), Some(on_b)) = (moved(a)?, moved(b)?) else {
+            return Ok(false);
+        };
+        Ok(passes_plane(offset, inset_a, on_b)? && passes_plane(offset, inset_b, on_a)?)
     }
 
     /// Builds a face from the supplied offset surface (`BuildOffsetOfFaceuse`).
