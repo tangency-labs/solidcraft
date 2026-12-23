@@ -114,12 +114,7 @@ impl FilletCorner {
                  other rail is on",
             ));
         }
-        // a decision that fails finds nothing: the corner is then built, or refused, as where
-        // the crease reaches F
-        let run_on = match run_on_past_wall(k, target, vertex, &ring, solvers, self.approx_tol_3d) {
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            decided => decided.unwrap_or_default(),
-        };
+        let run_on = run_on_past_wall(k, target, vertex, &ring, solvers, self.approx_tol_3d)?;
         self.end_face_mitre = Some(EndFaceMitre {
             ring,
             wall_rails: on_wall,
