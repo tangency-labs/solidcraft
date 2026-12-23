@@ -35162,7 +35162,7 @@ fn two_pin_rims_chamfered_together_match_each_alone() {
 
     all_fixes();
     let (big, r, d) = (12.224_774_050_643_182, 4.972_966_415_941_464, 0.827);
-    let part = || {
+    let part = |pins: [f64; 2]| {
         let mut body = make_cylinder([0.0; 3], big, 90.0).unwrap();
         // z to x, x to -z
         body.transform(&[
@@ -35172,14 +35172,14 @@ fn two_pin_rims_chamfered_together_match_each_alone() {
             [0.0, 0.0, 0.0, 1.0],
         ])
         .unwrap();
-        for x in [20.0, 60.0] {
+        for x in pins {
             let pin = make_cylinder([x, 0.0, 0.0], r, big + 12.0).unwrap();
             body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
         }
         body
     };
-    let added = |at: &[f64]| {
-        let body = part();
+    let added = |pins: [f64; 2], at: &[f64]| {
+        let body = part(pins);
         let before = volume(&body);
         let rims: Vec<usize> = at
             .iter()
@@ -35201,11 +35201,21 @@ fn two_pin_rims_chamfered_together_match_each_alone() {
             d * d / 2.0 * (1.0 - cos_w * cos_w).sqrt() * ds
         })
         .sum();
-    let one = added(&[20.0]);
+    let one = added([20.0, 60.0], &[20.0]);
     assert!(
         (one - first_order).abs() < d / r * first_order,
         "{one} {first_order}"
     );
-    let both = added(&[20.0, 60.0]);
-    assert!((both - 2.0 * one).abs() < 1e-3 * one, "{both} {one}");
+    // Two rims are apart when their boxes are more than 4 d = 3.308 from each other. Those of
+    // pins 13.5 apart are 13.5 - 2 r = 3.554 apart, so they too come out as each alone.
+    for second in [60.0, 33.5] {
+        let both = added([20.0, second], &[20.0, second]);
+        assert!(
+            (both - 2.0 * one).abs() < 1e-3 * one,
+            "{second}: {both} {one}"
+        );
+    }
+    // 12 apart leaves 2.054: near, so the rims keep one offset each, and still build
+    let near = added([20.0, 32.0], &[20.0, 32.0]);
+    assert!(near > one, "{near} {one}");
 }
