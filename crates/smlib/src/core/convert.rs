@@ -770,8 +770,8 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
 /// face is not where it says.
 ///
-/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) is not
-/// written either: it is fitted instead. There the base is only `C0` in its parameter (a
+/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) not proved
+/// smooth is written only where that fit fails. There the base is only `C0` in its parameter (a
 /// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
 /// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
 /// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
@@ -782,25 +782,28 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// written: its every such knot is one of the base's circles or a profile knot where the net holds
 /// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
 /// (a crease only where the base's face has one). The base's own face is written with those knots
-/// too.
+/// too. Where the fit does not reach `tol` (a base with double knots, or one extended past its
+/// smooth neighbours), the net is still within `tol`, and a face that a later offset may refuse is
+/// better than none.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
-    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound, circle_joints)))
-            if bound <= tol
-                && (circle_joints
-                    || !has_interior_c0_knot(k, &net)?
-                    || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
-        {
-            return Ok(net);
+    let unproved = match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+        Ok(Some((net, bound, circle_joints))) if bound <= tol => {
+            if circle_joints
+                || !has_interior_c0_knot(k, &net)?
+                || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)
+            {
+                return Ok(net);
+            }
+            Some(net)
         }
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-        Ok(_) | Err(_) => {}
-    }
-    surface
-        .approximate_surface(k, approx_tol3d(k, tol), 5, true)
-        .map_err(sc("SmSurface::ApproximateSurface"))?
-        .surface
-        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+        Ok(_) | Err(_) => None,
+    };
+    let fitted = match (surface.approximate_surface(k, approx_tol3d(k, tol), 5, true), unproved) {
+        (Err(e), Some(net)) if !e.is_unported_or_cancelled() => return Ok(net),
+        (fitted, _) => fitted,
+    };
+    fitted.map_err(sc("SmSurface::ApproximateSurface"))?.surface.ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
 }
 
 /// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
