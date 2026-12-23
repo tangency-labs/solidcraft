@@ -3770,10 +3770,17 @@ mod tests {
             assert_eq!(d.inputs[0].items.len(), 3, "{command}");
             assert_eq!((d.listed, rows()), (Some(0), 4), "{command}");
             ok(&mut h);
-            h.frames(2);
+            // The dialog scrolls the message and its button into view, over some frames.
+            for _ in 0..120 {
+                h.frames(1);
+                if scenario::handle_at("dialog:drop_missing_objects").is_some() {
+                    break;
+                }
+            }
             let d = h.app.dialog.as_ref().expect("the dialog stays open");
             assert_eq!(d.error.as_deref(), Some(MISSING_BODIES), "{command}");
-            assert!(scenario::handle_at("dialog:drop_missing_objects").is_some(), "{command}");
+            let button = scenario::rect_of("dialog:drop_missing_objects");
+            assert!(scenario::handle_at("dialog:drop_missing_objects").is_some(), "{command}: the button is at {button:?}");
             assert!(scenario::handle_at("dialog:create_issue").is_none(), "{command}: guidance, not a failure to report");
             assert_eq!(listed(&h).len(), 4, "{command}");
             // Its row's remove button takes that one out, and OK then applies.
