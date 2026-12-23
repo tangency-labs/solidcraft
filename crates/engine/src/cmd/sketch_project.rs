@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
+use solidcraft_sketch::{ConstraintKind, Link, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -1231,6 +1231,103 @@ pub(super) fn link_pieces(
             (link.id, pieces)
         })
         .collect()
+}
+
+/// A scratch session holding `doc` evaluated to the end of its timeline.
+fn unrolled_scratch(s: &Session, mut doc: Document) -> Session {
+    let mut scratch = s.scratch();
+    doc.marker = None;
+    scratch.set_doc(doc);
+    scratch.evaluate_in_place();
+    scratch
+}
+
+/// A Break or Trim cut curves of sketch `source`: a later sketch that projects, includes or
+/// intersects a cut curve gets a link for each new piece too, so it keeps the whole of what the
+/// cut left, as the features listing the curve do
+/// ([`solidcraft_doc::Document::follow_split_curve`]). `cuts` gives each cut curve with its
+/// pieces. A link that is lost or frozen is left alone.
+pub(super) fn follow_split_links(s: &mut Session, source: u64, cuts: &[(String, Vec<String>)]) -> Result<()> {
+    let Ok(cut_sketch) = sketch_store::read(&s.doc, source) else { return Ok(()) };
+    // A stroke may cut a piece it made itself: that piece's pieces are the first curve's too.
+    let mut whole: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (cut, pieces) in cuts {
+        let pieces = pieces.iter().map(String::as_str);
+        match whole.iter_mut().find(|(_, held)| held.contains(&cut.as_str())) {
+            Some((_, held)) => held.extend(pieces.filter(|p| *p != cut)),
+            None => whole.push((cut, pieces.collect())),
+        }
+    }
+    // The pieces each cut curve gained, less those a later crossing of the same stroke took away.
+    let gained: Vec<(&str, Vec<&str>)> = whole
+        .iter()
+        .filter(|(cut, _)| cut_sketch.curve_index(cut).is_some())
+        .map(|(cut, pieces)| (*cut, pieces.iter().copied().filter(|p| p != cut && cut_sketch.curve_index(p).is_some()).collect::<Vec<_>>()))
+        .filter(|(_, pieces)| !pieces.is_empty())
+        .collect();
+    let follows = |link: &Link| match &link.source {
+        LinkSource::SketchCurve { sketch, curve } if *sketch == source && !link.lost && !link.frozen => gained.iter().find(|(cut, _)| cut == curve),
+        _ => None,
+    };
+    let later: Vec<u64> = s
+        .doc
+        .features
+        .iter()
+        .map(|f| f.id)
+        .filter(|&id| id != source && sketch_store::read(&s.doc, id).is_ok_and(|sk| sk.links.iter().any(|l| follows(l).is_some())))
+        .collect();
+    for id in later {
+        // The new pieces are read from a model that holds the cut and reaches this sketch: the
+        // open edit of the cut sketch rolls the session's own model back to before it.
+        let whole_model = unrolled_scratch(s, (*s.doc).clone());
+        let mut doc = (*s.doc).clone();
+        let mut sk = sketch_store::read(&doc, id)?.clone();
+        let mut chained = Vec::new();
+        for link in sk.links.clone() {
+            let Some((_, pieces)) = follows(&link) else { continue };
+            let curves: Vec<_> = sk.link_curves(&link.id).into_iter().filter_map(|i| sk.curves.get(i)).collect();
+            let construction = curves.iter().all(|c| c.construction) && !curves.is_empty();
+            let held = match curves.as_slice() {
+                [one] => Some(one.id.clone()),
+                _ => None,
+            };
+            let mut made = Vec::new();
+            for piece in pieces {
+                let src = LinkSource::SketchCurve { sketch: source, curve: (*piece).to_string() };
+                // A piece that gives this link's kind nothing here (one that misses the plane an
+                // Intersect reads) adds nothing.
+                let Ok(new) = add_link(&whole_model, &doc, id, &mut sk, link.kind, src, link.placement.clone()) else { continue };
+                // The new piece is read in the frames the cut curve's link was made in.
+                if let Some(l) = sk.links.iter_mut().find(|l| l.id == new) {
+                    l.sketch_placements.clone_from(&link.sketch_placements);
+                }
+                for i in sk.link_curves(&new) {
+                    if let Some(c) = sk.curves.get_mut(i) {
+                        c.construction = construction;
+                        made.push(c.id.clone());
+                    }
+                }
+            }
+            if let Some(held) = held
+                && !made.is_empty()
+            {
+                made.insert(0, held.clone());
+                chained.push((held, made));
+            }
+        }
+        sketch_store::write(&mut doc, id, sk)?;
+        // A projected circle that was broken is now an arc with an id of its own: what names the
+        // circle has lost it, and is left to say so rather than be given the new piece beside it.
+        let whole_model = unrolled_scratch(s, doc.clone());
+        chained.retain(|(held, _)| whole_model.model.state().sketch(id).is_some_and(|read| read.sketch.curve_index(held).is_some()));
+        for (curve, pieces) in &chained {
+            doc.follow_split_curve(id, curve, pieces);
+        }
+        s.set_doc(doc);
+        // A later sketch may project this sketch's projection in turn.
+        follow_split_links(s, id, &chained)?;
+    }
+    Ok(())
 }
 
 /// Add a link for `src` to sketch `id` in `doc` (not stored in the session), reading the exact

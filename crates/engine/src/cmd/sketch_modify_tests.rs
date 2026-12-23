@@ -12474,3 +12474,62 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
+
+/// How long sketch `id`'s curves are together, in the evaluated model.
+fn drawn_length(s: &Session, id: u64) -> f64 {
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    (0..sk.curves.len()).map(|i| sk.polyline(i).windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum()
+}
+
+/// Sketch B projects a curve of sketch A, and sketch C projects B's projection. A Break or Trim
+/// of the curve in A leaves B and C showing all of what is left of it, not one piece.
+#[test]
+fn projections_of_a_cut_curve_take_in_every_piece() {
+    let line = json!({"points": [[0, 0], [30, 0]], "ids": ["a"]});
+    let circle = json!({"center": [0, 0], "radius": 10, "id": "a"});
+    let cases = [
+        ("break", "sketch.line", line.clone(), "sketch.break", json!({"curve": "a", "points": [[15, 0]]})),
+        ("trim the middle", "sketch.line", line.clone(), "sketch.trim", json!({"curve": "a", "at": [15, 0]})),
+        ("trim stroke crossing twice", "sketch.line", line.clone(), "sketch.trim.path", json!({"points": [[13, -6], [13, 6], [17, 6], [17, -6]]})),
+        ("break a circle", "sketch.circle.center", circle, "sketch.break", json!({"curve": "a", "points": [[10, 0], [-10, 0]]})),
+    ];
+    for (name, draw, curve, command, args) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, draw, curve);
+        if command != "sketch.break" {
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id]}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let b = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "a"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let c = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}))["sketch"].as_u64().unwrap();
+        let first = s.model.state().sketch(b).unwrap().sketch.curves[0].id.clone();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "B", "curve": first}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let whole = drawn_length(&s, b);
+        let profiles = s.model.state().sketch(b).unwrap().profiles.len();
+        run(&mut s, "sketch.edit", json!({"sketch": "A"}));
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        // A trim takes out what lies between the two crossing lines; a break takes out nothing.
+        let left = if command == "sketch.break" { whole } else { whole - 10.0 };
+        for (which, id) in [("B", b), ("C", c)] {
+            let now = drawn_length(&s, id);
+            assert!((now - left).abs() < 0.1, "{name}: sketch {which} shows {now} of {left}");
+        }
+        assert_eq!(s.model.state().sketch(b).unwrap().profiles.len(), profiles, "{name}: B's profiles");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
+        // The new links go with the cut, in the one undo step.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((drawn_length(&s, b) - whole).abs() < 0.1, "{name}: undone {}", drawn_length(&s, b));
+        assert_eq!(s.model.state().sketch(b).unwrap().sketch.links.len(), 1, "{name}: undone links");
+    }
+}

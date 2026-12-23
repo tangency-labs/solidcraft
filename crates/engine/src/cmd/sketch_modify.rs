@@ -925,6 +925,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut cuts = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
@@ -937,6 +938,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            cuts.push((cut, pieces));
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -944,6 +946,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(out.released(released))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
@@ -1640,6 +1645,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut followed = Vec::new();
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
@@ -1655,6 +1661,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             }
         }
         follow_cut(doc, watch, sk);
+        followed = cuts;
         if model_edit {
             #[cfg(test)]
             trim_path_counts::prune();
@@ -1662,6 +1669,9 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &followed)?;
+    }
     Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
 }
 
@@ -1809,6 +1819,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows: None, param_warnings: Vec::new() });
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut cuts = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
@@ -1853,6 +1864,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
             {
                 doc.follow_split_curve(sketch, &cut, &pieces);
+                cuts.push((cut, pieces));
             }
             follow_cut(doc, watch, sk);
             if model_edit {
@@ -1983,10 +1995,14 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            cuts.push((cut, pieces));
         }
         follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows, param_warnings: Vec::new() })
 }
