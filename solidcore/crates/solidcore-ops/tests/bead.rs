@@ -2436,8 +2436,8 @@ fn a_concave_arc_sized_by_its_throat_is_refused_with_the_fit_at_that_throat() {
     let square = [End::Square; 2];
     let on_one = |h: f64| weld_body(&t, &order, &runs, BeadFace::Arc(h), &[], square);
     let on_two = |h: f64| weld_among(&parts, &between, BeadFace::Arc(h), &[], square);
-    let builds: [(&str, &dyn Fn(f64) -> Result<Body, Error>); 2] =
-        [("one part", &on_one), ("two parts", &on_two)];
+    type Weld<'a> = &'a dyn Fn(f64) -> Result<Body, Error>;
+    let builds: [(&str, Weld); 2] = [("one part", &on_one), ("two parts", &on_two)];
     let want = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
     for (name, weld) in builds {
         for asked in [2.2, 3.0, 20.0] {
