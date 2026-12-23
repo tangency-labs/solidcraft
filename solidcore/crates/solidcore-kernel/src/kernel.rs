@@ -158,6 +158,49 @@ pub enum ContactReading {
 pub struct ContactReadings {
     reading: ContactReading,
     given: Arc<AtomicU8>,
+    crossings: AddedCrossings,
+}
+
+/// The crossings of a plane that a curve's solve left out and that are read from the curve's
+/// control points instead (`surface::surface::plane_crossings`, not upstream,
+/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
+/// they added any. An operation whose result is refused with them is done again without. A clone
+/// notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct AddedCrossings {
+    left_out: bool,
+    added: Arc<AtomicBool>,
+}
+
+impl AddedCrossings {
+    /// Such crossings stay left out, as the solve left them.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// As these, with a record of its own.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            left_out: self.left_out,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that some crossing was added.
+    pub fn note(&self) {
+        self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.added.load(Ordering::Relaxed)
+    }
 }
 
 impl ContactReadings {
@@ -170,8 +213,33 @@ impl ContactReadings {
     pub fn by(reading: ContactReading) -> Self {
         Self {
             reading,
-            given: Arc::default(),
+            ..Self::default()
         }
+    }
+
+    /// These readings, adding crossings as `crossings` says and noting them there.
+    #[must_use]
+    pub fn with_crossings(self, crossings: &AddedCrossings) -> Self {
+        Self {
+            crossings: crossings.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the crossings a curve's solve left out.
+    #[must_use]
+    pub const fn crossings(&self) -> &AddedCrossings {
+        &self.crossings
+    }
+
+    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    pub(crate) const fn adds_crossings(&self) -> bool {
+        !self.crossings.left_out
+    }
+
+    /// Notes that such a crossing was added.
+    pub(crate) fn note_crossing(&self) {
+        self.crossings.note();
     }
 
     /// How contacts are read.

@@ -121,3 +121,27 @@ fn an_overlap_beside_a_touch_and_a_shallow_crossing_is_whole_or_refused() {
     let volume = combined(&cut);
     assert!(volume.as_ref().is_ok_and(|v| (v - 23.986544).abs() < 1e-4), "{volume:?}");
 }
+
+/// #36862: a side 0.036 below a box's top that rises 0.0003 above it and dips again. With the crossings
+/// beside the rise split, the overlap is refused; it is then made as before, without them: the integral,
+/// 0.168395 mm³, but for the thin gap the rise leaves.
+#[test]
+fn an_overlap_refused_with_the_crossings_split_is_made_without() {
+    let low = -0.03572132473552633;
+    let mut points: Vec<[f64; 2]> = (0..14).map(|x| [f64::from(x), 0.0]).collect();
+    points[0][1] = low;
+    points[1][1] = low;
+    points[9][1] = 0.0068798870580812025;
+    points[10][1] = -0.3;
+    let knots: Vec<f64> = [0.0; 5].into_iter().chain((0..10).map(f64::from)).chain([9.0; 5]).collect();
+    let volume = combined(&[
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": 5, "knots": knots})),
+        ("sketch.line", json!({"points": [[0.0, low], [0, 3], [13, 3], [13.0, 0.0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 0.5, "operation": "new", "body_name": "Plate"})),
+        ("solid.box", json!({"corner": [-1, -5, -1], "length": 15, "width": 5, "height": 2.5, "operation": "new", "body_name": "Box"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "intersect"})),
+    ]);
+    assert!(volume.as_ref().is_ok_and(|v| (v - 0.168395).abs() < 2e-4), "{volume:?}");
+}

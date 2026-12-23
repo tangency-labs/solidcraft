@@ -1198,3 +1198,41 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
 }
+
+/// #36862: an operation refused after a crossing was added is done once more with none added, and
+/// the first refusal stands where that is refused too. A result, a refusal without such a crossing
+/// and stopped work are final.
+#[test]
+fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
+    let runs = |crossing: bool, answers: [Result<u8>; 2]| {
+        let mut answers = answers.into_iter();
+        let mut ran = 0;
+        let answer = settling_crossings(|| {
+            ran += 1;
+            if crossing && ran == 1 {
+                CONTACTS.with(|c| c.borrow().crossings().note());
+            }
+            answers.next().unwrap()
+        });
+        (answer, ran)
+    };
+    let refused = || Err(Error::Empty);
+    assert!(matches!(runs(true, [refused(), Ok(2)]), (Ok(2), 2)));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Argument)]),
+        (Err(Error::Empty), 2)
+    ));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Cancelled)]),
+        (Err(Error::Cancelled), 2)
+    ));
+    assert!(matches!(runs(true, [Ok(1), Ok(2)]), (Ok(1), 1)));
+    assert!(matches!(
+        runs(true, [Err(Error::Cancelled), Ok(2)]),
+        (Err(Error::Cancelled), 1)
+    ));
+    assert!(matches!(
+        runs(false, [refused(), Ok(2)]),
+        (Err(Error::Empty), 1)
+    ));
+}

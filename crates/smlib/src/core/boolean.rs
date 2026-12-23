@@ -281,8 +281,6 @@ fn imprint_by(body: &Body, tool: &Body, op: fn(Body, Body) -> solidcore_ops::Res
         return Err(Error::Argument);
     }
     usable("SmApiBooleanWithOptions", &[body, tool])?;
-    let mut c = copies(&[body, tool])?.into_iter();
-    let (Some(cb), Some(ct)) = (c.next(), c.next()) else { return Err(Error::Argument) };
-    let (imprinted, changed) = call::ops_on("SmApiBooleanWithOptions", &operands(&[body, tool]), || op(cb, ct))?;
+    let (imprinted, changed) = call::ops_as("SmApiBooleanWithOptions", &operands(&[body, tool]), call::error, || op(body.copy()?, tool.copy()?))?;
     Ok(changed.then_some(imprinted))
 }

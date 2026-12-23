@@ -3252,8 +3252,12 @@ impl Surface {
 
             // Not upstream (#36862): the crossings of a plane the solve left out, where it
             // reached another answer in the same leaf (module docs of `plane_crossings`),
-            // each solved for again on its own part of the curve
-            if let (SurfaceKind::Plane(plane), Some(nurb)) = (self.kind(), nurb) {
+            // each solved for again on its own part of the curve. A boolean refused with them
+            // is done again without (`crate::kernel::AddedCrossings`)
+            let readings = k.contact_readings();
+            if let (SurfaceKind::Plane(plane), Some(nurb), true) =
+                (self.kind(), nurb, readings.adds_crossings())
+            {
                 let (origin, normal, _) = plane.is_planar();
                 let answers = gap_sols.as_slice();
                 let on_face = |p: Point3| {
@@ -3291,6 +3295,7 @@ impl Surface {
                         if sol.solution_type == SolutionType::SingleValue {
                             found.push(*sol);
                             added = true;
+                            readings.note_crossing();
                         }
                     }
                 }

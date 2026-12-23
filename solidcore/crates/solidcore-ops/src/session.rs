@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -248,30 +249,91 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
-/// stopped work, which is then passed on and not tried again.
+/// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
+/// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
+/// such crossings.
+///
+/// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
+/// to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let mut readings = ContactReadings::by(ContactReading::Exact);
-    let mut first = reading_contacts(readings.clone(), &mut attempt);
-    if readings.gave_exact() {
-        if stands(&first) {
-            return first;
-        }
-        // (its failure's words and code are not the next answer's)
-        let _ = (take_failure_detail(), take_failure_code());
-        readings = ContactReadings::default();
-        first = reading_contacts(readings.clone(), &mut attempt);
-    }
-    let mut others = readings.others().peekable();
-    if others.peek().is_none() || stands(&first) {
+    let crossings = AddedCrossings::default();
+    let (first, stood) = settled(&crossings, &mut attempt, &stands);
+    if !crossings.any() || stood.unwrap_or_else(|| stands(&first)) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    for other in others {
-        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
-        if stands(&answer) {
-            return answer;
+    let (again, stood) = settled(&AddedCrossings::left_out(), &mut attempt, &stands);
+    if stood.unwrap_or_else(|| stands(&again)) {
+        return again;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
+/// answer, and whether it stands where that was asked.
+fn settled<T>(
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>) {
+    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let mut readings = by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut *attempt);
+    if readings.gave_exact() {
+        if stands(&first) {
+            return (first, Some(true));
         }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        readings = by(ContactReading::default());
+        first = reading_contacts(readings.clone(), &mut *attempt);
+    }
+    let mut others = readings.others().peekable();
+    if others.peek().is_none() {
+        return (first, None);
+    }
+    if stands(&first) {
+        return (first, Some(true));
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for other in others {
+        let answer = reading_contacts(by(other), &mut *attempt);
+        if stands(&answer) {
+            return (answer, Some(true));
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    (first, Some(false))
+}
+
+/// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
+/// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
+/// tangency-labs/solidcraft#36862) where it was refused after some were added. The first refusal
+/// stands where the second attempt is refused too; stopped work is passed on.
+///
+/// # Errors
+/// Those of `attempt`.
+pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let stopped = |r: &Result<T>| matches!(r, Err(Error::Cancelled | Error::OutOfFuel { .. }));
+    let crossings = own.crossings().watched();
+    let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);
+    if !crossings.any() {
+        return first;
+    }
+    // (an attempt this one is part of adds them too)
+    own.crossings().note();
+    if first.is_ok() || stopped(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let without = own.with_crossings(&AddedCrossings::left_out());
+    let again = reading_contacts(without, &mut attempt);
+    if again.is_ok() || stopped(&again) {
+        return again;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
