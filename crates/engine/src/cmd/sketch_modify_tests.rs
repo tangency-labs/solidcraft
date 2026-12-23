@@ -6024,6 +6024,37 @@ fn an_offset_is_cut_where_its_splines_end_comes_nearer_than_the_distance() {
     assert_eq!(s.doc.sketch(id).unwrap().clear_offsets.len(), 1);
 }
 
+/// The same where the distance reads a driven dimension of an earlier sketch: its new value is
+/// known only once that sketch is solved again.
+#[test]
+fn an_older_offset_whose_distance_reads_a_driven_dimension_is_looked_at_when_that_changes() {
+    let hook = json!([[-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 4]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "name": "gap"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": hook}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1", "chain": false}));
+    let param = o["param"].as_str().unwrap().to_string();
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "gap"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.doc_mut().sketch_mut(id).unwrap().clear_offsets.clear();
+    s.refresh();
+    let e = s.execute("parameters.change", &json!({"name": "w", "expression": "1.5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("break the offset and make it again"), "{e}");
+    assert!(s.doc.sketch(id).unwrap().clear_offsets.is_empty(), "a refused edit leaves the sketch alone");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.9 mm"}));
+    assert_eq!(s.doc.sketch(id).unwrap().clear_offsets.len(), 1);
+    let after = s.model.state().sketch(id).unwrap().sketch.clone();
+    assert!((after.freeform_offsets.first().map_or_else(|| after.freeform_chain_offsets[0].distance, |o| o.distance).abs() - 0.9).abs() < 1e-9);
+    assert_eq!(after.clear_offsets.len(), 1, "the refreshed model has the mark too");
+}
+
 /// #32535: a 62 x 48 rectangle with one corner cut off by 0.8 mm, offset inward by 4.5 mm. The
 /// cut's 1.13 mm line has no copy at that distance: the copies of the sides beside it meet at
 /// (57.5, 43.5) before it starts. The whole offset was refused as "larger than the shape allows",

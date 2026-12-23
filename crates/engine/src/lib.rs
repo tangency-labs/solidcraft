@@ -5707,15 +5707,8 @@ impl Session {
             if self.doc.apply_dimension_values(&vals, &mut trial).is_err() {
                 continue;
             }
-            let now = own_values(&trial);
             let mut kept = sketch.clone();
-            for c in &trial.constraints {
-                if let solidcraft_sketch::ConstraintKind::OffsetDistance { output, .. } = &c.kind
-                    && now.get(&c.id) != before.get(&c.id)
-                {
-                    kept.keep_offset_clear(output);
-                }
-            }
+            keep_changed_offsets_clear(&mut kept, before, &trial);
             if kept.clear_offsets != sketch.clear_offsets {
                 edited.push((f.id, kept));
             }
@@ -5725,6 +5718,34 @@ impl Session {
             *self.doc_mut().sketch_mut(id)? = sketch;
         }
         Ok(())
+    }
+
+    /// [`Self::keep_edited_offsets_clear`] for a distance that reads a driven dimension: its new
+    /// value is known once the sketch it measures is solved. Says whether that marked an offset,
+    /// which the next refresh then trims; one that would need other curves refuses the edit.
+    fn keep_driven_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<bool> {
+        let mut edited = Vec::new();
+        for r in &self.model.results {
+            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
+            let Some(sketch) = self.doc.sketch(r.id).ok().filter(|sk| sk.has_freeform_offsets()) else { continue };
+            let mut trial = k.sketch.clone();
+            keep_changed_offsets_clear(&mut trial, before, &k.sketch);
+            if trial.clear_offsets == k.sketch.clear_offsets {
+                continue;
+            }
+            if let Err(e) = trial.refresh_offsets() {
+                return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+            }
+            let mut kept = sketch.clone();
+            kept.clear_offsets = trial.clear_offsets;
+            edited.push((r.id, kept));
+        }
+        let any = !edited.is_empty();
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(any)
     }
 
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
@@ -5786,7 +5807,10 @@ impl Session {
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
-        let solved = self.refresh_with_joint_report(true);
+        let mut solved = self.refresh_with_joint_report(true);
+        if unsolvable == Unsolvable::Refuse && self.keep_driven_offsets_clear(solved_before)? {
+            solved = self.refresh_with_joint_report(true);
+        }
         if token_current {
             self.follow_design_token();
         }
@@ -8763,6 +8787,22 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)
+}
+
+/// Keep the free-form offsets of `sketch` clear whose distance in `now` is not the one `before` has.
+fn keep_changed_offsets_clear(
+    sketch: &mut solidcraft_sketch::Sketch,
+    before: &std::collections::BTreeMap<String, f64>,
+    now: &solidcraft_sketch::Sketch,
+) {
+    let values = own_values(now);
+    for c in &now.constraints {
+        if let solidcraft_sketch::ConstraintKind::OffsetDistance { output, .. } = &c.kind
+            && values.get(&c.id) != before.get(&c.id)
+        {
+            sketch.keep_offset_clear(output);
+        }
+    }
 }
 
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit

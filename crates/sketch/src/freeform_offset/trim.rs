@@ -2897,6 +2897,25 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_of_an_offset_is_kept_clear_only_with_its_source() {
+        let (mut sk, source) = over(&CURL);
+        let curves = recorded(&mut sk, source, 2.0);
+        let ids: Vec<String> = [source, curves[0], curves[1]].iter().map(|c| sk.curves[*c].id.clone()).collect();
+        let copy = |sk: &Sketch, of: &[String]| {
+            let copied = sk.offsets_among(&of.iter().map(String::as_str).collect());
+            let mut names = of.iter().map(|id| (id.clone(), format!("{id}_copy"))).collect();
+            let mut to = Sketch::default();
+            to.add_copied_offsets(&copied, &mut names).unwrap();
+            to
+        };
+        let whole = copy(&sk, &ids);
+        assert_eq!((whole.freeform_chain_offsets.len(), &whole.clear_offsets), (1, &vec![format!("{}_copy", ids[1])]));
+        // The curves of the offset alone are plain geometry.
+        let plain = copy(&sk, &ids[1..]);
+        assert!(plain.freeform_chain_offsets.is_empty() && plain.clear_offsets.is_empty());
+    }
+
+    #[test]
     fn a_stretch_too_near_between_two_samples_is_cut_out() {
         // The curl's end clear of the offset, then nearer to it than the distance by less than a
         // fit's error (one curve still), then by more, at one place 0.18 mm long and one 1.25 mm.
