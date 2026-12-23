@@ -1815,32 +1815,39 @@ fn solve_line_root(
         },
     };
     let mut root = newton(start, &at, &inverse_of_columns3)?;
+    // Newton stops where its steps no longer shrink, which from a start carried from a distant
+    // piece can be where the line does not meet the net at all: no root, and no start to carry on
+    if let (Some(y), true) = (root, carried.is_some()) {
+        let off = at(y)?.map(|([x, y, z], _)| Vec3::new(x, y, z).length());
+        if !off.is_some_and(|off| off <= net.tolerance) {
+            root = None;
+        }
+    }
     if root.is_none() && carried.is_some() {
         if let Some(g) = first(net)? {
             root = newton(g, &at, &inverse_of_columns3)?;
         }
     }
-    // On a closed net (e.g. a periodic spline extrusion), jumping between distant pieces
-    // in `interval_maximum`'s heap can carry a warm start from the opposite side of the
-    // loop and converge to a far crossing. When `|tau|` jumps far past the carried root's,
-    // also try Newton from the nearest point on the net and keep the nearer crossing.
-    if net.is_closed() {
-        if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
-            if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
-                let near_uv = if net.offset.is_some() {
-                    net.foot(mx0, None)?.map(|[a, b]| (a, b))
-                } else {
-                    net.nearest_on_grid(mx0)?
-                };
-                if let Some((a, b)) = near_uv {
-                    if let Some((p, _, _)) = net.at(a, b)? {
-                        if let Some(near) =
-                            newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
-                        {
-                            let [_, _, tau_n] = near;
-                            if tau_n.abs() < tau_r.abs() {
-                                root = Some(near);
-                            }
+    // Jumping between distant pieces in `interval_maximum`'s heap can carry a start from the
+    // opposite side of a closed net's loop, or from the other end of an open net's edge, and
+    // converge to a far crossing (on an open net, one of its extension). When `|tau|` jumps far
+    // past the carried root's, also try Newton from the nearest point on the net and keep the
+    // nearer crossing.
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
+        if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
+            let near_uv = if net.offset.is_some() {
+                net.foot(mx0, None)?.map(|[a, b]| (a, b))
+            } else {
+                net.nearest_on_grid(mx0)?
+            };
+            if let Some((a, b)) = near_uv {
+                if let Some((p, _, _)) = net.at(a, b)? {
+                    if let Some(near) =
+                        newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
+                    {
+                        let [_, _, tau_n] = near;
+                        if tau_n.abs() < tau_r.abs() {
+                            root = Some(near);
                         }
                     }
                 }

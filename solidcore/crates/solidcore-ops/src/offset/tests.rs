@@ -20978,35 +20978,79 @@ fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
     Body::from_record(&record, true).unwrap().0
 }
 
-/// #36371: the doubly curved top of a revolve moved by itself. On a part turn it was refused at
-/// every distance ("how far its neighbours extend to meet it has no certified bound"), while the
-/// full turn built. The end planes hold the axis, so every body here is its share of the full
-/// turn.
+/// [`revolved_under`] `top` turned `degrees`, its top moved `d`: a valid solid with the faces it
+/// had, and its volume.
+fn revolved_top_moved(top: crate::sweep::Curve, degrees: f64, d: f64) -> f64 {
+    all_fixes();
+    let b = revolved_under(top, degrees.to_radians());
+    let o = order(&b);
+    let picked = face(&b, &o, |x| x.min.z > 15.0);
+    if let Err(e) = offset_faces(&b, &o, &[picked], d) {
+        let kind = &b.to_record().unwrap().0.faces[picked].surface;
+        panic!("{degrees} degrees by {d}: {e:?} on {kind:?}");
+    }
+    assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees by {d}");
+    let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+    assert_eq!(failures, 0, "{degrees} degrees by {d}");
+    let faces = if degrees < 360.0 { 6 } else { 4 };
+    assert_eq!(b.counts().unwrap()[0], faces, "{degrees} degrees by {d}");
+    volume(&b)
+}
+
+/// The turns and distances of #36371.
+const PART_TURNS: [f64; 6] = [30.0, 90.0, 155.0, 180.0, 270.0, 360.0];
+const TOP_MOVES: [f64; 3] = [1.0, -1.0, 0.01];
+
+/// #36371: the torus-like top of a part turn moved by itself was refused at every distance ("how
+/// far its neighbours extend to meet it has no certified bound"), while the full turn built.
 ///
-/// The arc top is the circle of radius 25 about (25, 0), the profile's middle: by Pappus the
-/// volume is `25 angle` times the area under the moved top from 10 to 40 (what is odd about
-/// 25 cancels). Moved `d` it is the circle of radius `r = 25 + d`. Out, that circle reaches past
-/// both walls: the area is `15 sqrt(r^2 - 15^2) + r^2 asin(15 / r)`. In, its ends are the arc's
-/// own, moved along their normals (0.6, 0.8), and past them it runs on straight along its
-/// tangent, 3/4 down for 1 out, as every extension of an offset does: with `a = 0.6 r` and
-/// `b = 15 - a`, `a 0.8 r + r^2 asin(0.6)` and twice `b (0.8 r - 3/8 b)`.
+/// The top is the circle of radius 25 about (25, 0), the profile's middle, as its rational
+/// quadratic: by Pappus the volume is `25 angle` times the area under the moved top from 10 to 40
+/// (what is odd about 25 cancels). Moved `d` it is the circle of radius `r = 25 + d`. Out, that
+/// circle reaches past both walls: the area is `15 sqrt(r^2 - 15^2) + r^2 asin(15 / r)`. In, its
+/// ends are the arc's own, moved along their normals (0.6, 0.8), and past them it runs on straight
+/// along its tangent, 3/4 down for 1 out, as every extension of an offset does: with `a = 0.6 r`
+/// and `b = 15 - a`, `a 0.8 r + r^2 asin(0.6)` and twice `b (0.8 r - 3/8 b)`.
 ///
 /// The moved face is held to 1e-5 mm, over an area under `50 angle 33`, so the volume to
 /// within `0.02 angle`.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_part_turns_curved_top_moves_as_its_share_of_the_full_turn() {
-    use crate::sweep::Curve;
-    all_fixes();
-    let arc = || Curve::Arc {
-        center: [25.0, 0.0, 0.0],
-        axis: [0.0, -1.0, 0.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: 25.0,
-        start: 0.8_f64.asin(),
-        end: PI - 0.8_f64.asin(),
+fn a_part_turns_torus_like_top_moves_to_its_closed_form() {
+    let arc = || crate::sweep::Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [40.0, 0.0, 20.0, 1.0],
+            [25.0, 0.0, 31.25, 0.8],
+            [10.0, 0.0, 20.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
     };
-    let spline = || Curve::Nurbs {
+    for d in TOP_MOVES {
+        let r = 25.0 + d;
+        let area = if d > 0.0 {
+            15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).asin()
+        } else {
+            let (a, b) = (0.6 * r, 15.0 - 0.6 * r);
+            a * 0.8 * r + r * r * 0.6_f64.asin() + 2.0 * b * (0.8 * r - 0.375 * b)
+        };
+        for degrees in PART_TURNS {
+            let angle = degrees.to_radians();
+            let (got, want) = (revolved_top_moved(arc(), degrees, d), 25.0 * area * angle);
+            assert!(
+                (got - want).abs() < 0.02 * angle,
+                "{degrees} degrees by {d}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// #36371: a part turn's wavy spline top moved by itself was refused at every distance, while the
+/// full turn built. The end planes hold the axis, so a part turn is its share of the full turn, to
+/// the 1e-5 mm its top is held to (as in the test above).
+#[test]
+fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
+    let spline = || crate::sweep::Curve::Nurbs {
         degree: 3,
         points: [
             [40.0, 20.0],
@@ -21019,41 +21063,15 @@ fn a_part_turns_curved_top_moves_as_its_share_of_the_full_turn() {
         .to_vec(),
         knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
     };
-    let moved = |top: Curve, degrees: f64, d: f64| {
-        let b = revolved_under(top, degrees.to_radians());
-        let o = order(&b);
-        let picked = face(&b, &o, |x| x.min.z > 15.0);
-        if let Err(e) = offset_faces(&b, &o, &[picked], d) {
-            panic!("{degrees} degrees by {d}: {e:?}");
-        }
-        assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees by {d}");
-        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
-        assert_eq!(failures, 0, "{degrees} degrees by {d}");
-        let faces = if degrees < 360.0 { 6 } else { 4 };
-        assert_eq!(b.counts().unwrap()[0], faces, "{degrees} degrees by {d}");
-        volume(&b)
-    };
-    for d in [1.0_f64, -1.0, 0.01] {
-        let r = 25.0 + d;
-        let area = if d > 0.0 {
-            15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).asin()
-        } else {
-            let (a, b) = (0.6 * r, 15.0 - 0.6 * r);
-            a * 0.8 * r + r * r * 0.6_f64.asin() + 2.0 * b * (0.8 * r - 0.375 * b)
-        };
-        let full = moved(spline(), 360.0, d) / 360.0_f64.to_radians();
-        for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0, 360.0] {
+    for d in TOP_MOVES {
+        let full = revolved_top_moved(spline(), 360.0, d) / 2.0 / PI;
+        for degrees in PART_TURNS {
             let angle = degrees.to_radians();
-            for (top, curve, want) in [
-                ("arc", arc(), 25.0 * area * angle),
-                ("spline", spline(), full * angle),
-            ] {
-                let got = moved(curve, degrees, d);
-                assert!(
-                    (got - want).abs() < 0.02 * angle,
-                    "{top}, {degrees} degrees by {d}: {got} against {want}"
-                );
-            }
+            let (got, want) = (revolved_top_moved(spline(), degrees, d), full * angle);
+            assert!(
+                (got - want).abs() < 0.02 * angle,
+                "{degrees} degrees by {d}: {got} against {want}"
+            );
         }
     }
 }
