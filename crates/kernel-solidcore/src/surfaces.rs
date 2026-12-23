@@ -1860,7 +1860,9 @@ fn thicken_one_side(body: &Body, at: Vec3, thickness: f64) -> Result<Body> {
 /// clear of it (less on a narrower face). The volume is not compared: mitres add and share
 /// material, so the walls' own volumes do not give the whole's.
 fn missing_wall(body: &Body, made: &Body, thickness: f64) -> Result<Option<String>> {
-    let r = body.record();
+    // (the record the thicken itself works on: one made from another kernel's form of the body can
+    // have a sheet turned over, and its wall would be looked for on the other side)
+    let r = body.kernel_record();
     for f in 0..r.faces.len() {
         let half = match imp::offset_face(r, f, thickness / 2.0) {
             Ok(half) => half,
