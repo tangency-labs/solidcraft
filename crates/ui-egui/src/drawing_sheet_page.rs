@@ -528,6 +528,9 @@ pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
+    // Discard the previous wheel gesture's smoothing tail. Shared navigation still
+    // applies fresh wheel events and restores the user's smoothing choice at idle.
+    app.viewport.wheel_zoom_raw_until_idle = true;
 }
 
 /// Clear the selected view or cancel its drag.
@@ -796,7 +799,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut box_free = true;
     if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
         with_sheet_camera(app, |app| {
-            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
+            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
             box_free = input.primary_nav.is_none() && input.mode.is_none();
         });
     } else {

@@ -2976,19 +2976,26 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
+/// cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
-    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
-        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
-        _ => None,
-    })
+    crate::viewport::pick(app, proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+            _ => None,
+        })
+        // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
+        // starts on the cut material does not count as one over empty space.
+        .or_else(|| crate::view_pick::section_cap_point(app, proj, at))
 }
 
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
-/// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
-/// the view's centre when nothing is visible.
+/// one). On a section's cut face, the point of the cut under the cursor. Over empty space: the
+/// centre of the visible bodies and sketches (what Fit frames), or the view's centre when nothing
+/// is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
     if let Some(point) = model_point_under(app, proj, at) {
         return point;

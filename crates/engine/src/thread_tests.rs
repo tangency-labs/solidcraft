@@ -5170,7 +5170,7 @@ fn a_thread_on_an_extruded_circle_or_an_imported_rod_starts_where_it_did_and_off
         run(s, "solid.extrude", json!({"distance": 8, "body_name": "T"}));
     }
     fn imported(source: &Session) -> Session {
-        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "T").unwrap();
+        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "T").unwrap();
         let imported = solidcraft_io::step_import_feature(&step, "rod.step").unwrap();
         let mut doc = solidcraft_doc::Document::new("Imported rod");
         let import = doc.add_feature(imported.kind, None).unwrap();
@@ -7477,6 +7477,220 @@ fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
     let minor_radius = (7.0 - 17.0 * 3f64.sqrt() / 24.0) / 2.0;
     let got = exact_volume(&s, "Shaft");
     assert!(got > PI * minor_radius * minor_radius * 10.0 && got < PI * 3.5 * 3.5 * 10.0, "{got}");
+}
+
+/// The radius about the axis through `at` (a point on the axis) of a threaded hole's void
+/// (`internal`) or of a shaft, `depth` along `inward` from `at`, along the ray at `angle`: from
+/// point classification, the first material going out from the hole's axis, or the first
+/// material going in from `max` on a shaft.
+fn end_radius(b: &solidcraft_kernel::Body, at: Vec3, inward: Vec3, depth: f64, angle: f64, internal: bool, max: f64) -> f64 {
+    let ray = Vec3::new(1.0, 0.0, 0.0) * angle.det_cos() + Vec3::new(0.0, 1.0, 0.0) * angle.det_sin();
+    let inside = |r: f64| matches!(b.classify_point(at + inward * depth + ray * r), Ok(solidcraft_kernel::PointClass::Inside));
+    let step = 0.05;
+    let (mut lo, mut hi) = if internal { (0.0, 0.2) } else { (max + step, max) };
+    while !inside(hi) {
+        lo = hi;
+        hi += if internal { step } else { -step };
+        assert!(hi > 0.0 && hi <= max + 1.0, "no material along the ray at depth {depth}");
+    }
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if inside(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// The radii at four angles about the axis of body `B`, `depth` in from `at`.
+pub(crate) fn end_radii(s: &Session, at: Vec3, inward: Vec3, depth: f64, internal: bool, max: f64) -> [f64; 4] {
+    let state = s.model.state();
+    let body = &state.body("B").unwrap().body;
+    [0.3, 1.7, 3.5, 5.0].map(|angle| end_radius(body, at, inward, depth, angle, internal, max))
+}
+
+/// `solid.thread` with the parameters `extra` on the face at `face`.
+fn thread_with(s: &mut Session, face: [f64; 3], extra: Value) -> Value {
+    let mut p = json!({"face": [face[0], face[1], face[2]]});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    run(s, "solid.thread", p)
+}
+
+/// A 20 x 20 x 12 mm block "B" with a 5 mm hole at its middle (10, 10), through it along z, with
+/// a 90 degree countersink `cs` mm across at the top face when given.
+fn drilled_block(cs: Option<f64>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "body_name": "B"}));
+    let hole = match cs {
+        Some(cs) => json!({"position": [10, 10, 12], "diameter": 5, "type": "countersink", "cs_diameter": cs, "cs_angle": 90}),
+        None => json!({"position": [10, 10, 12], "diameter": 5}),
+    };
+    run(&mut s, "solid.hole", hole);
+    s
+}
+
+const TOP: [f64; 3] = [10.0, 10.0, 12.0];
+const BOTTOM: [f64; 3] = [10.0, 10.0, 0.0];
+
+/// M5 threaded through the 5 mm hole with both ends chamfered 1 mm deep.
+fn thread_both_ends(s: &mut Session, modelled: bool, tip: &str) {
+    let tip = json!({"designation": "M5", "chamfer_depth": 1, "tip": tip, "cone_tip": true, "continuous_flanks": true, "modeled": modelled});
+    let tip = if tip["tip"] == "none" {
+        let mut t = tip;
+        t.as_object_mut().unwrap().remove("chamfer_depth");
+        t
+    } else {
+        tip
+    };
+    thread_with(s, [12.5, 10.0, 6.0], tip);
+}
+
+/// An end of a hole already opened by a countersink takes no second cone from the thread's
+/// chamfered end, through the commands that make it (#33713): the radius is the countersink's
+/// own, 5 mm across at the face and 45 degrees in, down to the bore, with a cosmetic thread; with
+/// a modelled one (whose face is first sized to the thread) it is what the same thread makes with
+/// no chamfered ends. At the top end, the bottom end (a cone cut from below), and both.
+#[test]
+fn a_chamfered_thread_runs_out_of_a_countersink_at_either_end_without_a_step() {
+    let depths = [0.5, 2.0, 2.4, 2.55, 2.8, 3.1, 4.0];
+    let up = Vec3::new(0.0, 0.0, -1.0);
+    let down = Vec3::new(0.0, 0.0, 1.0);
+    let from_below = |s: &mut Session| {
+        run(s, "solid.cone", json!({"base": [10, 10, -1], "radius": 6, "height": 6, "operation": "cut", "targets": ["B"]}));
+    };
+    for (what, top, bottom) in [("top", true, false), ("bottom", false, true), ("both", true, true)] {
+        let build = |modelled: bool, tip: &str| {
+            let mut s = drilled_block(top.then_some(10.0));
+            if bottom {
+                from_below(&mut s);
+            }
+            thread_both_ends(&mut s, modelled, tip);
+            s
+        };
+        let cosmetic = build(false, "both");
+        let (with, without) = (build(true, "both"), build(true, "none"));
+        assert!(with.model.state().body("B").unwrap().body.validity().is_empty(), "{what}");
+        for depth in depths {
+            let want = (5.0_f64 - depth).max(2.5);
+            for (end, countersunk, at, inward) in [("top", top, TOP, up), ("bottom", bottom, BOTTOM, down)] {
+                if !countersunk {
+                    continue;
+                }
+                let at = Vec3::new(at[0], at[1], at[2]);
+                for r in end_radii(&cosmetic, at, inward, depth, true, 9.0) {
+                    assert!((r - want).abs() < 3e-3, "{what}, {end} end, cosmetic, depth {depth}: radius {r}, the countersink alone {want}");
+                }
+                let (a, b) = (end_radii(&with, at, inward, depth, true, 9.0), end_radii(&without, at, inward, depth, true, 9.0));
+                for (r, base) in a.into_iter().zip(b) {
+                    assert!((r - base).abs() < 3e-3, "{what}, {end} end, modelled, depth {depth}: radius {r}, without chamfered ends {base}");
+                }
+            }
+        }
+    }
+    // an end with no countersink keeps its chamfer: 1 mm deep from M5's minor radius
+    let s = {
+        let mut s = drilled_block(None);
+        from_below(&mut s);
+        thread_both_ends(&mut s, false, "both");
+        s
+    };
+    for r in end_radii(&s, Vec3::new(TOP[0], TOP[1], TOP[2]), up, 0.05, true, 9.0) {
+        assert!((r - 3.017).abs() < 3e-3, "plain top end: radius {r}, the chamfer's cone 3.017");
+    }
+    for r in end_radii(&s, Vec3::new(BOTTOM[0], BOTTOM[1], BOTTOM[2]), down, 2.55, true, 9.0) {
+        assert!((r - 2.5).abs() < 3e-3, "countersunk bottom end: radius {r}");
+    }
+}
+
+/// An edge break does not swallow the chamfer asked for: a 5.4 or 5.6 mm countersink on the hole,
+/// on a short block and on a bar 4000 mm long, leaves the chamfer's own foot (1 mm deep from M5's
+/// minor radius, 3.067 mm) at the face.
+#[test]
+fn an_edge_break_countersink_leaves_the_requested_chamfer_on_a_short_block_and_a_long_bar() {
+    for (length, cs) in [(20.0, 5.4), (20.0, 5.6), (4000.0, 5.6)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 12, "body_name": "B"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "diameter": 5, "type": "countersink", "cs_diameter": cs, "cs_angle": 90}));
+        thread_with(&mut s, [12.5, 10.0, 6.0], json!({"designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": true, "modeled": false}));
+        for depth in [0.1, 0.25, 0.5, 0.6, 3.0] {
+            let want = (3.067_f64 - depth).max(2.5);
+            for r in end_radii(&s, Vec3::new(10.0, 10.0, 12.0), Vec3::new(0.0, 0.0, -1.0), depth, true, 9.0) {
+                assert!((r - want).abs() < 4e-3, "{length} mm bar, {cs} mm countersink: radius {r} at depth {depth}, the requested chamfer {want}");
+            }
+        }
+    }
+}
+
+/// A shaft's chamfer made by another feature, the mirror case: a 0.2 mm edge break leaves the
+/// thread's chamfer as asked (radius 4 mm at the end, 45 degrees out to the crest), and a 2 mm
+/// chamfer, wider than the thread's, is left as it is.
+#[test]
+fn a_chamfered_thread_on_a_shaft_with_a_chamfered_end_makes_the_wider_profile() {
+    for (chamfer, expected) in
+        [(0.2, vec![(0.05, 4.05), (0.45, 4.45), (0.8, 4.8), (1.2, 5.0)]), (2.0, vec![(0.05, 3.05), (0.5, 3.5), (1.0, 4.0), (1.9, 4.9)])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "B"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[5, 0, 30]], "distance": chamfer}));
+        thread_with(&mut s, [5.0, 0.0, 15.0], json!({"designation": "M10", "chamfer_depth": 1, "tip": "both", "cone_tip": true, "modeled": false}));
+        for (depth, want) in expected {
+            for r in end_radii(&s, Vec3::new(0.0, 0.0, 30.0), Vec3::new(0.0, 0.0, -1.0), depth, false, 7.0) {
+                assert!((r - want).abs() < 4e-3, "{chamfer} mm chamfer: radius {r} at depth {depth}, {want}");
+            }
+        }
+    }
+}
+
+/// A taper thread on a bore whose countersink already holds its chamfer: the same as no
+/// chamfered ends, cosmetic and modelled.
+#[test]
+fn a_taper_threads_chamfered_end_adds_nothing_inside_a_countersink_that_holds_it() {
+    for modelled in [false, true] {
+        let build = |tip: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "B"}));
+            run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 18, "depth": 40}));
+            run(&mut s, "solid.cone", json!({"base": [0, 0, 21], "radius": 12, "height": -12, "operation": "cut", "targets": ["B"]}));
+            let mut p = json!({"designation": "1/2-14 NPT", "chamfer_depth": 1.5, "tip": tip, "modeled": modelled, "from": [9, 0, 20]});
+            if tip == "none" {
+                p.as_object_mut().unwrap().remove("chamfer_depth");
+            }
+            thread_with(&mut s, [9.0, 0.0, 10.0], p);
+            s
+        };
+        let (with, without) = (build("both"), build("none"));
+        for depth in [0.5, 1.5, 1.9] {
+            let at = Vec3::new(0.0, 0.0, 20.0);
+            let (a, b) = (
+                end_radii(&with, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0),
+                end_radii(&without, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0),
+            );
+            for (r, base) in a.into_iter().zip(b) {
+                assert!((r - base).abs() < 4e-3, "modelled {modelled}, depth {depth}: radius {r}, without chamfered ends {base}");
+            }
+        }
+    }
+}
+
+/// Where the countersink covers only part of the rim (half of it milled flat down to the cone's
+/// lower rim) the rule does not apply, and the thread builds a valid body as it did. A thread
+/// saved without `cone_tip` cuts its chamfered end as it did: the ring the issue describes stays
+/// (3.017 mm at 2.55 mm depth, the chamfer's cone 0.05 mm below the bore's end).
+#[test]
+fn a_partly_covered_rim_still_builds_and_an_older_design_cuts_its_chamfer_as_before() {
+    let at = Vec3::new(10.0, 10.0, 12.0);
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    let mut partial = drilled_block(Some(10.0));
+    run(&mut partial, "solid.box", json!({"corner": [10, 0, 9.5], "length": 10, "width": 20, "height": 5, "operation": "cut", "targets": ["B"]}));
+    thread_with(&mut partial, [12.5, 10.0, 5.0], json!({"designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": true, "modeled": false}));
+    assert!(partial.model.state().body("B").unwrap().body.validity().is_empty());
+    let mut legacy = drilled_block(Some(10.0));
+    thread_with(&mut legacy, [12.5, 10.0, 6.0], json!({"designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": false, "modeled": false}));
+    for r in end_radii(&legacy, at, down, 2.55, true, 9.0) {
+        assert!((r - 3.017).abs() < 4e-3, "cone_tip false: radius {r} at 2.55 mm depth, the chamfer cut as before 3.017");
+    }
 }
 
 /// A spline rim may exhaust the extent budget without losing its cylindrical support.
