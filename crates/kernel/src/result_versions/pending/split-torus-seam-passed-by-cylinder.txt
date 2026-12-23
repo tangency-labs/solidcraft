@@ -1,1 +1,1 @@
-split: a torus split by a cylinder a hair past it where its seams meet is split along the two curves (#37600)
+split: a torus split by a cylinder a hair past it where its seams meet, its own seam turned away, is split along the two curves (#37600)

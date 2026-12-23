@@ -10,15 +10,16 @@ fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
     (0..=n).map(|i| weight(i) * f(a + step * f64::from(i))).sum::<f64>() * step / 3.0
 }
 
-/// `torus-seam-passed-by-cylinder-0.69.0.sc`, saved by SolidCraft 0.69.0: #37600's torus (major
-/// 10, minor 2.5) joined with a cylinder (radius 4, z from -1 to 10) whose axis is 8.500001 from
-/// the torus's, so that its wall is 1e-6 past the outer equator where both of the torus's seams
-/// meet. 0.69.0 saved the cylinder alone, with no message. The design opens as saved, the note
+/// `torus-seam-passed-by-turned-cylinder-0.69.0.sc`, saved by SolidCraft 0.69.0: #37600's torus
+/// (major 10, minor 2.5) joined with a cylinder (radius 4, z from -1 to 10) whose axis is 8.500002
+/// from the torus's, so that its wall is 2e-6 past the outer equator where both of the torus's
+/// seams meet. The cylinder is turned 180° about its own axis, so that its own seam is away from
+/// there. 0.69.0 saved the cylinder alone, with no message. The design opens as saved, the note
 /// says it came out differently, and Undo shows the two joined (the boolean family's pending
 /// result version, `boolean-torus-seam-passed-by-cylinder.txt`).
 #[test]
 fn a_join_a_hair_past_a_torus_seam_saved_by_0_69_0_keeps_the_torus_after_undo() {
-    let (major, minor, radius, apart) = (10.0_f64, 2.5_f64, 4.0_f64, 8.500_001_f64);
+    let (major, minor, radius, apart) = (10.0_f64, 2.5_f64, 4.0_f64, 8.500_002_f64);
     // At the distance r = 10 + 2.5 sin t from its axis the torus reaches h = 2.5 cos t above and
     // below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that circle,
     // from z = -1 (or -h) to h. The integrand has a kink where h = 1.
@@ -31,7 +32,7 @@ fn a_join_a_hair_past_a_torus_seam_saved_by_0_69_0_keeps_the_torus_after_undo() 
     let shared = integral(-FRAC_PI_2, -kink, held) + integral(-kink, kink, held) + integral(kink, FRAC_PI_2, held);
     let (torus, cylinder) = (TAU * PI * major * minor * minor, PI * radius * radius * 11.0);
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-seam-passed-by-cylinder-0.69.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-seam-passed-by-turned-cylinder-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({ "path": path }));
     let is = |s: &Session, want: f64, when: &str| {

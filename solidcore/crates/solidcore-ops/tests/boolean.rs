@@ -4503,25 +4503,27 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             + integral(-kink, kink, &held)
             + integral(kink, PI / 2.0, &held);
         let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
-        for (op, want) in [
-            (BooleanOp::Union, torus + cylinder - shared),
-            (BooleanOp::Subtract, torus - shared),
-            (BooleanOp::Intersect, shared),
-        ] {
-            let a = solidcore_ops::make_torus([0.0; 3], 10.0, 2.5).unwrap();
-            let base = [d, 0.0, -1.0];
-            let b = solidcore_ops::make_cylinder(base, 4.0, 11.0).unwrap();
-            // the cylinder's own seam turned away from the contact
-            b.transform(&solidcore_ops::affine::rotation(base, [0.0, 0.0, 1.0], 0.6131).unwrap())
-                .unwrap();
-            let out = boolean(a, b, op).unwrap().unwrap();
-            let report = out.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{past} {op:?}: {}", report.text);
-            let v = out.volume(1e-11).unwrap();
-            assert!(
-                (v - want).abs() <= 1e-6 * want,
-                "{past} {op:?}: volume {v}, by integration {want}"
-            );
+        // the cylinder's own seam turned away from the contact
+        for turn in [0.6131, PI] {
+            for (op, want) in [
+                (BooleanOp::Union, torus + cylinder - shared),
+                (BooleanOp::Subtract, torus - shared),
+                (BooleanOp::Intersect, shared),
+            ] {
+                let a = solidcore_ops::make_torus([0.0; 3], 10.0, 2.5).unwrap();
+                let base = [d, 0.0, -1.0];
+                let b = solidcore_ops::make_cylinder(base, 4.0, 11.0).unwrap();
+                b.transform(&solidcore_ops::affine::rotation(base, [0.0, 0.0, 1.0], turn).unwrap())
+                    .unwrap();
+                let out = boolean(a, b, op).unwrap().unwrap();
+                let report = out.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{past} {turn} {op:?}: {}", report.text);
+                let v = out.volume(1e-11).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{past} {turn} {op:?}: volume {v}, by integration {want}"
+                );
+            }
         }
     }
 }
