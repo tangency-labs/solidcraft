@@ -9,7 +9,7 @@
 //!
 //! | Rust          | What                                                              |
 //! |---------------|-------------------------------------------------------------------|
-//! | [`store_exact_iso_edges`] | edges that are iso curves of a surface stored as B-splines |
+//! | [`store_exact_iso_edges`] | edges that are iso curves of a surface stored as those curves |
 //! | [`turn_seam`] | the face's seam edges out, the turned surface in, its seam made   |
 //! | [`join_split_ends`] | a face's vertices a seam split taken out, its edges joined   |
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
@@ -72,64 +72,73 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 }
 
 /// Stores every edge left as a curve on a surface along a constant-u or constant-v line as that
-/// iso curve, a B-spline the B-rep record can carry. Seam insertion makes such edges: a seam
-/// with one face on both sides, and, where the seam runs right across a face and divides it, an
-/// edge between two faces of one surface ([`face1::split_at_seam`]). The points of the edge, its
-/// interval, its trims and its attributes stay as they are.
+/// iso curve, one the B-rep record can carry: an arc stays an arc, any other is a B-spline. Seam
+/// insertion makes such edges: a seam with one face on both sides, and, where the seam runs right
+/// across a face and divides it, an edge between two faces of one surface
+/// ([`face1::split_at_seam`]). The points of the edge, its interval, its trims and its attributes
+/// stay as they are.
 ///
 /// An edge with no such form (its net's bound past the edge's tolerance), whose form cannot be
-/// made, or whose trims do not come back from it ([`trims_come_back`]), keeps its curve: the body is as good as it was. The edits notify through `env`, or
-/// through a store of their own without one.
+/// made, or whose trims do not come back from it ([`trims_come_back`]), keeps its curve. That is
+/// found on a copy: finding the form makes the trims an edge lacks, and the repairs that follow a
+/// merge read whether a trim is there, so `b` is edited only for an edge that is stored. The edits
+/// notify through `env`, or through a store of their own without one.
 ///
 /// # Errors
-/// A cancellation ([`SolidError::is_unported_or_cancelled`]), and those of the body's queries
-/// and of the replacement itself.
+/// A cancellation ([`SolidError::is_cancelled`]), those of the body's queries and those of the
+/// replacement itself. No other failure to find a form refuses the body, which is as good
+/// without one.
 pub(crate) fn store_exact_iso_edges(
     k: &mut Kernel,
     b: &mut Brep,
-    mut env: Option<&mut NotifyEnv<'_>>,
-) -> Result<()> {
-    for e in b.edge_list().to_vec() {
-        let record = b.edge(e)?;
-        if !matches!(
-            record.curve.as_ref().map(Curve::kind),
-            Some(CurveKind::CrvOnSurf(_))
-        ) {
-            continue;
-        }
-        let tolerance = edge::tolerance(b, e)?;
-        let old = b.edge(e)?.curve.clone();
-        let form = match face1::exact_iso_form(k, b, e, tolerance, true) {
-            Ok(Some(form)) => form,
-            Err(err) if err.is_cancelled() => return Err(err),
-            Ok(None) | Err(_) => continue,
-        };
-        let trims = form.trims.clone();
-        store(k, b, e, form, env.as_deref_mut())?;
-        if !trims_come_back(k, b, e, &trims)? {
-            if let Some(curve) = old {
-                let form = face1::IsoForm { curve, trims };
-                store(k, b, e, form, env.as_deref_mut())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// [`face1::store_iso_form`], notified through `env` or through a store of its own.
-fn store(
-    k: &mut Kernel,
-    b: &mut Brep,
-    e: EdgeId,
-    form: face1::IsoForm,
     env: Option<&mut NotifyEnv<'_>>,
 ) -> Result<()> {
-    match env {
-        Some(env) => face1::store_iso_form(b, e, form, env),
-        None => p3::edit_brep(k, b, |_, b, scope| {
-            face1::store_iso_form(b, e, form, scope.env)
-        }),
+    let mut on_surface = Vec::new();
+    for e in b.edge_list().to_vec() {
+        let curve = b.edge(e)?.curve.as_ref();
+        if matches!(curve.map(Curve::kind), Some(CurveKind::CrvOnSurf(_))) {
+            on_surface.push(e);
+        }
     }
+    if on_surface.is_empty() {
+        return Ok(());
+    }
+    let mut trial = b.clone();
+    let mut forms = Vec::new();
+    for e in on_surface {
+        match iso_form_that_holds(k, &mut trial, e) {
+            Ok(Some(form)) => forms.push((e, form)),
+            Err(err) if err.is_cancelled() => return Err(err),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    if forms.is_empty() {
+        return Ok(());
+    }
+    let store = |b: &mut Brep, env: &mut NotifyEnv<'_>| {
+        forms
+            .into_iter()
+            .try_for_each(|(e, form)| face1::store_iso_form(b, e, form, env))
+    };
+    match env {
+        Some(env) => store(b, env),
+        None => p3::edit_brep(k, b, |_, b, scope| store(b, scope.env)),
+    }
+}
+
+/// The form [`store_exact_iso_edges`] gives edge `e` of `trial`, tried on it: `None` for an edge
+/// that has none or whose trims do not come back. `trial` is a copy to be thrown away.
+///
+/// # Errors
+/// Those of the form ([`face1::exact_iso_form`]), of storing it and of the trims.
+fn iso_form_that_holds(k: &Kernel, trial: &mut Brep, e: EdgeId) -> Result<Option<face1::IsoForm>> {
+    let tolerance = edge::tolerance(trial, e)?;
+    let Some(form) = face1::exact_iso_form(k, trial, e, tolerance, true)? else {
+        return Ok(None);
+    };
+    let mut state = p2::ArenaNotifyState::default();
+    face1::store_iso_form(trial, e, form.clone(), &mut state.env(None))?;
+    Ok(trims_come_back(k, trial, e, &form.trims)?.then_some(form))
 }
 
 /// Whether the UV trims of `e`, made afresh from its curve, run where `trims` do: on the same
@@ -138,7 +147,7 @@ fn store(
 /// leaves the face's outline open. Nothing is edited.
 ///
 /// # Errors
-/// A cancellation, and those of the body's queries.
+/// A cancellation, and those of the body's queries and of the trims' evaluation.
 fn trims_come_back(
     k: &Kernel,
     b: &mut Brep,

@@ -3475,6 +3475,7 @@ pub(crate) fn store_imported_seam_curve(
 
 /// An edge's curve on a surface as the iso curve it is, and the edge uses' UV trims as they
 /// were with it ([`exact_iso_form`]).
+#[derive(Clone)]
 pub(crate) struct IsoForm {
     pub(crate) curve: Curve,
     pub(crate) trims: Vec<(EdgeuseId, Curve)>,
