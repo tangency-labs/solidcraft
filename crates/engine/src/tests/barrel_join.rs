@@ -30,3 +30,76 @@ fn a_barrel_joined_between_the_sides_of_a_leaf_is_exact() {
     let actual = plate.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
     assert!(rel(actual, expected) < 1e-5, "{actual} vs {expected}");
 }
+
+/// The corners, radius, barrel height and barrel base x of two joins of a barrel along x onto a
+/// triangular prism, 60 high, whose face along the barrel slopes by a few millionths of a
+/// millimetre around the barrel's lowest line: at the second corner the barrel passes the face by
+/// less than the tolerance, so its two crossings there are under 0.01 apart (#37536).
+type Grazing = ([[f64; 2]; 3], f64, f64, f64);
+const GRAZING: [Grazing; 2] = [
+    ([[-1.7013989, -11.0962461], [5.4349401, -11.0962619], [13.0311431, 4.6911518]], 11.096263, 21.732542, -5.701399),
+    ([[-1.6083227, -5.6508139], [1.6559398, -5.6508803], [6.2721431, 3.962115]], 5.650882, 14.880466, -5.608323),
+];
+
+/// The joined volume by hand: the prism and the barrel, less their overlap. The overlap is the
+/// part of the barrel's disc inside the triangle, times the triangle's length along x at each y.
+/// That length is `k (y2 - y)`, where `k` is the difference of the two sides' x per y towards the
+/// third corner (x2, y2), and the barrel reaches past the triangle on both ends. The integral of
+/// `2 sqrt(r^2 - y^2) k (y2 - y)` from -r to y2, with `s = sqrt(r^2 - y2^2)`, is
+/// `k (y2 (y2 s + r^2 asin(y2 / r) + r^2 pi / 2) + 2 s^3 / 3)`. The sliver of the disc past the
+/// sloping face is under 1e-4 mm3.
+fn grazing_volume((p, r, height, _): Grazing) -> f64 {
+    let [[x0, y0], [x1, y1], [x2, y2]] = p;
+    let triangle = ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs() / 2.0;
+    let k = (x2 - x0) / (y2 - y0) - (x2 - x1) / (y2 - y1);
+    let s = (r * r - y2 * y2).sqrt();
+    let overlap = k * (y2 * (y2 * s + r * r * cad_geom::det::asin(y2 / r) + r * r * PI / 2.0) + 2.0 * s * s * s / 3.0);
+    triangle * 60.0 + PI * r * r * height - overlap
+}
+
+fn grazing_barrel(session: &mut Session, (p, r, height, x): Grazing) {
+    run(session, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(session, "sketch.line", json!({"points": p, "closed": true}));
+    run(session, "sketch.finish", json!({}));
+    run(session, "solid.extrude", json!({"sketch": "S", "distance": 60, "operation": "new", "body_name": "B"}));
+    run(session, "solid.cylinder", json!({"radius": r, "height": height, "base": [x, 0, 25], "axis": [1, 0, 0], "operation": "join"}));
+}
+
+/// The body's volume, checked valid and meshed closed.
+fn meshed_volume(session: &Session, want: f64) {
+    let body = &session.model.state().body("B").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(4e-3)).unwrap().measure().volume;
+    assert!(rel(mesh, want) < 1e-2, "meshed {mesh} against {want}");
+}
+
+/// #37536: both joins build and mesh. The neighbour, the first with its second corner raised to
+/// pass 2e-6 inside the barrel (crossings 0.013 apart, two vertices), builds as before.
+#[test]
+fn a_barrel_grazing_a_sloping_face_joins_and_meshes() {
+    let mut neighbour = GRAZING[0];
+    neighbour.0[1][1] = -11.096261;
+    for case in [GRAZING[0], GRAZING[1], neighbour] {
+        let mut session = Session::default();
+        grazing_barrel(&mut session, case);
+        let want = grazing_volume(case);
+        let measured = run(&mut session, "inspect.measure", json!({}));
+        let volume = measured["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-3, "{volume} against {want}");
+        meshed_volume(&session, want);
+    }
+}
+
+/// SolidCraft 0.69.0 saved `graze-cylinder-slope-join-0.69.0.sc` from the first of these joins.
+/// It opens as saved, the rebuild finds the same body, and it meshes.
+#[test]
+fn a_grazing_barrel_join_saved_by_0_69_0_reopens_as_saved_and_meshes() {
+    let want = grazing_volume(GRAZING[0]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/graze-cylinder-slope-join-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    meshed_volume(&opened, want);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same body: {said:?}");
+    meshed_volume(&opened, want);
+}

@@ -2818,7 +2818,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // Reuse an existing VertexDefinition on the same source topology only when keeping
         // the proto vertex at that definition's position can still cover the incoming point
-        // within `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or
+        // under `Test #82`'s ceiling (`GROWTH_PAST_RATIO * LARGE_SMALL_SIZE_RATIO *
+        // max(tol1, tol2)`: a vertex past the ratio limit and under the ceiling is valid
+        // where it reaches nothing else, as the check reads it), or
         // when they lie within the vertex-definition combine tolerance, or either side is a
         // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595).
         // Otherwise a distinct grazing crossing captured into this proto vertex via
@@ -2841,15 +2843,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         VD_TOL_FACTOR
                     };
-                let limit = self.result_wide_vertex_limit();
+                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO
+                    * self.result_wide_vertex_limit();
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                    let within_limit =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
-                    if (within_combine || within_limit)
+                    let under_ceiling =
+                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < ceiling;
+                    if (within_combine || under_ceiling)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {
                         closest = Some((dist, vd));
@@ -8637,7 +8640,17 @@ mod tests {
         assert!(!created);
         assert_eq!(reused, d1);
 
-        // Past wide-vertex ratio limit (dist = 0.015 -> covering tol ~ 0.03 >= 0.01): creates d2.
+        // Past the ratio limit, under the ceiling (dist = 0.008 -> covering tol ~ 0.016,
+        // between 1000 * 1e-5 = 0.01 and twice that): a valid vertex, so d1 again.
+        let mut pc1_wide = edge_pc(e0, 0.008);
+        let mut pc2_wide = edge_pc(e1, 0.008);
+        let (reused, created) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_wide, &mut pc2_wide)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused, d1);
+
+        // Past the ceiling (dist = 0.015 -> covering tol ~ 0.03 >= 0.02): creates d2.
         let mut pc1_far = edge_pc(e0, 0.015);
         let mut pc2_far = edge_pc(e1, 0.015 + 1e-7);
         let (d2, created) = m

@@ -1,0 +1,1 @@
+blend: two grazing crossings between one and two ratio limits apart share a vertex again, at the first crossing, as 0.69.0 made it
