@@ -2669,7 +2669,7 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
 /// top edge for 0.8, and at -30 degrees one of 0.4 x 0.2, whose offset at the upright's wedge of 60
 /// degrees is 0 (0.2 - 0.4 cos 60), took nothing. It has the size asked, the triangle d1 d2 / 2 by
 /// the mm along the top and d1 d2 / 2 sin(wedge) along the upright, or is refused with the body as
-/// it was. The last two rows are smaller and hold their size.
+/// it was. The rows that must build are smaller and hold their size.
 #[test]
 fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
     use solidcore_ops::BooleanOp;
@@ -2683,6 +2683,10 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
         (60.0, 2.0, [0.4, 0.4], false),
         (45.0, 1.0, [0.3, 0.3], true),
         (-30.0, 1.0, [0.4, 0.3], true),
+        // One offset for the whole chain would be 3.5 % and 7 % off here: past the 1 % it may be.
+        (1.0, 1.0, [0.4, 0.2], false),
+        (-1.0, 1.0, [0.4, 0.2], false),
+        (2.0, 1.0, [0.2, 0.4], false),
     ] {
         let what = format!("lean {lean}, round {round}, {d1} x {d2}");
         let lean = lean.to_radians();

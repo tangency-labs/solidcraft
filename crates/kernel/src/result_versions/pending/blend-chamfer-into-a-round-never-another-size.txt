@@ -1,1 +1,1 @@
-blend: a chamfer of two distances whose edge runs on into a round at a slanted end, beside a curved face, is refused where its size cannot be held, not built with the upright edge's offset (#37207)
+blend: a chamfer of two distances whose edge runs on into a round at a slanted end, beside a curved face, is refused where its size cannot be held, not built with the upright edge's offset, unless that keeps every size within 1 % (#37207)
