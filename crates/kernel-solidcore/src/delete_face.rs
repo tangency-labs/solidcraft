@@ -4389,7 +4389,15 @@ mod tests {
         assert_eq!(rounds.len(), 3, "{rounds:?}");
         for left_out in &rounds {
             let picked: Vec<usize> = rounds.iter().copied().filter(|f| f != left_out).collect();
-            let e = delete_faces(&rounded, &picked).unwrap_err().to_string();
+            let result = delete_faces(&rounded, &picked);
+            // Only the corner round in the middle of the chain holds the others: with a straight
+            // end left out, the other two come off and the gap closes.
+            if crate::offset::surf_of(&record, *left_out).is_some() {
+                let body = result.unwrap();
+                sound(&body);
+                continue;
+            }
+            let e = result.unwrap_err().to_string();
             assert!(e.contains(&format!("face {left_out} may be a round or chamfer of this chain too")), "{picked:?}: {e}");
         }
     }
