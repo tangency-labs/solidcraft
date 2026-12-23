@@ -1,0 +1,1 @@
+offset: Transform Face and Offset Face refuse a move whose outer skin does not close where a hollow of the part, or a separate piece of it, was kept as the whole part (#36753)
