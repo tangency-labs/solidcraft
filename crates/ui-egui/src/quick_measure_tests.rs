@@ -178,6 +178,16 @@ fn several_edges_show_their_count_and_total_length() {
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
+/// Edges that close a flat loop show the area inside as well, in any order (#37717).
+#[test]
+fn edges_of_a_closed_loop_show_the_area_inside() {
+    let mut h = block();
+    let top = [[5.0, 0.0, 30.0], [5.0, 20.0, 30.0], [0.0, 10.0, 30.0], [10.0, 10.0, 30.0]];
+    h.app.session.selection = top.map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
+    let area = row(solidcraft_ui_text::tr_by_id("measure.enclosed_area"), crate::prefs::show_mm(&h.app, 200.0, 2));
+    assert_eq!(readout(&mut h), vec![row("4 edges", crate::prefs::show_mm(&h.app, 60.0, 1)), area]);
+}
+
 /// Two edges show their total length as several do, with their distance and angle (#6560).
 #[test]
 fn two_edges_show_their_total_length_with_their_distance() {

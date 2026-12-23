@@ -1417,7 +1417,8 @@ pub struct MeasureKeys {
     /// One or two selections to measure, instead of bodies: a face or edge `{type, body, point}`,
     /// `{type, body, index}` (as `model.faces` and `model.edges` list it) or both, or a body,
     /// vertex, sketch curve or profile as `Sel` has it. Or 3 to 64 round edges or cylinder faces
-    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`.
+    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`. Or 2 to 64 edges of
+    /// one body that make one closed flat loop, in any order, for the area inside (`enclosed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
@@ -1426,7 +1427,7 @@ pub struct MeasureKeys {
 /// The most items `inspect.measure` takes.
 pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
 /// What `inspect.measure` says of a number of items it cannot measure together.
-pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, or three or more round edges or holes";
+pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, three or more round edges or holes, or the edges of one closed flat loop";
 /// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
 pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
 
@@ -1603,7 +1604,7 @@ pub struct MeasureTotal {
 }
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
-/// between the two, or the spacing of three or more round ones.
+/// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
@@ -1692,6 +1693,18 @@ pub struct MeasuredItems {
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// Two or more edges of one body that make one closed flat loop: the area inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosed: Option<EnclosedArea>,
+}
+
+/// What a closed flat loop of edges bounds, whether or not there is a face across it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EnclosedArea {
+    /// The area inside the loop (mm²).
+    pub area_mm2: f64,
+    /// The length of its edges together (mm).
+    pub perimeter_mm: f64,
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.
