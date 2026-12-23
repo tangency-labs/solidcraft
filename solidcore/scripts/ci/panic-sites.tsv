@@ -110,6 +110,8 @@ crates/solidcore-step/src/write/topology.rs	surface	with_capacity	2	proven	Vec::
 crates/solidcore-step/src/write.rs	RealText::write_str	copy_from_slice	1	proven	copy_from_slice(s.as_bytes())	slot is bytes.get_mut(self.len..end) with end = self.len + s.len(), so the slice lengths match
 crates/solidcore-step/src/write.rs	Writer::end_shared	String::truncate	1	proven	truncate(line)	line is the text's length when the line was started, the text only added to since, so it is at most the length and on a character boundary
 crates/solidcore-step/src/write.rs	real	with_capacity	1	proven	String::with_capacity(REAL_MAX)	REAL_MAX is the constant 32
+crates/solidcore-blend/src/blend/band_islands.rs	around	Ord::clamp	1	proven	clamp(1, RIM_SAMPLES)	constant bounds 1 <= RIM_SAMPLES (8)
+crates/solidcore-blend/src/blend/band_islands.rs	around	int-div	1	proven	MOST_AROUND / edges.len().max(1)	the divisor is at least 1
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	1	proven	(j + 1) % 3	constant non-zero divisor
@@ -669,6 +671,7 @@ crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::bo
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::step_size	int-div	1	proven	(l_min + l_max) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::trace_curve_2_in	Vec::remove	1	open	remove(0)	
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	add_break	Vec::insert	1	open	insert(insertion, new_break)	
+crates/solidcore-kernel/src/intersect/surface_drop_lib/boundary_moves.rs	copy_polygon	copy_from_slice	1	proven	copy_from_slice(input)	the length mismatch returns PointCountNotTaken before either slice changes
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	f64::clamp	1	proven	clamp(ivl.min(), ivl.max())	u_interval/v_interval order the bounds and NaN bounds return Err before clamp
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	step_by	1	proven	step_by(degree)	returns Ok(None) when degree == 0
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	pieces	windows	1	proven	windows(2)	constant non-zero size
