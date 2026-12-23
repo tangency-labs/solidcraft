@@ -215,7 +215,7 @@ pub(super) fn link_states(s: &Session, sessions: &mut ViewSessions<'_>, d: &Draw
         let mut states = from.doc.refresh_view_links(&from.model, d, view, &mut sketch).map_err(|e| e.to_string())?;
         // Links the sketch followed are where it has them, so only one that didn't solve costs a solve.
         if sketch != record.sketch
-            && let Err(why) = d.solve_sheet_sketch(&from.doc, Some(&from.model), record.id)
+            && let Err(why) = d.solve_followed_sketch(&from.doc, record.id, sketch)
         {
             for state in states.iter_mut().filter(|state| state.status == Status::Ok) {
                 state.status = Status::Unmeasurable(format!("the sketch can't be solved where its edge is now: {why}"));
@@ -290,7 +290,7 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
                         continue;
                     }
                     let target = next.get_or_insert_with(|| (**d).clone());
-                    match target.edit_sheet_sketch(&from.doc, Some(&from.model), record.id, |_| Ok(())) {
+                    match target.follow_sheet_sketch(&from.doc, record.id, moved) {
                         Ok(_) => {
                             let warnings = states.into_iter().filter_map(|state| state.warning);
                             notes.extend(warnings.map(|why| ViewSketchNote::new(record, ViewSketchNoteKind::ConstraintsRemoved, why)));

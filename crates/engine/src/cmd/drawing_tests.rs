@@ -6501,7 +6501,7 @@ fn a_constraint_a_rebuilt_link_drops_is_said_and_comes_back_with_undo() {
         sk.add_constraint(solidcraft_sketch::ConstraintKind::Distance { p: mark, q: end, value: 25.0 }, None).unwrap();
         Ok(())
     };
-    d.edit_sheet_sketch(&s.doc, None, sketch, measured).unwrap();
+    d.edit_sheet_sketch(&s.doc, sketch, measured).unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     let held = |s: &Session| open_one(s).sheet_sketch(sketch).unwrap().sketch.constraints.len();
     assert_eq!(held(&s), 1);
@@ -6542,7 +6542,7 @@ fn a_view_sketch_that_cant_be_solved_on_its_moved_edges_says_so() {
         sk.add_constraint(ConstraintKind::Distance { p: anchor, q: joint, value: 10.0 }, None).unwrap();
         Ok(())
     };
-    d.edit_sheet_sketch(&s.doc, None, sketch, bars).unwrap();
+    d.edit_sheet_sketch(&s.doc, sketch, bars).unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     let at = ([[80.0, 0.0], [80.0, 30.0]], false);
 

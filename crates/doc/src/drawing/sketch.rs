@@ -352,8 +352,6 @@ pub struct SolvedSheetSketch {
     pub id: u64,
     pub sketch: Sketch,
     pub report: solidcraft_sketch::SolveReport,
-    /// A view sketch's links as the model has their edges, when a model was given.
-    pub links: Vec<ViewLinkState>,
 }
 
 impl crate::Document {
@@ -365,7 +363,7 @@ impl crate::Document {
         let owner = owners.next().ok_or_else(|| invalid("the containing design has no such drawing"))?;
         require(owners.next().is_none(), || "sheet sketch owner id is ambiguous in this design".into())?;
         owner.validate()?;
-        owner.solve_sheet_sketch(self, None, sketch)
+        owner.solve_sheet_sketch(self, sketch)
     }
 }
 
@@ -432,13 +430,21 @@ impl Drawing {
     /// Resolve one admitted record against the read-only source design. Checks
     /// owner identities, cumulative budgets and this payload, not every unrelated
     /// payload. File reads/saves and Session::edit_drawing validate the whole drawing.
-    /// With `model` (`design`'s), a view sketch's links are first followed to their edges;
-    /// without, they keep the curves the record holds.
-    pub fn solve_sheet_sketch(&self, design: &crate::Document, model: Option<&crate::Model>, sketch: u64) -> Result<SolvedSheetSketch> {
+    /// A view sketch's links keep the curves the record holds.
+    pub fn solve_sheet_sketch(&self, design: &crate::Document, sketch: u64) -> Result<SolvedSheetSketch> {
         self.validate_structure()?;
         check_budget(self.sketches.iter().map(AsRef::as_ref))?;
         let original = self.sheet_sketch(sketch).ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
-        solve_record(design, model, self, original, (**original).clone())
+        solve_record(design, self, original, (**original).clone(), false)
+    }
+
+    /// Record `sketch` solved with its links already followed to their edges: `followed` is its sketch
+    /// as [`crate::Document::refresh_view_links`] left it. Nothing is kept.
+    pub fn solve_followed_sketch(&self, design: &crate::Document, sketch: u64, followed: Sketch) -> Result<SolvedSheetSketch> {
+        self.validate_structure()?;
+        let original = self.sheet_sketch(sketch).ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
+        let candidate = SheetSketch { sketch: followed, ..(**original).clone() };
+        solve_record(design, self, original, candidate, true)
     }
 
     /// `working`, a drag's working copy of record `sketch`, checked and solved as an edit of that
@@ -453,9 +459,9 @@ impl Drawing {
     ) -> Result<SolvedSheetSketch> {
         let original = self.sheet_sketch(sketch).ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
         let candidate = SheetSketch { id: original.id, owner: original.owner, name: original.name.clone(), sketch: working, format: original.format };
-        let Some(report) = solved else { return solve_record(design, None, self, original, candidate) };
+        let Some(report) = solved else { return solve_record(design, self, original, candidate, false) };
         check_payload(&candidate)?;
-        solved_record(self, original, candidate.sketch, report, Vec::new())
+        solved_record(self, original, candidate.sketch, report)
     }
 
     /// Stage an atomic edit of one sketch on this drawing, without writing to the
@@ -466,13 +472,31 @@ impl Drawing {
     /// Failed callbacks, unsafe candidates and solve failures leave self unchanged.
     /// Only the selected record is checked deeply here; unchanged Arcs are NOT a
     /// certificate that other records are valid. Their validation is never skipped
-    /// by the outer publication boundary or the file reader/writer. With `model`, a view
-    /// sketch's links are followed to their edges before the solve, as [`Self::solve_sheet_sketch`].
+    /// by the outer publication boundary or the file reader/writer.
     pub fn edit_sheet_sketch<T>(
         &mut self,
         design: &crate::Document,
-        model: Option<&crate::Model>,
         sketch: u64,
+        change: impl FnOnce(&mut Sketch) -> Result<T>,
+    ) -> Result<(T, SolvedSheetSketch)> {
+        self.edit_record(design, sketch, false, change)
+    }
+
+    /// [`Self::edit_sheet_sketch`] keeping what [`Self::solve_followed_sketch`] solves: the record's links
+    /// where the model has their edges now.
+    pub fn follow_sheet_sketch(&mut self, design: &crate::Document, sketch: u64, followed: Sketch) -> Result<SolvedSheetSketch> {
+        let follow = |held: &mut Sketch| {
+            *held = followed;
+            Ok(())
+        };
+        self.edit_record(design, sketch, true, follow).map(|((), solved)| solved)
+    }
+
+    fn edit_record<T>(
+        &mut self,
+        design: &crate::Document,
+        sketch: u64,
+        followed: bool,
         change: impl FnOnce(&mut Sketch) -> Result<T>,
     ) -> Result<(T, SolvedSheetSketch)> {
         self.validate_structure()?;
@@ -487,7 +511,7 @@ impl Drawing {
         if let Some(file) = &self.newer_file {
             file.check_sketch_budget(records())?;
         }
-        let solved = solve_record(design, model, self, &original, candidate)?;
+        let solved = solve_record(design, self, &original, candidate, followed)?;
         // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
         solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
@@ -504,27 +528,20 @@ impl Drawing {
     }
 }
 
+/// `candidate`, a changed copy of record `original`, checked and solved. `followed`: only its links moved,
+/// to their edges, so the solve walks from the stored state, as a model sketch's does after its links
+/// moved; an edit solves from where the edit put things.
 fn solve_record(
     design: &crate::Document,
-    model: Option<&crate::Model>,
     owner: &Drawing,
     original: &SheetSketch,
     mut candidate: SheetSketch,
+    followed: bool,
 ) -> Result<SolvedSheetSketch> {
     // Only the candidate is admitted before the solver sees its input-derived
     // indices. No link/pattern/offset or 3D path bypasses the existing checks.
     check_payload(&candidate)?;
-    // A view sketch's links follow the model first. Only when the record is otherwise as stored
-    // does the solve walk from the stored state, as a model sketch's does after its links moved;
-    // an edit solves from where the edit put things.
-    let unedited = candidate.sketch == original.sketch;
-    let links = match (candidate.owner, model) {
-        (Owner::View(view), Some(model)) if !candidate.sketch.links.is_empty() => {
-            design.refresh_view_links(model, owner, view, &mut candidate.sketch)?
-        }
-        _ => Vec::new(),
-    };
-    let moved_from = (unedited && !links.is_empty()).then_some(&original.sketch);
+    let moved_from = followed.then_some(&original.sketch);
     let names = parameter_names(&candidate.sketch)?;
     let mut values = if names.is_empty() {
         std::collections::BTreeMap::new()
@@ -562,18 +579,12 @@ fn solve_record(
     require(report.keeps_orientation(), || report.failure(|conflicts| format!("sheet sketch edit would conflict with {conflicts}")))?;
     check_budget(std::iter::once(&candidate))?;
     check_payload(&candidate)?;
-    solved_record(owner, original, candidate.sketch, report, links)
+    solved_record(owner, original, candidate.sketch, report)
 }
 
-fn solved_record(
-    owner: &Drawing,
-    original: &SheetSketch,
-    sketch: Sketch,
-    report: solidcraft_sketch::SolveReport,
-    links: Vec<ViewLinkState>,
-) -> Result<SolvedSheetSketch> {
+fn solved_record(owner: &Drawing, original: &SheetSketch, sketch: Sketch, report: solidcraft_sketch::SolveReport) -> Result<SolvedSheetSketch> {
     let sheet = owner.sketch_sheet(original).ok_or_else(|| invalid("its owner is not in this drawing"))?;
-    Ok(SolvedSheetSketch { drawing: owner.id, sheet, id: original.id, sketch, report, links })
+    Ok(SolvedSheetSketch { drawing: owner.id, sheet, id: original.id, sketch, report })
 }
 
 /// Names are collected after record admission, with cumulative expression work

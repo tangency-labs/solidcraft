@@ -7495,7 +7495,7 @@ fn sheet_drag_frame(s: &mut Session, p: &Value, cmd: &str, from: Vec2, to: Vec2)
     let entry = sketch_store::sheet_target(s, p, cmd)?;
     let last = match s.sheet_sketch_drag() {
         Some(last) => last.clone(),
-        None => std::sync::Arc::new(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, None, entry.sketch)?),
+        None => std::sync::Arc::new(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?),
     };
     let mut sk = last.sketch.clone();
     let guard = super::sketch_group::GroupGuard::new(&sk);
@@ -7531,7 +7531,7 @@ fn sheet_drag_end(s: &mut Session, p: &Value, cmd: &str, cancel: bool) -> Result
         }
         constraint = drag_constraint(s, p, cmd)?;
     }
-    let sketch = Some(solve_info(&s.drawing(cmd)?.solve_sheet_sketch(&s.doc, None, entry.sketch)?.report));
+    let sketch = Some(solve_info(&s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?.report));
     reply(cmd, DragEndResult { constraint, sketch, param_warnings: Vec::new() })
 }
 
@@ -7687,7 +7687,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, None, entry.sketch)?;
+        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,

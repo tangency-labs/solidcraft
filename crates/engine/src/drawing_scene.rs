@@ -1391,7 +1391,7 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
         .and_then(|view| drawing.resolve_view(view).ok().map(|resolved| resolved.line_group.value))
         .or_else(|| paper.and_then(|on| on.line_group))
         .unwrap_or(drawing.line_group);
-    let result = drawing.solve_sheet_sketch(&s.doc, None, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
+    let result = drawing.solve_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
         sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))
     });
     match result {
@@ -1446,7 +1446,7 @@ pub fn sketch_world(s: &Session, drawing: u64, sketch: u64) -> Arc<ModelState> {
     let mut world = ModelState::default();
     let solved = match live {
         Some(live) => Ok(live.as_ref().clone()),
-        None => d.solve_sheet_sketch(&s.doc, None, sketch),
+        None => d.solve_sheet_sketch(&s.doc, sketch),
     };
     if let Ok(solved) = solved {
         world.sketches.push(Arc::new(SolvedSketch {
