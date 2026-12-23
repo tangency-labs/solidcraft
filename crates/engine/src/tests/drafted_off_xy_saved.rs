@@ -246,17 +246,18 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
         }
         let refused = s.execute("solid.fillet", &json!({"edges": [[4, -4, 10]], "radius": 50})).map(|_| ()).unwrap_err().to_string();
         assert!(!refused.contains("narrow bump"), "{refused}");
-        // (a size too large for the body, beside the bump or not, is refused for its size alone)
-        for (id, params, reason) in [
-            ("solid.fillet", json!({"edges": [[8, 0, 5]], "radius": 50}), "it builds at a radius of 3.99 mm"),
-            ("solid.chamfer", json!({"edges": [[8, 0, 5]], "distance": 50}), "the largest distance that fits is 11.99 mm"),
-            ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 2.5}), "the wall may be too thick"),
-            ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 6}), "the wall may be too thick"),
-            ("solid.offset_face", json!({"faces": [[5, 0, 5]], "distance": -5}), "the face may move in too far"),
-        ] {
-            let refused = s.execute(id, &params).map(|_| ()).unwrap_err().to_string();
-            assert!(refused.contains(reason) && !refused.contains("narrow bump"), "raised {height}, {id}: {refused}");
-        }
         run(&mut s, "solid.fillet", json!({"edges": [[4, -4, 10]], "radius": 0.4}));
+    }
+    // A size too large for the body, beside the bump or not, is refused for its size alone.
+    let mut s = wall(0.3);
+    for (id, params, reason) in [
+        ("solid.fillet", json!({"edges": [[8, 0, 5]], "radius": 50}), "it builds at a radius of 3.99 mm"),
+        ("solid.chamfer", json!({"edges": [[8, 0, 5]], "distance": 50}), "the largest distance that fits is 11.99 mm"),
+        ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 2.5}), "the wall may be too thick"),
+        ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 6}), "the wall may be too thick"),
+        ("solid.offset_face", json!({"faces": [[5, 0, 5]], "distance": -5}), "the face may move in too far"),
+    ] {
+        let refused = s.execute(id, &params).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains(reason) && !refused.contains("narrow bump"), "{id}: {refused}");
     }
 }

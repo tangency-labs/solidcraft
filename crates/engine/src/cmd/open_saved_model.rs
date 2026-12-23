@@ -26,6 +26,7 @@
 //! differs between builds and operating systems stays far inside the tolerances.
 
 use cad_geom::det::DetMath;
+use cad_geom::narrow_bump::{Along, FlatSide};
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
@@ -534,11 +535,12 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
 }
 
 /// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
-/// its plane by more than `tol` in between ([`strays`]).
+/// its plane by more than `tol` in between ([`FlatSide::left_by`]). A face whose net is not read
+/// cannot tell.
 fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
     let plane = |f: usize| match solidcraft_kernel::face_surface_kind(a.body, f) {
         solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
-            Some((normal.vec(), [point.x, point.y, point.z]))
+            Some(FlatSide { normal: normal.vec().into(), point: point.into() })
         }
         _ => None,
     };
@@ -546,32 +548,12 @@ fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
     (0..b.members).filter(|f| !analytic(b.body, *f)).any(|f| {
         let Some(marks) = b.samples.get(f).filter(|marks| !marks.is_empty()) else { return false };
         // The flat face it was: every edge point of the spline is on it.
-        let was = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]).find_map(|m| {
-            let (n, o) = plane(m)?;
-            let off = move |p: [f64; 3]| ((p[0] - o[0]) * n.x + (p[1] - o[1]) * n.y + (p[2] - o[2]) * n.z).abs();
-            marks.iter().all(|p| off(*p) <= near).then_some(off)
-        });
-        was.is_some_and(|off| strays(b, f, off, near))
-    })
-}
-
-/// Whether spline face `f` of `on`'s body has a point farther than `near` by `off`, its distance
-/// from a plane. Looked at in each knot span at one more place along u and v than the degree: a
-/// polynomial that is 0 at that many places is 0 all along, so no bump lies between them, however
-/// narrow. A face whose net is not read cannot tell.
-fn strays(on: &Target, f: usize, off: impl Fn([f64; 3]) -> f64, near: f64) -> bool {
-    let Ok(net) = solidcraft_kernel::nets::face_net(on.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
-    let [us, vs] = [0, 1].map(|k| {
-        let [lo, hi] = net.domain[k];
-        let n = net.degree[k] + 1;
-        let spans = net.knots[k].windows(2).map(|w| [w[0].max(lo), w[1].min(hi)]).filter(|[x, y]| y > x);
-        spans.flat_map(|[x, y]| (0..n).map(move |i| x + (y - x) * (i as f64 + 0.5) / n as f64)).collect::<Vec<f64>>()
-    });
-    us.iter().any(|u| {
-        vs.iter().any(|v| {
-            // (only what lies inside the face's loops is the face)
-            on.query.face_point(f, [*u, *v]).is_some_and(|p| off([p.x, p.y, p.z]) > near && on.query.face_contains(f, p, near))
-        })
+        let mut beside = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]);
+        let Some(was) = beside.find_map(|m| plane(m).filter(|was| was.holds(marks, near))) else { return false };
+        let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
+        let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
+        // (only what lies inside the face's loops is the face)
+        was.left_by(along, near, |uv| b.query.face_point(f, uv).map(Into::into), |p| b.query.face_contains(f, p.into(), near))
     })
 }
 
