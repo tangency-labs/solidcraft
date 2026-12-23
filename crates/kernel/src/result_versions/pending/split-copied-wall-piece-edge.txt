@@ -1,0 +1,1 @@
+split: a construction plane or axis a split uses finds an edge named on a piece of a pattern copy's round wall when that wall is whole again, where the name was lost before (#9267)

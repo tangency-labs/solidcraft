@@ -795,6 +795,7 @@ fn state() -> FilletExecutive<Handle> {
             global_merge: false,
             trimming: false,
             classification: false,
+            keep_in_fills: false,
         },
         error: ErrorInfo::default(),
         intersector: TopologyIntersector::new(None, None, 1e-5, 0.5),
@@ -815,8 +816,10 @@ fn state() -> FilletExecutive<Handle> {
         overflow_first: false,
         classify_only: false,
         roll_over_pass: false,
+        seam_split: false,
         concave_overflow_trim: true,
         keep_edges: true,
+        split_ends_at_notches: false,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -830,6 +833,8 @@ fn state() -> FilletExecutive<Handle> {
         fit_setback: -1.0,
         rollover_adjusting: false,
         rail_retry: None,
+        polygons_at_their_limit: false,
+        polygons_near_their_limit: false,
     }
 }
 
