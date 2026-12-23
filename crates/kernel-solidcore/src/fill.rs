@@ -15,7 +15,7 @@
 //! (`solidcraft_geom::linkage`).
 
 use cad_geom::det::DetMath;
-use cad_geom::flat_loop::{FlatLoop, holed_outlines};
+use cad_geom::flat_loop::{FlatLoop, LoopOutline, draw, holed_outlines};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
@@ -887,22 +887,24 @@ pub(crate) fn holed_loops(body: &Body, loops: &[Vec<usize>]) -> Result<Vec<Holed
         return Ok(Vec::new());
     }
     let record = crate::native::brep_record(body)?;
-    // An imported edge may lie off its plane by the tolerance it states.
-    let tolerance = loops.iter().flatten().filter_map(|&e| record.edges.get(e)).map(|e| e.tolerance).fold(planarity_tolerance(body), f64::max);
     let mut chains = Vec::new();
     let mut flats = Vec::new();
     for (index, edges) in loops.iter().enumerate() {
+        // An imported edge may lie off its plane by the tolerance it states.
+        let tolerance = edges.iter().filter_map(|&e| record.edges.get(e)).map(|e| e.tolerance).fold(planarity_tolerance(body), f64::max);
         let Ok(chain) = closed_chain(&record, edges.clone()) else { continue };
         let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(&record, e, forward)).collect::<Result<Vec<_>>>() else { continue };
-        let Some(flat) = flat_loop(&record, &chain, &mut sides, tolerance) else { continue };
+        let Some((flat, curves)) = flat_loop(&record, &chain, &mut sides, tolerance) else { continue };
+        let Some(drawn) = sides.iter_mut().map(|side| draw(&mut |t| side.point(t))).collect::<Option<Vec<_>>>() else { continue };
         chains.push((index, chain));
-        flats.push(flat);
+        flats.push(LoopOutline { flat, curves, drawn: drawn.concat() });
     }
     let mut out = Vec::new();
-    for group in holed_outlines(&flats, tolerance) {
-        let (Some((index, chain)), Some(surface)) = (chains.get(group.outline), flats.get(group.outline).and_then(|f| f.0.surface())) else {
-            continue;
-        };
+    for group in holed_outlines(&flats) {
+        let (Some((index, chain)), Some(outline)) = (chains.get(group.outline), flats.get(group.outline)) else { continue };
+        let Some(surface) = outline.flat.surface() else { continue };
+        let holes = group.holes.iter().filter_map(|&(hole, _)| flats.get(hole));
+        let tolerance = holes.map(|h| h.flat.tolerance()).fold(outline.flat.tolerance(), f64::max);
         let mut made = HoledLoop { loops: vec![*index], chain: chain.clone(), lengths: vec![chain.len()], surface, tolerance };
         for (hole, turn) in group.holes {
             let Some((index, chain)) = chains.get(hole) else { continue };

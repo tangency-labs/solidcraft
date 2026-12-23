@@ -15,6 +15,8 @@ pub struct FlatLoop {
     mean: Vec3,
     /// The plane's unit normal, about which the loop runs counter-clockwise.
     normal: Vec3,
+    /// How far the loop may lie from its plane.
+    tol: f64,
 }
 
 impl FlatLoop {
@@ -35,7 +37,14 @@ impl FlatLoop {
             points,
             mean,
             normal,
+            tol,
         })
+    }
+
+    /// How far the loop may lie from its plane, as [`through`](Self::through) was given it.
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        self.tol
     }
 
     /// The loop's plane, its natural normal the one the loop runs counter-clockwise about.
@@ -51,37 +60,123 @@ impl FlatLoop {
             v_axis: arr(n.cross(u)),
         })
     }
+}
 
-    /// Twice the area the points' polygon encloses.
-    fn double_area(&self) -> f64 {
-        area_vector(&self.points, self.mean).dot(self.normal)
+/// A flat loop with what tells which loops lie in it.
+#[derive(Clone, Debug)]
+pub struct LoopOutline<'a> {
+    /// The loop.
+    pub flat: FlatLoop,
+    /// Its curves.
+    pub curves: Vec<&'a Curve>,
+    /// The loop drawn as a polygon, in the loop's order ([`draw`]).
+    pub drawn: Vec<Vec3>,
+}
+
+/// The part of a curve that `point` runs along, `t` from 0 to 1, as a polygon that stays within
+/// about 10⁻⁵ of the curve's own size of it; its end is left out. `None` where the curve gives no
+/// point.
+///
+/// Sixteen pieces are halved until the curve's middle in each is that near the chord's, at most
+/// ten times.
+#[must_use]
+pub fn draw(point: &mut dyn FnMut(f64) -> Option<Vec3>) -> Option<Vec<Vec3>> {
+    const PIECES: u32 = 16;
+    const HALVINGS: u32 = 10;
+    let mut coarse = Vec::new();
+    for k in 0..=PIECES {
+        let t = f64::from(k) / f64::from(PIECES);
+        coarse.push((t, point(t)?));
     }
-
-    /// The smallest box round the points, its low and high corners.
-    fn bounds(&self) -> (Vec3, Vec3) {
-        self.points
-            .iter()
-            .fold((self.mean, self.mean), |(l, h), p| (l.min(*p), h.max(*p)))
-    }
-
-    /// Whether `p`, a point of the loop's plane, is inside the points' polygon: a ray from it in
-    /// the plane crosses the polygon an odd number of times.
-    fn encloses(&self, p: Vec3) -> bool {
-        let n = self.normal;
-        let across = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        let Some(u) = across.cross(n).normalized() else {
-            return false;
-        };
-        let v = n.cross(u);
-        let at = |q: Vec3| ((q - p).dot(u), (q - p).dot(v));
-        let mut inside = false;
-        for (a, z) in self.points.iter().zip(self.points.iter().cycle().skip(1)) {
-            let ((ax, ay), (zx, zy)) = (at(*a), at(*z));
-            if (ay > 0.0) != (zy > 0.0) && ax + (zx - ax) * ay / (ay - zy) > 0.0 {
-                inside = !inside;
+    let (_, first) = *coarse.first()?;
+    let (low, high) = coarse
+        .iter()
+        .fold((first, first), |(l, h), (_, p)| (l.min(*p), h.max(*p)));
+    let near = (high - low).len() * 1e-5;
+    let mut out = Vec::new();
+    for (&a, &z) in coarse.iter().zip(coarse.iter().skip(1)) {
+        let mut left = vec![(a, z, 0)];
+        while let Some((a, z, depth)) = left.pop() {
+            let t = (a.0 + z.0) * 0.5;
+            let middle = (t, point(t)?);
+            if depth >= HALVINGS || (middle.1 - (a.1 + z.1) * 0.5).len() <= near {
+                out.push(a.1);
+            } else {
+                left.push((middle, z, depth + 1));
+                left.push((a, middle, depth + 1));
             }
         }
-        inside
+    }
+    Some(out)
+}
+
+/// A polygon in the coordinates of its loop's plane.
+struct Polygon {
+    corners: Vec<[f64; 2]>,
+}
+
+impl Polygon {
+    fn sides(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+        let next = self.corners.iter().cycle().skip(1);
+        self.corners.iter().zip(next).map(|(a, z)| (*a, *z))
+    }
+
+    /// Where the polygon crosses the line at height `y`, in order.
+    fn crossings(&self, y: f64) -> Vec<f64> {
+        let mut at: Vec<f64> = self
+            .sides()
+            .filter(|(a, z)| (a[1] > y) != (z[1] > y))
+            .map(|(a, z)| a[0] + (z[0] - a[0]) * (y - a[1]) / (z[1] - a[1]))
+            .collect();
+        at.sort_by(f64::total_cmp);
+        at
+    }
+
+    fn contains(&self, p: [f64; 2]) -> bool {
+        self.crossings(p[1]).iter().filter(|x| **x > p[0]).count() % 2 == 1
+    }
+
+    /// How near the polygon comes to `p`, squared.
+    fn distance_squared(&self, p: [f64; 2]) -> f64 {
+        self.sides()
+            .map(|(a, z)| {
+                let (dx, dy) = (z[0] - a[0], z[1] - a[1]);
+                let (x, y) = (p[0] - a[0], p[1] - a[1]);
+                let length = dx * dx + dy * dy;
+                let t = if length > 0.0 {
+                    ((x * dx + y * dy) / length).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (x, y) = (x - t * dx, y - t * dy);
+                x * x + y * y
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// A point well inside the polygon: of the middles of its stretches at some heights, the one
+    /// farthest from it.
+    fn deep_inside(&self) -> Option<[f64; 2]> {
+        const HEIGHTS: u32 = 15;
+        let (low, high) = self
+            .corners
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| {
+                (l.min(c[1]), h.max(c[1]))
+            });
+        let mut best: Option<(f64, [f64; 2])> = None;
+        for k in 1..=HEIGHTS {
+            let y = low + (high - low) * f64::from(k) / f64::from(HEIGHTS + 1);
+            let mut crossings = self.crossings(y).into_iter();
+            while let (Some(a), Some(z)) = (crossings.next(), crossings.next()) {
+                let p = [(a + z) * 0.5, y];
+                let far = self.distance_squared(p);
+                if best.is_none_or(|(b, _)| far > b) {
+                    best = Some((far, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     }
 }
 
@@ -95,39 +190,49 @@ pub struct HoledOutline {
     pub holes: Vec<(usize, bool)>,
 }
 
-/// Which of `loops` (each with its curves; none crosses another) bound one flat face together:
-/// an outline and the loops straight inside it in its plane, within `tol`. A loop in a hole of
+/// Which of `loops` (none crosses another) bound one flat face together: an outline and the loops
+/// straight inside it in its plane, within the larger tolerance of the two. A loop in a hole of
 /// that face is the outline of a face of its own, with or without holes (a pin in a bore). A
 /// loop with none inside or round it is in no answer.
 #[must_use]
-pub fn holed_outlines(loops: &[(FlatLoop, Vec<&Curve>)], tol: f64) -> Vec<HoledOutline> {
+pub fn holed_outlines(loops: &[LoopOutline<'_>]) -> Vec<HoledOutline> {
     if loops.len() < 2 {
         return Vec::new();
     }
-    let sizes: Vec<(f64, (Vec3, Vec3))> = loops
+    let sizes: Vec<(f64, Vec3, Vec3)> = loops
         .iter()
-        .map(|(l, _)| (l.double_area(), l.bounds()))
+        .map(|l| {
+            let (mean, normal) = (l.flat.mean, l.flat.normal);
+            let area = area_vector(&l.drawn, mean).dot(normal);
+            let (low, high) = l
+                .drawn
+                .iter()
+                .fold((mean, mean), |(l, h), p| (l.min(*p), h.max(*p)));
+            (area, low, high)
+        })
         .collect();
+    // Two loops that do not cross are one inside the other or apart, whole. So a point well inside
+    // the smaller one says which, where a point on it can be too near the other to tell (the rims
+    // of a thin tube).
     let within = |i: usize, j: usize| {
-        let (Some((a, curves)), Some((z, _))) = (loops.get(i), loops.get(j)) else {
+        let (Some(a), Some(z)) = (loops.get(i), loops.get(j)) else {
             return false;
         };
-        let (Some((small, (al, ah))), Some((large, (zl, zh)))) = (sizes.get(i), sizes.get(j))
-        else {
+        let (Some((small, al, ah)), Some((large, zl, zh))) = (sizes.get(i), sizes.get(j)) else {
             return false;
         };
+        let tol = a.flat.tol.max(z.flat.tol);
         let apart = [
             (al.x, ah.x, zl.x, zh.x),
             (al.y, ah.y, zl.y, zh.y),
             (al.z, ah.z, zl.z, zh.z),
         ];
-        // The loops do not cross, so most of a loop's points in another is all of it.
         small < large
             && apart
                 .iter()
                 .all(|&(lo, hi, l, h)| lo <= h + tol && hi >= l - tol)
-            && lies_flat(curves, &a.points, z.mean, z.normal, tol)
-            && a.points.iter().filter(|p| z.encloses(**p)).count() * 2 > a.points.len()
+            && lies_flat(&a.curves, &a.flat.points, z.flat.mean, z.flat.normal, tol)
+            && encloses(&z.flat, &z.drawn, &a.drawn)
     };
     let around: Vec<Vec<usize>> = (0..loops.len())
         .map(|i| {
@@ -137,7 +242,7 @@ pub fn holed_outlines(loops: &[(FlatLoop, Vec<&Curve>)], tol: f64) -> Vec<HoledO
         })
         .collect();
     let mut out = Vec::new();
-    for (outline, ((flat, _), outside)) in loops.iter().zip(&around).enumerate() {
+    for (outline, (l, outside)) in loops.iter().zip(&around).enumerate() {
         if outside.len() % 2 == 1 {
             continue;
         }
@@ -146,13 +251,34 @@ pub fn holed_outlines(loops: &[(FlatLoop, Vec<&Curve>)], tol: f64) -> Vec<HoledO
             .zip(&around)
             .enumerate()
             .filter(|(_, (_, a))| a.len() == outside.len() + 1 && a.contains(&outline))
-            .map(|(k, ((hole, _), _))| (k, hole.normal.dot(flat.normal) > 0.0))
+            .map(|(k, (hole, _))| (k, hole.flat.normal.dot(l.flat.normal) > 0.0))
             .collect();
         if !holes.is_empty() || !outside.is_empty() {
             out.push(HoledOutline { outline, holes });
         }
     }
     out
+}
+
+/// Whether the polygon `inner` lies inside `outer`, neither crossing the other, both in the plane
+/// of `flat`.
+fn encloses(flat: &FlatLoop, outer: &[Vec3], inner: &[Vec3]) -> bool {
+    let n = flat.normal;
+    let across = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let Some(u) = across.cross(n).normalized() else {
+        return false;
+    };
+    let v = n.cross(u);
+    let polygon = |points: &[Vec3]| Polygon {
+        corners: points
+            .iter()
+            .map(|p| [(*p - flat.mean).dot(u), (*p - flat.mean).dot(v)])
+            .collect(),
+    };
+    let outer = polygon(outer);
+    polygon(inner)
+        .deep_inside()
+        .is_some_and(|p| outer.contains(p))
 }
 
 /// Twice the vector area of the closed polygon `points`, taken about `mean`.
@@ -220,6 +346,7 @@ fn conic_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::det;
 
     /// A square of half side `r` about (`x`, 0, `z`), counter-clockwise seen from above unless
     /// `back`, as one closed polyline.
@@ -236,9 +363,76 @@ mod tests {
     fn groups(squares: &[(Vec<Vec3>, Curve)]) -> Vec<HoledOutline> {
         let loops: Vec<_> = squares
             .iter()
-            .map(|(p, c)| (FlatLoop::through(p.clone(), &[c], 1e-6).unwrap(), vec![c]))
+            .map(|(p, c)| LoopOutline {
+                flat: FlatLoop::through(p.clone(), &[c], 1e-6).unwrap(),
+                curves: vec![c],
+                drawn: p.clone(),
+            })
             .collect();
-        holed_outlines(&loops, 1e-6)
+        holed_outlines(&loops)
+    }
+
+    /// The circle of radius `r` about the z axis at height `z`, from the angle `seam`.
+    fn circle(r: f64, z: f64, seam: f64) -> (Curve, impl Fn(f64) -> Option<Vec3>) {
+        let at = move |t: f64| {
+            let a = seam + std::f64::consts::TAU * t;
+            Some(Vec3::new(r * det::cos(a), r * det::sin(a), z))
+        };
+        let frame = Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        (Curve::Circle { frame, radius: r }, at)
+    }
+
+    /// The rims of a tube whose wall is a 10⁻⁴ of its radius, the inner one's seam turned.
+    #[test]
+    fn a_thin_rings_rims_bound_one_face_wherever_their_seams_are() {
+        for seam in [0.0, 0.1, 0.19634954084936207, 1.0, 3.0] {
+            let rims = [circle(10.0, 0.0, 0.0), circle(9.999, 0.0, seam)];
+            let loops: Vec<_> = rims
+                .iter()
+                .map(|(c, at)| {
+                    let points = (0..16).map(|k| at(f64::from(k) / 16.0).unwrap()).collect();
+                    LoopOutline {
+                        flat: FlatLoop::through(points, &[c], 1e-6).unwrap(),
+                        curves: vec![c],
+                        drawn: draw(&mut |t| at(t)).unwrap(),
+                    }
+                })
+                .collect();
+            let want = HoledOutline {
+                outline: 0,
+                holes: vec![(1, true)],
+            };
+            assert_eq!(holed_outlines(&loops), [want], "seam {seam}");
+        }
+    }
+
+    /// A loose loop elsewhere does not bring a square 0.05 above the outline into its plane; the
+    /// square's own tolerance does.
+    #[test]
+    fn a_loop_is_compared_within_its_own_tolerance() {
+        let squares = [
+            square(0.0, 0.0, 10.0, false),
+            square(0.0, 0.05, 2.0, false),
+            square(40.0, 0.0, 2.0, false),
+        ];
+        let found = |tols: [f64; 3]| {
+            let loops: Vec<_> = squares
+                .iter()
+                .zip(tols)
+                .map(|((p, c), tol)| LoopOutline {
+                    flat: FlatLoop::through(p.clone(), &[c], tol).unwrap(),
+                    curves: vec![c],
+                    drawn: p.clone(),
+                })
+                .collect();
+            holed_outlines(&loops).len()
+        };
+        assert_eq!(found([1e-6, 1e-6, 0.1]), 0);
+        assert_eq!(found([1e-6, 0.1, 1e-6]), 1);
     }
 
     #[test]

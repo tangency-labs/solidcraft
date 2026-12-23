@@ -1024,7 +1024,7 @@ mod tests {
 
     /// A point inside face `f`, off its edges: the middle of its largest display triangle.
     fn on_face(body: &Body, f: usize) -> Vec3 {
-        let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3)).unwrap();
+        let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-4)).unwrap();
         let of = m.triangles.iter().zip(&m.tri_face).filter(|(_, g)| **g as usize == f).filter_map(|(t, _)| m.tri(t));
         let [a, b, c] = of.max_by(|x, y| (x[1] - x[0]).cross(x[2] - x[0]).len().total_cmp(&(y[1] - y[0]).cross(y[2] - y[0]).len())).unwrap();
         (a + b + c) / 3.0
@@ -1056,6 +1056,13 @@ mod tests {
         let tube = cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(0.0, 0.0, -1.0, 6.0, 12.0));
         comes_back(&tube, &[[8.0, 0.0, 0.0]], 2);
         comes_back(&cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(8.99, 0.0, -1.0, 1.0, 12.0)), &[[0.0, 0.0, 0.0]], 2);
+        // Round tubes with thin walls, the bore's seam turned from the outside's: the bore was read as
+        // outside the rim round it, and both were covered.
+        for (wall, turn) in [(1.8, 0.19635), (1.0, 0.1), (0.5, 1.0)] {
+            let core = transform(&bore(0.0, 0.0, -1.0, 100.0 - wall, 32.0), Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap();
+            let tube = cut(&bore(0.0, 0.0, 0.0, 100.0, 30.0), &core);
+            comes_back(&tube, &[[100.0 - wall / 2.0, 0.0, 0.0]], 2);
+        }
         // Turned about x by the angle whose cosine is 0.8, and away from the origin.
         let turned = transform(&plate, Vec3::ZERO, Vec3::ZERO, Vec3::X, (0.6_f64).det_asin()).unwrap();
         let away = transform(&turned, Vec3::new(100.0, 200.0, 300.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
