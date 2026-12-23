@@ -137,7 +137,7 @@ impl Kind {
         Some(match ext.as_str() {
             e if solidcraft_engine::io::DESIGN_EXTS.contains(&e) => Kind::Design,
             "step" | "stp" => Kind::Step,
-            "stl" | "3mf" | "obj" | "glb" | "gltf" => Kind::Mesh,
+            "stl" | "3mf" | "obj" | "osd" | "glb" | "gltf" => Kind::Mesh,
             _ => return None,
         })
     }
@@ -1368,6 +1368,11 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprutcam_drawings_are_mesh_parts() {
+        assert_eq!(Kind::of(Path::new("Quill.OSD")), Some(Kind::Mesh));
+    }
 
     /// A folder of parts: two designs, a STEP file, a subfolder, and files the library leaves out.
     fn parts(dir: &Path) {
