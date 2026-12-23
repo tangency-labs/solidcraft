@@ -606,12 +606,11 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
                 // A face that turns back over its own side (a tangent's overshoot) draws the
                 // nearest points off that side, and the bound over them is far past the gap: a
                 // side it would refuse is measured along the face's side itself.
-                if bound.is_none_or(|g| 2.0 * g > MAX_TOLERANCE) {
-                    if let Some(side) =
+                if bound.is_none_or(|g| 2.0 * g > MAX_TOLERANCE)
+                    && let Some(side) =
                         smlib.curve_face_side_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?
-                    {
-                        bound = Some(bound.map_or(side, |g| g.min(side)));
-                    }
+                {
+                    bound = Some(bound.map_or(side, |g| g.min(side)));
                 }
                 gap = gap.max(proved_or_refused(&c.label, bound)?);
             }
