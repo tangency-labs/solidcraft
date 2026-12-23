@@ -1225,7 +1225,7 @@ fn many_sided(sides: usize) -> Session {
     let points: Vec<Value> = (0..sides)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / sides as f64;
-            json!([100.0 * a.cos(), 100.0 * a.sin()])
+            json!([100.0 * a.det_cos(), 100.0 * a.det_sin()])
         })
         .collect();
     let mut s = Session::default();
@@ -1258,7 +1258,7 @@ fn a_picked_face_of_too_many_edges_names_the_count_and_the_limit() {
     }
     // One picked edge whose tangent chain (the sides turn by 0.36°) is the whole rim.
     let side = std::f64::consts::PI / 1001.0;
-    let edge = json!([[100.0 * side.cos() * side.cos(), 100.0 * side.cos() * side.sin(), 5]]);
+    let edge = json!([[100.0 * side.det_cos() * side.det_cos(), 100.0 * side.det_cos() * side.det_sin(), 5]]);
     let e = s.execute("solid.fillet", &json!({"edges": edge, "radius": 0.5, "type": "chord"})).unwrap_err().to_string();
     assert!(e.contains("this blend has 1001 edges on one body") && e.contains("tangent_chain: false"), "a chain: {e}");
     let mut s = many_sided(501);
