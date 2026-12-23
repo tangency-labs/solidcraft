@@ -854,10 +854,12 @@ fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_fa
     let names: Vec<String> = (0..200).map(|i| format!("Family {i:03}")).collect();
     let options: Vec<_> = names.iter().map(|name| SearchOption { value: name, label: name, handle: None }).collect();
     let mut filter = String::new();
+    let widget = std::cell::Cell::new(egui::Id::NULL);
     let painter = std::cell::RefCell::new(CountingPainter { painted: Vec::new(), prefetched: Vec::new(), accept_even: true });
     let mut draw = |ui: &mut Ui| {
         ui.set_width(300.0);
         row(ui, "Font", |ui| {
+            widget.set(ui.make_persistent_id(egui::IdSalt::new("lazy_fonts")));
             let mut p = painter.borrow_mut();
             searchable_dropdown_with_painter(ui, "lazy_fonts", "Family 000", &mut filter, &options, None, None, &mut *p);
         });
@@ -870,15 +872,20 @@ fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_fa
     frame(&ctx, pointer(at, false), &mut draw);
     painter.borrow_mut().painted.clear();
     painter.borrow_mut().prefetched.clear();
-    let output = raw_frame(
-        &ctx,
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
-            focused: true,
-            ..Default::default()
-        },
-        |ui| scope(ui, &mut draw),
-    );
+    let mut output = egui::FullOutput::default();
+    for _ in 0..3 {
+        painter.borrow_mut().painted.clear();
+        painter.borrow_mut().prefetched.clear();
+        output = raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| scope(ui, &mut draw),
+        );
+    }
     let painter = painter.borrow();
     assert!(
         !painter.painted.is_empty() && painter.painted.len() < 25,
@@ -897,8 +904,12 @@ fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_fa
     assert!(fallback_texts.iter().any(|t| t == "Family 001"), "rows where paint_row returns false must fall back to UI text");
     assert!(!fallback_texts.iter().any(|t| t == "Family 010"), "rows where paint_row returns true must not double-paint UI text");
     // A painted dropdown widens its popup to `form_card_width` even inside a narrow control column.
-    let max_x = output.shapes.iter().map(|clipped| clipped.clip_rect.width()).fold(0.0_f32, f32::max);
-    assert!(max_x >= solidcraft_theme::Tokens::get().form_card_width - 1.0, "font dropdown popup should widen to readable width: {max_x}");
+    let popup = ctx.read_response(widget.get().with("popup")).expect("font dropdown popup rect").rect;
+    assert!(
+        popup.width() >= solidcraft_theme::Tokens::get().form_card_width - 1.0,
+        "font dropdown popup should widen to readable width: {}",
+        popup.width()
+    );
 }
 
 #[test]

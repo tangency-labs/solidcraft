@@ -146,6 +146,7 @@ impl AtlasConfig {
 pub(crate) struct RasterizedPreview {
     pub(crate) width_px: usize,
     pub(crate) height_px: usize,
+    pub(crate) truncated: bool,
     pub(crate) pixels: Vec<Color32>,
 }
 
@@ -153,6 +154,7 @@ struct AtlasSlot {
     key: Option<PreviewKey>,
     width_px: usize,
     height_px: usize,
+    truncated: bool,
     last_used: u64,
 }
 
@@ -178,6 +180,9 @@ struct WorkerShared {
     pending: Vec<WorkerJob>,
     active: Option<(u64, PreviewKey)>,
     completed: std::collections::VecDeque<WorkerResult>,
+    /// Held only while jobs are queued or running; cleared before sleeping so the worker never
+    /// creates a reference cycle with `egui::Context` (whose `data` owns `WorkerHandle`).
+    repaint_ctx: Option<Context>,
     closed: bool,
 }
 
@@ -188,19 +193,25 @@ struct WorkerHandle {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WorkerHandle {
-    fn spawn(ctx: Context) -> Option<Self> {
+    fn spawn() -> Option<Self> {
         let shared = Arc::new((
-            Mutex::new(WorkerShared { pending: Vec::new(), active: None, completed: std::collections::VecDeque::new(), closed: false }),
+            Mutex::new(WorkerShared {
+                pending: Vec::new(),
+                active: None,
+                completed: std::collections::VecDeque::new(),
+                repaint_ctx: None,
+                closed: false,
+            }),
             std::sync::Condvar::new(),
         ));
         let worker_shared = shared.clone();
         let spawned = std::thread::Builder::new().name("font-preview".into()).spawn(move || {
-            worker_loop(&worker_shared, &ctx);
+            worker_loop(&worker_shared);
         });
         spawned.ok().map(|_| Self { shared })
     }
 
-    fn replace_pending(&self, mut jobs: Vec<WorkerJob>) {
+    fn replace_pending(&self, mut jobs: Vec<WorkerJob>, ctx: Option<Context>) {
         if let Ok(mut state) = self.shared.0.lock() {
             if let Some((active_gen, active_key)) = &state.active {
                 jobs.retain(|job| !(job.generation == *active_gen && &job.key == active_key));
@@ -211,7 +222,12 @@ impl WorkerHandle {
                 jobs.retain(|job| !done.iter().any(|r| r.generation == job.generation && r.key == job.key));
             }
             state.pending = jobs;
-            if !state.pending.is_empty() {
+            if state.pending.is_empty() {
+                if state.active.is_none() {
+                    state.repaint_ctx = None;
+                }
+            } else {
+                state.repaint_ctx = ctx;
                 self.shared.1.notify_one();
             }
         }
@@ -236,17 +252,20 @@ impl Drop for WorkerHandle {
         if let Ok(mut state) = self.shared.0.lock() {
             state.closed = true;
             state.pending.clear();
+            state.repaint_ctx = None;
             self.shared.1.notify_one();
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar), ctx: &Context) {
+fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar)) {
     loop {
         let job = {
             let Ok(mut guard) = shared.0.lock() else { return };
             while !guard.closed && guard.pending.is_empty() {
+                // Never hold a `Context` reference while waiting.
+                guard.repaint_ctx = None;
                 let Ok(next) = shared.1.wait(guard) else { return };
                 guard = next;
             }
@@ -270,16 +289,17 @@ fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar), ctx: &Context
                 job.config.transfer(),
             )
         });
-        let notify = {
+        let repaint = {
             let Ok(mut guard) = shared.0.lock() else { return };
             guard.active = None;
             if guard.closed {
+                guard.repaint_ctx = None;
                 return;
             }
             guard.completed.push_back(WorkerResult { generation: job.generation, key: job.key, preview });
-            true
+            if guard.pending.is_empty() { guard.repaint_ctx.take() } else { guard.repaint_ctx.clone() }
         };
-        if notify {
+        if let Some(ctx) = repaint {
             ctx.request_repaint();
         }
     }
@@ -306,7 +326,7 @@ impl Default for FontPreviewState {
             generation: 0,
             tick: 0,
             texture: None,
-            slots: (0..ATLAS_SLOTS).map(|_| AtlasSlot { key: None, width_px: 0, height_px: 0, last_used: 0 }).collect(),
+            slots: (0..ATLAS_SLOTS).map(|_| AtlasSlot { key: None, width_px: 0, height_px: 0, truncated: false, last_used: 0 }).collect(),
             by_key: HashMap::new(),
             fallbacks: HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -329,12 +349,13 @@ impl FontPreviewState {
         self.fallbacks.clear();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.worker {
-            worker.replace_pending(Vec::new());
+            worker.replace_pending(Vec::new(), None);
         }
         for slot in &mut self.slots {
             slot.key = None;
             slot.width_px = 0;
             slot.height_px = 0;
+            slot.truncated = false;
             slot.last_used = 0;
         }
     }
@@ -382,6 +403,7 @@ impl FontPreviewState {
             slot.key = Some(key.clone());
             slot.width_px = copy_w;
             slot.height_px = copy_h;
+            slot.truncated = preview.truncated || preview.width_px > config.cell_w_px;
             slot.last_used = self.tick;
         }
         self.by_key.insert(key, slot_index);
@@ -417,7 +439,7 @@ impl FontPreviewState {
         }
     }
 
-    fn lookup_uv(&mut self, config: AtlasConfig, key: &PreviewKey) -> Option<(egui::TextureId, Rect, Vec2)> {
+    fn lookup_uv(&mut self, config: AtlasConfig, key: &PreviewKey) -> Option<(egui::TextureId, Rect, Vec2, bool)> {
         let &slot_index = self.by_key.get(key)?;
         self.tick = self.tick.wrapping_add(1);
         let slot = self.slots.get_mut(slot_index)?;
@@ -435,7 +457,7 @@ impl FontPreviewState {
         let y1 = (row * config.stride_y() + CELL_GUTTER + slot.height_px) as f32 / atlas_h as f32;
         let ppp = config.ppp();
         let size_pt = vec2(slot.width_px as f32 / ppp, slot.height_px as f32 / ppp);
-        Some((texture_id, Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), size_pt))
+        Some((texture_id, Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), size_pt, slot.truncated))
     }
 }
 
@@ -517,7 +539,7 @@ impl FontDropdownPreview {
         text: &str,
         source: PreviewSource,
         visible: bool,
-    ) -> Option<(egui::TextureId, Rect, Vec2)> {
+    ) -> Option<(egui::TextureId, Rect, Vec2, bool)> {
         let config = self.config?;
         let Ok(mut state) = self.state.lock() else { return None };
         if let Some(hit) = state.lookup_uv(config, &key) {
@@ -584,7 +606,7 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
             return SearchRowPaint::Fallback;
         };
         let sample = if static_sample.is_empty() { option.label } else { static_sample };
-        let Some((texture_id, uv, preview_size)) = self.resolve_or_enqueue(ui.ctx(), key, sample, source, true) else {
+        let Some((texture_id, uv, preview_size, raster_truncated)) = self.resolve_or_enqueue(ui.ctx(), key, sample, source, true) else {
             return SearchRowPaint::Fallback;
         };
         let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
@@ -615,7 +637,7 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
             let quad = Rect::from_min_size(min, preview_size);
             painter.image(texture_id, quad, uv, ink);
             cursor_x += preview_w;
-            let mut truncated = cursor_x > rect.right() + 0.5;
+            let mut truncated = raster_truncated || cursor_x > rect.right() + 0.5;
             if !suffix.is_empty() {
                 if cursor_x < rect.right() {
                     let suffix_w = ui.painter().layout_no_wrap(suffix.to_owned(), ui_font.clone(), ink).size().x;
@@ -632,7 +654,7 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
         let min = pos2(snap(rect.left()), quad_top);
         let quad = Rect::from_min_size(min, preview_size);
         painter.image(texture_id, quad, uv, ink);
-        if preview_w > rect.width() + 0.5 { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted }
+        if raster_truncated || preview_w > rect.width() + 0.5 { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted }
     }
 
     fn prefetch(&mut self, option: &crate::ui_kit::SearchOption<'_>) {
@@ -661,7 +683,7 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
             }
             let Ok(mut state) = self.state.lock() else { return };
             if state.worker.is_none() && !state.worker_failed {
-                match WorkerHandle::spawn(ctx.clone()) {
+                match WorkerHandle::spawn() {
                     Some(handle) => state.worker = Some(handle),
                     None => {
                         state.worker_failed = true;
@@ -682,7 +704,8 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
                 jobs.push(WorkerJob { generation, key, text, path, index, config });
             }
             if let Some(worker) = &state.worker {
-                worker.replace_pending(jobs);
+                let notify_ctx = (!jobs.is_empty()).then(|| ctx.clone());
+                worker.replace_pending(jobs, notify_ctx);
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -870,7 +893,7 @@ pub(crate) fn rasterize_preview(
             pixels.push(transfer.color_from_coverage(cov));
         }
     }
-    Some(RasterizedPreview { width_px: out_w, height_px: cell_h_px, pixels })
+    Some(RasterizedPreview { width_px: out_w, height_px: cell_h_px, truncated: overflow, pixels })
 }
 
 #[cfg(test)]
@@ -922,6 +945,7 @@ mod tests {
         let out =
             rasterize_preview(bytes, 0, "An Extraordinarily Long Font Family Name", 24.0, 100, 48, 1.0, FontColorTransferFunction::Off).unwrap();
         assert_eq!(out.width_px, 100);
+        assert!(out.truncated, "overflowed raster strip must record truncation for hover tooltip");
         // Rightmost column must be strongly faded compared to interior ink.
         let right_max = (0..out.height_px).map(|y| out.pixels[y * out.width_px + (out.width_px - 1)].a()).max().unwrap_or(0);
         assert!(right_max <= 40, "rightmost column should fade out, got alpha={right_max}");
@@ -960,7 +984,7 @@ mod tests {
             cell_h_px: 16,
         };
         state.ensure_config(config);
-        let dummy = || RasterizedPreview { width_px: 8, height_px: 8, pixels: vec![Color32::TRANSPARENT; 64] };
+        let dummy = || RasterizedPreview { width_px: 8, height_px: 8, truncated: false, pixels: vec![Color32::TRANSPARENT; 64] };
         for i in 0..ATLAS_SLOTS {
             state.insert_preview(&ctx, config, PreviewKey::Installed(format!("Font {i}")), dummy());
         }
