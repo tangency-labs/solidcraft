@@ -471,7 +471,7 @@ pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<P
         ua.dot(uc) > 0.0 && across <= sine && across * la.min(lc) <= zone
     };
     let mut found = false;
-    let mut kept: VecDeque<Point3> = VecDeque::with_capacity(polygon.len());
+    let mut kept: VecDeque<Point3> = VecDeque::new();
     // Each corner is added once and left out at most once.
     for corner in polygon {
         while let Some(b) = kept.back().copied() {
