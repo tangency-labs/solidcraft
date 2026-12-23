@@ -1313,6 +1313,39 @@ mod smlib {
         }
     }
 
+    /// #37063: a wall that parts two faces at their corner is refused with both faces and what
+    /// helps, as invalid input, which no certified run repeats. A thinner wall is tried only
+    /// where its gap, which grows with the wall, is one the kernel joins.
+    #[test]
+    fn a_shell_that_parts_two_faces_names_both_and_tries_only_walls_that_can_join() {
+        use crate::offset_backend::gap_refusal;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let said = |off: f64, builds: bool| {
+            let why = Why::LoopGapOpen { beside: Some(7), off, tolerance: 3e-4 };
+            let failure = SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: Some(18), why }, diagnostic: "offset::…".into() };
+            let tried = std::sync::Mutex::new(Vec::new());
+            let first = crate::KernelError::Failed("first".into());
+            let e = gap_refusal(0.4, &failure, first, |w| {
+                tried.lock().unwrap().push(w);
+                builds
+            });
+            assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 7 no longer meet at their corner")), "{e}");
+            assert!(e.to_string().contains("put the Shell before the rounds at that corner"), "{e}");
+            let mut tried = tried.into_inner().unwrap();
+            tried.sort_by(f64::total_cmp);
+            (tried, e.to_string())
+        };
+        // Ten times too far: a half and a quarter of the wall are too thick as well.
+        let (tried, e) = said(3e-3, true);
+        assert!(tried.is_empty() && !e.contains("builds"), "{tried:?} {e}");
+        // Three times too far: only a quarter of the wall can join.
+        let (tried, e) = said(9e-4, true);
+        assert!(tried == [0.1] && e.contains("a wall of 0.1 mm builds"), "{tried:?} {e}");
+        let (tried, e) = said(5e-4, false);
+        assert!(tried == [0.1, 0.2] && !e.contains("builds"), "{tried:?} {e}");
+    }
+
     /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
     /// their gap, which is the refused wall itself: only at that wall do the insets meet on one
     /// plane, so the hint asks for a wall slightly thinner or thicker, never saying that the refused

@@ -9382,6 +9382,21 @@ fn every_other_offset_refusal_says_why_and_where() {
                 clear: 4.5,
             },
         ),
+        // (solidcraft#37063) the face across the gap by the index it is found under, here none
+        (
+            O::LoopGapOpen {
+                face: None,
+                beside: Some(solidcore::FaceId::from_index(9)),
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+            None,
+            R::LoopGapOpen {
+                beside: None,
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+        ),
         // (#17882) the step between an open face and a round tangent to it
         (
             O::ShellTangentCurveUncertified,
