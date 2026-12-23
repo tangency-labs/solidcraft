@@ -78,6 +78,7 @@ pub mod profile;
 pub mod random_shapes;
 pub mod raster;
 pub mod ray_frame;
+pub mod region_within;
 pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;

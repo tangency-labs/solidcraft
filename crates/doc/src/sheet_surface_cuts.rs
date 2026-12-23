@@ -2423,10 +2423,20 @@ fn onto_panels(
             if theirs.is_empty() {
                 return Ok(true);
             }
-            let outside = planar_regions_boolean(std::slice::from_ref(g), &theirs, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
             // A zero test on a computed area (a sliver the booleans leave along a shared edge),
             // not a geometric tolerance.
-            Ok(area(&outside) > tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0))
+            let sliver = tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0);
+            match planar_regions_boolean(std::slice::from_ref(g), &theirs, BoolOp::Cut, tol) {
+                Ok(outside) => Ok(area(&outside) > sliver),
+                // The gap's outline is read off the panel's face and theirs off the cut's walls:
+                // the two run a millionth apart, which the booleans may not tell from one line
+                // (#37189). Then it is theirs where one of them holds all of it but a sliver.
+                Err(e @ solidcraft_kernel::KernelError::Failed(_)) => {
+                    let held = |r: &Region2| cad_geom::region_within::area_outside(g, r).is_some_and(|out| out <= sliver);
+                    if theirs.iter().any(held) { Ok(false) } else { Err(e.to_string()) }
+                }
+                Err(e) => Err(e.to_string()),
+            }
         };
         let seen = |own: &[Region2], floors: &[(f64, Region2)]| union(own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect(), tol);
         // Within the flat material only: past it (toward a sharp corner the body was drawn with)
