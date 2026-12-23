@@ -1382,6 +1382,70 @@ fn alt_click_on_the_bodies_folders_eye_shows_or_hides_every_body() {
     assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.visibility.hidden_bodies.is_empty());
 }
 
+/// Alt-click on the Canvases folder's eye shows every canvas in it, and hides them all when all of
+/// them show; the folder's menu, opened by a right-click, names the same action (#29121).
+#[test]
+fn alt_click_on_the_canvases_folders_eye_shows_or_hides_every_canvas() {
+    use crate::context_menu::{self, Target};
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(400u32.to_be_bytes());
+    png.extend(200u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let path = crate::scenario::image_file(&png);
+    for (name, plane) in [("Plan", "XY"), ("Elevation", "XZ")] {
+        h.app.run("canvas.insert", json!({"path":path.clone(),"plane":plane,"width":80,"name":name})).unwrap();
+    }
+    h.app.run("canvas.edit", json!({"canvas":"Elevation","visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"items":["Three"],"visible":false})).unwrap();
+    h.settle();
+    let item = |h: &Harness| folder_items(&h.app, 0, "canvases", "c0").into_iter().find(|i| i.id == "ui.canvasesFolderVisible");
+    let label = |h: &Harness| item(h).map(|i| i.label.to_string()).unwrap_or_default();
+    let all = |h: &Harness| h.app.session.doc.canvases.iter().map(|c| c.visible).collect::<Vec<_>>();
+    assert_eq!(all(&h), [true, false]);
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Canvases"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [true, true], "one is hidden, so the click shows them all");
+    assert!(!h.app.session.folder_hidden("c0/canvases"));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(label(&h), "Hide All Canvases");
+
+    h.step(&json!({"click":{"handle":"eye:Canvases"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [false, false], "all shows, so the same click hides them all");
+    assert!(h.app.session.folder_hidden("c0/canvases"));
+    assert!(body_hidden(&h, "Three") && !body_hidden(&h, "One"), "bodies keep their state");
+    assert_eq!(label(&h), "Show All Canvases");
+
+    // The menu entry shows them again, the hidden folder included.
+    let show = item(&h).expect("the folder's menu has the entry");
+    assert!(show.tip.as_deref().is_some_and(|t| t.contains("Alt-click")));
+    context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    assert_eq!(all(&h), [true, true]);
+    assert!(!h.app.session.folder_hidden("c0/canvases"));
+
+    // A plain click still hides the folder alone, and then the menu offers to show them all.
+    h.settle();
+    h.step(&json!({"click":{"handle":"eye:Canvases"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.folder_hidden("c0/canvases"));
+    assert_eq!((label(&h), all(&h)), ("Show All Canvases".to_string(), vec![true, true]));
+
+    // A right-click on the folder's row opens that menu.
+    h.step(&json!({"click":{"handle":"row:Canvases"},"button":"right"})).unwrap();
+    h.settle();
+    let folder = Target::Folder { component: 0, folder: "canvases".into(), scope: "c0".into() };
+    assert!(h.app.viewport.context_menu.is_some(), "the folder's menu opens");
+    assert_eq!(h.app.menu.target, folder);
+    assert_eq!(context_menu::check_target(&h.app, &folder), Ok(()));
+    // Without a canvas there is no such folder.
+    h.app.session.doc_mut().canvases.clear();
+    assert!(context_menu::check_target(&h.app, &folder).is_err());
+}
+
 /// In a placed copy of a component, Alt-click on the Bodies folder's eye (and its menu entry)
 /// goes by that copy's bodies (`KB (K:2)`): hiding or showing the copy's Bodies folder leaves the
 /// first placement's bodies alone (#29120).
@@ -1486,6 +1550,47 @@ fn eye_drag_sets_every_eye_it_passes_in_one_undo_step() {
             assert!(!body_hidden(&h, name), "eye_left {eye_left}: one undo shows {name} again");
         }
     }
+}
+
+/// #37132: with the undo history full, which drops its oldest step for each new one, a drag over the
+/// eyes is still one undo step.
+#[test]
+fn eye_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.fill_undo_history();
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    h.step(&json!({"drag":[{"handle":"eye:One"},{"handle":"eye:Three"}],"steps":40})).unwrap();
+    h.settle();
+    for name in ["One", "Two", "Three"] {
+        assert!(body_hidden(&h, name), "{name} is hidden by the drag");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    for name in ["One", "Two", "Three"] {
+        assert!(!body_hidden(&h, name), "one undo shows {name} again");
+    }
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.undo.last().unwrap().doc, &last), "the step under the drag is the one made before it");
+}
+
+/// #37132: the same when a step of the drag goes back to what the step before the drag went back to:
+/// the hide of One before it and the drag's show of Two both go back to One shown, Two and Three not.
+#[test]
+fn eye_drag_with_a_full_history_leaves_an_equal_earlier_step_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.fill_undo_history();
+    for name in ["Two", "Three", "One"] {
+        h.app.run("browser.visibility", json!({"items":[name],"visible":false})).unwrap();
+    }
+    h.settle();
+    h.step(&json!({"drag":[{"handle":"eye:One"},{"handle":"eye:Three"}],"steps":40})).unwrap();
+    h.settle();
+    let hidden = |h: &Harness| ["One", "Two", "Three"].map(|name| body_hidden(h, name));
+    assert_eq!(hidden(&h), [false; 3], "the drag shows all three");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&h), [true; 3], "one undo takes back the whole drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&h), [false, true, true], "the hide before the drag is its own step");
 }
 
 /// #9680: an eye already in the target state stays as it is: a drag from a shown eye over a hidden
@@ -2832,6 +2937,12 @@ fn component_rows_carry_the_identification_colour() {
     let [r, g, b] = h.app.session.doc.component_identification_color(component);
     assert_eq!(bar(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
     assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
+    // Colour-tab descendants reuse the component's active identification colour (#27671).
+    h.app.preferences.browser_color_tabs = true;
+    let mut cache = cache::Cache::default();
+    cache.prepare(&h.app);
+    assert_eq!(component_tab_color(&h.app, &cache, component), Some(Color32::from_rgb(r, g, b)), "descendant colour tab matches Component Colors");
+    h.app.preferences.browser_color_tabs = false;
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(bar(&h), None);
     // A colour of its own marks the row whatever the switch says, so the mark follows the colour.
@@ -3536,6 +3647,72 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
     h.step(&json!({"click":{"handle":format!("eye:{sketch_name}")}})).unwrap();
     assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
+}
+
+/// #28059: component groups (`folder: "components"`) render in the Browser, accept dragged
+/// sibling placements, support right-click Group Selected & Isolate, and toggle visibility.
+#[test]
+fn component_groups_render_drag_hide_and_group_selected() {
+    let mut h = Harness::new();
+    let make = |h: &mut Harness, name: &str, x: f64| -> u64 {
+        let occ = h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}_Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        occ
+    };
+    let a = make(&mut h, "BoltA", 0.0);
+    let b = make(&mut h, "BoltB", 20.0);
+    let c = make(&mut h, "Bracket", 40.0);
+    h.settle();
+
+    // Selecting two sibling placements offers Group Selected on their context menu.
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [a]}, {"type": "occurrence", "path": [b]}]})).unwrap();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Occurrence { path: vec![a] });
+    let group_sel = menu.iter().find(|i| i.id == "ui.groupSelected").expect("Group Selected on multi-selected placements");
+    assert_eq!(group_sel.params.as_ref().and_then(|p| p.get("folder")), Some(&json!("components")));
+    crate::context_menu::run_item(&mut h.app, group_sel, egui::Pos2::ZERO);
+    h.settle();
+
+    let gid = h.app.session.doc.browser_groups.iter().find(|g| g.folder == "components").expect("component group created").id;
+    assert!(handle_at(&format!("row:group:{gid}")).is_some(), "component group row is drawn in the Browser");
+
+    // Dragging sibling placement `c` onto the component group moves it inside.
+    let from = handle_at(&format!("row:occurrence:{c}")).unwrap();
+    let to = handle_at(&format!("row:group:{gid}")).unwrap();
+    assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 12}))["ok"], true);
+    h.settle();
+    assert!(h.app.session.doc.browser_group(gid).unwrap().has_item(&c.to_string()), "dragged placement moved into component group");
+
+    // Context menu on the component group offers Isolate (on its placements) and Show/Hide.
+    let gmenu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    let iso = gmenu.iter().find(|i| i.id == "ui.isolateOccurrence").expect("component group menu offers Isolate");
+    // Isolating a multi-placement group replaces Isolate with Exit Isolation alone when reopened.
+    let extra = make(&mut h, "Frame", 60.0);
+    h.settle();
+    crate::context_menu::run_item(&mut h.app, iso, egui::Pos2::ZERO);
+    assert!(!h.app.session.body_visible("Frame_Body") && h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
+    let after = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    assert!(!after.iter().any(|i| i.id == "ui.isolateOccurrence"), "no redundant Isolate after isolating a multi-placement group");
+    let uniso = after.iter().find(|i| i.id == "ui.unisolate").expect("Exit Isolation replaces Isolate");
+    crate::context_menu::run_item(&mut h.app, uniso, egui::Pos2::ZERO);
+    assert!(h.app.session.body_visible("Frame_Body") && h.app.session.occurrence_visible(&[extra]));
+
+    // Searching a component group with only an empty placement keeps Hide others disabled.
+    let empty = h.app.run("component.create", json!({"name": "EmptyComp"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("browser.group", json!({"folder": "components", "name": "EmptyGroup", "items": [empty.to_string()]})).unwrap();
+    h.app.tree.search.show();
+    h.app.tree.search.text = "EmptyGroup".into();
+    h.settle();
+    assert!(!h.app.tree.search.hits().expect("search hits").shows_bodies(&h.app.session), "empty component group disables Hide others");
+    h.app.tree.search.clear();
+    h.settle();
+
+    // Hiding the component group hides all three placements' bodies without altering hidden_occurrences.
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(!h.app.session.body_visible("BoltA_Body") && !h.app.session.body_visible("BoltB_Body") && !h.app.session.body_visible("Bracket_Body"));
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
 }
 
 /// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A
