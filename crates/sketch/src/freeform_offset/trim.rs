@@ -2328,14 +2328,38 @@ mod tests {
         pts.push(pts[0]);
         let source =
             sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let ring = sk.exact_pieces(source);
         let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, 2.0).unwrap() else { panic!("unlinked") };
+        // At the distance all along, and every end joined to another.
+        check_offset(&sk, &ring, &curves, 2.0, true);
+        let mut length = 0.0;
         for curve in curves {
             for seg in sk.exact_pieces(curve) {
                 for j in 0..=8 {
                     let p = seg.point_at(f64::from(j) / 8.0);
                     assert!((p.len() - 28.0).abs() < OFFSET_TOLERANCE, "{p:?}");
+                    if j > 0 {
+                        length += p.dist(seg.point_at(f64::from(j - 1) / 8.0));
+                    }
                 }
             }
+        }
+        // Once round: 2π·28. The chords are short of the arc by far less than 0.01.
+        assert!((length - 28.0 * std::f64::consts::TAU).abs() < 0.1, "{length}");
+    }
+
+    /// An offset of more curves than a saved sketch may record is refused when it is made, not
+    /// when the design is opened again.
+    #[test]
+    fn an_offset_of_too_many_curves_is_not_recorded() {
+        let mut sk = Sketch::new();
+        let (a, b) = (sk.add_point(Vec2::new(0.0, 0.0), None).unwrap(), sk.add_point(Vec2::new(1.0, 0.0), None).unwrap());
+        let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let before = sk.clone();
+        for (sources, outputs) in [(513, 1), (1, 513)] {
+            let error = sk.record_freeform_chain_offset(&vec![(line, true); sources], &vec![line; outputs], 1.0).unwrap_err().to_string();
+            assert!(error.contains("513 curves") && error.contains("at most 512"), "{error}");
+            assert_eq!(sk, before);
         }
     }
 

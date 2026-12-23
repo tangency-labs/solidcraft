@@ -639,6 +639,11 @@ impl Sketch {
         if self.freeform_chain_offsets.len() >= MAX_ASSOCIATIONS {
             return Err(bad("too many associative trimmed chain offsets"));
         }
+        // The same bound a saved sketch is checked against, so no offset is made that cannot open.
+        let curves = sources.len().max(outputs.len());
+        if curves > MAX_CHAIN_SOURCES {
+            return Err(bad(&format!("offset: {curves} curves in one chain, at most {MAX_CHAIN_SOURCES} can be offset together; pick fewer curves")));
+        }
         let sources = sources
             .iter()
             .map(|(index, forward)| {
