@@ -55,7 +55,8 @@
 //! its void flags follow the nesting): upstream's union that seals a void left the
 //! void's shell first and failed `SmBrep::AssertValid` test 12 (the fork's fix,
 //! tangency-labs/smlib `abastran/void-shell-check`; WR-265,
-//! `WR-265`). Own design
+//! `WR-265`), while regions that are untouched or come from an internal solid-solid
+//! partition on either operand keep step 7's void flags (#33520). Own design
 //! (WR-619): a union whose step 6 deletes a face between the infinite region and a solid
 //! region, and after which that solid's side (the uses of its faces that stay) no longer lies
 //! in a solid region (the solid merged into the outside), is refused with `SM_ERR` (the face
@@ -3923,6 +3924,27 @@ fn put_outer_shells_first(
     Ok(())
 }
 
+/// Regions of `b` that share a face with another distinct solid region of `b` (an internal
+/// solid-solid partition, #33520): alternating nesting parity is wrong for those regions.
+fn adjacent_solid_regions(
+    b: &Brep,
+    is_other: bool,
+    intersector: &impl ManifoldIntersector,
+) -> Result<BTreeSet<ObjectKey>> {
+    let mut keys = BTreeSet::new();
+    for f in bp::faces(b, None)? {
+        let Some(fu) = face::faceuses(b, f)?.0 else {
+            continue;
+        };
+        let (r1, r2) = region_pair(b, fu)?;
+        if r1 != r2 && void(b, r1)? == 0 && void(b, r2)? == 0 {
+            keys.insert(intersector.object_key(is_other, MergeEntity::Region(r1)));
+            keys.insert(intersector.object_key(is_other, MergeEntity::Region(r2)));
+        }
+    }
+    Ok(keys)
+}
+
 fn find_and_set_infinite(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -4059,6 +4081,8 @@ fn editing_stages(
     // Record the operand contract before selection and deletion change topology.
     let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
         && crate::topology::brep::p2::is_manifold_solid(other)?;
+    let primary_adjacent_solids = adjacent_solid_regions(primary, false, intersector)?;
+    let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
     for _ in 0..10 {
@@ -4298,26 +4322,40 @@ fn editing_stages(
             None,
         )?;
     }
-    // Not upstream (tangency-labs/solidcraft#33520): the regions the merge left untouched (no
-    // merge data, joined to none) are the first operand's own, whose flags are right; the
-    // nesting's alternation below is wrong for a body of more than one solid region (a solid
-    // region inside another, their shared faces bounding material on both sides), so their
-    // flags are kept.
-    let untouched: Vec<(RegionId, i32)> = bp::regions(primary, None)?
+    // Not upstream (tangency-labs/solidcraft#33520): the nesting pass below sets void flags
+    // by alternating parity from the infinite region, which flips inner solid regions of a
+    // multi-region operand (two adjacent solid regions sharing a face) into voids. Preserve
+    // step 7's void flags for untouched primary regions (no merge data, joined to none) and
+    // for regions coming from an internal solid-solid partition on either operand.
+    let preserved: Vec<(RegionId, i32)> = bp::regions(primary, None)?
         .into_iter()
         .filter(|&r| {
-            merge_data(
+            if primary.infinite_region() == Some(r) {
+                return false;
+            }
+            match merge_data(
                 attributes,
                 intersector.object_key(false, MergeEntity::Region(r)),
-            )
-            .is_none()
-                && !joined.contains(&r)
-                && primary.infinite_region() != Some(r)
+            ) {
+                None => !joined.contains(&r),
+                Some(data) => {
+                    (!primary_adjacent_solids.is_empty()
+                        && data
+                            .this_regions()
+                            .iter()
+                            .any(|k| primary_adjacent_solids.contains(k)))
+                        || (!other_adjacent_solids.is_empty()
+                            && data
+                                .other_regions()
+                                .iter()
+                                .any(|k| other_adjacent_solids.contains(k)))
+                }
+            }
         })
         .map(|r| Ok((r, void(primary, r)?)))
         .collect::<Result<_>>()?;
     put_outer_shells_first(kernels, primary, operation)?;
-    for (r, flag) in untouched {
+    for (r, flag) in preserved {
         primary.region_mut(r)?.set_is_void(flag);
     }
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
