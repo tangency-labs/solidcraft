@@ -1,0 +1,1 @@
+exchange: keep out-of-range polar angles on the nearer side of partial arcs and scale SurfOfExtrusion cached point validity checks with coordinates (#34632)

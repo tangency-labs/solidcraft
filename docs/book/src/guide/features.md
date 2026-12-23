@@ -452,6 +452,19 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
+To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
+**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
+can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
+ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
+For a variable or spline radius, turn off **Between faces** and pick an edge to set the start point.
+
+For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
+
+```json
+{"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+```
+
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
 the tangent plane and the curvature of each face along the join. Where the round meets
