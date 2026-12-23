@@ -15,7 +15,8 @@
 //! - **The patches.** A loop of four sides `e₀ … e₃` bounds one patch on the unit square: `e₀`
 //!   runs along `v = 0` from `u = 0` to 1, `e₁` up `u = 1`, `e₂` back along `v = 1` and `e₃` down
 //!   `u = 0`. A loop of three has no `e₃`: the side `u = 0` collapses to the loop's first corner
-//!   (a pole, as a three-sided tensor patch must have). A loop of `N ≥ 5` sides is `N`
+//!   (a pole, as a three-sided tensor patch must have; [`pole_starts`] says which corner to
+//!   give first). A loop of `N ≥ 5` sides is `N`
 //!   four-sided patches about a centre point: each side is split at its middle, a spoke runs
 //!   from each side's midpoint `M_k` to the centre `C`, and patch `k` has the corners
 //!   `V_k, M_k, C, M_{k−1}` (`V_k` the corner where side `k` starts): the first half of side `k`
@@ -442,14 +443,11 @@ struct SidePiece {
     at: [f64; 2],
 }
 
-/// The region's sides (module docs): the chains of edges between the loop's corners, the first
-/// starting at a corner; four sides of about one length ([`ring_sides`]) when the loop has fewer
-/// than three corners. And whether it has three or more.
-fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool) {
+/// Whether the loop has a corner where each edge starts: the tangents either side differ by more
+/// than `corner_turn`.
+fn turns(edges: &[IsoEdge], corner_turn: f64) -> Vec<bool> {
     let n = edges.len();
-    let whole = |k: usize| SidePiece { edge: k, range: edges.get(k).map_or([0.0, 1.0], IsoEdge::domain), at: [0.0, 1.0] };
-    // A corner where edge k starts: the tangents either side differ by more than the turn.
-    let corner: Vec<bool> = (0..n)
+    (0..n)
         .map(|k| {
             let (Some(a), Some(b)) = (edges.get((k + n - 1) % n), edges.get(k)) else { return true };
             match (a.tangent(a.domain()[1]), b.tangent(b.domain()[0])) {
@@ -457,7 +455,40 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
                 _ => true,
             }
         })
+        .collect()
+}
+
+/// For a loop with three corners, the edges starting at them, the one to put first ahead: the
+/// fill of a three-sided loop collapses to a pole at the corner its first edge starts from
+/// ([`iso_fill`]), so which edge comes first shapes the surface. The order is from the loop's
+/// shape, not from where its list of edges starts or which way it runs: the corner opposite the
+/// longest chord between corners (the widest angle of their triangle) first; among chords of one
+/// length, the lowest corner by x, then y, then z. Empty for any other loop, whose layout has no
+/// pole.
+pub fn pole_starts(edges: &[IsoEdge], corner_turn: f64) -> Vec<usize> {
+    let corners: Vec<(usize, Vec3)> = turns(edges, corner_turn)
+        .into_iter()
+        .zip(edges)
+        .enumerate()
+        .filter_map(|(k, (turn, e))| Some((k, *e.points.first()?)).filter(|_| turn))
         .collect();
+    let [(_, a), (_, b), (_, c)] = corners.as_slice() else { return Vec::new() };
+    let opposite = [b.dist(*c), c.dist(*a), a.dist(*b)];
+    // Lengths this near are one length: rounding must not choose between equal sides.
+    let same = 1e-9 * opposite.iter().copied().fold(0.0, f64::max);
+    let mut ranked: Vec<(usize, usize, Vec3)> =
+        corners.iter().zip(opposite).map(|(&(k, p), length)| (opposite.iter().filter(|other| **other > length + same).count(), k, p)).collect();
+    ranked.sort_by(|(r, _, p), (s, _, q)| r.cmp(s).then(p.x.total_cmp(&q.x)).then(p.y.total_cmp(&q.y)).then(p.z.total_cmp(&q.z)));
+    ranked.into_iter().map(|(_, k, _)| k).collect()
+}
+
+/// The region's sides (module docs): the chains of edges between the loop's corners, the first
+/// starting at a corner; four sides of about one length ([`ring_sides`]) when the loop has fewer
+/// than three corners. And whether it has three or more.
+fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool) {
+    let n = edges.len();
+    let whole = |k: usize| SidePiece { edge: k, range: edges.get(k).map_or([0.0, 1.0], IsoEdge::domain), at: [0.0, 1.0] };
+    let corner = turns(edges, corner_turn);
     let corners: Vec<usize> = (0..n).filter(|k| corner.get(*k).copied().unwrap_or(true)).collect();
     if corners.len() < 3 {
         return (ring_sides(edges, &corner).unwrap_or_else(|| (0..n).map(|k| vec![whole(k)]).collect()), false);

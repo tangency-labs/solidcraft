@@ -1344,11 +1344,11 @@ crates/geom/src/fill_iso.rs:foot_gluing dot=5
 crates/geom/src/fill_iso.rs:knot_line_rows dot=1
 crates/geom/src/fill_iso.rs:least_squares solve=1
 crates/geom/src/fill_iso.rs:linkage_rows cross=1,dot=2
-crates/geom/src/fill_iso.rs:loop_sides dot=1
 crates/geom/src/fill_iso.rs:measure acos=2,dot=4
 crates/geom/src/fill_iso.rs:nearest dot=5
 crates/geom/src/fill_iso.rs:stations asin=1,cross=1,dot=3,sqrt=1
 crates/geom/src/fill_iso.rs:targets cross=1,dot=2
+crates/geom/src/fill_iso.rs:turns dot=1
 crates/geom/src/fill_matched.rs:achieved acos=1,components=2,dot=1
 crates/geom/src/fill_matched.rs:rows dot=10,normalized=1
 crates/geom/src/fill_matched.rs:solve solve=1

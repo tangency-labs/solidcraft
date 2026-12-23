@@ -255,30 +255,44 @@ fn general_fill(
     // Whole edges: a loop of one or two is cut in four by the fill itself, at quarters of its
     // length on the edges' own knots, where cuts at quarters of the parameter left slivers of a
     // span beside a knot, and equations too ill-conditioned to solve (#27981).
-    let pieces: Vec<Piece> = chain
+    let mut pieces: Vec<Piece> = chain
         .iter()
         .map(|&(e, forward)| {
             let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
             Ok(Piece { edge: e, forward, interval: edge.interval })
         })
         .collect::<Result<_>>()?;
-    let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
+    let mut edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());
     for p in &pieces {
         let order = chain.iter().position(|&(e, _)| e == p.edge).and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
         beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
     }
-    let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
-        match beside.get(k) {
-            None => Err("no such edge".into()),
-            Some(None) => Ok(vec![None; ts.len()]),
-            Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
-        }
-    };
     let spec =
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    // A three-sided fill has a pole, so the edge it starts from shapes it: chosen from the loop,
+    // not from the order of the picks, and another corner only when that one is refused.
+    let mut starts = solidcraft_geom::fill_iso::pole_starts(&edges, spec.corner_turn).into_iter();
+    let mut first = 0;
+    let mut fill_from = |start: usize| {
+        let by = (start + edges.len() - first) % edges.len().max(1);
+        pieces.rotate_left(by);
+        edges.rotate_left(by);
+        beside.rotate_left(by);
+        first = start;
+        let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
+            match beside.get(k) {
+                None => Err("no such edge".into()),
+                Some(None) => Ok(vec![None; ts.len()]),
+                Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
+            }
+        };
+        solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec)
+    };
+    let fill = fill_from(starts.next().unwrap_or(0))
+        .or_else(|refused| starts.find_map(|start| fill_from(start).ok()).ok_or(refused))
+        .map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
     let a = fill.achieved;

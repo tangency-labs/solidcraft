@@ -722,3 +722,28 @@ fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner(
     assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
     assert!(!any_fold(&fill), "the cap folds");
 }
+
+/// The straight edges of the closed polygon through `corners`.
+fn polygon(corners: &[Vec3]) -> Vec<IsoEdge> {
+    (0..corners.len())
+        .map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % corners.len()]], weights: None })
+        .collect()
+}
+
+#[test]
+fn a_three_sided_loop_s_pole_does_not_depend_on_where_its_edges_start_or_which_way_they_run() {
+    let (a, b, c) = (Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0));
+    // The chord opposite `a` is 10·√2, those opposite `b` and `c` are 10 each: `a` first, then of
+    // the two the lower x, `c`.
+    for mut corners in [[a, b, c], [a, c, b]] {
+        for _ in 0..3 {
+            let edges = polygon(&corners);
+            let starts: Vec<Vec3> = pole_starts(&edges, spec().corner_turn).into_iter().map(|k| edges[k].points[0]).collect();
+            assert_eq!(starts, [a, c, b], "{corners:?}");
+            corners.rotate_left(1);
+        }
+    }
+    // Four corners make one patch with no pole.
+    let square = polygon(&[a, b, Vec3::new(10.0, 10.0, 0.0), c]);
+    assert!(pole_starts(&square, spec().corner_turn).is_empty());
+}
