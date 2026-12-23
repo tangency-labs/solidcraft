@@ -1645,15 +1645,15 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
 /// filleted spokes from the hub to the rim, which touch the hub only along a line, patterned
 /// around the axis, then a Move on `Wheel`.
 fn spoked_wheel(s: &mut Session, count: u32) {
-    wheel_with_one_spoke(s);
+    wheel_with_one_spoke(s, 3);
     pattern_the_spoke(s, count);
 }
 
-/// [`spoked_wheel`] up to the join of its first spoke, `J`.
-fn wheel_with_one_spoke(s: &mut Session) {
+/// [`spoked_wheel`] up to the join of its first spoke, `J`, with a hub `hub_height` high.
+fn wheel_with_one_spoke(s: &mut Session, hub_height: u32) {
     run(s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
     run(s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
-    run(s, "solid.cylinder", json!({"radius": 12, "height": 3, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+    run(s, "solid.cylinder", json!({"radius": 12, "height": hub_height, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
     run(s, "solid.box", json!({"corner": [12.0, 0.5, -1.25], "length": 52, "width": 2, "height": 2.5, "body_name": "Spoke", "name": "SpokeF"}));
     let edges = json!([[42.0, 0.5, -1.25], [42.0, 2.5, -1.25], [42.0, 0.5, 1.25], [42.0, 2.5, 1.25]]);
     run(s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
@@ -1686,9 +1686,9 @@ const RING: f64 = 1161.0 * PI;
 /// #37253: the rim, the larger piece, keeps the name at every count, and the Move is on it.
 #[test]
 fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
-    for (count, spokes) in [(9, Some(9.0)), (19, Some(19.0)), (31, None)] {
+    for (count, spokes) in [(2, Some(2.0)), (4, Some(4.0)), (9, Some(9.0)), (16, Some(16.0)), (17, Some(17.0)), (19, Some(19.0)), (31, None)] {
         let mut s = Session::default();
-        wheel_with_one_spoke(&mut s);
+        wheel_with_one_spoke(&mut s, 3);
         let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
         let record = kept_record(&s, "J");
         assert!(
@@ -1702,11 +1702,30 @@ fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
         let pattern = s.doc.features.iter().find(|f| f.name == "Spokes").map(|f| f.id);
         let apart = pattern.and_then(|id| s.model.state().kept_separate(id));
         let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}, split off {apart:?}");
-        assert!((hub - HUB).abs() < 1e-3 && record.as_ref().map(Vec::len) == Some(1), "{said}");
+        // The rim's least face name before the pattern, whatever the pattern calls its faces now:
+        // with 9 spokes, all of them are named as copy 7's (`F1:bottom@F7.7`).
+        assert!((hub - HUB).abs() < 1e-3 && record == Some(vec![(1, "F1:bottom".to_string())]), "{said}");
         match spokes {
             Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{said}"),
             None => assert!(wheel > 8285.0, "{said}"),
         }
+    }
+}
+
+/// #37253: it is the size that decides, not the order of the faces' names, which puts the rim first.
+/// A hub 30 high, 13571.68 mm³, is larger than the rim with 9 spokes (5843.72) or 16 (7551.98), so
+/// the hub is `Wheel` and the rim `Wheel (1)`.
+#[test]
+fn a_hub_larger_than_the_rim_keeps_the_name() {
+    for count in [9, 16] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 30);
+        pattern_the_spoke(&mut s, count);
+        let (hub, rim) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        let said = format!("{count} spokes: Wheel {hub}, Wheel (1) {rim}, Spokes keeps {record:?}");
+        assert!((hub - 10.0 * HUB).abs() < 1e-3 && (rim - (RING + f64::from(count) * 244.037)).abs() < 0.05, "{said}");
+        assert_eq!(record, Some(vec![(1, "F3:bottom".to_string())]), "{said}");
     }
 }
 

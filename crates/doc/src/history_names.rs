@@ -203,19 +203,6 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     (!needed_centres.get()).then_some(names)
 }
 
-/// The names of the faces of the body `lineage` describes, by exact history alone: `None` for one
-/// that it, or anything it came from, leaves without a name. An operand that is no body of the
-/// model any more (the tool of a Combine that a pattern repeats) leaves its own faces without a
-/// name and takes no other face's away: [`derive`] then names the whole body from geometry, which
-/// can give one body's face to a copy of another.
-pub(crate) fn exact_faces(o: &NamingOrigin, lineage: &Lineage) -> Vec<Option<String>> {
-    let gone = Operand::Made(Vec::new());
-    let unnamed = || OperandNames { operand: &gone, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
-    let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o).unwrap_or_else(unnamed)).collect();
-    let name = |face| from_origins(face, &operands, o.feature.id).filter(|n| n.verified).map(|n| n.name);
-    lineage.history.faces.iter().map(name).collect()
-}
-
 /// Rebuild retired skin names only while upgrading a saved design.
 pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
     let operands = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<Vec<_>>>()?;
