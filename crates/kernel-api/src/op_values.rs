@@ -136,6 +136,28 @@ pub struct RepairOptions {
 /// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
 pub use crate::modelling::UntrimHoles;
 
+/// What Untrim does with a face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrimOuter {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's natural bounds: a free-form surface's own, an analytic surface's the
+    /// face's own span.
+    Span,
+    /// As [`UntrimOuter::Span`], and a surface of revolution (a cylinder, cone, sphere, torus)
+    /// grown past the face's span to its full turn, and to its poles, wherever it closes; a
+    /// direction that doesn't close (a cylinder's height) keeps the span (#34053).
+    Full,
+}
+
+impl From<bool> for UntrimOuter {
+    /// `true`: [`UntrimOuter::Span`] (what `outer` asked before [`UntrimOuter::Full`]); `false`:
+    /// [`UntrimOuter::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer { Self::Span } else { Self::Kept }
+    }
+}
+
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
 pub enum OffsetFrom<'a> {
@@ -307,18 +329,29 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
+    /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            homogeneous_spacing: false,
+        }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
+    /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).

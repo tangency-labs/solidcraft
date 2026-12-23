@@ -915,6 +915,8 @@ fn drive_with_contact_within(
             // even spacing's first position is checked first, and where it passes in too the drive stops there
             // at once (closing in would measure them again and not advance).
             let mut rest_at: Option<f64> = None;
+            // Whether the pairs `bad` holds are the ones found at rest at `rest_at`: they are not measured again.
+            let mut rest_known = false;
             let grid = required.max(1) as f64;
             // Where the bodies stand: the last position checked.
             let mut stands = 0.0;
@@ -931,7 +933,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &hits)?;
+                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits)?);
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1005,7 +1007,8 @@ fn drive_with_contact_within(
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    if bad.is_none() && cache.at_rest(&at, &hits)? {
+                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits)?;
+                    if rest_known {
                         rest_at = Some(lo);
                     }
                     bad = Some((hi, hits));
@@ -1979,7 +1982,7 @@ fn end_play_preview(s: &mut Session) {
 /// The driven joints (of the `given` joint values) that can move nothing, each with why: what
 /// [`cannot_move`] says, or else motion links set every value asked of the joint, from values
 /// that are not asked for themselves (a gear's driven side, keyed alone).
-fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
+pub(in crate::cmd) fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
     let ids: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
     ids.into_iter()
         .filter_map(|id| {
@@ -2637,7 +2640,19 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the
 /// occurrences only while it is shown: not a move to capture or save (#9736).
 pub(crate) fn shows_exploded_view(s: &Session) -> bool {
-    s.doc.assembly.exploded.iter().any(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+    pending_exploded_view(s).is_some()
+}
+
+/// The exploded view the pending moves show ([`shows_exploded_view`]).
+fn pending_exploded_view(s: &Session) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+}
+
+/// The exploded view that places occurrence `id` where it is shown, to name it: the one shown
+/// whole, else one whose placement of `id` is the pending one (another occurrence moved since).
+pub(crate) fn exploded_view_placing(s: &Session, id: u64) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    let pending = s.pending_moves.get(&id)?;
+    pending_exploded_view(s).or_else(|| s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0).get(&id) == Some(pending)))
 }
 
 /// What exploded view `v` moves: (occurrence, its placement, the translation the view adds). Moves
