@@ -97,7 +97,7 @@ use crate::surface::surface::Surface;
 
 mod analytic;
 
-use analytic::{on_analytic, Analytic, Path};
+use analytic::{on_analytic, Analytic, Local, Path};
 
 const OP: &str = "offset::curve_on_surfaces";
 
@@ -385,6 +385,15 @@ impl<'a> CheckedPath<'a> {
         budget: &mut usize,
     ) -> Result<(bool, bool)> {
         let interval = self.interval;
+        // a NURBS curve on a plane or cone in the surface's own axes first, with segments of
+        // its own: where that proves nothing, the check below has every segment it had
+        if let Some(local) = self.nurbs.as_ref().and_then(|cn| Local::of(cn, s)) {
+            let mut left = *budget;
+            if local.on(k, interval, tol, &mut left)? {
+                *budget = left;
+                return Ok((true, false));
+            }
+        }
         if let Some(a) = Analytic::of(s) {
             let proved = match (&self.nurbs, self.segment) {
                 (Some(cn), _) => on_analytic(k, &Path::Nurbs(cn), &a, interval, tol, budget)?,
@@ -1578,34 +1587,52 @@ mod tests {
             assert!(!curve_on_surfaces(&k, &l, ivl, [&a, &a], 1e-6).expect("check"));
         }
 
-        /// The circle where a hole's wall meets the flat face round it takes as many segments to
-        /// prove 10 m from the origin as at it, and one of radius 1e-3 more is proved at neither.
-        /// Enclosed from the origin alone, a rational curve's second derivative is wider the
-        /// farther out it stands, and takes more.
+        /// The rim where a hole's or a cone's wall meets the flat face round it takes few segments
+        /// to prove on both, at the origin and 10 m out, square to the world or leaning; and
+        /// the distance is held: a circle 0.9 of it too large is proved there, one 1.1 of it is not.
+        /// Boxed in world coordinates a leaning circle ran out of segments even at the
+        /// origin, and one far out took more the farther it stood.
         #[test]
-        fn a_holes_rim_takes_no_more_segments_far_from_the_origin() {
+        fn a_rim_takes_few_segments_wherever_it_stands_and_leans() {
             let k = Kernel::default();
-            let used = |far: f64, r: f64| {
-                let at = Point3::new(far, -far, 0.0);
-                let wall = Surface::from(
-                    Cone::new_unbounded(&k, at, X, Y, 8.0, 0.0, false, false).expect("cone"),
-                );
-                let ring = plane(at, X, Y);
-                let (c, ivl) = circle(&k, at, r);
-                let path = CheckedPath::of(&c, ivl).expect("path");
-                [&wall, &ring].map(|s| {
-                    let mut budget = MAX_SEGMENTS;
-                    let (proved, _) = path
-                        .on(&k, s, 1e-5, Solve::Seeded, &mut budget)
-                        .expect("check");
-                    (proved, MAX_SEGMENTS - budget)
-                })
-            };
-            let near = used(0.0, 8.0);
-            assert!(near.iter().all(|&(proved, _)| proved), "{near:?}");
-            for far in [300.0, 1000.0, 10_000.0] {
-                assert_eq!(used(far, 8.0), near, "{far} out");
-                assert!(!used(far, 8.001)[0].0, "{far} out");
+            let tol = 1e-5;
+            // an orthonormal pair to rounding: (2, -2, 1) / 3 and (1, 2, 2) / 3
+            let third = 1.0 / 3.0;
+            let leaning = (
+                Vec3::new(2.0 * third, -2.0 * third, third),
+                Vec3::new(third, 2.0 * third, 2.0 * third),
+            );
+            for (x, y) in [(X, Y), leaning] {
+                for far in [0.0, 300.0, 1000.0, 10_000.0] {
+                    for deg in [0.0, 10.0, -20.0] {
+                        let at = Point3::new(far, -far, 0.3 * far);
+                        let wall = Surface::from(
+                            Cone::new_unbounded(&k, at, x, y, 8.0, deg, false, false)
+                                .expect("cone"),
+                        );
+                        let ring = plane(at, x, y);
+                        let on = |r: f64, s: &Surface| {
+                            let turn = Extent1d::from_min_max(0.0, 360.0);
+                            let e = EllipseOptions::default();
+                            let c = Curve::from(
+                                Ellipse::new_circle(&k, at, x, y, turn, r, &e).expect("circle"),
+                            );
+                            let path = CheckedPath::of(&c, c.natural_interval()).expect("path");
+                            let mut budget = MAX_SEGMENTS;
+                            let (proved, _) = path
+                                .on(&k, s, tol, Solve::Seeded, &mut budget)
+                                .expect("check");
+                            (proved, MAX_SEGMENTS - budget)
+                        };
+                        let row = format!("{x:?} {far} out, {deg} degrees");
+                        for s in [&wall, &ring] {
+                            let (proved, used) = on(8.0, s);
+                            assert!(proved && used <= 2048, "{row}: {proved} in {used}");
+                        }
+                        assert!(on(8.0 + 0.9 * tol, &wall).0, "{row}");
+                        assert!(!on(8.0 + 1.1 * tol, &wall).0, "{row}");
+                    }
+                }
             }
         }
 
