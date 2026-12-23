@@ -1357,6 +1357,20 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
     solidcraft_doc::expr::eval_count(e, &vals).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
+/// A pattern's spacing `what` of zero, with `count` asking for more than one copy, puts every copy
+/// on the original (#9088): refused when given. A negative spacing runs the other way and is kept.
+/// Checked here, where the command is given, so a design saved with such a pattern still builds
+/// as it did.
+fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
+    let vals = s.doc.evaluation_values();
+    let copies = solidcraft_doc::expr::eval_count(count, &vals).unwrap_or(0.0);
+    let step = solidcraft_doc::Document::eval_as_features(&vals, spacing, Kind::Length).unwrap_or(f64::NAN);
+    if copies > 1.0 && step == 0.0 {
+        return Err(bad(cmd, format!("`{what}` must not be zero: every copy would sit on the original (a negative {what} runs the other way)")));
+    }
+    Ok(())
+}
+
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
 /// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
@@ -2967,6 +2981,23 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.revolve", revolve_body)
 }
 
+/// Whether a revolve's `direction` splits the angle: `symmetric`, in any case. `positive`, in
+/// any case, is the one way a revolve turns anyway, so it is false, as no `direction` or `null`
+/// is (`symmetric: true` may still split the angle). Every other text, and any value that is not
+/// text, is refused whatever the parameter check, as `solid.extrude` refuses a direction text it
+/// does not know.
+pub(super) fn revolve_direction_symmetric(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("direction") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("symmetric") => Ok(true),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("positive") => Ok(false),
+        Some(other) => {
+            let shown = other.as_str().map_or_else(|| other.to_string(), str::to_string);
+            Err(bad(cmd, format!("unknown direction `{shown}`: a revolve takes symmetric or positive")))
+        }
+    }
+}
+
 /// The revolve `p` asks for, in the active component.
 fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
@@ -3021,8 +3052,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
             (to, to_ref) => (to, to_ref, None),
         },
     };
-    let symmetric =
-        matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
+    let symmetric = revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
         None => solidcraft_doc::RevolveConvention::SketchNormal,
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`convention` must be sketch_normal or legacy_axis_start"))?,
@@ -3338,7 +3368,38 @@ fn prim_box_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A box placed by its centre keeps that centre, so a later length, width or height grows it on
     // both sides (#14487).
-    let (corner, centred) = match (point_param(s, p, "corner", cmd)?, point_param(s, p, "center", cmd)?) {
+    let (corner, centre) = (point_param(s, p, "corner", cmd)?, point_param(s, p, "center", cmd)?);
+    // Both given: the corner is used, so a centre that is not the middle of that box would be
+    // dropped without a word. Refused when the numbers can be read now.
+    if let (Some(c), Some(m)) = (&corner, &centre)
+        && let (Ok(c), Ok(m), Ok(l), Ok(w), Ok(h)) =
+            (s.doc.eval_point(c), s.doc.eval_point(m), built_length(s, &l), built_length(s, &w), built_length(s, &h))
+        && {
+            let off = c + Vec3::new(l, w, h) * 0.5 - m;
+            // The middle may differ by 1e-4 of the box's size along each axis (the sketch's own
+            // point tolerance scaled by it), so a centre given to four decimals still places the
+            // same box, and a long side's tolerance does not hide a displacement across a thin one.
+            let beyond = |off: f64, side: f64| off.abs() > 1e-4 * side.abs().max(1e-9);
+            beyond(off.x, l) || beyond(off.y, w) || beyond(off.z, h)
+        }
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`corner` [{}, {}, {}] and `center` [{}, {}, {}] mm place different boxes (the middle of the box at `corner` is [{}, {}, {}]): give `corner` or `center`",
+                c.x,
+                c.y,
+                c.z,
+                m.x,
+                m.y,
+                m.z,
+                c.x + l / 2.0,
+                c.y + w / 2.0,
+                c.z + h / 2.0
+            ),
+        ));
+    }
+    let (corner, centred) = match (corner, centre) {
         (Some(c), _) => (c, false),
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
@@ -6450,6 +6511,14 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
             check_length(e, &name)?;
         }
     }
+    // The extent forms refuse a zero spacing where the pattern is built; a count and a spacing
+    // are refused here.
+    if used
+        && distance.is_default()
+        && let (Some(c), Some(sp)) = (&count, &spacing)
+    {
+        refuse_zero_spacing(s, cmd, c, sp, &key("spacing"))?;
+    }
     let mut direction = PatternDirection {
         distance,
         count,
@@ -6601,6 +6670,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
     check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
+    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,
@@ -10175,7 +10245,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }
-    let factors = match p.get("factors").and_then(Value::as_array) {
+    let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
         Some(a) if a.len() == 3 => {
             let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
             for x in &e {
@@ -10192,6 +10262,23 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
+    // Both given: a `factor` beside `factors` was dropped without a word. A `factor` of 1 is the
+    // same as none, as a design saved with one reads back. A `factor` that every one of `factors`
+    // equals to 1e-4 of its size (so [2.0001, 2, 2] beside 2) is the same scale, and passes.
+    let near = |f: f64, x: f64| (f - x).abs() <= 1e-4 * f.abs().max(x.abs()).max(1e-9);
+    let unitless = |e: &Expr| s.doc.eval(e, Kind::Unitless);
+    if let (Some(fs), Some(f)) = (&factors, optional_expr(p, "factor", cmd)?)
+        && let (Ok(f), Ok(x), Ok(y), Ok(z)) = (unitless(&f), unitless(&fs[0]), unitless(&fs[1]), unitless(&fs[2]))
+        && (f - 1.0).abs() > 1e-9
+        && !(near(f, x) && near(f, y) && near(f, z))
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`factor` {f} and `factors` [{x}, {y}, {z}] both scale the bodies: give `factor` for the same scale on every axis, or `factors` for one per axis, not both"
+            ),
+        ));
+    }
     let origin = opt_vec3(cmd, p, "origin")?.unwrap_or(Vec3::ZERO);
     // What it scales about, found again each time the design updates: `"centre"` (the bodies'
     // centre) or a reference (a vertex, face, edge or sketch point), which follows the model. A
