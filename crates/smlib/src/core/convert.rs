@@ -777,12 +777,18 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
 /// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
-/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]).
+/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]). A net that is
+/// its base's circles turned (#28775: the offset of a surface of revolution, built as one) is
+/// written: its every such knot is one of the base's circles or a profile knot where the net holds
+/// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
+/// (a crease only where the base's face has one). The base's own face is written with those knots
+/// too.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
     match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound)))
+        Ok(Some((net, bound, circle_joints)))
             if bound <= tol
-                && (!has_interior_c0_knot(k, &net)?
+                && (circle_joints
+                    || !has_interior_c0_knot(k, &net)?
                     || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
         {
             return Ok(net);
@@ -2276,15 +2282,45 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
     }
 }
 
+/// A cylinder SMLib's test ([`analytic_of_nurbs`]) found in a face's NURBS `form`, as the one the
+/// arrays wrote (surface `j`: its frame and radius) where the two part by more than the kernel's
+/// zero over the form's height (`Cone::is_cylinder_over`) and the kernel proves the written
+/// one on the form ([`cylinder_on_written_form`]); else `found`. The test works the cylinder back
+/// out of three points of each iso curve, so far from the origin it comes back tilted by the
+/// coordinates' rounding: a hole's cylinder 100 m out, written with the axis (0, -0, 1), came back
+/// with (-9.8e-16, -6.9e-16, 1), and a rim vertex 0.00002 from it then sat 1.9e-10 farther off it
+/// than written, past its tolerance, so the body's own check refused the hole (#29904's "Bad Gap",
+/// 2e-11 over). A cone, a sphere or a torus keeps the found surface wherever the form proves that
+/// ([`cone_on_its_form`], [`surface_of_arrays`]); here the found cylinder lies on the form too, and
+/// it is the rim's vertex, made for the written cylinder, that it misses.
+///
+/// The written one must also pass the kernel's own check of a surface (`passes_its_own_check`),
+/// which the body's check makes again. That check holds the knots of the sweep's circle to the
+/// form's within 1e-12, and the circle is measured from the form's points: on a radius of 1.5, 100 m
+/// out, their rounding moves its knots by 1e-11 and its spans no longer count as exact arcs, so they
+/// are not set to the form's, and a plain hole would be refused. Such a cylinder stays as found.
+fn written_cylinder_unless_found_is_it(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface, found: Surface) -> Result<Surface> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(found) };
+    if matches!(found.kind(), SurfaceKind::Cone(c) if c.is_cylinder_over(&placement, radius, form)) {
+        return Ok(found);
+    }
+    let Some(written) = cylinder_on_written_form(k, f, j, form)? else { return Ok(found) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &written) {
+        Ok(true) => Ok(written),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Ok(false) | Err(_) => Ok(found),
+    }
+}
+
 /// [`cylinder_on_written_form`] for a cylinder [`analytic_of_nurbs`] does not find, taken only
 /// where it passes its own surface check. The form proves the axis and radius, but the cylinder
 /// measures its angles again on points rounded far from the origin and can fail that check (a
 /// thin wall at x = 100000); such a face keeps its NURBS form, which passes.
 fn checked_cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Some(cylinder) = cylinder_on_written_form(k, f, j, form)? else { return Ok(None) };
-    match cylinder.passes_assert_valid(k) {
+    match solidcore_ops::face_surface::passes_its_own_check(k, &cylinder) {
         Ok(valid) => Ok(valid.then_some(cylinder)),
-        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmCylinder::AssertValid")(e)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
         Err(_) => Ok(None),
     }
 }
@@ -2606,8 +2642,13 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
                     found => found.map(|(cone, _)| cone),
                 }
-            } else if ty == SURFACE_CYLINDER_I && found.is_none() {
-                checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?
+            } else if ty == SURFACE_CYLINDER_I {
+                match found {
+                    None => checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?,
+                    // a cylinder the test found off its written one by rounding: the written one (#29904)
+                    Some(cylinder) if !f.0.preserve_thread_cylinders => Some(written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?),
+                    found => found,
+                }
             } else {
                 found
             };
