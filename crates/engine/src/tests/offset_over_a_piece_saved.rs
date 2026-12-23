@@ -59,3 +59,29 @@ fn a_piece_moved_part_way_into_another_is_not_dropped() {
     let got = volume(&mut s);
     assert!(rel(got, 8000.0 + 125.0) < 1e-9, "{got}");
 }
+
+/// A 60 x 50 x 20 block with a pocket and a closed hollow lies in the hollow of a box around it.
+/// Its side is moved 36 in, past both. The pocket's walls would come out turned over, so the
+/// block does not count as swallowed: the move is refused and the block stays.
+#[test]
+fn a_block_turned_over_by_its_move_is_not_dropped() {
+    let mut s = Session::default();
+    let mut cuboid = |at: [f64; 3], size: [f64; 3], more: serde_json::Value| {
+        let mut p = json!({"corner": at, "length": size[0], "width": size[1], "height": size[2]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "solid.box", p);
+    };
+    cuboid([0.0; 3], [60.0, 50.0, 20.0], json!({"operation": "new", "body_name": "P"}));
+    cuboid([16.0, 10.0, 14.0], [14.0, 18.0, 30.0], json!({"operation": "cut", "targets": ["P"]}));
+    cuboid([20.0, 15.0, 5.0], [3.0; 3], json!({"operation": "cut", "targets": ["P"]}));
+    cuboid([-30.0; 3], [120.0, 110.0, 80.0], json!({"operation": "new", "body_name": "Out"}));
+    cuboid([-10.0; 3], [80.0, 70.0, 40.0], json!({"operation": "cut", "targets": ["Out"]}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Out"], "operation": "join"}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let want = 120.0 * 110.0 * 80.0 - 80.0 * 70.0 * 40.0 + 60_000.0 - 14.0 * 18.0 * 6.0 - 27.0;
+    assert!(rel(volume(&mut s), want) < 1e-9);
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[1, 0, 1]], "distance": -36, "body": "P"}));
+    assert!(moved.is_err(), "{moved:?}");
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got} not {want}");
+}

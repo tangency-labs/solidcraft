@@ -6592,6 +6592,16 @@ fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
+    // grown exactly onto the hollow's walls, the two skins lie on each other: refused, not the
+    // hollow left with its walls the wrong way round
+    let b = nested();
+    let picked = pick(&b, &inner);
+    let moved = offset_faces(&b, &order(&b), &picked, 5.0);
+    assert!(
+        moved.is_err() || rel(volume(&b), 64_000.0) <= 1e-9,
+        "{moved:?}: {}",
+        volume(&b)
+    );
     let b = hollowed(cube(0.0, 20.0), cube(5.0, 10.0));
     let picked = pick(&b, &sides(5.0, 10.0));
     let moved = offset_faces(&b, &order(&b), &picked, -10.0);
