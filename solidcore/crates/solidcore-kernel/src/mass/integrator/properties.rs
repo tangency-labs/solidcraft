@@ -165,6 +165,10 @@ pub struct MassPropertyBehavior {
     pub face_area: u32,
     /// Volume policy: solid regions (0), thickness only (1).
     pub face_volume: u32,
+    /// Not upstream: whether each volume-bounding face is closed onto its edges' curves and
+    /// vertices (#16735), as every measure is. Off only for [`brep_clearly_encloses_volume`],
+    /// which still makes the UV trims the closure would.
+    pub close_gaps: bool,
 }
 impl Default for MassPropertyBehavior {
     fn default() -> Self {
@@ -175,6 +179,7 @@ impl Default for MassPropertyBehavior {
             vertex_radius: 0.0,
             face_area: 0,
             face_volume: 0,
+            close_gaps: true,
         }
     }
 }
@@ -2959,8 +2964,10 @@ fn face_summands(
         summands.push(Summand::Selected(delta, mass.x, u.volume, u.area));
         // Not upstream (#16735): the strips and corners closing the face onto its edges,
         // the use's way round as its volume
-        if u.closure {
+        if u.closure && behavior.close_gaps {
             closure = Some(gap_closure(k, b, f, origin, accuracy, estimated)?);
+        } else if u.closure {
+            make_closure_trims(k, b, f)?;
         }
         if let (true, Some(c)) = (u.volume, &closure) {
             let sign = if u.orientation == OrientType::Same {
@@ -2995,7 +3002,6 @@ fn make_trims_in_face_order(
     mass: Vec3,
     behavior: MassPropertyBehavior,
 ) -> Result<()> {
-    use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
     for &f in faces {
         k.check_cancelled(OP)?;
         for u in face_uses(b, f, mass, behavior)?.1 {
@@ -3003,25 +3009,32 @@ fn make_trims_in_face_order(
             if !u.closure {
                 continue;
             }
-            let fu = crate::topology::face::p2::upward_faceuse(b, f)?
-                .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutFaceuse))?;
-            for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
-                if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
-                    continue;
-                }
-                for eu in eu1::loopuse_edgeuses(b, lu)? {
-                    if eu1::uv_trim_curve(b, eu)?.0.is_some() {
-                        continue;
-                    }
-                    if let QueryTopology::Mutable(b) = b {
-                        eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?
-                            .status?;
-                    }
-                }
-            }
-            closed_boundary(k, b, f)?;
+            make_closure_trims(k, b, f)?;
         }
     }
+    Ok(())
+}
+
+/// The UV trims [`gap_closure`] makes of face `f` on a body taken mutably, where they are
+/// missing: its edge uses', then its boundary's.
+fn make_closure_trims(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId) -> Result<()> {
+    use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
+    let fu = crate::topology::face::p2::upward_faceuse(b, f)?
+        .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutFaceuse))?;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            if eu1::uv_trim_curve(b, eu)?.0.is_some() {
+                continue;
+            }
+            if let QueryTopology::Mutable(b) = b {
+                eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?.status?;
+            }
+        }
+    }
+    closed_boundary(k, b, f)?;
     Ok(())
 }
 
@@ -3825,6 +3838,85 @@ pub fn brep_volume(
         attributes,
     )?
     .volume)
+}
+
+/// The accuracy [`rough_volume`] integrates at.
+const ROUGH_ACCURACY: f64 = 1e-2;
+
+/// Not upstream: about how much volume `b` encloses, integrated about the middle of `bbox`. Each
+/// face is integrated to its own trims, not closed onto its edges
+/// ([`MassPropertyBehavior::close_gaps`]): that is most of a measure's work on rounds. What lies
+/// between the faces and their edges is missing, so the error grows with the edges' tolerances
+/// and has no bound here: a value near zero, of either sign, decides nothing.
+fn rough_volume(k: &Kernel, b: &mut QueryTopology<'_>, bbox: &Extent3d) -> Result<f64> {
+    let store = AttributeStore::default();
+    let properties = properties_in_box(
+        k,
+        b,
+        ROUGH_ACCURACY,
+        bbox.mid(),
+        MassPropertyBehavior {
+            close_gaps: false,
+            ..MassPropertyBehavior::default()
+        },
+        &PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        },
+        bbox,
+        None,
+    )?;
+    Ok(properties.volume)
+}
+
+/// The share of its box a body's rough volume must pass for [`brep_clearly_encloses_volume`].
+const CLEARLY_ENCLOSES: f64 = 1e-2;
+
+/// [`brep_clearly_encloses_volume`], in the box the kernel's queries take (never smaller than the
+/// body's own).
+fn clearly_encloses(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<bool> {
+    no_unsure_region(b)?;
+    let bbox = match b {
+        QueryTopology::Mutable(b) => {
+            qbrep::calculate_bounding_box(k, b.edit()?, BoundingBoxOptions::default())?
+        }
+        QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
+            qbrep::calculate_bounding_box(k, LazyBrep::Prepared(b), BoundingBoxOptions::default())?
+        }
+    };
+    // A measure integrates a moved copy of such a body and makes nothing on the body itself.
+    if far_from_origin(&bbox) {
+        return Ok(false);
+    }
+    let volume = rough_volume(k, b, &bbox)?;
+    let size = bbox.size();
+    let around = size.x * size.y * size.z;
+    Ok(volume.is_finite() && around > 0.0 && volume > CLEARLY_ENCLOSES * around)
+}
+
+/// Not upstream: whether `b` surely encloses a positive volume, decided cheaply: its volume to
+/// its faces' own trims is more than a hundredth of its box, far more than the gaps between
+/// faces and edges that leaves out. `false` says nothing (a thin shell, a body turned inside
+/// out, one with loose edges or far from the origin): [`brep_mass_properties_estimated`] then
+/// decides. It makes the UV trim curves on `b` that measure makes, so what is built on `b` next
+/// is the same after either.
+///
+/// # Errors
+/// [`SolidError::UnsureRegion`] for a body with a region the kernel is unsure of; those of the
+/// integration.
+pub fn brep_clearly_encloses_volume(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    clearly_encloses(k, &mut QueryTopology::Mutable(b.into()))
+}
+
+/// [`brep_clearly_encloses_volume`] of a B-rep read only, whose UV trim curves exist: the same
+/// answer, and nothing is made on `b`.
+///
+/// # Errors
+/// Those of [`brep_clearly_encloses_volume`]; [`SolidError::PreparationRequired`] where an edge
+/// use of a face has no UV trim curve.
+pub fn brep_clearly_encloses_volume_prepared(k: &Kernel, b: &Brep) -> Result<bool> {
+    require_uv_trims(b, None)?;
+    clearly_encloses(k, &mut QueryTopology::Prepared(b))
 }
 
 /// [`brep_volume`] without per-entity mass attributes. Attributes on `b` are
@@ -5689,6 +5781,42 @@ mod tests {
             p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
             p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
         ]
+    }
+
+    /// [`rough_volume`] of the primitives, whose faces meet their edges exactly, is their volume
+    /// (box 6, cylinder 12π, cone 7π, ball 32π/3, torus 8π²), more than a hundredth of their box;
+    /// every other measure still closes the faces ([`MassPropertyBehavior`]). On a body without
+    /// UV trims the test makes the trims a measure makes, and then answers the same read only.
+    #[test]
+    fn a_rough_volume_is_near_the_volume_and_makes_a_measures_trims() {
+        use std::f64::consts::PI;
+        assert!(MassPropertyBehavior::default().close_gaps);
+        let mut k = Kernel::default();
+        let volumes = [6.0, 12.0 * PI, 7.0 * PI, 32.0 * PI / 3.0, 8.0 * PI * PI];
+        let bodies = curved_bodies(&mut k);
+        assert_eq!(bodies.len(), volumes.len());
+        let twins = curved_bodies(&mut k);
+        for ((mut b, mut measured), want) in bodies.into_iter().zip(twins).zip(volumes) {
+            brep_mass_properties_estimated(
+                &k,
+                &mut measured,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &PropertyAttributes {
+                    store: &no_attributes(),
+                    key_of: &|_| ObjectKey(0),
+                },
+            )
+            .unwrap();
+            assert!(brep_clearly_encloses_volume(&k, &mut b).unwrap());
+            assert_eq!(trims_and_caches(&b), trims_and_caches(&measured));
+            assert!(brep_clearly_encloses_volume_prepared(&k, &b).unwrap());
+            let bbox =
+                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+            let rough =
+                rough_volume(&k, &mut QueryTopology::Mutable((&mut b).into()), &bbox).unwrap();
+            assert!((rough - want).abs() < 1e-3 * want, "{rough} for {want}");
+        }
     }
 
     /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
