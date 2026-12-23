@@ -1956,7 +1956,8 @@ fn corner_rounds_in_one_fillet_with_a_drafted_boxs_top_rounds_equal_two_fillets(
                 match one.execute("solid.fillet", &params) {
                     Ok(_) => {
                         let one = valid_volume(&mut one, "P");
-                        if (one - two).abs() >= 1e-5 {
+                        let off = (one - two).abs();
+                        if off.is_nan() || off >= 1e-5 {
                             wrong.push(format!("{at}: {one} mm³ in one fillet, {two} in two"));
                         }
                     }
