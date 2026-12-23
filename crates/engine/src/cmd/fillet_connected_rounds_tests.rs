@@ -643,7 +643,8 @@ thread_local! {
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+        // The words of the refusal changed with #35866; the limit did not.
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
@@ -1072,7 +1073,7 @@ fn edge_index_errors_come_at_the_same_pick() {
         (fillet(vec![index("Block", 0), json!({"body": "Block", "index": -1})]), "edge `index` must be a number"),
         (fillet(vec![index("Block", 1), json!([500, 500, 500]), index("Block", 2)]), "edge pick 2 of 3: no edge at [500, 500, 500]"),
         (json!({"edges": [index("Block", 0), index("Rod", 0)], "radius": 1, "body": "Rod"}), "but `body` is `Rod`"),
-        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "select 1…1000 edges"),
+        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "the selection has 1001 edges and one feature takes at most 1000"),
         (json!({"edges": [], "radius": 1}), "select 1…1000 edges"),
     ];
     for (p, says) in cases {
@@ -1083,6 +1084,40 @@ fn edge_index_errors_come_at_the_same_pick() {
     // The pick that names no edge stops the command before a later body is listed.
     let (before, after, _) = same(&s, &fillet(vec![index("Block", 0), index("Block", 999), index("Rod", 0)]), "solid.fillet");
     assert_eq!((before, after), (2, 1));
+}
+
+/// #35866: the top and bottom faces of a plate with many rounded slots stand for 1368 edges, more
+/// than one Chamfer or Fillet takes. The refusal names both numbers and the way out, in the
+/// handler and the strict schema alike, and a list of exactly the limit is still taken.
+#[test]
+fn too_many_edges_name_the_count_and_the_limit() {
+    let mut s = two_bodies();
+    let limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(limit, 1000);
+    for cmd in ["solid.chamfer", "solid.fillet"] {
+        let p = json!({"edges": vec![index("Block", 0); 1368], "radius": 1, "distance": 1});
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("the selection has 1368 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        assert!(e.contains("one face at a time"), "{cmd}: the way out: {e}");
+        let strict: Vec<String> = crate::schema::issues(cmd, &p).into_iter().map(|i| i.message).collect();
+        assert!(strict.iter().any(|m| m.contains("1368 edges") && m.contains("1000")), "{cmd}: {strict:?}");
+        let full = json!({"edges": vec![index("Block", 0); limit], "radius": 1, "distance": 1});
+        assert!(super::edge_points(&s, &full, cmd).is_ok(), "{cmd}: {limit} edges are taken");
+        let over = json!({"edges": vec![index("Block", 0); limit + 1], "radius": 1, "distance": 1});
+        let e = super::edge_points(&s, &over, cmd).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("1001 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        // The strict schema draws the line at the same count, with the same words.
+        let about_edges =
+            |p: &Value| -> Vec<String> { crate::schema::issues(cmd, p).into_iter().map(|i| i.message).filter(|m| m.contains("edges")).collect() };
+        assert!(about_edges(&full).is_empty(), "{cmd}: {:?}", about_edges(&full));
+        let strict = about_edges(&over);
+        assert!(strict.iter().any(|m| m.contains("1001 edges") && m.contains("at most 1000")), "{cmd}: {strict:?}");
+        let strict = about_edges(&json!({"edges": [], "radius": 1, "distance": 1}));
+        assert!(strict.iter().any(|m| m.contains("select 1…1000 edges")), "{cmd}: {strict:?}");
+    }
+    // An empty list keeps its words: nothing is picked yet.
+    let e = super::edge_points(&s, &json!({"edges": [], "distance": 1}), "solid.chamfer").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("select 1…1000 edges"), "{e}");
 }
 
 #[test]
@@ -1763,4 +1798,68 @@ fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
     // 20 x 21 x 10, less a quarter-round of 2 mm along 20 mm
     let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
     assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
+}
+
+/// #36578: a curvature-continuous round at the feet of two bosses, r 8 and r 3 with their axes
+/// 6 apart, just under the size that reaches past the smaller one. The intersection of the round
+/// with the small boss runs almost along the plate at its end: a trace that turned a corner on a
+/// knot line there stopped at once, as if the rest was a curve of its own, and the round was
+/// refused.
+///
+/// The bosses stand where the report has them: with the small one at exactly (-4.8, 3.6), 0.9989
+/// was refused before that corner was turned too. The volumes are 0.69.0's. Less the plate and the bosses (130047.375, exact below), they are
+/// one multiple of the radius squared, which a round's section is.
+#[test]
+fn a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss() {
+    let (big, small, apart) = (8.0_f64, 3.0_f64, 6.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((small + big - apart) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let bare = 80.0 * 80.0 * 20.0 + 10.0 * (std::f64::consts::PI * (big * big + small * small) - lens);
+    let mut per_square = Vec::new();
+    for (radius, released) in [(0.99, 130_057.250_1), (0.998, 130_057.413_83), (0.9985, 130_057.424_11), (0.9989, 130_057.432_33)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[-40,-40,0], "length":80, "width":80, "height":20, "body_name":"Block"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,20], "radius":8, "height":10, "operation":"join", "targets":["Block"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base":[-4.799999852084013,3.6000001972213083,20], "radius":3, "height":10, "operation":"join", "targets":["Block"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges":[[6.399999802778684,-4.800000262961745,20]], "radius":radius, "body":"Block", "type":"curvature"}),
+        );
+        let built = volume(&mut s);
+        assert!((built - released).abs() < 1e-3, "radius {radius}: {built}, 0.69.0 {released}");
+        per_square.push((built - bare) / (radius * radius));
+    }
+    let (least, most) = per_square.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    assert!(most - least < 1e-3 * most, "{per_square:?}");
+}
+
+/// `g2-round-two-close-bosses-0.69.0.sc` was saved by SolidCraft 0.69.0: the part of
+/// [`a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss`] with its
+/// 0.998 mm round. The families' pending result versions (`*-ssi-runs-on-past-knot-line.txt`)
+/// rebuild it once on open: the same body, with nothing said and nothing unsaved. The round then
+/// takes the size 0.99 mm and its own size back, each with 0.69.0's volume.
+#[test]
+fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_another_size() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("g2-round-two-close-bosses-0.69.0.sc")}));
+    let is = |s: &mut Session, when: &str, want: f64| {
+        let got = total_volume(s);
+        assert!((got - want).abs() < 1e-3, "{when}: {got}, 0.69.0 {want}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    is(&mut opened, "shown as saved", 130_057.413_83);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    is(&mut opened, "rebuilt", 130_057.413_83);
+    let round = opened.doc.features.last().map(|f| f.id).unwrap();
+    for (radius, want) in [("0.99 mm", 130_057.250_1), ("0.998 mm", 130_057.413_83)] {
+        run(&mut opened, "timeline.edit", json!({"feature": round, "set": {"radius": radius}}));
+        is(&mut opened, radius, want);
+    }
 }

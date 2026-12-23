@@ -113,6 +113,9 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
         | Kind::Revolve { operation, .. }
         | Kind::Loft { operation, .. }
         | Kind::Sweep { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::BoundaryFill { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. })
         | Kind::Primitive { operation, .. } => *operation,
         _ => return None,
     };
@@ -165,23 +168,51 @@ fn apply_keep_removed(d: &Dialog, cmds: &mut [(String, Value)]) {
     }
 }
 
+/// The names of an edited feature's bodies after the first, the one the Body Name row shows: each
+/// as it was asked for, else the one it has. One too long to ask for was made by numbering a long
+/// name, and is left to be made again.
+fn other_body_names(names: &[String], requests: &[String]) -> Vec<String> {
+    let name = |(i, name): (usize, &String)| {
+        let name = requests.get(i).filter(|request| !request.is_empty()).unwrap_or(name);
+        if name.chars().count() > MAX_BODY_NAME { String::new() } else { name.clone() }
+    };
+    solidcraft_engine::doc::Feature::requests(&names.iter().enumerate().skip(1).map(name).collect::<Vec<_>>())
+}
+
 /// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
 /// the material it removes (#29393), and no stale one (from a feature opened for editing, then
 /// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
 /// only the first, the one that makes the body, gets the typed one. An edit's
-/// `timeline.redefine` holds the feature's parameters under `params`.
-fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
+/// `timeline.redefine` holds the feature's parameters under `params`. It sends no name when
+/// the row still shows the one the body has, so the feature keeps all its names and the ones it
+/// asked for; a changed one takes the [`other_body_names`] along, which it would otherwise
+/// replace (#29701).
+fn apply_body_name(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
     let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
+    let edited = d.editing.and_then(|(id, _)| app.session.doc.feature(id));
+    let (names, requests) = match edited {
+        Some(f) if keeps_removed(d) => (f.kept_names.as_slice(), f.requested_kept_names.as_slice()),
+        Some(f) => (f.body_names.as_slice(), f.requested_body_names.as_slice()),
+        None => Default::default(),
+    };
+    let name = name.filter(|name| names.first().is_none_or(|shown| shown.trim() != *name));
+    let others = other_body_names(names, requests);
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
         map.remove("body_name");
         if let (0, Some(name)) = (i, name) {
             map.insert("body_name".into(), json!(name));
+            if !others.is_empty() {
+                map.insert("body_names".into(), json!(others));
+            }
         }
     }
 }
+
+/// The longest body name a command takes, in characters.
+const MAX_BODY_NAME: usize = 128;
 
 /// A pipe's section: a solid rod or a hollow tube, which has a wall (#18344).
 pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
@@ -11077,7 +11108,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
-    apply_body_name(d, &mut cmds);
+    apply_body_name(app, d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
@@ -11152,25 +11183,30 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
-            // unchanged: "all" keeps text counters as holes, which its indices would fill.
+            // unchanged: "all" keeps text counters as holes, which its indices would fill. Moved
+            // in the sections list (#34781), it is another one of the sections sent.
             if let FeatureKind::Loft { sections, .. } = &feature.kind
                 && !d.profile_selection_changed
                 && let Some(edited) = params.get_mut("sections").and_then(Value::as_array_mut)
                 && edited.len() == sections.len()
             {
                 let world = crate::open_meshing::session_world(&app.session);
-                for (sec, out) in sections.iter().zip(edited.iter_mut()) {
+                for (k, sec) in sections.iter().enumerate() {
                     let Some(ss) = world.sketch(sec.sketch.0).filter(|_| sec.profiles == ProfileSel::All && sec.point.is_none()) else { continue };
                     let all: Vec<Value> = (0..ss.profiles.len()).map(|i| json!(i)).collect();
-                    if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && out.get("profiles").and_then(Value::as_array) == Some(&all)
-                    {
+                    let whole = |out: &Value| {
+                        out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && out.get("profiles").and_then(Value::as_array) == Some(&all)
+                    };
+                    let at = if edited.get(k).is_some_and(whole) { Some(k) } else { edited.iter().position(whole) };
+                    if let Some(out) = at.and_then(|at| edited.get_mut(at)) {
                         out["profiles"] = json!("all");
                     }
                 }
             }
             // A section left with the default pick (`drawn_material`, #33362) keeps it while no
             // profile of its sketch was picked, also when other sections were added or taken
-            // away: the n-th section of a sketch is matched with the n-th one sent.
+            // away: the n-th section of a sketch is matched with the n-th one sent, or, moved in
+            // the sections list (#34781), with another one sent of its profiles.
             if let FeatureKind::Loft { sections, .. } = &feature.kind
                 && !d.profile_selection_changed
                 && let Some(edited) = params.get_mut("sections").and_then(Value::as_array_mut)
@@ -11182,14 +11218,21 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     }
                     let Some(ss) = world.sketch(sec.sketch.0) else { continue };
                     let nth = sections[..k].iter().filter(|other| other.sketch == sec.sketch).count();
-                    let Some(out) = edited.iter_mut().filter(|out| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0)).nth(nth) else {
-                        continue;
-                    };
                     let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss).into_iter().map(|i| i as u64).collect();
-                    let Some(list) = out.get("profiles").and_then(Value::as_array) else { continue };
-                    let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
-                    sent.sort_unstable();
-                    if sent.len() == list.len() && sent == taken {
+                    let default = |out: &Value| {
+                        let Some(list) = out.get("profiles").and_then(Value::as_array) else { return false };
+                        let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
+                        sent.sort_unstable();
+                        sent.len() == list.len() && sent == taken
+                    };
+                    let of_sketch: Vec<usize> = edited
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, out)| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0))
+                        .map(|(at, _)| at)
+                        .collect();
+                    let at = of_sketch.get(nth).into_iter().chain(&of_sketch).find(|at| edited.get(**at).is_some_and(default));
+                    if let Some(out) = at.and_then(|at| edited.get_mut(*at)) {
                         out["profiles"] = json!({"type": "drawn_material"});
                     }
                 }
@@ -11750,6 +11793,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
                     p["corner"] = json!(corner);
                 }
+                // an edited chamfer's own choice (a new one has none here)
+                if let Some(overflow) = d.extra.get("overflow") {
+                    p["overflow"] = overflow.clone();
+                }
                 ("solid.chamfer", p)
             } else {
                 let style = d.extra.get("type").and_then(Value::as_str);
@@ -11991,29 +12038,32 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
             need(0, "profiles of two or more sketches, or flat faces of bodies")?;
-            // Sections follow the picks. Profiles picked one after another in one sketch are one
-            // section, such as both halves of a split outline (#11720); a later return to that
-            // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
-            // point is a section of its own, an apex the loft closes to (#4830).
+            // Sections follow the picks, as the dialog lists them (#34781). Profiles picked one
+            // after another in one sketch are one section, such as both halves of a split outline
+            // (#11720); a later return to that sketch is a section of its own, so a loft can go
+            // there and back (#8221). A sketch point is a section of its own, an apex the loft
+            // closes to (#4830).
+            let picks = sels(d, 0);
             let mut sections: Vec<Value> = Vec::new();
             let (mut profile_sketches, mut apexes, mut faces) = (Vec::new(), 0, 0);
-            for x in sels(d, 0) {
-                match x {
-                    Sel::Profile { sketch, index } => {
-                        let last = sections.last_mut().filter(|sec| sec.get("sketch").and_then(Value::as_u64) == Some(*sketch));
-                        match last.and_then(|sec| sec.get_mut("profiles")).and_then(Value::as_array_mut) {
-                            Some(profiles) => {
+            for held in crate::loft_sections::solid(picks) {
+                let mut held = held.iter().filter_map(|&i| picks.get(i));
+                match held.next() {
+                    Some(Sel::Profile { sketch, index }) => {
+                        let mut profiles = vec![json!(index)];
+                        for x in held {
+                            if let Sel::Profile { index, .. } = x {
                                 let index = json!(index);
                                 if !profiles.contains(&index) {
                                     profiles.push(index);
                                 }
                             }
-                            None => sections.push(json!({"sketch": sketch, "profiles": [index]})),
                         }
+                        sections.push(json!({"sketch": sketch, "profiles": profiles}));
                         profile_sketches.push(*sketch);
                     }
-                    Sel::SketchPoint { id } => {
-                        if let Some((sk, point)) = id.split_once(':').and_then(|(sk, point)| Some((sk.parse::<u64>().ok()?, point))) {
+                    Some(Sel::SketchPoint { id }) => {
+                        if let Some((sk, point)) = crate::loft_sections::point_section(id) {
                             let mut section = json!({"sketch": sk, "point": point});
                             // Pointed is the command's default, and stays out of the parameters.
                             if *tip == 1 {
@@ -12024,7 +12074,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                     // A planar body face is a section of its own, as in Extrude (#21216).
-                    Sel::Face { body, point, .. } => {
+                    Some(Sel::Face { body, point, .. }) => {
                         sections.push(json!({"face": pt(*point), "body": body}));
                         faces += 1;
                     }
@@ -15133,15 +15183,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                 }
             }
-            // the fillet's own overflow, so editing it keeps it (a fillet saved before the option
+            // the fillet's or chamfer's own overflow, so editing it keeps it (a fillet saved before the option
             // rolls past, #30466)
-            if let FeatureKind::Fillet { overflow, .. } = &f.kind {
-                use solidcraft_engine::doc::FilletOverflow;
-                let word = match overflow {
-                    FilletOverflow::KeepEdges => "keep_edges",
-                    FilletOverflow::RollPast => "roll_past",
-                };
-                d.extra.insert("overflow".into(), json!(word));
+            if let FeatureKind::Fillet { overflow, .. } | FeatureKind::Chamfer { overflow, .. } = &f.kind {
+                d.extra.insert("overflow".into(), json!(overflow.word()));
             }
             // A fillet that reduces or tapers a radius too large for its edges.
             if let FeatureKind::Fillet { fit, .. } = &f.kind {

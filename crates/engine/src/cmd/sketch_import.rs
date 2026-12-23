@@ -75,13 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The sketch import command for a drawing file name, regardless of extension case.
 pub fn drawing_import_command(path: &str) -> Option<&'static str> {
-    let ext = std::path::Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dxf") {
-        Some("sketch.insert_dxf")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("sketch.insert_svg")
-    } else {
-        None
+    match solidcraft_io::formats::import_for_path(path)?.id {
+        "dxf-sketch" => Some("sketch.insert_dxf"),
+        "svg-sketch" => Some("sketch.insert_svg"),
+        _ => None,
     }
 }
 
@@ -903,7 +900,8 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     for t in texts {
         let Geom2::Text { text, at, height, angle: own } = t else { continue };
         let mark = sk.added_mark();
-        let source = LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+        let source =
+            LinkSource::Text { text, at, height, angle: own + angle, font: None, color: None, style: Default::default(), exprs: Default::default() };
         if super::sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
             n += 1;
         } else {
@@ -2366,8 +2364,16 @@ EOF
                 design_copies::record();
                 let mut doc = (*s.doc).clone();
                 let mut sk = sketch_store::read(&doc, id).unwrap().clone();
-                let source =
-                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                let source = LinkSource::Text {
+                    text,
+                    at,
+                    height,
+                    angle: own + angle,
+                    font: None,
+                    color: None,
+                    style: Default::default(),
+                    exprs: Default::default(),
+                };
                 if sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
                     sketch_store::write(&mut doc, id, sk).unwrap();
                     *s.doc_mut() = doc;
