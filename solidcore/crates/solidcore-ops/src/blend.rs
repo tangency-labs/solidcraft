@@ -121,6 +121,7 @@ mod attempt_features;
 mod ball_filled;
 mod band_features;
 mod bore_cone;
+mod boss_footprints;
 mod carry_on;
 mod consume;
 mod exact_round;

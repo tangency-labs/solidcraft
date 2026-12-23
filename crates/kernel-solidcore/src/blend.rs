@@ -809,9 +809,17 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn face_sheet(&self, face: usize) -> Result<Body> {
-        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
-        // the face itself, by its index, for its sheet
-        crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+        let (rec, e) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // the footprints of bosses closed: the round runs on above one it covers (#38278)
+        let what = "checking what stands on the carried face";
+        let form = self.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
+        let bosses = form.0.boss_footprints(&form.1, face, e).map_err(|err| crate::body::ops_failure(what, err))?;
+        if bosses.is_empty() {
+            // the face itself, by its index, for its sheet
+            return crate::surfaces::taken(self.body, &rec.rec, &[(face, false)]);
+        }
+        let at: Vec<Vec3> = bosses.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        crate::surface_untrim::untrim(self.body, face, crate::UntrimHoles::At(&at), false, false)
     }
 
     fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {

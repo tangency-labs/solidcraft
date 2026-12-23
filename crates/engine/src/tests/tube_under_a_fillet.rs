@@ -83,3 +83,58 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
+
+/// A block 40 x 30 x 10 with a wall 10 thick along one side, a hole cut into the floor from 0.4193
+/// below it and a pin 0.393 above it, both under a round of 4 along the wall's foot: the pin ends
+/// below the round's lowest point over it (0.895 above the floor), so the part is the block and
+/// wall, plus the round's `(1 - pi/4) 16` along 40, less the hole: its disc below the floor, and
+/// above it the column up to the round, `4 - sqrt(16 - u^2)` high at `u` from the round's contact
+/// line, summed in strips across the hole.
+fn holed_part_with_a_round() -> f64 {
+    let (r, centre) = (1.3317_f64, 14.0 - 12.4932);
+    let strips = 20_000_u32;
+    let above: f64 = (0..strips)
+        .map(|i| {
+            let t = r * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+            let u = centre + t;
+            let height = 4.0 - (16.0 - u * u).sqrt();
+            2.0 * (r * r - t * t).sqrt() * height * 2.0 * r / f64::from(strips)
+        })
+        .sum();
+    12000.0 + 4800.0 + (1.0 - PI / 4.0) * 16.0 * 40.0 - PI * r * r * (10.0 - 9.5807) - above
+}
+
+/// The round was built with the flat face carried on, and what it adds was kept over the face's
+/// outline alone, which the pin's foot is a hole in: above the pin it was missing, 1.440 mm³,
+/// with no error (#38278).
+#[test]
+fn a_round_past_a_hole_runs_on_over_a_short_pin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, -12.4932, 9.5807], "radius": 1.3317, "height": 20, "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [25.0815, -10.8572, 9], "radius": 0.6212, "height": 1.393, "axis": "Z", "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 4}));
+    let (got, expected) = (volume(&mut s), holed_part_with_a_round());
+    assert!((got - expected).abs() < 1e-4, "{got} against {expected}");
+}
+
+/// `fillet-hole-and-pin-lost-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
+/// the part above, whose round 0.69.0 built with the hole filled in, as much material as with
+/// neither hole nor pin. Opened, it is shown as saved. The rebuild says it came out differently
+/// and keeps the saved one. Undo shows the rebuild: the hole open and the pin under the round.
+#[test]
+fn a_round_0_69_0_filled_a_hole_with_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-hole-and-pin-lost-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    let plain = 12000.0 + 4800.0 + (1.0 - PI / 4.0) * 16.0 * 40.0;
+    assert!((saved - plain).abs() < 1e-5, "{saved} against {plain}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (rebuilt, expected) = (volume(&mut s), holed_part_with_a_round());
+    assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}

@@ -69,7 +69,8 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `face`.
+    /// The sheet of the asked body's face `face`, the footprints of the bosses standing on it
+    /// closed ([`crate::Body::boss_footprints`]): a round runs on above a boss it covers.
     ///
     /// # Errors
     /// The application's.
