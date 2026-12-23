@@ -282,7 +282,12 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     if let Some(name) = s.doc.weld_standard.as_deref()
         && let Some(why) = symbol.clone().or_else(|| settings.symbol().ok()).and_then(|symbol| no_callout(&symbol, name))
     {
-        return Err(bad(CMD, format!("the design's weld standard {name} has no symbol for this weld ({why}): give it a size that standard draws")));
+        return Err(bad(
+            CMD,
+            format!(
+                "the design's weld standard {name} has no symbol for this weld ({why}): give it a size, or a symbol with a shorter tail, that the standard can draw"
+            ),
+        ));
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
