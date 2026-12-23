@@ -256,7 +256,8 @@ fn unjoined(e: &Error) -> bool {
 /// The swept volume of `body` under a slide whose parts did not join, by the other ways round to
 /// the same solid: its halves' ([`in_halves`]), then the slide taken back from where it ends,
 /// whole and in halves. A tool sweeps the same points either way, and going back it is the faces
-/// behind that are swept: a torus with its seam on the one side has none on the other.
+/// behind that are swept: a torus with its seam on the one side has none on the other. Last, the
+/// slide as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
@@ -277,9 +278,73 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
     };
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
     match swept_from_cut(&ended_cut, &back) {
-        Err(e) if !stops(&e) => in_halves(&ended, &ended_cut, &back),
+        Err(e) if !stops(&e) => {}
+        swept => return swept,
+    }
+    match in_halves(&ended, &ended_cut, &back) {
+        Err(e) if !stops(&e) => with_fronts_together(cut, motion),
         swept => swept,
     }
+}
+
+/// The body united with one prism for each group of [`fronts_together`]: prisms that share a wall
+/// along one surface may not unite where the one prism of their faces does.
+///
+/// `cut` is the body cut at its characteristics.
+///
+/// # Errors
+/// [`Error::Unsupported`] where no two front faces go together, and for parts that do not join;
+/// those of [`parts_from_cut`].
+fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
+    let sorted = sort(cut, motion)?;
+    let groups = fronts_together(&sorted, motion);
+    if groups.iter().all(|g| g.len() == 1) {
+        return Err(Error::Unsupported(NOT_JOINED));
+    }
+    joined(parts_from_cut(cut, &sorted, motion, &groups)?, cut, motion)
+}
+
+/// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
+/// surface joined edge to edge (as the seams of a torus and the cuts of its characteristic leave
+/// them); under any other motion, each face alone.
+///
+/// A slide's prism is embedded where every line along the slide leaves its faces at most once.
+/// A line leaves a plane, a cylinder, a cone or a sphere at most once, so all the front faces on
+/// it together are left at most once. A torus slid along or square to its axis is left at most
+/// once on each piece its characteristic cuts it into ([`kernel::prism_embeds`]), and two front
+/// faces with an edge between them lie on one such piece: across an edge between two pieces the
+/// side changes.
+fn fronts_together(s: &Sorted, motion: &Motion) -> Vec<Vec<usize>> {
+    let faces = &s.record.faces;
+    let front = |f: usize| s.front.get(f) == Some(&true);
+    let mut group: Vec<usize> = (0..faces.len()).collect();
+    if matches!(motion, Motion::Slide { .. }) {
+        for edge in &s.record.edges {
+            let [a, b] = edge.uses.as_slice() else {
+                continue;
+            };
+            let (a, b) = (a.face as usize, b.face as usize);
+            let on_one = matches!((faces.get(a), faces.get(b)), (Some(x), Some(y)) if x.surface == y.surface);
+            if a == b || !front(a) || !front(b) || !on_one {
+                continue;
+            }
+            let (Some(&from), Some(&to)) = (group.get(a), group.get(b)) else {
+                continue;
+            };
+            for g in &mut group {
+                if *g == from {
+                    *g = to;
+                }
+            }
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (f, &g) in group.iter().enumerate() {
+        if front(f) {
+            out.entry(g).or_default().push(f);
+        }
+    }
+    out.into_values().collect()
 }
 
 /// The swept volume of `body` under a slide as the union of what its two halves sweep, `body`
@@ -368,7 +433,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let body = read.as_ref().unwrap_or(body);
     let (cut, _) = cut_at_characteristics(body, &motion)?;
     let sorted = sort(&cut, &motion)?;
-    parts_from_cut(&cut, &sorted, &motion)
+    parts_from_cut(&cut, &sorted, &motion, &one_each(&sorted))
 }
 
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
@@ -386,7 +451,18 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         }
     }
     // otherwise the solid united with the prism of each front face
-    let bodies = parts_from_cut(cut, &sorted, motion)?;
+    let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted))?;
+    joined(bodies, cut, motion)
+}
+
+/// The front faces of `s`, each a group of its own.
+fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
+    let front = s.front.iter().enumerate().filter(|(_, &front)| front);
+    front.map(|(f, _)| vec![f]).collect()
+}
+
+/// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
+fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
@@ -404,29 +480,33 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     Err(why)
 }
 
-/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]).
-fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Body>> {
+/// The cut body and the prism each of `groups` of its front faces sweeps ([`swept_parts`]).
+fn parts_from_cut(
+    cut: &Body,
+    sorted: &Sorted,
+    motion: &Motion,
+    groups: &[Vec<usize>],
+) -> Result<Vec<Body>> {
     let mut bodies = vec![cut.copy()?];
-    for (fi, &is_front) in sorted.front.iter().enumerate() {
-        if !is_front {
-            continue;
-        }
-        let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = surface_of(&face.surface)?;
-        let edges = face_curves(&sorted.record, face)?;
-        // the prism's certificate holds for faces cut where the closed forms say
-        if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+    for group in groups {
+        let mut mark = vec![false; sorted.front.len()];
+        for &fi in group {
+            let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
+            let surface = surface_of(&face.surface)?;
+            let edges = face_curves(&sorted.record, face)?;
+            // the prism's certificate holds for faces cut where the closed forms say
+            if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+                if !kernel::prism_embeds(&surface, motion, &edges) {
+                    return Err(Error::Unsupported(ACROSS_ITSELF));
+                }
+                return Err(refused(why));
+            }
             if !kernel::prism_embeds(&surface, motion, &edges) {
                 return Err(Error::Unsupported(ACROSS_ITSELF));
             }
-            return Err(refused(why));
-        }
-        if !kernel::prism_embeds(&surface, motion, &edges) {
-            return Err(Error::Unsupported(ACROSS_ITSELF));
-        }
-        let mut mark = vec![false; sorted.front.len()];
-        if let Some(m) = mark.get_mut(fi) {
-            *m = true;
+            if let Some(m) = mark.get_mut(fi) {
+                *m = true;
+            }
         }
         bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
     }
