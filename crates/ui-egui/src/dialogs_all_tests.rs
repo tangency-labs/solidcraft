@@ -1867,7 +1867,7 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
         Some(Kind::CellGrid(c)) => (c.mode, c.direction),
         other => panic!("cell grid dialog: {other:?}"),
     };
-    // On a face, the face's own edges are in the sketch too: what was drawn is picked.
+    // The window opens with nothing picked: what was drawn is picked in it.
     let start_on = |h: &mut Harness, sketch: u64| {
         h.step(&json!({"start": "solid.cell_grid"})).unwrap();
         let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
