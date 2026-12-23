@@ -283,7 +283,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
 /// against its definition again, which can cost as much as the blend that made it. The check owns
 /// a copy of the form, so the token over this thread's work stops it. A record the import refuses
 /// goes to [`check_decoded`], which says why.
-fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+pub(crate) fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }

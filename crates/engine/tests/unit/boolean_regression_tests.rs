@@ -7590,11 +7590,22 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
 ///   4/3 pi 6^3 = 288 pi = 904.778684.
 /// - quarters at 45 and 120 degrees: 45..135 and 120..210 share 15 degrees, so
 ///   288 pi (1 - 15 / 360) = 276 pi = 867.079572.
+/// - quarters at 75 and 160 degrees: 75..165 and 160..250 share 5 degrees, so
+///   288 pi (1 - 5 / 360) = 284 pi = 892.212314. These two build with the latitude taken from the
+///   height alone away from the poles.
+/// - quarters at 60 and 160, and 45 and 135 degrees, with other turns: the whole ball. These two
+///   build at the second try, with every latitude from the distance to the axis.
 #[test]
 fn turned_balls_cut_through_their_poles_join() {
-    for (turns, quarters, want) in
-        [([90, 90, 40], [60, 160], 288.0 * std::f64::consts::PI), ([210, 90, 200], [45, 120], 276.0 * std::f64::consts::PI)]
-    {
+    for (turns, quarters, want) in [
+        ([90, 90, 40], [60, 160], 288.0),
+        ([210, 90, 200], [45, 120], 276.0),
+        ([300, 90, 150], [75, 160], 284.0),
+        ([300, 30, 150], [75, 160], 284.0),
+        ([240, 90, 150], [60, 160], 288.0),
+        ([300, 50, 200], [45, 135], 288.0),
+    ] {
+        let want = want * std::f64::consts::PI;
         let mut s = crate::session();
         let mut run = |command: &str, params: Value| {
             s.execute(command, &params).unwrap_or_else(|e| panic!("{turns:?} {command}: {e}"));
