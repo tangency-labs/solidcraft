@@ -23,6 +23,7 @@ pub mod nav_bar_layout;
 pub mod navigation_bar;
 pub mod panel_runtime;
 pub mod plugin_ui;
+pub use solidcraft_ui_kit_macros::plugin;
 pub mod prefs_appearance;
 pub mod prefs_appearance_figures;
 pub mod prefs_appearance_page;

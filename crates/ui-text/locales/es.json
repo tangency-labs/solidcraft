@@ -332,6 +332,7 @@
   "prefs.zoom_stop_at_model": "Detener zoom en el modelo",
   "prefs.zoom_stop_at_model_tip": "El ratón 3D y el zoom de la app del dispositivo van hacia la superficie central de la vista; el zoom por arrastre mantiene el punto donde empezó el arrastre. Desactivado: el zoom puede atravesar el modelo. Rueda y pellizco usan Zoom al cursor por separado",
   "prefs.zoom_toward_cursor": "Zoom hacia el cursor",
+  "radial.customize": "Personalizar…",
   "sketch.tangent_handles_needed": "Para doblar la spline de dos puntos `{spline}`, selecciónala y arrastra un tirador de tangente o ejecuta `sketch.spline.handles`. Luego aplica Tangente otra vez.",
   "ui.axes": "Ejes",
   "ui.colour_vision": "Visión del color",
