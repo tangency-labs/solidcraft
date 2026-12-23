@@ -7,6 +7,9 @@
 //! field it cannot read.
 use serde_json::Value;
 
+/// Each feature by itself; one it changes has this word (see `README.md`).
+pub const EACH_FEATURE: &[&str] = &["split_face"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
         let given = |k: &str| feature.get(k).is_some_and(|x| !x.is_null());
