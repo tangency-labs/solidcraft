@@ -5189,6 +5189,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // without slicing a loose piece off a mitred corner (#34871) rebuild once, so a design
         // that comes out differently says so.
         "sheet-mitred-flange-overhang-34871".hash(&mut h);
+        // So do the features after them saved by 0.70.0, where a cut beside a bend's end lost the
+        // strip it left there (#37295).
+        "sheet-cut-beside-bend-end-37295".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
@@ -17692,6 +17695,45 @@ fn nearest_surface(st: &ModelState, tied: &[usize], p: Vec3, box_gap: f64) -> Op
 /// How far from a face of `b` a Shell pick may lie and still pick that face, by exact distance.
 fn shell_pick_reach(b: &ModelBody) -> f64 {
     b.body.size() * 1e-3 + 1e-6
+}
+
+/// Refuses a Shell pick that is on no face of `b` before anything is built (#14741): the mouth an
+/// earlier shell opened has no face left to open. Both moved every wall first, so such a pick was
+/// refused for how the walls met. The reach is the kernel's own for picked faces, twice Shell's.
+fn shell_picks_have_faces(b: &ModelBody, picks: &[Vec3]) -> Result<()> {
+    // A mesh body has no faces: the shell's own refusal says so.
+    if b.body.is_mesh() {
+        return Ok(());
+    }
+    let reach = 2.0 * shell_pick_reach(b);
+    for &p in picks {
+        if b.body.face_within(p, reach)?.is_none() {
+            return Err(DocError::Invalid(format!(
+                "no face at {p} to open: an earlier shell or cut may have removed it; pick a face the body still has, or shell before that feature"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a Both shell whose inside half, a wall of `half`, does not fit in `b`. Moving the
+/// faces in gives `error`, which knows no wall; an Inside shell of that half is refused for the
+/// same reason and names the limit, so its words are the ones said (#14741). Where Inside builds
+/// that wall, or fails without a reason in the walls, `error` stays. The failure's code is kept.
+/// At exactly half the width between two faces those words also offer a slightly thicker wall.
+/// Inside builds it, Both did not on any shape tried, so the refusal says to go thinner.
+fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::KernelError) -> kernel::KernelError {
+    let code = kernel::failure::code_for(&error);
+    let why = match kernel::shell(&b.body, open, half) {
+        Err(kernel::KernelError::Invalid(why)) => why,
+        Err(fold @ kernel::KernelError::WallFolds { .. }) => fold.to_string(),
+        _ => return kernel::failure::with_code(error, code),
+    };
+    let said = format!(
+        "direction Both puts half the thickness inside the body, and an inside shell of that half is refused: {why} \
+         (a wall named here is an inside wall: for Both, enter twice as much, and go thinner, not thicker)"
+    );
+    kernel::failure::with_code(kernel::KernelError::Invalid(said), code)
 }
 
 /// Shell's refusal when its picks lie on faces of more than one body, naming those bodies in
@@ -36402,6 +36444,7 @@ fn eval_feature_kind(
             // The shell, the operands of the operation that made it, and where it left the wall
             // thicker than asked.
             let build = || -> Result<_> {
+                shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
@@ -36432,7 +36475,12 @@ fn eval_feature_kind(
                         let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
+                        let cavity = if inn > 0.0 {
+                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
+                            Traced::step(moved, &[&inner])
+                        } else {
+                            inner
+                        };
                         // The open faces pushed out of the way (none: the cavity stays sealed inside).
                         let cavity = if open.is_empty() {
                             cavity
