@@ -690,3 +690,27 @@ fn step_box_with_zero_support_control_row_is_closed() {
     assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
+/// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
+/// rational spline profile whose knots start at 10, not 0). That release already brought the ring
+/// in closed, and this build's exchange result number is higher than the one the file was saved
+/// with, so the import is evaluated again on open. It must come out closed with volume
+/// 2 pi^2 R r^2 = 2 pi^2 * 7 * 4 (Pappus: the profile circle's area pi r^2 times the path 2 pi R),
+/// the same body the file kept, so the open has nothing to say about it.
+#[test]
+fn a_ring_torus_step_import_saved_by_0_67_1_opens_closed_with_nothing_to_say() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-torus-step-0.67.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "the rebuilt ring matches the saved one: {said}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{measured}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{measured}");
+    let want = 2.0 * PI * PI * 7.0 * 4.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+}
