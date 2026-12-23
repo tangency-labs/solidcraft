@@ -1353,9 +1353,10 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::copied_occurrence(s, src.id, id)?;
     // What the source placement hides, the copy hides (#25107). Naming every placed body is
     // only worth it when something is hidden; otherwise every copy paid for the whole design.
+    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    s.hide_copied_placements((&from, &to), true, Some);
     if !s.visibility.hidden_bodies.is_empty() {
-        let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
-        let to = [s.doc.first_path(parent), vec![id]].concat();
         let before = s.placed_body_names();
         let hidden = s.visibility.hidden_bodies.clone();
         s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
