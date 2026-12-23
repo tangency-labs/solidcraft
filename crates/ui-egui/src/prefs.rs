@@ -69,6 +69,7 @@ pub enum GroundShadowStyle {
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
 /// A mouse button that can drag the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavButton {
@@ -269,7 +270,7 @@ pub struct NavPreset {
     /// #14589). `None`: letting go goes back to the middle drag's own mode.
     pub chord_release: Option<NavMode>,
     /// A middle click (no drag) brings the point under the pointer to the middle of the view,
-    /// which the next orbit then turns about (CATIA, #14589).
+    /// which the next orbit then turns about (CATIA and FreeCAD Gesture).
     pub middle_click_centres: bool,
 }
 
@@ -505,6 +506,23 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         chord_release: None,
         middle_click_centres: false,
     },
+    // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
+    // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
+    // takes the left drag for rotation. No FreeCAD code or assets are used.
+    // https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Mouse_navigation.md
+    NavPreset {
+        id: FREECAD_GESTURE_NAV,
+        label_id: "nav.preset.freecad_gesture",
+        help: "Left drag orbits, right drag pans, left+right sideways drag tilts, wheel or two-finger scroll zooms; in a sketch hold Alt and left drag to orbit; middle click sets the rotation center",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: None,
+        bindings: &[bind(Left, NavKeys::ALT, Orbit), bind(Left, NavKeys::NONE, Orbit), bind(Right, NavKeys::NONE, Pan)],
+        chords: &[],
+        chord_release: None,
+        middle_click_centres: true,
+    },
     NavPreset {
         id: "hfss",
         label_id: "nav.preset.hfss",
@@ -556,6 +574,7 @@ impl NavPreset {
         match self.id {
             "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
+            FREECAD_GESTURE_NAV => tr!("nav.freecad-gesture.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
         }
@@ -600,9 +619,10 @@ impl Prefs {
         self.browser_scroll_wheel == BrowserScrollWheel::AlwaysZoom
     }
 
-    /// Touchpad scroll zooms without overwriting the user's preference for other presets.
+    /// Touchpad scroll zooms in presets where two fingers mean zoom, without overwriting the
+    /// user's preference for other presets.
     pub fn trackpad_pans(&self) -> bool {
-        self.nav != TOUCHPAD_NAV && self.trackpad_pan
+        self.nav != TOUCHPAD_NAV && self.nav != FREECAD_GESTURE_NAV && self.trackpad_pan
     }
 
     /// The 3D view's own background: `viewport_background` alone gives one colour (#7688), with
@@ -2911,7 +2931,7 @@ pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
     nav_preset(&app.preferences.nav).chord_release
 }
 
-/// Whether a middle click centres the view on the point under the pointer (CATIA, #14589). Off
+/// Whether a middle click centres the view on the point under the pointer. Off
 /// when the middle button is mapped to something of the user's own in Preferences.
 pub fn middle_click_centres(app: &SolveApp) -> bool {
     nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.nav).middle_click_centres
@@ -2956,19 +2976,26 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
+/// cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
-    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
-        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
-        _ => None,
-    })
+    crate::viewport::pick(app, proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+            _ => None,
+        })
+        // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
+        // starts on the cut material does not count as one over empty space.
+        .or_else(|| crate::view_pick::section_cap_point(app, proj, at))
 }
 
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
-/// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
-/// the view's centre when nothing is visible.
+/// one). On a section's cut face, the point of the cut under the cursor. Over empty space: the
+/// centre of the visible bodies and sketches (what Fit frames), or the view's centre when nothing
+/// is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
     if let Some(point) = model_point_under(app, proj, at) {
         return point;
@@ -12818,6 +12845,57 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The Graphics card row says "Restart needed" only while a card chosen since this window
+    /// started waits for the next start: not when nothing was changed, not after the restart, and
+    /// not once the start's choice is back.
+    #[test]
+    fn graphics_card_says_restart_needed_only_while_a_choice_waits() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-restart-badge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · NVIDIA GeForce RTX 3080".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        for (at_start, chosen, badge) in [
+            (Some(""), "", false),
+            (Some(""), "NVIDIA GeForce RTX 3080", true),
+            (Some("NVIDIA GeForce RTX 3080"), "NVIDIA GeForce RTX 3080", false),
+            (Some("NVIDIA GeForce RTX 3080"), "Microsoft Basic Render Driver", true),
+            (Some("NVIDIA GeForce RTX 3080"), "", true),
+            // Saved under OpenGL's name for the card, which is the same card.
+            (Some("NVIDIA GeForce RTX 3080/PCIe/SSE2"), "NVIDIA GeForce RTX 3080", false),
+            // A host that does not say which card the window started with.
+            (None, "NVIDIA GeForce RTX 3080", false),
+        ] {
+            h.app.services.graphics_adapter_at_start = at_start.map(str::to_string);
+            h.app.preferences.graphics_adapter = chosen.into();
+            let texts = painted_texts(&mut h);
+            assert!(texts.iter().any(|t| t == "Graphics card"), "the row is on screen: {texts:?}");
+            assert_eq!(texts.iter().any(|t| t == "Restart needed"), badge, "{at_start:?} -> {chosen:?}: {texts:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Anti-aliasing's "Restart needed" compares the levels the device draws: on WebGL, whose
+    /// only level is 1x, Off chosen over the default 4x changes nothing drawn and needs no
+    /// restart; elsewhere another level does.
+    #[test]
+    fn msaa_restart_badge_compares_the_levels_drawn() {
+        use super::graphics::msaa_restart_pending as pending;
+        assert!(!pending(Some(4), 1, &[1]), "WebGL draws 1x either way");
+        assert!(!pending(Some(4), 4, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 1, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 2, &[1, 2, 4]));
+        assert!(!pending(Some(8), 4, &[1, 4]), "8x is drawn at 4x on this device");
+        assert!(pending(Some(4), 1, &[]), "unknown counts: the levels as chosen");
+        assert!(!pending(None, 1, &[1, 2, 4, 8]), "a host that does not say");
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));
@@ -14027,10 +14105,25 @@ mod tests {
         // The user's own middle drag wins over the preset's two-button gestures.
         app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
         assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
-        // No other preset zooms on letting a button go, or centres on a middle click.
+        // No other preset zooms on letting a button go.
         for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
-            assert_eq!((preset.chord_release, preset.middle_click_centres), (None, false), "{}", preset.id);
+            assert_eq!(preset.chord_release, None, "{}", preset.id);
+            assert_eq!(preset.middle_click_centres, preset.id == "freecad-gesture", "{}", preset.id);
         }
+    }
+
+    #[test]
+    fn freecad_gesture_preset_maps_mouse_buttons_without_changing_the_default() {
+        assert_eq!(NAV_PRESETS[0].id, "fusion");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        choose_nav_preset(&mut app.preferences, nav_preset("freecad-gesture"));
+        assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::NONE), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::ALT), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Right, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), None);
+        assert!(middle_click_centres(&app));
+        assert!(app.preferences.right_drag_orbits, "the right-orbit preference stays available for other presets");
+        assert!(!app.preferences.trackpad_pans(), "two-finger scrolling zooms in Gesture navigation");
     }
 
     #[test]
@@ -14402,6 +14495,7 @@ mod tests {
         assert!(!Prefs::default().radial_context_menu);
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks","zoom_reverse":true})).unwrap();
         assert!(!old.radial_context_menu && old.zoom_reverse && old.nav == "solidworks");
+        assert_eq!(old.radial_tools, crate::radial_context::Config::default());
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         for _ in 0..16 {
@@ -14420,11 +14514,14 @@ mod tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(!h.app.preferences.radial_context_menu, "Cancel restores the default-off setting");
         h.call("ui.prefs", json!({"open":"Navigation","radial_context_menu":true}));
+        h.app.preferences.radial_tools.set_tools(false, vec!["undo".into()]);
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert!(!h.app.preferences.radial_context_menu, "Navigation defaults disable the ring");
+        assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(h.app.preferences.radial_context_menu, "Cancel restores the last Apply");
+        assert_eq!(h.app.preferences.radial_tools.tools(false), ["undo"]);
     }
 
     #[test]
@@ -16646,6 +16743,7 @@ mod graphics_preset_tests {
             std::fs::write(&path, r#"{"backend":"vulkan","msaa":4}"#).unwrap();
             h.app.services.graphics_path = Some(path.to_string_lossy().into_owned());
             h.app.msaa_supported = vec![1, 2, 4];
+            h.app.msaa_at_setup = Some(4);
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
@@ -16653,9 +16751,14 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
-            assert!(h.widget("Restart needed").is_some());
+            assert!(h.widget("Restart needed").is_none(), "nothing chosen waits for a restart");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             assert!(tree.nodes.iter().any(|(_, node)| node.role() == Role::RadioButton && node.label() == Some("8×") && node.is_disabled()));
+            click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:2");
+            assert_eq!(h.app.preferences.msaa, 2);
+            assert!(h.widget("Restart needed").is_some());
+            click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:4");
+            assert!(h.widget("Restart needed").is_none(), "back to the level in use");
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:2");
             assert_eq!(h.app.preferences.msaa, 2);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
