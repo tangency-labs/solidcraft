@@ -12,6 +12,7 @@ mod blend;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
+mod merge_edge;
 mod pipe;
 mod pull;
 mod refined_weld;
@@ -44,6 +45,7 @@ const EXTRUDE_DRAG: TypedContract<params::ExtrudeDrag> = TypedContract::new();
 const TRANSFORM: TypedContract<params::Transform> = TypedContract::new();
 const UNWELD: TypedContract<params::Unweld> = TypedContract::new();
 const WELD: TypedContract<params::Weld> = TypedContract::new();
+const MERGE_EDGE: TypedContract<params::MergeEdge> = TypedContract::new();
 const REFINED_WELD: TypedContract<params::RefinedWeld> = TypedContract::new();
 const REMOVE_REFINED_WELD: TypedContract<params::RemoveRefinedWeld> = TypedContract::new();
 const MATCH: TypedContract<params::Match> = TypedContract::new();
@@ -88,6 +90,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.weld","Weld Forms",crate::checked!("form.prototype.weld",weld)).icon("edit")
         .noundo().doc_only().contract(&WELD).output(output_schema_for::<params::Reply>)
         .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge,second_edge. Identify equal free openings, opposite winding, midpoint controls, maximum sharpness. The second object is consumed only on Finish; Cancel and undo restore it."),
+    CommandSpec::new("form.prototype.merge_edge","Merge Form Edges",crate::checked!("form.prototype.merge_edge",merge_edge::merge_edge)).icon("edit")
+        .noundo().doc_only().contract(&MERGE_EDGE).output(output_schema_for::<params::Reply>)
+        .params("first: the open edges [[a,b],...] of one rim, a whole opening or a stretch of one; second?: the open edges of the other rim, as many; other?: {kind:draft,part} or {kind:feature,feature}, another Form whose rim is merged, with second in its point numbers or left out to take the nearest stretch of its openings; keep?: middle|first|second, where the merged points go (middle). The points pair one to one along the rims; each pair becomes one point that takes the place of the first rim's point in the numbering, the points after a dropped one move up, and a pair of creases keeps the larger sharpness. Rims of separate pieces may pair either way round; the piece of the second rim is turned over when its faces look the other way. With other, all of that Form joins this one and is consumed only on Finish; Cancel and undo restore it. On one Form, with symmetry on, the copies of the two rims merge too; with other, the joined cage must keep the symmetry. Base cages only. A refusal names points by their numbers before the merge, a merged pair by its point on the first rim. The reply's merge_edge gives merged (pairs), gap (largest distance between the two points of a pair, mm), flipped, second and copies. One undoable edit."),
     CommandSpec::new("form.refined_weld", "Weld Refined Forms", crate::checked!("form.refined_weld",refined_weld::author)).icon("edit")
         .doc_only().contract(&REFINED_WELD).output(output_schema_for::<crate::schema::features::FeatureResult>)
         .params("features: two saved independent Form feature IDs; edges?: one directed free logical edge per Form, omit to align the only two openings; name?. Adds one qualified seam retaining both editable sources."),
@@ -102,7 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project, pull or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project, pull, smooth or merge_edge: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -279,7 +284,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 12] = [
+    let operations: [Preview; 13] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
@@ -292,6 +297,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
+        ("merge_edge", args.merge_edge.is_some(), merge_edge::merge_edge),
     ];
     let mut chosen = operations.into_iter().filter(|(_, present, _)| *present);
     let Some((key, _, handler)) = chosen.next() else {
@@ -310,9 +316,12 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
     let mut reply = next.inspect();
-    // What Pull found (points that stay, the offset kept or not) is part of its preview too.
-    if let Some(pull) = told.get("pull") {
-        reply["pull"] = pull.clone();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too, and
+    // what Merge Edge paired.
+    for report in ["pull", "merge_edge"] {
+        if let Some(told) = told.get(report) {
+            reply[report] = told.clone();
+        }
     }
     s.forms_prototype = Some(next);
     Ok(reply)
@@ -1519,19 +1528,65 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_surface(s: &mut Session, p: &Value) -> Result<Value> {
     set_targets(s, p, crate::forms_prototype::FormTargetSpace::Surface)
 }
-fn standalone(s: &Session) -> Result<()> {
+/// Refuse, with `refusal`, a Form that is edited as a cut or a join of another body: tools that
+/// stage other Forms need a Form of its own.
+fn standalone(s: &Session, refusal: &str) -> Result<()> {
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     if let Some(id) = f.editing_feature
         && let Some(feature) = s.doc.feature(id)
         && !matches!(feature.kind, crate::doc::FeatureKind::Form { operation: crate::doc::Operation::NewBody, .. })
     {
-        return Err(EngineError::Other("Weld and Unweld require standalone Forms".into()));
+        return Err(EngineError::Other(refusal.into()));
+    }
+    Ok(())
+}
+/// The other Form of a Weld or a Merge Edge: a staged part, or a saved standalone Form feature
+/// placed as shown, which comes with the feature to restore on Cancel. `purpose` ends the refusal
+/// of a Form that cannot be taken ("to weld").
+fn other_form(
+    s: &Session,
+    other: params::FormObject,
+    purpose: &str,
+) -> Result<(crate::doc::forms::Definition, Option<std::sync::Arc<crate::doc::Feature>>)> {
+    let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
+    match other {
+        params::FormObject::Draft { part } => {
+            let p = current.parts.get(&part).ok_or_else(|| EngineError::Other("no such staged Form".into()))?;
+            Ok((p.definition.as_ref().clone(), None))
+        }
+        params::FormObject::Feature { feature } => {
+            if current.editing_feature == Some(feature) || current.consumes(feature) || current.consumed.len() >= 16 {
+                return Err(EngineError::Other(format!("select a different available Form {purpose}")));
+            }
+            let saved = s.doc.feature(feature).cloned().ok_or_else(|| EngineError::Other("no such Form feature".into()))?;
+            let crate::doc::FeatureKind::Form { definition, operation: crate::doc::Operation::NewBody, .. } = &saved.kind else {
+                return Err(EngineError::Other("select another standalone Form feature".into()));
+            };
+            let mut definition = definition.as_ref().clone();
+            definition.placement = crate::doc::forms::Placement::from_matrix(&crate::doc::mat_mul(
+                &s.doc.component_transform(saved.component),
+                &definition.placement.matrix(),
+            ))?;
+            Ok((definition, Some(std::sync::Arc::new(saved))))
+        }
+    }
+}
+/// Take the other Form out of what Finish publishes: its cage is part of the edited Form now.
+fn consume(f: &mut crate::forms_prototype::Form, other: params::FormObject, saved: Option<std::sync::Arc<crate::doc::Feature>>) -> Result<()> {
+    match other {
+        params::FormObject::Draft { part } => {
+            f.parts.remove(&part);
+        }
+        params::FormObject::Feature { feature } => {
+            let saved = saved.ok_or_else(|| EngineError::Other("missing original welded Form".into()))?;
+            f.consumed.insert(feature, saved);
+        }
     }
     Ok(())
 }
 fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
-    standalone(s)?;
+    standalone(s, "Weld and Unweld require standalone Forms")?;
     let args: params::Unweld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     if current.editing_feature.is_some_and(|id| refined_weld::attached(&s.doc, id)) {
@@ -1544,41 +1599,12 @@ fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
-    standalone(s)?;
+    standalone(s, "Weld and Unweld require standalone Forms")?;
     let args: params::Weld = parse(p)?;
-    let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
-    let (other, saved) = match args.other {
-        params::FormObject::Draft { part } => {
-            let p = current.parts.get(&part).ok_or_else(|| EngineError::Other("no such staged Form".into()))?;
-            (p.definition.as_ref().clone(), None)
-        }
-        params::FormObject::Feature { feature } => {
-            if current.editing_feature == Some(feature) || current.consumes(feature) || current.consumed.len() >= 16 {
-                return Err(EngineError::Other("select a different available Form to weld".into()));
-            }
-            let saved = s.doc.feature(feature).cloned().ok_or_else(|| EngineError::Other("no such Form feature".into()))?;
-            let crate::doc::FeatureKind::Form { definition, operation: crate::doc::Operation::NewBody, .. } = &saved.kind else {
-                return Err(EngineError::Other("select another standalone Form feature".into()));
-            };
-            let mut definition = definition.as_ref().clone();
-            definition.placement = crate::doc::forms::Placement::from_matrix(&crate::doc::mat_mul(
-                &s.doc.component_transform(saved.component),
-                &definition.placement.matrix(),
-            ))?;
-            (definition, Some(std::sync::Arc::new(saved)))
-        }
-    };
+    let (other, saved) = other_form(s, args.other, "to weld")?;
     let f = form(s)?;
     f.weld_definition(&other, args.first_edge, args.second_edge)?;
-    match args.other {
-        params::FormObject::Draft { part } => {
-            f.parts.remove(&part);
-        }
-        params::FormObject::Feature { feature } => {
-            let saved = saved.ok_or_else(|| EngineError::Other("missing original welded Form".into()))?;
-            f.consumed.insert(feature, saved);
-        }
-    }
+    consume(f, args.other, saved)?;
     Ok(f.inspect())
 }
 fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {

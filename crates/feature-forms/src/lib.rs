@@ -10,6 +10,7 @@ pub mod fitting;
 pub mod hierarchy;
 pub mod make_symmetric;
 pub mod matching;
+pub mod merge_edge;
 pub mod pipe_network;
 pub mod primitives;
 pub mod profile_extrusion;

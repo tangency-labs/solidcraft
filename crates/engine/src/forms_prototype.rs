@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(crate) mod draft;
 mod extrusion_preview;
 mod freeze;
+mod merge_edge;
 mod objects;
 mod placement;
 mod surface_extrusion;
