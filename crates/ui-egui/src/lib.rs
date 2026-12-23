@@ -2534,7 +2534,8 @@ impl SolveApp {
             return Err(documents::per_tab_cycle_refusal(id));
         }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
-        if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
+        // `control::execute` asks for it too, for an Assistant's command that would lose work.
+        if matches!(id, "file.new" | "doc.open" | "doc.recover") && documents::take_new_tab(&mut params) {
             return documents::run_in_new_tab(self, id, params);
         }
         // The editor's own marker moves come through here, so only Undo, Redo and Play close it.

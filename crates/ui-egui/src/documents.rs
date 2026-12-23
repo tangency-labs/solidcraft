@@ -3061,6 +3061,14 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     }
 }
 
+/// Whether a command the Assistant runs now must not put another design in the shown one's place:
+/// that one has changes closing it would ask about, or is not the design the Assistant works in.
+/// The new design then opens in a tab of its own, as New Design does for a person (#37034).
+pub(crate) fn assistant_leaves_shown_design(app: &SolveApp) -> bool {
+    let Some(turn) = crate::agent_chat::dispatching_turn(app) else { return false };
+    dirty(app, app.docs.active) || crate::agent_chat::turn_target_tab(app, &turn).is_some_and(|tab| tab != app.docs.current_tab())
+}
+
 /// `new_tab` of a `file.new` or `doc.open`: whether it is true, taken off `params` (the engine
 /// refuses it, as it has one design and no tabs). Left out, null or false it changes nothing. A
 /// value that is no boolean stays in `params`, so the engine's own contract check sees it.

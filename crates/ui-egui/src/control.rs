@@ -362,7 +362,20 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    let mut params = params;
+    let opened_beside = REPLACES_DESIGN.contains(&fit_id) && crate::documents::assistant_leaves_shown_design(app);
+    if opened_beside {
+        if params.is_null() {
+            params = json!({});
+        }
+        if let Some(p) = params.as_object_mut() {
+            p.insert("new_tab".into(), json!(true));
+        }
+    }
+    let mut r = app.run(id, params);
+    if opened_beside && let Ok(Value::Object(reply)) = &mut r {
+        reply.insert("note".into(), json!(OPENED_BESIDE));
+    }
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -423,6 +436,27 @@ const SWITCHES_DESIGN: [&str; 6] =
 
 /// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
 const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
+
+/// Commands that put another design in the shown one's place, in the same tab.
+const REPLACES_DESIGN: [&str; 2] = ["file.new", "doc.recover"];
+
+/// The `note` of a [`REPLACES_DESIGN`] command the Assistant sent that opened a tab instead.
+const OPENED_BESIDE: &str = "The design that was open stays open in its own tab, with its unsaved changes. This one opened in a new tab, and your \
+     next commands act on it.";
+
+/// Why a batch the Assistant sent is refused before any step runs: a step would put another design
+/// in the place of one with unsaved changes, the shown design's (`unsaved`) or those an earlier
+/// step made. Sent by itself, that step opens a tab of its own.
+fn batch_replaces_unsaved(steps: &[Value], unsaved: bool) -> Option<String> {
+    let (i, c) = steps
+        .iter()
+        .enumerate()
+        .filter(|(i, step)| (unsaved || *i > 0) && switches_design(step).is_none())
+        .find_map(|(i, step)| REPLACES_DESIGN.into_iter().find(|id| is_command(command(step), id)).map(|c| (i, c)))?;
+    Some(format!(
+        "engine.batch unavailable: the design has unsaved changes. Send step {i} ({c}) by itself first, which opens a new tab, then the other steps: it switches to another design"
+    ))
+}
 
 /// `command` names the command `id`, in any of the spellings the engine takes.
 fn is_command(command: Option<&str>, id: &str) -> bool {
@@ -517,6 +551,11 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
             }
         }
         return ok(failing_before.add_to(&app.session, json!({"completed":results.len(),"results":results,"undone":0})));
+    }
+    if crate::agent_chat::dispatching_turn(app).is_some()
+        && let Some(why) = batch_replaces_unsaved(steps, crate::documents::assistant_leaves_shown_design(app))
+    {
+        return err(why);
     }
     // (With the agent cursor shown, the pointer has already acted out a short summary of the
     // batch: `agent_cursor::intercept`.)

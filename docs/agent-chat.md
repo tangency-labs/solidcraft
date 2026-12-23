@@ -627,6 +627,10 @@ each agent can have its own setting in its row.
 - **Allow everything:** nothing asks. The page warns you: the agent can then save, overwrite and
   replace your design.
 
+A new design the agent starts, or an autosaved one it recovers, never replaces unsaved changes: it
+opens in a tab of its own, and yours stays open. Closing a design without saving, and going back to
+the saved file, ask first with every agent unless you chose **Allow everything**.
+
 **Always allow** remembers that command for that agent. The page lists what you allowed this way,
 per agent, with **Reset**.
 

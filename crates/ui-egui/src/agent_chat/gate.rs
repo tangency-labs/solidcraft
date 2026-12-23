@@ -33,7 +33,7 @@ pub enum Verdict {
 /// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
 /// uploads: asking would protect nothing. It is asked only before undoing the user's own work
 /// from before its turn, or throwing away a design's unsaved changes (`document.close` with
-/// `discard`), which no file of its own brings back. A model behind an endpoint has no tools but
+/// `discard`, `file.revert_saved`), which no file of its own brings back. A model behind an endpoint has no tools but
 /// the app's: it is asked about every file, plugin run and upload, and about any text that reads
 /// as a path, so a prompt in a design or a page can't reach the user's files through the app.
 /// Unknown agents are taken to be endpoints. Malformed requests (parameters that are not named
@@ -422,6 +422,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // So does closing a design and throwing away its unsaved changes, whoever the agent is.
     if id == "document.close" && close_discards(params) {
         return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
+    }
+    // And going back to the saved file, which throws them away too.
+    if id == "file.revert_saved" {
+        return Verdict::Ask(format!("{id}: go back to the saved file and throw away the unsaved changes"));
     }
     // An agent program has the machine already: files, plugins and uploads are no question.
     if reach == Reach::OwnFiles {
@@ -1487,5 +1491,23 @@ mod tests {
         }
         let spelled = json!({"id": " DOCUMENT.CLOSE ", "params": {"discard": true}});
         assert_eq!(tool_key("engine.execute", &spelled), CLOSE_DISCARD_KEY);
+    }
+    /// Going back to the saved file throws away unsaved changes, as a discarding close does: every
+    /// agent is asked, alone or as a batch step. A new design loses nothing (the window keeps the
+    /// unsaved one in its tab), so an agent program starts one unasked (#37034).
+    #[test]
+    fn reverting_to_the_saved_file_asks_every_agent_and_a_new_design_does_not() {
+        solidcraft_engine_app::install();
+        let revert = json!({"command": "file.revert_saved", "params": {}});
+        let batch = json!({"commands": [{"command": "solid.box"}, revert.clone()]});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for (method, request) in [("engine.execute", &revert), ("engine.batch", &batch)] {
+                let verdict = request_as(method, request, 5, reach);
+                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains("throw away")), "{reach:?} {request}: {verdict:?}");
+                assert_eq!(asking_keys_as(method, request, 5, reach), ["file.revert_saved"], "{reach:?} {request}");
+            }
+        }
+        let new_design = json!({"command": "file.new", "params": {}});
+        assert_eq!(request_as("engine.execute", &new_design, 5, Reach::OwnFiles), Verdict::Run { change: true });
     }
 }
