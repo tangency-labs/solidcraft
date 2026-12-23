@@ -3060,7 +3060,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// one coincident interval.
     /// Where they cross is where two coincident pieces cross within their tolerance, not a
     /// feature: [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`] makes no vertex
-    /// definition for a point classified on one edge of a pair in each B-rep. The
+    /// definition for a point classified on one edge of a pair in each B-rep, unless it
+    /// is the end of a face pair's curve that crosses both edges at a clear angle
+    /// (`find_or_create_proto_vertex_crossing`). The
     /// Boolean's topology intersector sets them before intersecting. Not upstream
     /// (#15718).
     pub fn set_coincident_edges(&mut self, pairs: Vec<(O, O)>) {
