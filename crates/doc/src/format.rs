@@ -1888,6 +1888,22 @@ mod tests {
         assert_eq!(file["metadata"], metadata);
     }
 
+    /// A release moves the files in `pending/` to its own `v<N>/`. A merge can bring one back beside its moved copy,
+    /// and the step then runs twice, on designs that release saved too.
+    #[test]
+    fn no_pending_change_is_in_a_released_format_too() {
+        for (folder, formats) in [("format", &DESIGN.formats), ("drawing/format", &DRAWING.formats)] {
+            let twice: Vec<String> = formats
+                .folded
+                .iter()
+                .flat_map(|(version, parts)| parts.iter().map(move |part| (version, part.name)))
+                .filter(|(_, name)| formats.pending.iter().any(|part| part.name == *name))
+                .map(|(version, name)| format!("{folder}/pending/{name}.rs is in {folder}/v{version}/ too"))
+                .collect();
+            assert!(twice.is_empty(), "delete the pending copy, or name the file after its new change: {twice:?}");
+        }
+    }
+
     /// An experimental producer can use a number that a release later folds without its
     /// change. Its unknown concept is still a newer build's.
     #[test]
