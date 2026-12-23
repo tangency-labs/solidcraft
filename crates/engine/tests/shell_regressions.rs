@@ -844,6 +844,47 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// #34749, found by @bherbruck: the four corners of #20595's lofted body shell alike. The body is
+/// the same on both sides of x = 0 and of z = 30, so the four quarters of its shell hold the same
+/// volume, whatever the right volume is. At these four walls the offsets of a corner and of the
+/// flat face beside it cross in several curves that leave one point near the open end, and the
+/// short stem below goes with any one of them. The mate took the curve that had the stem: at one
+/// or two corners the wrong one, up to 4.6 mm from the edge's offset, and the shell came out 1.9 to
+/// 25 mm^3 too large with nothing said.
+///
+/// Equal quarters alone would also hold if all four corners went wrong alike, so the whole is
+/// checked too. Each volume is four times a quarter whose corner is right, and lies within
+/// 0.01 mm^3 of the curve through the volumes of the walls beside it.
+#[test]
+fn the_four_corners_of_a_lofted_shell_are_alike() {
+    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
+    let mut failures = Vec::new();
+    for (t, whole) in [(3.45, 55_393.188), (3.55, 56_832.800), (3.75, 59_684.840), (4.9, 75_389.696)] {
+        let mut s = crate::session();
+        run(&mut s, "file.insert_step", json!({"path": FILE}));
+        run(&mut s, "solid.shell", json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": "inside"}));
+        run(&mut s, "solid.split_body", json!({"body": "ruled loft", "plane": "YZ"}));
+        let halves: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        for half in &halves {
+            run(&mut s, "solid.split_body", json!({"body": half, "plane": {"origin": [0, 0, 30], "normal": [0, 0, 1]}}));
+        }
+        let quarters: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        if halves.len() != 2 || quarters.len() != 4 {
+            failures.push(format!("{t} mm: {} halves, {} quarters", halves.len(), quarters.len()));
+            continue;
+        }
+        let (least, most) = quarters.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        if most - least > 0.01 {
+            failures.push(format!("{t} mm: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
+        }
+        let got: f64 = quarters.iter().sum();
+        if (got - whole).abs() > 0.05 {
+            failures.push(format!("{t} mm: {got:.3} mm^3 in all, want {whole:.3}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// The volume and outside area of the one body.
 fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();

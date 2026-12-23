@@ -3483,6 +3483,74 @@ fn curve_lies_on(
     )?)
 }
 
+/// The two offset copies of an edge, one moved with each of its faces, read at points the edge's
+/// own offset has to pass near (`mate_edges`, not upstream, #34749).
+///
+/// Two offset sheets can cross more than once near an edge whose faces meet at a small angle `a`.
+/// In a section across the edge, with `s` measured along one sheet from its own copy and `c` the
+/// difference of the sheets' curvatures, they cross where `c s^2 / 2 + a s = d a^2 / 2` for an
+/// offset by `d`. The root that goes over to the edge itself as `d` shrinks is always the one
+/// nearer to the copy, by either sheet, so of two curves that run beside the copies the nearer
+/// one is the edge's offset.
+///
+/// Pinned by `the_four_corners_of_a_lofted_shell_are_alike` (engine): without it, walls of 3.45,
+/// 3.55, 3.75 and 4.9 mm in #20595's loft take the other root at one or two corners.
+struct CopiesOfEdge {
+    /// A quarter, half and three quarters along each copy: the ends are left out, since the
+    /// neighbours' offsets cut the copies there.
+    points: Vec<Point3>,
+}
+
+impl CopiesOfEdge {
+    fn of<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        uses: [O; 2],
+    ) -> Result<Self> {
+        let mut points = Vec::new();
+        for u in uses {
+            for t in [0.25, 0.5, 0.75] {
+                points.push(edgeuse_normalized_evaluate(
+                    k, brep, u, t, false, false, true,
+                )?);
+            }
+        }
+        Ok(Self { points })
+    }
+
+    /// Whether `a` lies nearer to the copies than `b`, by the largest distance of the points that
+    /// both curves pass beside. `None` where no point tells, as for two pieces of one curve, or
+    /// where the two are as near within `tol`.
+    fn nearer(&self, k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Option<bool>> {
+        let mut far: Option<(f64, f64)> = None;
+        for p in &self.points {
+            let (Some(da), Some(db)) = (beside(k, a, *p, tol)?, beside(k, b, *p, tol)?) else {
+                continue;
+            };
+            let (fa, fb) = far.unwrap_or((0.0, 0.0));
+            far = Some((fa.max(da), fb.max(db)));
+        }
+        Ok(far.and_then(|(a, b)| ((a - b).abs() > tol).then_some(a < b)))
+    }
+}
+
+/// The distance of `p` from `c` where its nearest point lies inside `c`; `None` at an end of it,
+/// beyond which another piece of the same curve may go on.
+fn beside(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<Option<f64>> {
+    let ivl = c.natural_interval();
+    let d = c.drop_point(k, &ivl, p, None, tol, None, SolverOperation::Minimize)?;
+    if !d.success {
+        return Ok(None);
+    }
+    let foot = c.evaluate_point(k, d.parameter)?;
+    for end in [ivl.min(), ivl.max()] {
+        if distance(foot, c.evaluate_point(k, end)?) <= tol {
+            return Ok(None);
+        }
+    }
+    Ok(Some(d.distance))
+}
+
 /// Not upstream (#24961): whether `old` over `old_ivl` leaves `new` between its breakpoints: one
 /// of four points inside each span is farther than `tol` from `new`. A drop that sees such a
 /// point decides with "Certify geometry" off; with it on the distance must be proved
@@ -10119,6 +10187,8 @@ impl OffsetGeometryCreation {
         let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         let mut periodic_curve = None;
+        // (not upstream, #34749) read once there is a curve to compare with another
+        let mut copies: Option<CopiesOfEdge> = None;
         // (#22792) the branches that reach a material boundary through a seam that disappears
         let mut periodic_claims: Vec<PeriodicClaim<O>> = Vec::new();
 
@@ -10300,7 +10370,24 @@ impl OffsetGeometryCreation {
                     // by a periodic chart's seam, past the neighbours' offsets), so it is not
                     // the edge's offset, however near its middle lies. The midpoint decides
                     // between curves bounded alike, as upstream.
-                    if (my_dropped, dist) < (min_dropped, min_dist) {
+                    //
+                    // Before both (not upstream, #34749): of two curves that run beside the
+                    // edge's own two offset copies, the nearer one is its offset
+                    // ([`CopiesOfEdge`]). Where curves branch off each other, the stretch
+                    // before the branch point belongs to all of them and the intersector gives
+                    // it to any one, so which of them a neighbour bounds tells nothing.
+                    let nearer = match min_curve {
+                        Some((best, _, _)) => {
+                            let uses = [offset_edgeuse, other_offset_edgeuse];
+                            let copies = match &copies {
+                                Some(c) => c,
+                                None => copies.insert(CopiesOfEdge::of(k, brep, uses)?),
+                            };
+                            copies.nearer(k, curve_of(brep, c3)?, curve_of(brep, best)?, tol)?
+                        }
+                        None => None,
+                    };
+                    if nearer.unwrap_or((my_dropped, dist) < (min_dropped, min_dist)) {
                         min_curve = Some((c3, uv1, uv2));
                         min_dropped = my_dropped;
                         min_dist = dist;
