@@ -131,13 +131,23 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 (`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
 rims, too.
 
-**Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
+Move**, **Move/Copy**, or right-click the selected face and choose **Move/Copy**: the panel
+opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
+the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
+parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
+Assemble mode, or drag a part that joints hold to something grounded anywhere.
+
+**Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
+it closes the panel and shows handles for the joint's free axes in the view, for this move only;
+the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy
+can't place, gets the handles straight from **Assemble → Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
 starts. A face selected for measurement does not open Move.
-If the selected part has no free joint value, Move shows a warning instead of handles.
+If the part has no free joint value, **Joint Handles** shows a warning instead of handles, and
+so does Move on a grounded part.
 Check rigid joints, grounding, joint limits and parameter-driven values; OK or Escape
 dismisses the warning without changing those constraints.
 
@@ -145,12 +155,9 @@ While dragging, a readout shows the actual distance or angle from the drag's sta
 including when a joint limit or contact stops the part. Distances use the design's display
 units. Rotation uses 10° steps near the ring; pull the pointer outside the dashed guide to
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
-Change both step sizes under **Preferences → Design → Assembly Move**. Each drag is one
+Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles.
-
-To use the previous Move panel, turn off **Use joint motion handles for assembly Move**
-in the same settings section.
+closes the handles. The next Move opens the panel again.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as
@@ -1002,6 +1009,7 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   its row too. The part is still one row, weighed whole.
 - A part a configuration switches off (it has no bodies and a suppressed feature of its own) is
   left out of every list, parts list and balloon; `show_suppressed_parts: true` lists it as placed.
+  The same goes for a linked design that is suppressed, with all its parts.
 - `group_by: ["part_number"]` (the default) puts definitions with the same part number in one
   row; a definition without a part number gets a row of its own. `["definition"]` gives every
   definition its own row.

@@ -1083,6 +1083,14 @@ keyword_param!(
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
 );
 keyword_param!(
+    /// `solid.chamfer`'s `corner`.
+    ChamferCornerParam,
+    "corner",
+    &["mitre", "miter", "chamfer"],
+    "mitre or chamfer",
+    "How the chamfers close a corner where every edge meeting it is chamfered, such as a box corner with its three edges picked: mitre (the default; miter is an alias) runs the chamfer faces on until they meet in a point; chamfer cuts the corner itself off with a flat face through the points where the chamfers' edges cross (a triangle where three chamfers meet). Equal-distance chamfers only: not with `distance2` or `angle`. Matching ignores case."
+);
+keyword_param!(
     /// `solid.fillet`'s `overflow`.
     FilletOverflowParam,
     "overflow",
@@ -1532,7 +1540,8 @@ impl JsonSchema for ProfilesParam {
                             "type": "object",
                             "properties": {
                                 "type": {"enum": ["sided_curves"]},
-                                "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                "loops": {"description": "At most 65,536 curve entries across all loops.",
+                                    "type": "array", "minItems": 1, "maxItems": solidcraft_doc::MAX_SIDED_PROFILES, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
                                         "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
@@ -1650,13 +1659,22 @@ pub fn face_count_message(sent: usize) -> String {
     format!("select 1…{MAX_FACE_PICKS} faces, not {sent}")
 }
 
-/// The refusal for an `edges` list that is empty or longer than [`MAX_EDGE_PICKS`].
-fn edge_count_message(_sent: usize) -> String {
-    "select 1…1000 edges".into()
+/// The refusal for an `edges` list of `sent` items, when it is empty or longer than
+/// [`MAX_EDGE_PICKS`]. The handler (`features::edge_points`) and [`EdgeRefs`] both give it, and
+/// the Fillet and Chamfer windows show it before OK: a face pick stands for every edge of the
+/// face, so a list that is too long names its length, the limit and the way out (#35866).
+pub fn edge_count_message(sent: usize) -> String {
+    if sent == 0 {
+        format!("select 1…{MAX_EDGE_PICKS} edges")
+    } else {
+        format!("the selection has {sent} edges and one feature takes at most {MAX_EDGE_PICKS}: select fewer edges, or one face at a time")
+    }
 }
 
-/// The most edges one command takes in an `edges` list.
-const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
+/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
+/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
+pub const MAX_EDGE_PICKS: usize = 1000;
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -1743,7 +1761,7 @@ impl JsonSchema for ToolFace {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A face of a body, its surface extended: the body's name and a point in mm on the face.",
+            "description": "A face of a body, its surface extended (a plane, a cylinder or a cone runs on by itself; a bounded surface, such as a spline's, is continued straight past the edges where its cut would end inside what it cuts): the body's name and a point in mm on the face.",
             "type": "object",
             "properties": {"body": {"type": "string"}, "point": point},
             "required": ["body", "point"]
