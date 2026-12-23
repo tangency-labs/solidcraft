@@ -201,6 +201,49 @@ fn different_circles_loft_along_a_fit_point_spline() {
     assert!(got > lower && got < 4.0 * lower, "{got} outside ({lower}, {})", 4.0 * lower);
 }
 
+/// A spline that bends one way and then the other: the tube's volume is its circle times the
+/// spline's length, and its walls the circle's length times it.
+///
+/// The fit points are 25 apart, so the natural cubic has x = 20 t on each piece, and its y has the
+/// second derivatives 0, -48, 12, 0 at the points (4 a + b = -180, a + 4 b = 0): the length is
+/// the sum over the pieces of the integral of sqrt(400 + y'^2). The curvature is at most
+/// 48 / 400, far below the circle's 1.
+#[test]
+fn circles_loft_along_a_spline_that_bends_both_ways() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 15], [40, 0], [60, -15]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Swan", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
+    let (y, bend) = ([0.0, 15.0, 0.0, -15.0], [0.0, -48.0, 12.0, 0.0]);
+    let n = 4096;
+    let mut length = 0.0;
+    for (y, bend) in y.windows(2).zip(bend.windows(2)) {
+        let speed = |i: usize| {
+            let t = i as f64 / n as f64;
+            let dy = y[1] - y[0] - (2.0 * bend[0] + bend[1]) / 6.0 + bend[0] * t + (bend[1] - bend[0]) * t * t / 2.0;
+            (400.0 + dy * dy).sqrt()
+        };
+        let sum: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
+        length += (speed(0) + sum + speed(n)) / (3.0 * n as f64);
+    }
+    let world = s.world_state().unwrap();
+    let body = &world.body("Swan").unwrap().body;
+    let built = solidcraft_kernel::measure(body).unwrap();
+    let (volume, area) = (PI * length, 2.0 * PI * length + 2.0 * PI);
+    assert!((built.volume - volume).abs() < 1e-5 * volume, "volume {} vs {volume}", built.volume);
+    assert!((built.area - area).abs() < 1e-5 * area, "area {} vs {area}", built.area);
+    let check = solidcraft_kernel::validity(body);
+    assert!(check.ok(), "{check:?}");
+}
+
 /// Breaking the centerline's curve keeps the loft along the whole of it.
 #[test]
 fn a_broken_centerline_curve_is_still_followed_whole() {
