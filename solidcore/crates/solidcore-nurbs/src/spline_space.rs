@@ -335,6 +335,9 @@ pub struct Interpolant {
     space: Space,
     conds: Vec<Cond>,
     lu: Lu,
+    /// Rows past the conditions whose data is 0: a periodic interpolant's seam rows
+    /// ([`Interpolant::periodic`]); none otherwise.
+    seam: usize,
 }
 
 impl Interpolant {
@@ -354,7 +357,80 @@ impl Interpolant {
             }
         }
         let lu = Lu::new(n, a)?;
-        Ok(Interpolant { space, conds, lu })
+        Ok(Interpolant {
+            space,
+            conds,
+            lu,
+            seam: 0,
+        })
+    }
+
+    /// Periodic interpolation: the spline of `space` (domain `[a, b]`, degree `p`) whose values
+    /// at `nodes` (in `[a, b)`, increasing) are given and whose value and first `p - 1`
+    /// derivatives at `b` are those at `a`, so that it closes on itself with the continuity of
+    /// its interior knots (C^{p-1} across the seam where they are simple). The `p` seam rows,
+    /// `B(b) - B(a)` for each derivative order, take 0 as data ([`Interpolant::fit`] adds them),
+    /// so the space needs `nodes + p` basis functions: a space with simple knots at
+    /// `a = t_0 < ... < t_n = b` interpolated at `t_0 .. t_{n-1}` (Schoenberg's periodic
+    /// interpolation at the knots, which odd degrees always solve; de Boor, A Practical Guide to
+    /// Splines, ch. IV). In the clamped form the spline's first and last control values are its
+    /// value at the seam, equal to rounding.
+    pub fn periodic(space: Space, nodes: Vec<f64>) -> Result<Interpolant> {
+        let (n, p) = (space.count(), space.degree());
+        let [a, b] = space.domain();
+        if nodes.len().checked_add(p) != Some(n) {
+            return refuse(Refusal::CurveDefinition);
+        }
+        if nodes.iter().any(|t| !(t.is_finite() && *t >= a && *t < b))
+            || nodes.windows(2).any(|w| !matches!(w, [x, y] if x < y))
+        {
+            return refuse(Refusal::Parameter);
+        }
+        let mut a_mat = filled(n * n, 0.0)?;
+        for (r, &t) in nodes.iter().enumerate() {
+            let (first, values) = space.basis(t, 0)?;
+            let row = a_mat.get_mut(r * n..(r + 1) * n).ok_or(Refusal::Index)?;
+            for (x, v) in row.iter_mut().skip(first).zip(&values) {
+                *x = *v;
+            }
+        }
+        // Each seam row equilibrated: divided by its own largest coefficient. A derivative of
+        // order d of the basis grows as the spans next to the seam to the power -d (a short
+        // domain, or one short span beside the seam as with breaks `[0, 1e-8, 0.5, 1]`, gives
+        // curvature coefficients near 6e16), and an unscaled row would set the factorisation's
+        // pivot floor, relative to the matrix's largest entry, far above the value rows' pivots.
+        // Equilibrated, every row's largest entry is 1 and the value rows' at least 1/(p + 1)
+        // (a partition of unity over p + 1 functions). The rows take 0 as data, so the solution
+        // is unchanged.
+        let mut seam_row = filled(n, 0.0)?;
+        for der in 0..p {
+            seam_row.fill(0.0);
+            for (t, sign) in [(b, 1.0), (a, -1.0)] {
+                let (first, values) = space.basis(t, der)?;
+                for (x, v) in seam_row.iter_mut().skip(first).zip(&values) {
+                    *x += sign * v;
+                }
+            }
+            let big = seam_row.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            let unit = if big > 0.0 && big.is_finite() {
+                1.0 / big
+            } else {
+                1.0
+            };
+            let r = nodes.len() + der;
+            let row = a_mat.get_mut(r * n..(r + 1) * n).ok_or(Refusal::Index)?;
+            for (x, v) in row.iter_mut().zip(&seam_row) {
+                *x = v * unit;
+            }
+        }
+        let lu = Lu::new(n, a_mat)?;
+        let conds = nodes.into_iter().map(|t| Cond { t, der: 0 }).collect();
+        Ok(Interpolant {
+            space,
+            conds,
+            lu,
+            seam: p,
+        })
     }
 
     /// Interpolation by a single polynomial piece of the lowest degree that meets `conds` (degree
@@ -425,7 +501,15 @@ impl Interpolant {
         if data.len() != self.conds.len() {
             return refuse(Refusal::CurveDefinition);
         }
-        let out = self.lu.solve(data)?;
+        let out = if self.seam == 0 {
+            self.lu.solve(data)?
+        } else {
+            let mut all = filled(data.len() + self.seam, T::zero())?;
+            for (slot, value) in all.iter_mut().zip(data) {
+                *slot = *value;
+            }
+            self.lu.solve(&all)?
+        };
         if out.iter().any(|x| !x.finite()) {
             return refuse(Refusal::Numerical);
         }
@@ -1018,6 +1102,194 @@ mod tests {
             assert!((contract(&net, &n1, &m0) - fu(u, v)).abs() < 1e-12);
             assert!((contract(&net, &n0, &m1) - fv(u, v)).abs() < 1e-12);
             assert!((contract(&net, &n1, &m1) - fuv(u, v)).abs() < 1e-12);
+        }
+    }
+
+    /// Periodic cubic interpolation at `n` uniform knots of `cos 2πt`. On uniform knots the
+    /// periodic spline is `Σ c_k B(t n − k)` with `c_k = λ cos(2πk/n)` (a Fourier mode stays a
+    /// mode): at a knot the cubic B-splines weigh `(1, 4, 1) / 6`, so the value there is
+    /// `λ cos(2πk/n) (4 + 2 cos 2δ) / 6` with `δ = π/n`, and interpolation gives
+    /// `λ = 6 / (4 + 2 cos 2δ)`. Halfway between knots they weigh `(1, 23, 23, 1) / 48`, so with
+    /// `θ` the angle there, `c_k + c_{k+1} = 2λ cos θ cos δ` and `c_{k−1} + c_{k+2} =
+    /// 2λ cos θ cos 3δ` give `S = λ cos θ (2 cos 3δ + 46 cos δ) / 48`. The seam closes with
+    /// its value, slope and curvature, and the clamped form's end controls are the seam's value.
+    #[test]
+    fn periodic_cubic_interpolation_is_the_closed_form_fourier_mode() {
+        use cad_geom::det::cos;
+        use std::f64::consts::PI;
+        let n = 8usize;
+        let breaks: Vec<f64> = (0..=n).map(|k| k as f64 / n as f64).collect();
+        let space = Space::with_breaks(3, &breaks).unwrap();
+        let nodes: Vec<f64> = breaks[..n].to_vec();
+        let operator = Interpolant::periodic(space, nodes.clone()).unwrap();
+        let data: Vec<f64> = nodes.iter().map(|t| cos(2.0 * PI * t)).collect();
+        let c = operator.fit(&data).unwrap();
+        let sp = operator.space();
+        let d = PI / n as f64;
+        let lambda = 6.0 / (4.0 + 2.0 * cos(2.0 * d));
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let want = lambda * cos(2.0 * PI * t) * (2.0 * cos(3.0 * d) + 46.0 * cos(d)) / 48.0;
+            assert!((sp.eval(&c, t, 0).unwrap() - want).abs() < 1e-12, "{t}");
+            assert!((sp.eval(&c, nodes[k], 0).unwrap() - data[k]).abs() < 1e-12);
+        }
+        for der in 0..3 {
+            let (a, b) = (
+                sp.eval(&c, 0.0, der).unwrap(),
+                sp.eval(&c, 1.0, der).unwrap(),
+            );
+            assert!(
+                (a - b).abs() < 1e-9 * (1.0 + a.abs()),
+                "order {der}: {a} {b}"
+            );
+        }
+        assert!((c[0] - c[c.len() - 1]).abs() < 1e-12);
+        // a constant stays itself; data of the wrong length and nodes past the seam are refused
+        let one = operator.fit(&vec![2.5; n]).unwrap();
+        assert!(one.iter().all(|x| (x - 2.5).abs() < 1e-12));
+        assert_eq!(operator.fit(&[1.0]).unwrap_err(), Refusal::CurveDefinition);
+        let sp2 = Space::with_breaks(3, &breaks).unwrap();
+        let mut past = nodes.clone();
+        past[n - 1] = 1.0;
+        assert_eq!(
+            Interpolant::periodic(sp2.clone(), past).unwrap_err(),
+            Refusal::Parameter
+        );
+        assert_eq!(
+            Interpolant::periodic(sp2, nodes[1..].to_vec()).unwrap_err(),
+            Refusal::CurveDefinition
+        );
+    }
+
+    /// Periodic interpolation on a short domain is the unit domain's scaled: one cubic span over
+    /// `[0, 1e-6]` with its value at 0 given closes on itself only as a constant (its value,
+    /// slope and curvature equal at both ends leave `c₁ + c₂ + c₃ = 0`, `2c₂ + 3c₃ = 0` and
+    /// `6c₃ = 0` of its power form), so every control value is the given 2.5. Its seam rows,
+    /// unscaled, grow as `1e6^d` and the factorisation called the system singular.
+    #[test]
+    fn periodic_interpolation_on_a_short_domain_is_the_unit_domains() {
+        for h in [1e-6, 1.0, 1e6] {
+            let operator =
+                Interpolant::periodic(Space::polynomial(3, 0.0, h).unwrap(), vec![0.0]).unwrap();
+            let c = operator.fit(&[2.5]).unwrap();
+            assert!(c.iter().all(|x| (x - 2.5).abs() < 1e-12), "{h}: {c:?}");
+        }
+    }
+
+    /// The periodic system as it was factored before its seam rows were equilibrated: the seam
+    /// row of order d scaled by `(b - a)^d` only. The rows take 0 as data, so where this
+    /// factorises its solution is the equilibrated system's.
+    fn periodic_lu_scaled_by_the_domain(space: &Space, nodes: &[f64]) -> Result<Lu> {
+        let (n, p) = (space.count(), space.degree());
+        let [a, b] = space.domain();
+        let mut m = vec![0.0; n * n];
+        let mut put = |r: usize, (first, values): (usize, Vec<f64>), sign: f64| {
+            for (k, v) in values.iter().enumerate() {
+                m[r * n + first + k] += sign * v;
+            }
+        };
+        for (r, &t) in nodes.iter().enumerate() {
+            put(r, space.basis(t, 0)?, 1.0);
+        }
+        let mut scale = 1.0;
+        for der in 0..p {
+            put(nodes.len() + der, space.basis(b, der)?, scale);
+            put(nodes.len() + der, space.basis(a, der)?, -scale);
+            scale *= b - a;
+        }
+        Lu::new(n, m)
+    }
+
+    /// The largest weight a derivative of order `der` at the seam puts on a control value (of
+    /// the basis at `a` or `b`): rounding of the controls by `ε` moves that derivative by up to
+    /// this weight times `ε` times the controls' size, so a seam jump is judged against it.
+    fn seam_weight(space: &Space, der: usize) -> f64 {
+        let [a, b] = space.domain();
+        [a, b]
+            .iter()
+            .flat_map(|&t| space.basis(t, der).unwrap().1)
+            .fold(0.0_f64, |m, x| m.max(x.abs()))
+    }
+
+    /// A span of 1e-8 beside the seam: with cubic breaks `[0, 1e-8, 0.5, 1]` the first B-splines'
+    /// second derivatives at 0 are of order `6 / h₁² = 6e16` (`h₁` = 1e-8), so the curvature
+    /// seam row scaled by the domain's length (1) alone set the pivot floor near 6000 and the
+    /// system was refused as singular. Equilibrated, it is built. A constant is periodic, so
+    /// constant data gives every control value that constant (the interpolant is unique), to
+    /// the system's conditioning: the slope seam row's weights at `b` are `3 / 0.5 = 6` against
+    /// `3 / h₁ = 3e8` at `a`, so the controls next to `b` are fixed only through a coupling of
+    /// `2e-8` and carry rounding of `ε / 2e-8 ≈ 1.1e-8` of their size (bounded here by 1e-7,
+    /// a margin of ten). `cos 2πt` at the nodes is met at the nodes, and the seam closes: each
+    /// seam row's residual, divided by its largest weight, is at rounding level (the derivative
+    /// of order d at `a` is itself only known to that weight times `ε` times the controls'
+    /// size).
+    #[test]
+    fn periodic_interpolation_beside_a_very_short_span_is_built() {
+        use cad_geom::det::cos;
+        use std::f64::consts::PI;
+        let breaks = [0.0, 1e-8, 0.5, 1.0];
+        let nodes = breaks[..3].to_vec();
+        let space = Space::with_breaks(3, &breaks).unwrap();
+        assert_eq!(
+            periodic_lu_scaled_by_the_domain(&space, &nodes).unwrap_err(),
+            Refusal::Singular
+        );
+        let operator = Interpolant::periodic(space, nodes.clone()).unwrap();
+        let one = operator.fit(&[2.5; 3]).unwrap();
+        assert!(one.iter().all(|x| (x - 2.5).abs() < 1e-7 * 2.5), "{one:?}");
+        let data: Vec<f64> = nodes.iter().map(|t| cos(2.0 * PI * t)).collect();
+        let c = operator.fit(&data).unwrap();
+        let sp = operator.space();
+        let size = c.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+        for (t, y) in nodes.iter().zip(&data) {
+            assert!(
+                (sp.eval(&c, *t, 0).unwrap() - y).abs() < 1e-12 * size,
+                "{t}"
+            );
+        }
+        for der in 0..3 {
+            let jump = sp.eval(&c, 1.0, der).unwrap() - sp.eval(&c, 0.0, der).unwrap();
+            let w = seam_weight(sp, der);
+            assert!(
+                jump.abs() <= 1e-12 * w * size,
+                "order {der}: {jump} (weight {w})"
+            );
+        }
+    }
+
+    /// On ordinary spacing the equilibrated seam rows change nothing: the rows take 0 as data,
+    /// so scaling one leaves the solution, and the controls agree with the system scaled by the
+    /// domain's length alone to rounding (1e-12 of their size), uniform and uneven breaks, on
+    /// the unit domain and a longer one, cubic and linear.
+    #[test]
+    fn equilibrated_seam_rows_leave_ordinary_periodic_fits_unchanged() {
+        use cad_geom::det::{cos, sin};
+        use std::f64::consts::PI;
+        let uniform: Vec<f64> = (0..=8).map(|k| k as f64 / 8.0).collect();
+        let cases: [(usize, Vec<f64>); 4] = [
+            (3, uniform),
+            (3, vec![0.0, 0.2, 0.45, 0.7, 1.0]),
+            (3, vec![0.0, 0.4, 1.9, 2.2, 3.0]),
+            (1, vec![0.0, 0.3, 1.1, 2.0]),
+        ];
+        for (degree, breaks) in cases {
+            let l = breaks[breaks.len() - 1];
+            let nodes = breaks[..breaks.len() - 1].to_vec();
+            let space = Space::with_breaks(degree, &breaks).unwrap();
+            let reference = periodic_lu_scaled_by_the_domain(&space, &nodes).unwrap();
+            let operator = Interpolant::periodic(space, nodes.clone()).unwrap();
+            let data: Vec<f64> = nodes
+                .iter()
+                .map(|t| cos(2.0 * PI * t / l) + 0.3 * sin(4.0 * PI * t / l))
+                .collect();
+            let c = operator.fit(&data).unwrap();
+            let mut rhs = data.clone();
+            rhs.resize(c.len(), 0.0);
+            let want = reference.solve(&rhs).unwrap();
+            let size = want.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            for (x, y) in c.iter().zip(&want) {
+                assert!((x - y).abs() <= 1e-12 * size, "{breaks:?}: {x} {y}");
+            }
         }
     }
 
