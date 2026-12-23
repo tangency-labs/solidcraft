@@ -1579,13 +1579,7 @@ impl SurfaceIntersector<'_> {
         let mut s = t;
         let mut gap = start_gap;
         for _ in 0..8 {
-            let d = surface.evaluate(
-                k,
-                uv_at(s),
-                du,
-                dv,
-                crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default(),
-            )?;
+            let d = surface.evaluate(k, uv_at(s), du, dv, EvaluateFlags::default())?;
             let point = d.first().and_then(|row| row.first()).copied();
             let tangent = if along_u {
                 d.get(1).and_then(|row| row.first()).copied()
