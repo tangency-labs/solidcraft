@@ -571,6 +571,8 @@ pub enum RouteWallSample {
     /// Omitted when the cable is straight there.
     Contact {
         sample: usize,
+        /// The touch itself, or the point halfway along the cable's contact with the wall.
+        at: [f64; 3],
         from: [f64; 3],
         to: [f64; 3],
         #[serde(skip_serializing_if = "Option::is_none")]

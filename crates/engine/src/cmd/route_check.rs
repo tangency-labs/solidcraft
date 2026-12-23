@@ -48,8 +48,8 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      or with `radius` a cylinder about the axis `normal` through `point`, with the cable outside it. \
      The wall moves with its part and can push, never pull, at a touch or along a stretch. \
      Needs `lengths` and `od`; the bends, self-contact and `solved_against` all read the leaned shape (shape.wall \
-     says what the cable did at each pose: free | contact {from, to, bend_mm?} — a touch's ends \
-     meet, a stretch's are apart, the bend a rounded wall props open | unsupported {reason} | \
+     says what the cable did at each pose: free | contact {at, from, to, bend_mm?} — `at` is the touch \
+     itself or halfway along the stretch from `from` to `to`; the ends coincide for a touch | unsupported {reason} | \
      not_solved); \
      cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
@@ -750,8 +750,9 @@ fn shapes(
                         Some(touch) => {
                             let empty = Vec::new();
                             let points = solved.spans.get(touch.span).map(|sp| &sp.points).unwrap_or(&empty);
-                            match (points.get(touch.first), points.get(touch.last)) {
-                                (Some(from), Some(to)) => {
+                            let at = walls.get(sample).and_then(Option::as_ref).and_then(|wall| touch.midpoint(&solved, wall));
+                            match (points.get(touch.first), points.get(touch.last), at) {
+                                (Some(from), Some(to), Some(at)) => {
                                     let bend = solved
                                         .bends()
                                         .into_iter()
@@ -759,7 +760,7 @@ fn shapes(
                                         .map(|b| b.radius_mm)
                                         .fold(f64::INFINITY, f64::min);
                                     let bend = (bend < f64::INFINITY).then_some(bend);
-                                    RouteWallSample::Contact { sample, from: world(*from), to: world(*to), bend_mm: bend }
+                                    RouteWallSample::Contact { sample, at: world(at), from: world(*from), to: world(*to), bend_mm: bend }
                                 }
                                 _ => RouteWallSample::NotSolved { sample },
                             }

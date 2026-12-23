@@ -418,6 +418,22 @@ pub struct WallContact {
     pub last: usize,
 }
 
+impl WallContact {
+    /// Stretches have equal material steps. If halfway falls between two
+    /// nodes, put their midpoint back on the support, not inside a cylinder.
+    pub fn midpoint(&self, shape: &Shape, wall: &Wall) -> Option<Vec3> {
+        let wall = canonical_wall(wall).ok()?;
+        let run = shape.spans.get(self.span)?.points.get(self.first..=self.last)?;
+        let mid = run.len() / 2;
+        let right = *run.get(mid)?;
+        if !run.len().is_multiple_of(2) {
+            return Some(right);
+        }
+        let p = (*run.get(mid.checked_sub(1)?)? + right) * 0.5;
+        Some(p - wall.outward(p)? * wall.clearance(p))
+    }
+}
+
 /// Why a solve leaning on a wall has no answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WallError {
@@ -764,9 +780,8 @@ fn supported(
 
 /// Pins (and clamps along the chord) leave a whole neutral mode: rotating
 /// the bow about the chord preserves every length, direction and turn. At a
-/// plane, start the active solve with that rotation instead of compressing
-/// the bow into an unstable, higher-energy planar elastica. Newton still
-/// verifies the resulting contact, including any other nodes it may block.
+/// plane, try that rotation before compressing the bow into a higher-energy
+/// planar elastica. Only the tangents are a seed; rebuild the points from them.
 fn turn_bow(anchors: &[ShapeAnchor], sp: &mut SpanShape, wall: Wall, node: usize) -> Option<()> {
     let ([a, b], Wall::Plane { normal, .. }) = (anchors, wall) else { return None };
     let axis = unit_direction(b.point - a.point)?;
@@ -844,6 +859,14 @@ fn lean(
         Support::Wall(wall) => {
             if turn_bow(anchors, &mut current.spans[span], wall, node).is_some() {
                 initial = None;
+                // An isolated graze needs no wall force. Solving for one in the
+                // nearly tangent rotational mode can give either sign by rounding.
+                // Certify the rotated free equilibrium itself, or use it only as
+                // a start for the ordinary active set below.
+                let free = Problem::new(anchors, lengths, Some(&current), options, None).map_err(WallError::Free)?;
+                if let Some(turned) = free.free_graze(&current, wall, node, tol) {
+                    return checked(turned, Some(WallContact { span, first: node, last: node }), surface, tol);
+                }
             }
         }
     }
@@ -1517,6 +1540,38 @@ impl Problem {
         (h, g, a)
     }
 
+    fn stiffness(&self) -> f64 {
+        self.pairs.iter().map(|p| 2.0 * p.inv_h).fold(1e-12, f64::max)
+    }
+
+    /// Test a rotated single span with only its endpoint closure. Recover the
+    /// three closure multipliers from A Aᵀ μ = −A ∇E. They must balance every
+    /// free direction, and releasing the wall must reveal no downhill mode.
+    fn free_graze(&self, seed: &Shape, wall: Wall, node: usize, tol: f64) -> Option<Shape> {
+        let mut st = self.start(Some(seed));
+        if self.constraints != 3 || !self.residual(&st).iter().all(|c| c.abs() < 1e-9 * self.scale) {
+            return None;
+        }
+        // A second touch needs the active set. Check the rebuilt points
+        // before testing the stability of a candidate we cannot use.
+        let turned = self.shape(&st, seed.iterations);
+        let [span] = turned.spans.as_slice() else { return None };
+        if !span.points.iter().enumerate().all(|(k, &p)| {
+            let gap = wall.clearance(p);
+            if k == node { gap.abs() <= tol } else { gap > tol }
+        }) {
+            return None;
+        }
+        let (_, g, a) = self.model(&st);
+        let row = |r: usize| &a[r * self.unknowns..(r + 1) * self.unknowns];
+        let product = |r, v: &[f64]| row(r).iter().zip(v).map(|(x, y)| x * y).sum::<f64>();
+        let gram = std::array::from_fn(|r| std::array::from_fn(|c| product(r, row(c))));
+        let mu = solve3(gram, -Vec3::new(product(0, &g), product(1, &g), product(2, &g)))?;
+        st.mu[0] = mu;
+        let stiffness = self.stiffness();
+        (self.stationary(&st, &[mu.x, mu.y, mu.z], stiffness) && self.downhill(&st, stiffness).is_none()).then_some(turned)
+    }
+
     /// Damping can make a Newton step arbitrarily small without balancing the cable.
     /// Check the undamped equation at the returned directions. Every component
     /// of ∇E + Aᵀλ must be within 1e-9 of the bending stiffness. `lean` releases
@@ -1543,7 +1598,7 @@ impl Problem {
         let spans = self.chords.len();
         let mut damping = 0.0_f64;
         let mut escapes = 0;
-        let stiffness = self.pairs.iter().map(|p| 2.0 * p.inv_h).fold(1e-12, f64::max);
+        let stiffness = self.stiffness();
         if let Some(on) = self.project(State { t: st.t.clone(), mu: st.mu.clone(), reaction: st.reaction.clone() }) {
             *st = on;
         }
@@ -2128,6 +2183,33 @@ mod tests {
     }
 
     #[test]
+    fn a_nearly_straight_clamped_bow_can_graze_a_plane_without_a_pull() {
+        let x = v(1.0, 0.0, 0.0);
+        let options = ShapeOptions::default();
+        let mid = options.segments / 2;
+        for scale in [1.0, 0.01, 10.0] {
+            let ends = [0.0, 3000.0 * scale].map(|d| ShapeAnchor { point: x * d, hold: Hold::Tied, direction: Some(x) });
+            let lengths = [3000.03 * scale];
+            let free = shape(&ends, &lengths, None, options).unwrap();
+            // OD 2: the wall heights 7.014397 and 7.019816 include the cable's radius.
+            for height in [6.014397, 6.019816] {
+                let wall = Wall::Plane { point: v(0.0, 0.0, height * scale), normal: v(0.0, 0.0, -1.0) };
+                assert!(wall.clearance(free.spans[0].points[mid]) < 0.0);
+                let held = shape_with_wall(&ends, &lengths, None, &wall, options).unwrap();
+                let contact = held.contact.unwrap();
+                assert_eq!((contact.first, contact.last), (mid, mid));
+                let p = held.shape.spans[0].points[mid];
+                assert!((p.x - 1500.0 * scale).abs() < 1e-9 * lengths[0]);
+                assert!(wall.clearance(p).abs() < 1e-9 * lengths[0]);
+                assert!(heights(&held.shape, &wall).into_iter().all(|h| h >= -1e-9 * lengths[0]));
+                closes(&held.shape, &ends, &lengths);
+                // Both clamps point along the chord. A rotation about it changes no bend.
+                assert!((held.shape.energy - free.energy).abs() * lengths[0] < 1e-10);
+            }
+        }
+    }
+
+    #[test]
     fn a_bow_clamped_along_its_chord_can_turn_without_an_interval_search() {
         let x = v(1.0, 0.0, 0.0);
         let ends = [0.0, 100.0].map(|d| ShapeAnchor { point: x * d, hold: Hold::Tied, direction: Some(x) });
@@ -2303,6 +2385,23 @@ mod tests {
         let mid = v(4.142, 15.858, 12.0);
         let place = radius - dip;
         Wall::Cylinder { origin: mid + v(-inv, inv, 0.0) * place, axis: v(0.0, 0.0, 1.0), radius }
+    }
+
+    #[test]
+    fn the_midpoint_between_wrap_nodes_uses_the_same_axis_as_the_solve() {
+        let (anchors, lengths) = r20();
+        // An odd mesh puts halfway between two nodes. By symmetry the wrap
+        // crosses the bisector at R18 in the cable's plane, not on the chord.
+        let radial = v(1.0, -1.0, 0.0).normalized().unwrap();
+        let origin = v(4.142, 15.858, 0.0) - radial * (18.0 - 0.05);
+        let wall = Wall::Cylinder { origin, axis: v(0.0, 0.0, 2.0), radius: 18.0 };
+        let options = ShapeOptions { segments: 159, ..ShapeOptions::default() };
+        let solved = shape_with_wall(&anchors, &lengths, None, &wall, options).unwrap();
+        let touch = solved.contact.unwrap();
+        assert_eq!(touch.first + touch.last, options.segments);
+        let at = touch.midpoint(&solved.shape, &wall).unwrap();
+        let expected = origin + radial * 18.0 + v(0.0, 0.0, 12.0);
+        assert!((at - expected).len() < 1e-6, "{at:?} against {expected:?}");
     }
 
     #[test]
@@ -3209,9 +3308,12 @@ pub fn shape_with_wall(
     wall: &Wall,
     options: ShapeOptions,
 ) -> Result<WallShape, WallError> {
-    // The wall read once, its own measure canonical: a unit normal, a unit axis, a radius
-    // that is finite and not below zero.
-    let wall = match *wall {
+    supported(anchors, lengths, seed, Support::Wall(canonical_wall(wall)?), options)
+}
+
+/// The solve and the contact report must measure clearance with the same unit normal or axis.
+fn canonical_wall(wall: &Wall) -> Result<Wall, WallError> {
+    Ok(match *wall {
         Wall::Plane { point, .. } | Wall::Cylinder { origin: point, .. } if !point.is_finite() => {
             return Err(WallError::Unsupported("a wall needs a finite point"));
         }
@@ -3224,8 +3326,7 @@ pub fn shape_with_wall(
             }
             Wall::Cylinder { origin, axis: unit_direction(axis).ok_or(WallError::Unsupported("a wall's axis has no length"))?, radius }
         }
-    };
-    supported(anchors, lengths, seed, Support::Wall(wall), options)
+    })
 }
 
 /// The cable's own scale, for tolerances that must not ask more of a small cable than a big

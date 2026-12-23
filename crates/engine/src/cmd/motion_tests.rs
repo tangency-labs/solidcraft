@@ -6245,6 +6245,8 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
             assert!((got.as_f64().unwrap() - want).abs() < 0.05, "{leaned}");
         }
     }
+    assert_eq!(wall[0]["at"], wall[0]["from"], "{leaned}");
+    assert_eq!(wall[0]["at"], wall[0]["to"], "{leaned}");
     let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
     // At −2° this plane blocks only two adjacent nodes (one 10π/160 mm step).
@@ -6265,7 +6267,8 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     assert_eq!(wall[2]["result"], "contact", "{leaned}");
     let from = wall[2]["from"].as_array().unwrap();
     let to = wall[2]["to"].as_array().unwrap();
-    for end in [from, to] {
+    let at = wall[2]["at"].as_array().unwrap();
+    for end in [from, to, at] {
         let past = (end[0].as_f64().unwrap() + 20.0 - end[1].as_f64().unwrap()) * inv;
         assert!((past - 3.0).abs() < 1e-6, "{leaned}");
     }
@@ -6314,6 +6317,13 @@ fn a_deep_parallel_dip_is_held_along_the_wall() {
     // The stretch spans the dip, its two ends named, every node between resting on the wall.
     let from = wall[0]["from"].as_array().unwrap();
     let to = wall[0]["to"].as_array().unwrap();
+    // At rest the dip is symmetric. Halfway along the cable is on the
+    // bisector, 3 mm past the chord, but the cable bows in the wall's plane.
+    let at = wall[0]["at"].as_array().unwrap();
+    assert!((at[0].as_f64().unwrap() - 3.0 * inv).abs() < 1e-6, "{checked}");
+    assert!((at[1].as_f64().unwrap() - (20.0 - 3.0 * inv)).abs() < 1e-6, "{checked}");
+    let chord_z = (from[2].as_f64().unwrap() + to[2].as_f64().unwrap()) / 2.0;
+    assert!((at[2].as_f64().unwrap() - 12.0).abs() > (chord_z - 12.0).abs(), "{checked}");
     let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
     let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
     let spread = (dx * dx + dy * dy).sqrt();
@@ -6397,6 +6407,8 @@ fn a_rounded_wall_touches_and_props_the_cables_bend() {
         }
         let bend = touch["bend_mm"].as_f64().unwrap();
         assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+        assert_eq!(touch["at"], touch["from"], "{checked}");
+        assert_eq!(touch["at"], touch["to"], "{checked}");
     }
     // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
     for w in samples.iter() {
@@ -6504,6 +6516,14 @@ fn the_hinge_cable_wraps_a_rounded_wall_at_rest() {
             let radius = (end[0].as_f64().unwrap() - axis[0]).det_hypot(end[1].as_f64().unwrap() - axis[1]);
             assert!((radius - 18.0).abs() < 0.05, "pose {i} leaves the wall at R{radius}: {wrapped}");
         }
+        // Halfway round this circular wrap is on the cylinder and equidistant
+        // from the two ends. Their average would lie inside it.
+        let at = w["at"].as_array().unwrap();
+        let radius = (at[0].as_f64().unwrap() - axis[0]).det_hypot(at[1].as_f64().unwrap() - axis[1]);
+        assert!((radius - 18.0).abs() < 1e-6, "{wrapped}");
+        let distance =
+            |end: &[Value]| (at[0].as_f64().unwrap() - end[0].as_f64().unwrap()).det_hypot(at[1].as_f64().unwrap() - end[1].as_f64().unwrap());
+        assert!((distance(from) - distance(to)).abs() < 1e-6, "{wrapped}");
     }
 }
 
