@@ -1057,22 +1057,26 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
     let Some(&start) = along_u.first() else {
         return Ok(false);
     };
-    let (mut low, mut high) = (start, start);
+    let (mut low, mut high) = (start.0, start.0);
+    // The most the direction of any one of them may be off: a short one inside the cone can be
+    // less certain than the outermost, so both of those are given all of it.
+    let mut spread = 0.0_f64;
     for &(a, error) in &along_u {
+        spread = spread.max(error / a.length());
         if a.dot(mean) <= error * mean.length() {
             return Ok(false);
         }
-        if turn(low.0, a) < 0.0 {
-            low = (a, error);
+        if turn(low, a) < 0.0 {
+            low = a;
         }
-        if turn(high.0, a) > 0.0 {
-            high = (a, error);
+        if turn(high, a) > 0.0 {
+            high = a;
         }
     }
-    Ok([low, high].iter().all(|&(a, ea)| {
+    Ok([low, high].iter().all(|&a| {
         along_v.iter().all(|&(b, eb)| {
             let (la, lb) = (a.length(), b.length());
-            turn(a, b) > ea * lb + eb * la + MIN_SINE * la * lb
+            turn(a, b) > spread * la * lb + eb * la + MIN_SINE * la * lb
         })
     }))
 }
