@@ -699,8 +699,9 @@ struct PolishWalls<'a> {
 /// so the contact is the curves' intersection near it (Newton's method,
 /// [`local_curve_intersect`]), kept where it is closer than the contact found, neither
 /// edge's point moves farther than `tol_3d`, and (when wall surfaces are known) it lies
-/// strictly closer to the two wall surfaces than the UV crossing (#33018); otherwise the
-/// contact found. The polish only improves a contact that the operation can use as found, so
+/// strictly closer to the two wall surfaces than the UV crossing (#33018) or the two edges
+/// are further apart at the contact found than half the body's tolerance (#37554); otherwise
+/// the contact found. The polish only improves a contact that the operation can use as found, so
 /// it never fails it: an evaluation or solver error keeps the contact found
 /// ([`polished_or_found`]).
 ///
@@ -753,7 +754,11 @@ fn nearer_contact(
                     0.5 * (pa.y + qb.y),
                     0.5 * (pa.z + qb.z),
                 );
-                if !polish_improves_wall_fit(kernel, b, &w, t, p_pol)? {
+                // The contact found can be used only where both edges reach it. Edges that end
+                // further apart than half the body's tolerance leave one of them short of the
+                // vertex made there, which the body's check refuses.
+                let reached = gap <= 0.5 * brep_zone_tol_3d(kernel, b, SmallTopoType::NormalSize);
+                if reached && !polish_improves_wall_fit(kernel, b, &w, t, p_pol)? {
                     return Ok(None);
                 }
             }
