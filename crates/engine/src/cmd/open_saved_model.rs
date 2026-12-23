@@ -32,7 +32,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
-use solidcraft_doc::naming::{face_names, strip_piece};
+use solidcraft_doc::naming::{edge_names, face_names, strip_edge_piece, strip_piece};
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -98,6 +98,12 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// and leaves none of it over, and they bound the same volume. A face no point inside can be
 /// found for, or that no face of the other holds, leaves the bodies different. The error says
 /// what told them apart.
+///
+/// An exact query of a face reads its whole outline, so asking one for every point of a face with
+/// many edges takes time as the square of them. A point at a point of an edge of the other body
+/// is on the faces beside that edge already (found nearby, as [`Target`] finds them), and is not
+/// asked about them: what is left are the points inside the faces and on the edges the division
+/// made or cut.
 pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<(), String> {
     let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else {
         return Err("a body can't be measured".to_owned());
@@ -115,7 +121,7 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
     }
     let (fine, coarse) = if b.face_count() > a.face_count() { (b, a) } else { (a, b) };
     let edges = face_edges(fine);
-    let query = solidcraft_kernel::query::Query::of(coarse);
+    let rims = Target::edges(coarse);
     let boxes = coarse.face_boxes().filter(|boxes| boxes.len() == coarse.face_count());
     let reach = tol + BASE_TOL;
     let near = |m: usize, p: [f64; 3]| {
@@ -124,7 +130,18 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
             (0..3).all(|k| !(p[k] < lo[k] - reach || p[k] > hi[k] + reach))
         })
     };
-    let holds = |m: usize, p: &[f64; 3]| near(m, *p) && query.face_contains(m, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), reach);
+    let holds = |m: usize, p: &[f64; 3]| {
+        near(m, *p) && {
+            #[cfg(test)]
+            PROBES.with(|n| n.set(n.get() + 1));
+            rims.query.face_contains(m, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), reach)
+        }
+    };
+    // The faces of `coarse` beside its edges that have a point at `p`.
+    let beside = |p: &[f64; 3]| -> Vec<usize> {
+        let at_p = |e: &usize| rims.samples.get(*e).is_some_and(|theirs| theirs.iter().any(|q| dist(*p, *q) <= reach));
+        rims.near(*p).into_iter().filter(at_p).flat_map(|e| rims.query.edge_faces(e)).collect()
+    };
     let mut covered = vec![0.0_f64; coarse.face_count()];
     for i in 0..fine.face_count() {
         // The inside points first: they are on one face only, where a rim point is on two.
@@ -138,10 +155,9 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         }
         let inside = points.len();
         points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
-        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().all(|p| holds(*m, p))) else {
-            let held = |m: usize| points.iter().filter(|p| holds(m, p)).count();
-            let most = (0..coarse.face_count()).map(held).max().unwrap_or(0);
-            return Err(format!("no one face holds face {i}: at most {most} of its {} points, {inside} of them inside it", points.len()));
+        let known: Vec<Vec<usize>> = points.iter().map(beside).collect();
+        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p))) else {
+            return Err(format!("no one face holds face {i}: {} points, {inside} of them inside it", points.len()));
         };
         let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else {
             return Err(format!("face {i} has no area"));
@@ -356,7 +372,8 @@ fn key(p: [f64; 3], cell: f64) -> [i64; 3] {
 thread_local! {
     /// How many exact closest-point solves the comparison asked for (tests count them).
     pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many points the comparison put to them.
+    /// How many points the comparison put to them, and how often it asked whether a face holds
+    /// a point of a body divided into other faces.
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -671,10 +688,10 @@ fn strings<'a>(value: &'a serde_json::Value, out: &mut BTreeSet<&'a str>) {
     }
 }
 
-/// Whether every area of `was` is also one of `is`, each used once. A hundred-thousandth apart
-/// is the same, as in [`same_area`]: the exact integral of one face held two ways agrees far closer,
-/// and a neighbour merged into a face adds far more to it.
-fn areas_among(was: &[Option<f64>], is: &[Option<f64>]) -> bool {
+/// Whether every area or length of `was` is also one of `is`, each used once. A
+/// hundred-thousandth apart is the same, as in [`same_area`]: the exact integral of one face held
+/// two ways agrees far closer, and a neighbour merged into a face adds far more to it.
+fn sizes_among(was: &[Option<f64>], is: &[Option<f64>]) -> bool {
     let mut left = is.to_vec();
     was.iter().all(|x| {
         let same = |y: &Option<f64>| x.zip(*y).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1e-9));
@@ -685,8 +702,11 @@ fn areas_among(was: &[Option<f64>], is: &[Option<f64>]) -> bool {
 /// Whether each face of `saved` that a joint, a joint origin, a colour, the print face or a
 /// configured face of `doc` names is in `rebuilt` under that name with the same area, and each
 /// painted face with its area. A face merged into a neighbour would take these with it: a joint
-/// to the middle of the larger face, a colour over all of it. What the features pick is not
-/// asked about: a feature that loses its face fails.
+/// to the middle of the larger face, a colour over all of it. So is each edge a joint or joint
+/// origin names (the edge it sits on, its corner's other edge, the one its x runs along), with the
+/// same length: an edge cut in two has other names than the whole one, and a joint left with a
+/// name no edge has loses its frame. What the features pick is not asked about: a feature that
+/// loses its face fails.
 fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> bool {
     if saved.body.is_mesh() || rebuilt.body.is_mesh() {
         return true;
@@ -694,7 +714,7 @@ fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> 
     let painted = |body: &ModelBody| -> Vec<Option<f64>> {
         doc.authored_face_colors(body).iter().map(|(face, _)| body.body.face_area(*face).ok().flatten()).collect()
     };
-    if !areas_among(&painted(saved), &painted(rebuilt)) {
+    if !sizes_among(&painted(saved), &painted(rebuilt)) {
         return false;
     }
     let body = saved.definition_name();
@@ -716,10 +736,37 @@ fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> 
         }
         faces.into_iter().map(|i| of.body.face_area(i).ok().flatten()).collect()
     };
+    if wanted.is_empty() {
+        return true;
+    }
+    // The lengths of the edges called `name`, or else of the pieces it was cut into.
+    let lengths = |of: &ModelBody, names: &(Vec<String>, Vec<String>), name: &str| -> Vec<Option<f64>> {
+        let (whole, stems) = names;
+        let mut edges: Vec<usize> = (0..whole.len()).filter(|i| whole.get(*i).is_some_and(|n| n == name)).collect();
+        if edges.is_empty() {
+            edges = (0..stems.len()).filter(|i| stems.get(*i).is_some_and(|n| n == name)).collect();
+        }
+        let length = |i: usize| {
+            let edge = of.body.edge_exact(i)?;
+            let curve = edge.form.unwrap_or(edge.curve);
+            solidcraft_kernel::curves::arc_length(&curve, Some(edge.interval)).ok()
+        };
+        edges.into_iter().map(length).collect()
+    };
+    let edges_of = |of: &ModelBody| {
+        let whole = edge_names(of);
+        let stems: Vec<String> = whole.iter().map(|n| strip_edge_piece(n)).collect();
+        (whole, stems)
+    };
     let (was, is) = (face_names(saved), face_names(rebuilt));
+    let (edges_was, edges_is) = (edges_of(saved), edges_of(rebuilt));
     wanted.into_iter().all(|name| {
-        let (old, new) = (areas(saved, &was, name), areas(rebuilt, &is, name));
-        old.len() == new.len() && areas_among(&old, &new)
+        let (mut old, mut new) = (areas(saved, &was, name), areas(rebuilt, &is, name));
+        // No face of the saved body has the name: it may be an edge's.
+        if old.is_empty() && new.is_empty() {
+            (old, new) = (lengths(saved, &edges_was, name), lengths(rebuilt, &edges_is, name));
+        }
+        old.len() == new.len() && sizes_among(&old, &new)
     })
 }
 
@@ -1761,6 +1808,47 @@ mod tests {
             .count();
         assert!(moved > 100, "the faces come back in another order: {moved}");
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
+    }
+
+    /// A plate with `n` x `n` square posts, and, with `cut`, its top face divided between two
+    /// rows of them.
+    fn posts(n: usize, cut: bool) -> Session {
+        let mut s = Session::default();
+        let size = 10.0 * n as f64 + 10.0;
+        s.execute("solid.box", &json!({"body_name": "Plate", "length": size, "width": size, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 3, "corner": [8, 8, 5], "operation": "join", "name": "Post"})).unwrap();
+        s.execute(
+            "solid.pattern.rectangular",
+            &json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+        )
+        .unwrap();
+        if cut {
+            let x = 10.0 * (n / 2) as f64 + 5.0;
+            s.execute("solid.split_face", &json!({"faces": [[2, 2, 5]], "body": "Plate", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}}))
+                .unwrap();
+        }
+        s
+    }
+
+    /// A face with many edges divided in two: only the points inside faces and on the edges the
+    /// cut made or cut through are put to the exact query, which reads a whole outline each time.
+    ///
+    /// 8 x 8 posts: 6 faces of the plate and 5 a post, 326, and 327 cut. At most 13 points are
+    /// spread inside a face, and the cut adds under 100 queries. There are 12 edges of the plate
+    /// and 12 a post, and the cut leaves 783: each bounds two faces and has three points, 4698,
+    /// more than the 13 x 327 + 100 = 4351 allowed, so asking for every edge's points fails.
+    #[test]
+    fn a_divided_face_with_many_edges_asks_about_few_points() {
+        let (whole, cut) = (posts(8, false), posts(8, true));
+        let (sa, sb) = (whole.model.state(), cut.model.state());
+        let (a, b) = (sa.body("Plate").unwrap(), sb.body("Plate").unwrap());
+        assert_eq!((a.body.face_count(), b.body.face_count()), (326, 327));
+        for (saved, rebuilt) in [(a, b), (b, a)] {
+            PROBES.with(|n| n.set(0));
+            assert_eq!(difference(saved, Some(rebuilt)), None);
+            let queries = PROBES.with(std::cell::Cell::get);
+            assert!((327..=13 * 327 + 100).contains(&queries), "{queries} exact queries");
+        }
     }
 
     /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine
