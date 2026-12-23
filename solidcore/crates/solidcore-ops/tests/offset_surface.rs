@@ -694,6 +694,52 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
     );
 }
 
+/// The 60 x 40 x 25 block of [`issue_32235_shell_fully_rounded_block_far_from_origin`], round 5
+/// wall 3, hollowed far from the origin at `(100000, -200000, 50000)`, at full size and at a
+/// hundredth: the rows that test leaves out. The volumes are its hand values,
+/// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
+///
+/// The integrals are asked to 1e-8, as the applications ask them. The small block's did not
+/// converge there while its cavity's rounds were kept on their extension for trims that pass
+/// their surface by up to 7e-10 of a parameter, which is the rounding of a coordinate at 2e5.
+#[test]
+fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+    let rt = |b: &Body| -> Body {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
+    for s in [1.0, 0.01] {
+        let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
+        let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        // the middle of each edge: along x, y and z, at each corner of the other two
+        let mut middles = Vec::new();
+        for (i, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            middles.push([x + 0.5 * a, y + i * b, z + j * c]);
+            middles.push([x + i * a, y + 0.5 * b, z + j * c]);
+            middles.push([x + i * a, y + j * b, z + 0.5 * c]);
+        }
+        let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let order = body.own_order();
+        let hollowed = shell(&body, &order, &[], -t);
+        assert!(hollowed.is_ok(), "{a} x {b} x {c}: {hollowed:?}");
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"
+        );
+    }
+}
+
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
 /// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
 /// that face (seven faces, as at the origin), a valid body, and the volume of the outer
@@ -2321,6 +2367,98 @@ fn fuselage_thickens_inward_by_its_exact_offset(nu: usize, nv: usize) {
 #[test]
 fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_exact_offset() {
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
+}
+
+/// #34632: a block with its four upright edges rounded `d = 0.0001` larger than the shell wall
+/// must shell to 19 faces (keeping the four `d`-radius inner rounds) at large scale (60 m at the
+/// origin) and far from the origin (60 mm at `(100000, -200000, 50000)`), just as it does at
+/// 60 mm at the origin.
+#[test]
+fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from_origin() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pick;
+
+    all_fixes();
+
+    let cases: &[(&str, [f64; 3], f64, f64, usize)] = &[
+        ("60 mm at origin d=1e-4", [0.0, 0.0, 0.0], 1.0, 1e-4, 19),
+        ("60 m at origin d=1e-4", [0.0, 0.0, 0.0], 1000.0, 1e-4, 19),
+        (
+            "60 mm far from origin d=1e-4",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-4,
+            19,
+        ),
+        ("60 m at origin d=1", [0.0, 0.0, 0.0], 1000.0, 1.0, 19),
+        (
+            "60 mm far from origin d=1e-3",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-3,
+            19,
+        ),
+        ("60 m at origin d=0", [0.0, 0.0, 0.0], 1000.0, 0.0, 15),
+        (
+            "60 mm far from origin d=0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            0.0,
+            15,
+        ),
+    ];
+
+    for &(label, corner, scale, d, want_faces) in cases {
+        let [cx, cy, cz] = corner;
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let wall = 3.0 * scale;
+        let radius = wall + d;
+
+        let body = make_box(corner, [lx, ly, lz]).unwrap();
+        let edge_picks = [
+            [cx, cy, cz + lz * 0.5],
+            [cx + lx, cy, cz + lz * 0.5],
+            [cx, cy + ly, cz + lz * 0.5],
+            [cx + lx, cy + ly, cz + lz * 0.5],
+        ];
+        let edges = pick::edges(&body, &edge_picks, 1e-2 * scale)
+            .unwrap()
+            .unwrap();
+        let radii = vec![radius; edges.len()];
+        blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: fillet failed: {e:?}"));
+
+        let top = pick::faces(
+            &body,
+            &[[cx + 52.5 * scale, cy + 20.0 * scale, cz + lz]],
+            1e-2 * scale,
+        )
+        .unwrap()
+        .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &top, -wall)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e:?}"));
+
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        let [faces, _, _] = body.counts().unwrap();
+        assert_eq!(faces, want_faces, "{label}: unexpected face count");
+
+        let outer = lx * ly * lz - 4.0 * (1.0 - PI / 4.0) * radius * radius * lz;
+        let inner = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - wall)
+            - 4.0 * (1.0 - PI / 4.0) * d * d * (lz - wall);
+        let want = outer - inner;
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            rel(got, want) < 1e-7,
+            "{label}: volume {got} vs expected {want} (rel {})",
+            rel(got, want)
+        );
+    }
 }
 
 /// A loft through five elliptical sections, as an imported fuselage skin is often held: one
