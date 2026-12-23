@@ -549,12 +549,13 @@ pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<
 }
 
 /// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
-/// an end: the kernel's closest point, and for a curve it does not take (a traced intersection)
-/// the search of each half of the curve, with the ends.
+/// an end (an edge that closes on itself has none): the kernel's closest point, and
+/// for a curve it does not take (a traced intersection) the search of each half of the curve, with the ends.
 fn edge_from_point(e: &b::Edge, p: Vec3, on: f64) -> Option<(f64, bool)> {
     let [t0, t1] = e.interval;
     let margin = 1e-9 * (t1 - t0).abs();
-    let inside = |t: f64| t > t0.min(t1) + margin && t < t0.max(t1) - margin;
+    let closed = e.vertices[0] == e.vertices[1];
+    let inside = |t: f64| closed || (t > t0.min(t1) + margin && t < t0.max(t1) - margin);
     if let Ok(Some(c)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), on) {
         return Some((c.distance, inside(c.parameter)));
     }
