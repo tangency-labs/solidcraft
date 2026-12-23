@@ -690,6 +690,41 @@ pub enum Error {
     Develop(crate::develop::DevelopRefusal),
 }
 
+/// Writes [`Error::name`] as it is given, and for the tests a list of the variants its match has
+/// arms for. The match has no wildcard, so a new variant does not compile until it has an arm,
+/// and the list is always whole. (The arms keep the indentation of a plain function.)
+macro_rules! name_of_every_variant {
+    (
+        $(#[$meta:meta])*
+        pub const fn name(&$this:ident) -> &'static str {
+            match self {
+                $($(Error::$variant:ident $({ $($fields:tt)* })? $(( $($parts:tt)* ))?)|+ => $name:expr,)*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        pub const fn name(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant $({ $($fields)* })? $(( $($parts)* ))?)|+ => $name,)*
+            }
+        }
+
+        /// Every variant, by the identifier it has in the enum: unlike [`Error::name`], no two
+        /// share one.
+        #[cfg(test)]
+        const VARIANTS: &'static [&'static str] = &[$($(stringify!($variant),)+)*];
+
+        /// This error's own entry in [`Error::VARIANTS`].
+        #[cfg(test)]
+        #[allow(deprecated)] // the status variant is listed too
+        const fn variant(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant { .. } => stringify!($variant),)+)*
+            }
+        }
+    };
+}
+
 impl Error {
     /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
@@ -760,6 +795,7 @@ impl Error {
         }
     }
 
+    name_of_every_variant! {
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released. Two variants
     /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
@@ -853,6 +889,7 @@ impl Error {
             Error::BlendFailed { .. } => "BlendFailed",
             Error::Dome(..) => "Dome",
         }
+    }
     }
 
     /// What a caller can do about this error: ask another size ([`Remedy::Resize`], with the
@@ -3374,6 +3411,20 @@ mod remedy_tests {
                 },
                 None,
             ),
+            (
+                Error::MeshReductionTriangleUncertain {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
+            (
+                Error::MeshReductionBoundarySeal {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
             (Error::Argument, None),
             (Error::Mesh("why".into()), None),
             (Error::Empty, None),
@@ -3454,6 +3505,8 @@ mod remedy_tests {
                 SOME_SIZE,
             ),
             (Error::Unsupported("what"), UNSUPPORTED),
+            // what this kernel does not build
+            (Error::SectionOpen { at: p, joint: None }, UNSUPPORTED),
             (
                 Error::CornerUnsupported {
                     why: None,
@@ -3658,6 +3711,14 @@ mod remedy_tests {
                 },
                 None,
             ),
+            // no way out of its own, whatever its cause has
+            (
+                Error::LawCornerWhereItCloses {
+                    edge: 3,
+                    cause: Box::new(Error::EmptyRefuted { at: p }),
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
@@ -3706,6 +3767,13 @@ mod remedy_tests {
                     other: 0,
                     lower: 0.1,
                     upper: 0.2,
+                },
+                None,
+            ),
+            (
+                Error::BandFeatureLost {
+                    kind: crate::blend::BandFeatureKind::Hole,
+                    at: p,
                 },
                 None,
             ),
@@ -4029,18 +4097,19 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 77 variants.
+    /// Each variant's remedy, as its doc comment says, and no variant without a row.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
         for (e, remedy) in &rows {
             assert_eq!(e.remedy(), *remedy, "{e:?}");
         }
-        let variants: std::collections::HashSet<_> = rows
+        let said: std::collections::HashSet<_> = rows.iter().map(|(e, _)| e.variant()).collect();
+        let unsaid: Vec<_> = Error::VARIANTS
             .iter()
-            .map(|(e, _)| std::mem::discriminant(e))
+            .filter(|v| !said.contains(*v))
             .collect();
-        assert_eq!(variants.len(), 78);
+        assert!(unsaid.is_empty(), "add a row to `rows` for {unsaid:?}");
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

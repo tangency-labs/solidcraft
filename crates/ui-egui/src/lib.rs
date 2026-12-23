@@ -4239,7 +4239,7 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+            self.pick_open_many_for(&["3mf", "stl", "obj", "osd", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
                 mesh_units::insert_chosen(app, paths);
             });
             return;
