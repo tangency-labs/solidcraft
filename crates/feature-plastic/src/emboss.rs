@@ -315,6 +315,13 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let reach = if convex == (depth > 0.0) { 1.0 } else { r_in / r };
                 let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).det_asin(), h));
                 if !on_wall((theta, height)) || !corners.into_iter().all(|p| lands(laid(p))) {
+                    // Width remains a size problem even for a transverse plane. Only name
+                    // orientation when its constant height is known to miss the whole wall.
+                    let too_wide = corners.into_iter().any(|p| (laid(p).0 - theta).abs() > reach);
+                    let height_off_wall = heights.iter().all(|along| along.is_some_and(|(zl, zh)| !(zl - eps..=zh + eps).contains(&z0)));
+                    if !too_wide && height_off_wall && cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
+                        return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
+                    }
                     return Err(refuse(NOT_FITTING));
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();

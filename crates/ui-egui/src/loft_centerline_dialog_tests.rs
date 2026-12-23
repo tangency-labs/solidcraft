@@ -163,3 +163,70 @@ fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     let want = 100.0 * std::f64::consts::PI * std::f64::consts::PI;
     assert!((area - want).abs() < 1e-3 * want, "area {area} vs {want}");
 }
+
+/// Every feature's definition and every body's area and volume.
+fn shape(h: &mut Harness) -> (Vec<FeatureKind>, serde_json::Value) {
+    let kinds = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    let bodies = h.app.run("inspect.measure", json!({})).unwrap()["total"].clone();
+    (kinds, bodies)
+}
+
+/// A surface loft along a centerline whose sections are whole sketches (no `profiles`, #36436):
+/// Edit Feature and OK without a change keep its sections, its centerline and its shape.
+#[test]
+fn editing_a_surface_loft_of_whole_sketches_along_a_centerline_keeps_it() {
+    for profiles in [None, Some(json!("all"))] {
+        let mut h = Harness::new();
+        setup(&mut h);
+        let section = |name: &str| {
+            let mut s = json!({"sketch": name});
+            if let Some(profiles) = &profiles {
+                s["profiles"] = profiles.clone();
+            }
+            s
+        };
+        let params = json!({"sections": [section("Start"), section("End")], "centerline": {"sketch": "Path", "curves": ["bend"]}, "name": "Duct"});
+        h.app.run("surface.loft", params).unwrap();
+        let before = shape(&mut h);
+        assert!(matches!(before.0.last(), Some(FeatureKind::SurfaceLoft { centerline: Some(_), .. })), "{:?}", before.0);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Duct"}})).unwrap();
+        h.frames(8);
+        ok(&mut h);
+        assert_eq!(shape(&mut h), before, "{profiles:?}");
+    }
+}
+
+/// Sections of four conics each that close within a rounding error (#36332) follow a centerline
+/// as the ones that meet exactly do, as a surface and as a solid.
+#[test]
+fn lofts_along_a_centerline_take_sections_that_close_within_a_rounding_error() {
+    for (command, key) in [("surface.loft", "area_mm2"), ("solid.loft", "volume_mm3")] {
+        let size = |gap: f64| {
+            let mut h = Harness::new();
+            setup(&mut h);
+            for (name, origin, x_dir) in [("S2", [20, 0, 0], [1, 0, 0]), ("E2", [0, 20, 0], [0, 1, 0])] {
+                h.app.run("sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}})).unwrap();
+                let r = 5.0;
+                let starts = [[r, 0.0], [0.0, r], [-r, 0.0], [0.0, -r]];
+                let ends = [[-gap, r], [-r, -gap], [gap, -r], [r, gap]];
+                let apexes = [[r, r], [-r, r], [-r, -r], [r, -r]];
+                for ((start, end), apex) in starts.iter().zip(ends).zip(apexes) {
+                    let rho = std::f64::consts::SQRT_2 - 1.0;
+                    h.app.run("sketch.conic", json!({"start": start, "end": end, "apex": apex, "rho": rho})).unwrap();
+                }
+                h.app.run("sketch.finish", json!({})).unwrap();
+            }
+            let section = |name: &str| json!({"sketch": name, "profiles": [0]});
+            let params = json!({"sections": [section("S2"), section("E2")], "centerline": {"sketch": "Path", "curves": ["bend"]}});
+            h.app.run(command, params).unwrap();
+            let m = h.app.run("inspect.measure", json!({})).unwrap();
+            m["bodies"][0][key].as_f64().unwrap_or_else(|| panic!("{m}"))
+        };
+        let met = size(0.0);
+        eprintln!("DIAG {command} {met}");
+        for gap in [1e-11, 1e-9, -1e-9] {
+            let v = size(gap);
+            assert!((v - met).abs() < 1e-9 * met, "{command}, gap {gap}: {v} vs {met}");
+        }
+    }
+}
