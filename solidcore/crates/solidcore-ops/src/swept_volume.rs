@@ -1273,8 +1273,9 @@ pub struct ClosedSlit {
     /// A point in it, in the plane the prism's section is read in (the slit runs the prism's
     /// height); `None` where the look gave up, and it may be anywhere along the section's outline.
     pub at: Option<[f64; 3]>,
-    /// The most it can be wide.
-    pub width: f64,
+    /// How far the solid's outline may be off there. A slit deeper than this is at most twice this
+    /// wide; a shallower one can be of any width.
+    pub off: f64,
 }
 
 /// The swept volume of `body` under `moves`, a motion made of simple ones done together
@@ -1293,8 +1294,9 @@ pub struct ClosedSlit {
 /// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
 ///
 /// A slit in that region narrower than 40 ten-millionths of the motion's size and no deeper than
-/// about twice that may be closed up (on a 10 mm part, some 1e-4 mm wide and 2e-4 mm deep). Where
-/// it may have been, [`Swept::closed`] says so ([`kernel::planar::closed_slits`]): only what lies
+/// about twice that may be closed up (on a 10 mm part, some 1e-4 mm wide and 2e-4 mm deep), and so
+/// may one of any width that is no deeper than 20 ten-millionths. Where it may have been,
+/// [`Swept::closed`] says so ([`kernel::planar::closed_slits`]): only what lies
 /// within 10 ten-millionths of the motion's size of the outline goes unsaid.
 ///
 /// # Errors
@@ -1430,7 +1432,7 @@ fn swept_prism(
     .into_iter()
     .map(|s| ClosedSlit {
         at: s.at.map(|q| plane.lift(q)),
-        width: s.width,
+        off: s.off,
     })
     .collect();
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };

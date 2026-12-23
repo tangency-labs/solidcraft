@@ -443,14 +443,15 @@ pub struct ClosedSlit {
     /// A point of the plane, inside the loops, where the swept region's boundary may run; `None`
     /// where the look for such places gave up, and one may be anywhere along the loops.
     pub at: Option<[f64; 2]>,
-    /// The most the slit can be wide: 40 of the tolerances asked for.
-    pub width: f64,
+    /// How far the loops may be off there: 20 of the tolerances asked for. A slit deeper than this
+    /// is at most twice this wide; a shallower one can be of any width.
+    pub off: f64,
 }
 
 /// Where `loops`, built by [`region_loops_of`] from the same arguments, may have closed a slit of
 /// the region swept. Its check lets the loops pass over a slit narrower than 40 tolerances and no
-/// deeper than about 80. Here every point the region's boundary can run through is looked at
-/// again: it lies within 10 tolerances of the loops, or outside them, or is shown to be inside
+/// deeper than about 80, and over one of any width that is no deeper than 20. Here
+/// every point the region's boundary can run through is looked at again: it lies within 10 tolerances of the loops, or outside them, or is shown to be inside
 /// the region swept, or it is reported. So an empty answer says nothing was closed further in
 /// than 10 tolerances, but for specks no larger than the model's tolerance.
 ///
@@ -480,13 +481,13 @@ pub fn closed_slits(
     if flat.halt.get() == Some(Refusal::Cancelled) {
         return Err(Refusal::Cancelled);
     }
-    let width = 2.0 * NEAR * tolerance;
+    let off = NEAR * tolerance;
     let mut found: Vec<ClosedSlit> = at
         .into_iter()
-        .map(|p| ClosedSlit { at: Some(p), width })
+        .map(|p| ClosedSlit { at: Some(p), off })
         .collect();
     if !all {
-        found.push(ClosedSlit { at: None, width });
+        found.push(ClosedSlit { at: None, off });
     }
     Ok(found)
 }
@@ -1085,6 +1086,42 @@ mod tests {
             let (loops, _) = region_loops(&moves, plane, polygon, tolerance).unwrap();
             let found = closed_slits(&rigid, plane, polygon, tolerance, &loops, &|| false);
             assert_eq!(found.unwrap(), Vec::new());
+        }
+    }
+
+    /// A block `[-1, 1] × [0, 3]` with a step 0.5 wide and 7e-6 deep in its top, slid 1 up, sweeps
+    /// `[-1, 1] × [0, 4]` less that step. With a tolerance of 5e-7 the loops may be `20 · 5e-7 =
+    /// 1e-5` off, more than the step is deep, so they can pass over it however wide it is. It is
+    /// deeper than the 5e-6 left unsaid, so it is reported, in the step, and with the 1e-5 the
+    /// loops may be off, which says nothing of its width.
+    #[test]
+    fn a_wide_shallow_step_is_reported_by_how_far_the_loops_may_be_off() {
+        let (tolerance, g, deep) = (5e-7, 0.25, 7e-6);
+        let (_, plane, _) = square_turned();
+        let block = [
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 3.0],
+            [g, 3.0],
+            [g, 3.0 - deep],
+            [-g, 3.0 - deep],
+            [-g, 3.0],
+            [-1.0, 3.0],
+        ];
+        let moves = Moves {
+            steps: vec![Motion::Slide {
+                by: [0.0, 1.0, 0.0],
+            }],
+        };
+        let rigid = moves.rigid().unwrap();
+        let (loops, _) = region_loops(&moves, plane, &block, tolerance).unwrap();
+        let found = closed_slits(&rigid, plane, &block, tolerance, &loops, &|| false).unwrap();
+        assert!(!found.is_empty());
+        for slit in found {
+            assert!((slit.off - 1e-5).abs() < 1e-15, "{slit:?}");
+            let p = slit.at.unwrap();
+            assert!(p[0].abs() <= g + slit.off, "{p:?}");
+            assert!(p[1] >= 4.0 - deep - slit.off && p[1] <= 4.0, "{p:?}");
         }
     }
 
