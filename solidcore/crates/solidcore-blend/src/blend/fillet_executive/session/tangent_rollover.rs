@@ -2159,6 +2159,10 @@ const FOLD_DEPTH: u32 = 32;
 /// reverse over the whole surface, read at `at`, a point of the face, where the two must agree
 /// to within 60 degrees. Anything else is not proved.
 ///
+/// A torus is asked for its radii first ([`torus_offset_regular`]): the boxes over its rational
+/// net are proved so slowly that a thin ring, as an earlier round leaves on a boss, used up
+/// [`FOLD_BOXES`] of them and stayed unproved.
+///
 /// # Errors
 /// Those of the evaluations, the NURB and the bound; a cancellation.
 fn offset_proved_regular(
@@ -2185,6 +2189,9 @@ fn offset_proved_regular(
     if !exact || !offset.is_finite() {
         return Ok(false);
     }
+    if torus_offset_regular(k, surface, offset, at, target.tolerance())? {
+        return Ok(true);
+    }
     let Some(with) = crate::topology::brep::p3::with_nurb(k, surface)? else {
         return Ok(false);
     };
@@ -2207,6 +2214,44 @@ fn offset_proved_regular(
     let domain = crate::topology::face::p2::uv_domain(target, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     nurb_offset_unfolded_once(k, nurb, d, uv_box)
+}
+
+/// Whether `surface` is a torus whose offset by `offset` along its normal is a torus again, by its
+/// radii alone. The offset of the torus of major radius `R` and tube radius `r` by `t` outward
+/// from its tube has the same ring and the tube `r + t`. While `0 < r + t < R` it folds nowhere
+/// and is nowhere inside out, over the whole surface and so over any face on it: the tube's
+/// factor is `(r + t) / r` and the ring's `(R + (r + t) cos v) / (R + r cos v)`, both positive.
+/// Both bounds are held to by more than `tol`. The way out of the tube is read at `at`, a point of
+/// the face, where the normal must agree with it or its reverse to within 60 degrees. `false`
+/// says nothing about the offset.
+///
+/// # Errors
+/// Those of the evaluations at `at`.
+fn torus_offset_regular(
+    k: &Kernel,
+    surface: &Surface,
+    offset: f64,
+    at: Point2,
+    tol: f64,
+) -> Result<bool> {
+    let SurfaceKind::Torus(torus) = surface.kind() else {
+        return Ok(false);
+    };
+    let (ring, tube) = (torus.major_radius(), torus.minor_radius());
+    let place = torus.base().position();
+    let Ok(axis) = place.z_axis().unitize() else {
+        return Ok(false);
+    };
+    let from_centre = surface.evaluate_point(k, at)? - place.origin();
+    let Ok(radial) = (from_centre - axis * from_centre.dot(axis)).unitize() else {
+        return Ok(false);
+    };
+    let out = from_centre - radial * ring;
+    let normal = surface.evaluate_normal(k, at, KnotSide::Left, KnotSide::Left)?;
+    let (facing, length) = (out.dot(normal), out.length());
+    let agrees = length > 0.0 && facing.abs() > 0.5 * length;
+    let grown = tube + if facing > 0.0 { offset } else { -offset };
+    Ok(agrees && tube > tol && grown > tol && ring - tube.max(grown) > tol)
 }
 
 /// [`nurb_offset_unfolded`], answered from the kernel's certificates where it was asked of the
@@ -3739,6 +3784,62 @@ mod tests {
             assert_eq!(proofs(&k), (hits + 2, proved + 1), "{d}");
         }
         assert!(most > 4 * FOLD_BATCH, "{most} boxes: no batch was full");
+    }
+
+    /// A torus of ring radius 10 and tube radius 1 offset by `t` out of its tube is the torus of
+    /// tube `1 + t`, which folds at the tube's centre line (`t = -1`) and at the axis (`t = 9`)
+    /// only. Neither the shortcut nor the boxes prove those two or an offset past them.
+    #[test]
+    fn a_torus_s_offset_is_proved_regular_by_its_radii() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_torus(
+            &mut k,
+            Point3::new(3.0, -4.0, 5.0),
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::Torus(_)
+                )
+            })
+            .unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let at = Point2::new(
+            0.4 * domain.min.x + 0.6 * domain.max.x,
+            0.4 * domain.min.y + 0.6 * domain.max.y,
+        );
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        // the way out of the tube at that point, against the surface's normal
+        let p = surface.evaluate_point(&k, at).unwrap() - Point3::new(3.0, -4.0, 5.0);
+        let radial = (p.x * p.x + p.y * p.y).sqrt();
+        let n = surface
+            .evaluate_normal(&k, at, KnotSide::Left, KnotSide::Left)
+            .unwrap();
+        let away = (p.x * n.x + p.y * n.y) * (1.0 - 10.0 / radial) + p.z * n.z;
+        let out = away.signum();
+        for t in [-0.99, -0.5, 1.0, 5.0, 8.99] {
+            assert!(
+                offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
+        for t in [-3.0, -1.0, 9.0, 12.0, f64::NAN] {
+            assert!(
+                !offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
     }
 
     /// A non-finite offset, control point or knot is not proved (the enclosures' folds would
