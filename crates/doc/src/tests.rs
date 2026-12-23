@@ -3022,6 +3022,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
                     tangent_chain: true,
                     edge_radii: Vec::new(),
                     overflow,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -3044,6 +3045,93 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// The same for a chamfer keeping its edges (#36390), in its own words.
+#[test]
+fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
+    let chamfer = |overflow| {
+        let (mut doc, _) = plate_doc();
+        let kind = FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
+            distance: "3".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: true,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (past_warning, past) = chamfer(crate::FilletOverflow::RollPast);
+    assert_eq!(past_warning, None);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
+    let (fell_back_warning, fell_back) = chamfer(crate::FilletOverflow::KeepEdges);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
+    assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST));
+    assert_eq!(fell_back, past, "the fallback is the roll_past body");
+}
+
+/// So does one over two bodies, blended side by side, that fails keeping the edge: both are then
+/// cut as `roll_past` cuts them. Both fail here, because this thread may blend either of them, and
+/// one that built on it would count as an edge kept.
+#[test]
+fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
+    let chamfer = |overflow| {
+        let mut doc = Document::new("two");
+        for (x, name) in [(0.0, "A"), (40.0, "B")] {
+            let id = doc
+                .add_feature(
+                    FeatureKind::Box {
+                        corner: crate::point_expr(Vec3::new(x, 0.0, 0.0)),
+                        length: "20".into(),
+                        width: "20".into(),
+                        height: "20".into(),
+                        operation: Operation::NewBody,
+                        centred: false,
+                        turn: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![format!("{} {name}", crate::eval::KEEP_EDGES_FAIL_BODY)];
+        }
+        let kind = FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(10.0, 0.0, 20.0)), Position(Vec3::new(50.0, 0.0, 20.0))],
+            distance: "3".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let records: Vec<_> = m.state().bodies.iter().map(|b| b.body.try_record().unwrap().clone()).collect();
+        (warning, records)
+    };
+    let (past_warning, past) = chamfer(crate::FilletOverflow::RollPast);
+    let (warning, bodies) = chamfer(crate::FilletOverflow::KeepEdges);
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST), "{warning}");
+    assert!(!past_warning.unwrap_or_default().contains(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST));
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies, past, "both bodies as `roll_past` cuts them");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
@@ -3061,6 +3149,7 @@ fn box_fillet_cut_timeline() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -3164,6 +3253,7 @@ fn errors_are_reported_not_fatal() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -4129,6 +4219,38 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert_eq!(doc.marker, Some(2));
     assert!(non_contiguous_timeline_group(&doc.features, &doc.timeline_groups).is_none());
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
+}
+
+/// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
+/// each other's parent and 7's parent is missing.
+#[test]
+fn the_common_timeline_folder_is_the_innermost_that_holds_everything() {
+    let id = ObjectId::numbered;
+    let folder =
+        |n: u64, parent: Option<u64>| TimelineGroup { id: id(n), name: "f".into(), parent: parent.map(id), features: vec![n * 10], joints: vec![] };
+    let groups =
+        [folder(1, None), folder(2, Some(1)), folder(3, Some(1)), folder(4, None), folder(5, Some(6)), folder(6, Some(5)), folder(7, Some(99))];
+    for (features, inner, expected) in [
+        (vec![20], vec![], Some(2)),
+        (vec![20, 30], vec![], Some(1)),
+        (vec![10, 20, 30], vec![], Some(1)),
+        (vec![], vec![2], Some(1)),
+        (vec![], vec![2, 3], Some(1)),
+        (vec![20], vec![2], Some(1)),
+        (vec![20, 40], vec![], None),
+        (vec![20, 99], vec![], None),
+        (vec![20], vec![4], None),
+        (vec![], vec![1], None),
+        (vec![], vec![], None),
+        (vec![50], vec![], None),
+        (vec![20, 50], vec![], None),
+        (vec![70], vec![], Some(7)),
+        (vec![70, 20], vec![], None),
+        (vec![], vec![7], None),
+    ] {
+        let inner: Vec<ObjectId> = inner.into_iter().map(id).collect();
+        assert_eq!(common_timeline_group(&groups, &features, &inner), expected.map(id), "{features:?} {inner:?}");
+    }
 }
 
 /// #9373: a timeline folder that names a feature or joint the design doesn't have, or a feature
@@ -5140,6 +5262,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back, set);
@@ -5238,6 +5361,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         tangent_chain,
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
     let mut doc = Document::new("edge radii");
@@ -6719,6 +6843,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut kind = FeatureKind::CapturePosition {
@@ -7101,6 +7226,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
     rot_doc
@@ -7431,6 +7557,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let plane_a = doc
@@ -8059,6 +8186,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     // Pre-capture feature in timeline (at index before CaptureJ) reading BodyJ's position via ConstructionPlane.
     let plane_j_pre = doc
@@ -8147,6 +8275,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     doc.add_feature(
         FeatureKind::CapturePosition {
@@ -9876,6 +10005,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("Round"),
         )
@@ -9917,10 +10047,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     let (mut doc, sk_id) = make_tub();
     doc.add_feature(
         FeatureKind::Rib {
+            new_body: false,
             sketch: crate::SketchId(sk_id),
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
             depth: None,
+            draft: None,
+            pull: None,
             flip: false,
             web: false,
             normal: true,
@@ -9972,10 +10105,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_legacy
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_legacy),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -10004,10 +10140,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_web
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_web),
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: true,
                 normal: true,
@@ -10033,10 +10172,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_depth
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_depth),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: Some("5 mm".into()),
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -10390,6 +10532,8 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             body: None,
             tangent_chain: true,
             measure,
+            corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         None,
     )

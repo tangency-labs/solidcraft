@@ -227,6 +227,27 @@ pub fn create_linear_sweep(
     })
 }
 
+/// A linear sweep with its far cap placed independently of the start cap.
+/// Both profiles describe the same loops, translated by `sweep_dir * sweep_dist`.
+/// This retains the ordinary sweep's topology order without subtracting and adding
+/// a distant start level to recover a nearby end level.
+pub(crate) fn create_linear_sweep_to_cap(
+    k: &mut Kernel,
+    profiles: (Vec<Curve>, Vec<Curve>),
+    sweep_dir: Vec3,
+    sweep_dist: f64,
+) -> Result<Brep> {
+    build(k, |pc, model| {
+        pc.create_linear_sweep_between_profiles(
+            model,
+            PrimitiveModel::MAIN,
+            profiles,
+            sweep_dir,
+            sweep_dist,
+        )
+    })
+}
+
 /// The solid swept by revolving `curves_to_sweep` about the axis through `base_pt`
 /// along `axis` by `angle_deg` degrees (`SmApiCreateRotationalSweep`): one
 /// repetition, capped at both ends with `cap_ends`. The caller's curves are copied,
@@ -288,7 +309,8 @@ fn rotational_sweep(
 
     // The primitive's full-turn dispatch precedes its partial-turn axis checks.
     // A crossing axial section otherwise becomes an annulus, silently losing its centre.
-    if angle_deg >= 359.99999 {
+    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+        let axis = if angle_deg < 0.0 { -axis } else { axis };
         super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
     }
 
@@ -1022,7 +1044,8 @@ pub fn create_rotational_sweep_with_repetitions(
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
-    if angle_deg >= 359.99999 {
+    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+        let axis = if angle_deg < 0.0 { -axis } else { axis };
         super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
     }
 
