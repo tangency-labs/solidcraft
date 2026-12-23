@@ -6708,8 +6708,80 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
-/// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
-fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
+/// A picked pattern copy, as it stands before a move.
+struct PickedCopy {
+    /// The first of its curves or points the caller picked.
+    picked: String,
+    /// The pattern's originals.
+    originals: String,
+    /// One of the relations that place the copy.
+    relation: String,
+    /// Every point of the copy, and whether the caller named it or a curve through it.
+    points: Vec<(usize, Vec2, bool)>,
+    /// Its circles and ellipses, and whether the caller named them.
+    radii: Vec<(usize, f64, bool)>,
+}
+
+/// The radius a circle or ellipse holds outside its points.
+fn own_radius(sk: &Sketch, c: usize) -> Option<f64> {
+    match sk.curves.get(c)?.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
+    }
+}
+
+/// The pattern copies among the picked curves and points.
+fn picked_copies(sk: &Sketch, (cs, ps): (&[usize], &[usize])) -> Vec<PickedCopy> {
+    if sk.patterns.is_empty() {
+        return Vec::new();
+    }
+    let picked: std::collections::HashSet<&str> = cs
+        .iter()
+        .filter_map(|c| sk.curves.get(*c).map(|x| x.id.as_str()))
+        .chain(ps.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.as_str())))
+        .collect();
+    let named: std::collections::HashSet<usize> = involved_points(sk, cs, ps).into_iter().collect();
+    let curves: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let points: std::collections::HashMap<&str, usize> = sk.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+    let mut out = Vec::new();
+    for pattern in &sk.patterns {
+        for copy in &pattern.instances {
+            let Some(first) = copy.curves.iter().chain(copy.points.iter().map(|(_, q)| q)).find(|id| picked.contains(id.as_str())) else { continue };
+            out.push(PickedCopy {
+                picked: first.clone(),
+                originals: pattern.entities.join("`, `"),
+                relation: copy.constraints.first().cloned().unwrap_or_default(),
+                points: copy
+                    .points
+                    .iter()
+                    .filter_map(|(_, q)| points.get(q.as_str()))
+                    .filter_map(|&q| Some((q, sk.point(q)?, named.contains(&q))))
+                    .collect(),
+                radii: copy
+                    .curves
+                    .iter()
+                    .filter_map(|id| curves.get(id.as_str()).map(|&c| (c, picked.contains(id.as_str()))))
+                    .filter_map(|(c, named)| Some((c, own_radius(sk, c)?, named)))
+                    .collect(),
+            });
+        }
+    }
+    out
+}
+
+/// Move the points of the entities (in place) through `f`; circle radii scale by `k`. `picked`
+/// is what the caller named: a pattern copy among them that the pattern puts straight back, its
+/// originals left where they are, is refused rather than reported as moved.
+fn transform_in_place(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    picked: (&[usize], &[usize]),
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    cmd: &str,
+) -> Result<()> {
+    let copies = picked_copies(sk, picked);
     let mut pts = involved_points(sk, cs, ps);
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
@@ -6745,6 +6817,22 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
         }
     }
     sk.follow_pattern_seeds();
+    for copy in &copies {
+        let asked = copy.points.iter().any(|&(_, at, named)| named && (f(at) - at).len() > TOL)
+            || (k != 1.0 && copy.radii.iter().any(|&(_, _, named)| named));
+        let changed = copy.points.iter().any(|&(q, at, _)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+            || copy.radii.iter().any(|&(c, r, _)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+        if asked && !changed {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` is a pattern copy and stays where its pattern puts it: pick the original (`{}`) instead, or delete the pattern relation `{}` \
+                     to make the copies ordinary geometry",
+                    copy.picked, copy.originals, copy.relation
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -7042,13 +7130,14 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
+        let picked = (cs.clone(), ps.clone());
         with_ellipse_axes(sk, &mut cs);
         let mut groups = groups;
         groups.extend(with_groups(sk, &mut cs, &ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
-        transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
+        transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, 1.0, cmd)?;
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
         if rotate_constraints {
@@ -7137,6 +7226,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
         }
+        let picked = (cs.clone(), ps.clone());
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7152,7 +7242,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
         let held = holding(sk, &involved_points(sk, &cs, &ps), stretched);
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
         let moved = involved_points(sk, &cs, &ps);
@@ -7453,6 +7543,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         p.get("factor").and_then(Value::as_f64).filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem("factor", p.get("factor"))))?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, ps) = entities(sk, p, cmd)?;
+        let picked = cs.clone();
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7462,7 +7553,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
         // away from it, else the solve bends the profile back toward it (#16611).
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        transform_in_place(sk, &cs, &ps, (&picked, &ps), &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
         let moved = involved_points(sk, &cs, &ps);

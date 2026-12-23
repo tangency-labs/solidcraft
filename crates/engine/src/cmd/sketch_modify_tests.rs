@@ -2823,6 +2823,51 @@ fn offset_chain_mirror_patterns_move_scale() {
     assert!(sk.center(sk.curve_index(&cp).unwrap()).unwrap().dist(Vec2::new(-110.0, 0.0)) < 1e-7);
 }
 
+/// A pattern copy picked without its original is put straight back by the pattern. Move,
+/// Transform and Scale say so and change nothing instead of reporting success; the original and
+/// the copies without their pattern relation still move.
+#[test]
+fn a_pattern_copy_picked_without_its_original_is_not_reported_as_moved() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]]}))["curves"])[0].clone();
+    let copy = ids(&run(&mut s, "sketch.pattern.rectangular", json!({"entities": [line], "count": 2, "spacing": 40}))["curves"])[0].clone();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 3}))["curves"])[0].clone();
+    let round = ids(&run(&mut s, "sketch.pattern.circular", json!({"entities": [circle], "center": [120, 0], "count": 4}))["curves"])[0].clone();
+    let end = {
+        let sk = sketch(&s);
+        let (a, _) = sk.curves[sk.curve_index(&copy).unwrap()].kind.ends().unwrap();
+        sk.points[a].id.clone()
+    };
+    let before = sketch(&s);
+    let cases = [
+        ("sketch.move", json!({"entities": [copy], "translate": [0, 30]}), &copy, &line),
+        ("sketch.move", json!({"entities": [end], "translate": [0, 30]}), &end, &line),
+        ("sketch.transform", json!({"entities": [copy], "angle": 90, "center": [50, 0]}), &copy, &line),
+        ("sketch.scale", json!({"entities": [copy], "base": [0, 0], "factor": 2}), &copy, &line),
+        ("sketch.move", json!({"entities": [round], "translate": [0, 30]}), &round, &circle),
+        // The centre stays, so only the radius is asked to change.
+        ("sketch.scale", json!({"entities": [round], "base": [120, -20], "factor": 2}), &round, &circle),
+    ];
+    for (command, params, picked, original) in cases {
+        let error = s.execute(command, &params).map(|r| r.to_string()).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{picked}` is a pattern copy")) && error.contains(&format!("(`{original}`)")), "{command}: {error}");
+        assert_eq!(sketch(&s), before, "{command} {params}");
+    }
+    // Picked with its original, the copy follows it.
+    run(&mut s, "sketch.move", json!({"entities": [line, copy], "translate": [0, 30]}));
+    let sk = sketch(&s);
+    let (a, _) = sk.curves[sk.curve_index(&copy).unwrap()].kind.ends().unwrap();
+    assert!(sk.point(a).unwrap().dist(Vec2::new(50.0, 30.0)) < 1e-7, "{:?}", sk.point(a));
+    // The other thing the message offers: without the relation the copy is ordinary geometry.
+    let error = s.execute("sketch.move", &json!({"entities": [copy], "translate": [0, 30]})).unwrap_err().to_string();
+    let relation = error.split("relation `").nth(1).and_then(|rest| rest.split('`').next()).unwrap().to_string();
+    run(&mut s, "sketch.delete", json!({"entities": [relation]}));
+    run(&mut s, "sketch.move", json!({"entities": [copy], "translate": [0, 30]}));
+    let sk = sketch(&s);
+    let (a, _) = sk.curves[sk.curve_index(&copy).unwrap()].kind.ends().unwrap();
+    assert!(sk.point(a).unwrap().dist(Vec2::new(50.0, 60.0)) < 1e-7, "{:?}", sk.point(a));
+}
+
 /// #15697: the Transform tool turns a rounded square about its middle. Picked by its sides and
 /// corner arcs, with a corner drawn on the origin, it turns whole: every point of its curves and
 /// its centre point land where the rotation puts them, so the square does not come out as a
