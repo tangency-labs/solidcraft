@@ -35145,3 +35145,67 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         );
     }
 }
+
+/// Two pins of radius `r` stand through the top of a bar of radius `big` along x (#37481).
+/// Chamfering both rims in one step is chamfering each: the rims share the bar's face but lie
+/// 30 apart, so neither band comes near the other. One rim, at `(r cos t, r sin t, z)` with
+/// `z = sqrt(big^2 - r^2 sin^2 t)` about its pin's axis: its arc length per turn is
+/// `ds = sqrt(r^2 + (r^2 sin t cos t / z)^2) dt`, and the bar's normal `(0, r sin t, z) / big`
+/// meets the pin's `(cos t, sin t, 0)` at `cos w = r sin^2 t / big`. The added section is, to
+/// first order in `d / r`, the triangle `d^2 sin w / 2` between the two setbacks, so the rim
+/// adds its integral along `ds`, about 10.46; the faces' bending over the setbacks moves it by
+/// less than `d / r` of itself. One offset for the whole rim adds about 7.3.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn two_pin_rims_chamfered_together_match_each_alone() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (big, r, d) = (12.224_774_050_643_182, 4.972_966_415_941_464, 0.827);
+    let part = || {
+        let mut body = make_cylinder([0.0; 3], big, 90.0).unwrap();
+        // z to x, x to -z
+        body.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        for x in [20.0, 60.0] {
+            let pin = make_cylinder([x, 0.0, 0.0], r, big + 12.0).unwrap();
+            body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+        }
+        body
+    };
+    let added = |at: &[f64]| {
+        let body = part();
+        let before = volume(&body);
+        let rims: Vec<usize> = at
+            .iter()
+            .map(|x| nearest_edge(&body, [x + r, 0.0, big]))
+            .collect();
+        blend(&body, Blend::Chamfer, &rims, &[d], &[], Corners::Filled).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        volume(&body) - before
+    };
+    let steps = 1000;
+    let first_order: f64 = (0..steps)
+        .map(|i| {
+            let dt = 2.0 * PI / f64::from(steps);
+            let (sin, cos) = ((f64::from(i) + 0.5) * dt).sin_cos();
+            let z = (big * big - r * r * sin * sin).sqrt();
+            let cos_w = r * sin * sin / big;
+            let ds = r.hypot(r * r * sin * cos / z) * dt;
+            d * d / 2.0 * (1.0 - cos_w * cos_w).sqrt() * ds
+        })
+        .sum();
+    let one = added(&[20.0]);
+    assert!(
+        (one - first_order).abs() < d / r * first_order,
+        "{one} {first_order}"
+    );
+    let both = added(&[20.0, 60.0]);
+    assert!((both - 2.0 * one).abs() < 1e-3 * one, "{both} {one}");
+}
