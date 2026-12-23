@@ -137,32 +137,29 @@ fn a_barrel_s_end_moved_out_stays_on_the_barrel() {
     }
 }
 
-/// #37284: a ring's flat with a boss on it, a fillet round the boss's foot, moved by Transform Face:
-/// the fillet runs on into the flat smoothly and stays as it is, and the ring's wall carries on
-/// round its tube. It ran on straight, 1606.447577 against 1584.484643. What the boss adds is what the same boss
-/// adds to a plate whose flat is moved as far.
+/// #37284: a ring's flat with a pin on it, a fillet round the pin's foot, moved out by Transform Face:
+/// the fillet runs on into the flat smoothly, and the ring's wall carries on round its tube all the
+/// same. It ran on straight, 1606.447577 against 1584.484643. The ring above the flat, the pin of
+/// radius 0.8 from the flat down to z -2.6, and the fillet of 0.32 (Pappus: its section's area
+/// (1 - pi / 4) r^2, that section's centroid r (10 - 3 pi) / (3 (4 - pi)) out from the pin).
 #[test]
-fn a_ring_s_flat_with_a_filleted_boss_stays_on_the_ring() {
-    let boss = |s: &mut Session, x: f64, z: f64| {
-        run(
-            s,
-            "solid.cylinder",
-            json!({"base": [x, 0, z - 4.2], "axis": "Z", "radius": 0.8, "height": 4.6, "operation": "join", "targets": ["Body1"]}),
-        );
-        run(s, "solid.fillet", json!({"edges": [[x + 0.8, 0, z]], "radius": 0.32}));
-    };
+fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
     let half = (16.0_f64 - 1.6 * 1.6).sqrt();
+    let r = 0.32;
+    let fillet = 2.0 * PI * (0.8 + r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0) * r * r;
     for d in [0.4, 1.6, 3.0] {
-        let mut plate = Session::default();
-        run(&mut plate, "solid.box", json!({"corner": [-20, -20, -6], "length": 40, "width": 40, "height": 6}));
-        let bare = volume(&mut plate);
-        boss(&mut plate, 0.0, 0.0);
-        run(&mut plate, "solid.transform_face", json!({"face": [8, 0, 0], "translate": [0, 0, -d]}));
         let mut s = turned([[10.0 + half, -1.6], [10.0, -4.0], [10.0 - half, -1.6]], &[[10.0 + half, -1.6], [10.0 - half, -1.6]]);
-        boss(&mut s, -10.0, 1.6);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-10, 0, -2.6], "axis": "Z", "radius": 0.8, "height": 4.6, "operation": "join", "targets": ["Body1"]}),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[-9.2, 0, 1.6]], "radius": r}));
         run(&mut s, "solid.transform_face", json!({"face": [0, 10, 1.6], "translate": [0, 0, -d]}));
+        let z = 1.6 - d;
+        let want = ring(z) + PI * 0.64 * (z + 2.6) + fillet;
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
-        eprintln!("BOSS {d} ring {} formula {} plate {} bare {bare}", volume(&mut s), ring(1.6 - d), volume(&mut plate));
+        assert!(rel(volume(&mut s), want) < 1e-8, "{d}: {} against {want}", volume(&mut s));
     }
 }
 
