@@ -7788,6 +7788,11 @@ pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
     pub load_warnings: Vec<String>,
+    /// Opening this design gave faces that a joint, a colour or the like is on their numbers of today. The model an
+    /// older build saved with it has them by their old numbers, so it can't stand in for the rebuild. Never saved;
+    /// ignored by equality.
+    #[serde(skip)]
+    pub faces_renumbered: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8554,6 +8559,7 @@ impl Document {
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
+            faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9037,6 +9043,7 @@ impl Document {
         }
         let Document {
             load_warnings,
+            faces_renumbered: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,

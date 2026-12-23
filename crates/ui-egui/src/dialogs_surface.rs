@@ -187,13 +187,13 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop); `edges`: the edges of the loop that meet theirs with a continuity
             /// of their own; `loops`: the 3D loops of the patch being edited, each with its sketch and
-            /// the curves that stand for it among the picks (`patch_3d_loops`); `lost`: the picks it opened
-            /// with, when its sketch no longer has one of those loops.
+            /// the curves that stand for it among the picks (`patch_3d_loops`); `lost`: its sketch and the
+            /// picks it opened with, when the sketch no longer has one of those loops.
             Patch {
                 continuity: Continuity,
                 edges: Vec<PatchEdge>,
                 loops: Vec<(u64, usize, Vec<String>)>,
-                lost: Option<Vec<Sel>>,
+                lost: Option<(u64, Vec<Sel>)>,
             },
             RefinedWeld,
             Unstitch,
@@ -904,7 +904,7 @@ pub(crate) fn rows(
         }
         Surf::Patch { continuity, edges, lost, .. } => {
             // Once the picks change, what is picked is what is wanted, also the same ones again.
-            if lost.as_ref().is_some_and(|opened| opened != items(inputs, 0)) {
+            if lost.as_ref().is_some_and(|(_, opened)| opened != items(inputs, 0)) {
                 *lost = None;
             }
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
@@ -1262,6 +1262,19 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
     let Some(ss) = st.sketch(sk) else { return Err("the curves are not in a sketch any more".into()) };
     // In the order the curves were picked, not the sketch's: a Patch taken back into the dialog lists
     // its loops as stored, and confirming it unchanged must store them as they were (#35243).
+    let distinct = |ids: &mut dyn Iterator<Item = &String>| {
+        let mut seen: Vec<String> = Vec::new();
+        for id in ids {
+            if !seen.contains(id) {
+                seen.push(id.clone());
+            }
+        }
+        seen
+    };
+    // A curve can stand for two of them (neighbouring sides of a pyramid), so their order can't be read from the picks.
+    if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
+        return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
+    }
     let mut loops: Vec<usize> = Vec::new();
     for id in &ids {
         let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
@@ -1629,15 +1642,19 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             // Left as it opened, it would be saved without the loop that is gone.
-            if lost.as_ref().is_some_and(|opened| opened == picks) {
-                return Err("a loop of this patch is no longer in its sketch: pick the boundary again".into());
+            if let Some((sketch, _)) = lost.as_ref().filter(|(_, opened)| opened == picks) {
+                let sketch = app.session.doc.feature(*sketch).map(|f| f.name.clone()).unwrap_or_default();
+                return Err(format!("a 3D loop of this patch is no longer in sketch `{sketch}`: clear Boundary and pick what the patch should fill"));
             }
             let profiles: Vec<(u64, usize)> = picks.profiles();
             if let Some((sk, _)) = profiles.first() {
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
                 let mut p = json!({"sketch": sk, "profiles": idx});
                 // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
-                if let Some((_, loops)) = patch_3d_loops(app, picks, kept).ok().flatten().filter(|(loops_sketch, _)| loops_sketch == sk) {
+                if let Some((loops_sketch, loops)) = patch_3d_loops(app, picks, kept)? {
+                    if loops_sketch != *sk {
+                        return Err("the profiles and the 3D curves must be in one sketch".into());
+                    }
                     p["profiles_3d"] = json!(loops);
                 }
                 ("surface.patch", p)
@@ -2280,7 +2297,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         FeatureKind::Patch { sketch, profiles, profiles_3d, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             let mut loops = Vec::new();
-            let mut loop_gone = false;
+            let mut loop_gone = None;
             if let Some(sk) = sketch {
                 let st = crate::open_meshing::session_world(s);
                 if let Some(ss) = st.sketch(sk.0) {
@@ -2291,7 +2308,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
                             loops.push((sk.0, i, p.outer_curves.clone()));
                         } else {
-                            loop_gone = true;
+                            loop_gone = Some(sk.0);
                         }
                     }
                 }
@@ -2327,7 +2344,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all, edges: own, loops, lost: loop_gone.then(|| sels.clone()) };
+            let k = Surf::Patch { continuity: continuity.all, edges: own, loops, lost: loop_gone.map(|sketch| (sketch, sels.clone())) };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;

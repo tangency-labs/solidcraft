@@ -4381,7 +4381,11 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         .iter()
         .zip(&preview.replies)
         .find(|((c, _), r)| {
-            c == "joint.drive" && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() || r["unconnected"].is_string())
+            c == "joint.drive"
+                && (r["stopped_by_loop"].is_object()
+                    || r["stopped_by_contact"].is_object()
+                    || r["unconnected"].is_string()
+                    || nothing_moved_why(r).is_some())
         })
         .map(|(_, r)| r.clone());
     // Keep the placement report for Constrain's freedom line. Its round-part Center mode
@@ -4515,8 +4519,19 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
     if let Some(l) = reply.get("stopped_by_loop").filter(|v| v.is_object()) {
         return Some(tr!("drive.stopped_by_loop", value = &at, joint = &name(&l["joint"])));
     }
-    let c = reply.get("stopped_by_contact").filter(|v| v.is_object())?;
+    let Some(c) = reply.get("stopped_by_contact").filter(|v| v.is_object()) else {
+        return nothing_moved_why(reply).map(str::to_string);
+    };
     Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
+}
+
+/// Why a drive moved nothing, as `joint.drive` words it: a joint in error says what is wrong
+/// with it, which the Drive Joints dialog used to leave out (#32602).
+fn nothing_moved_why(reply: &Value) -> Option<&str> {
+    if reply.get("moved").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    reply.get("reason").and_then(Value::as_str)
 }
 
 // ---- overlay ----

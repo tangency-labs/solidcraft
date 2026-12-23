@@ -1128,4 +1128,37 @@ mod tests {
         let joined = crate::union_apart(&rows[..15]).unwrap().expect("rows apart");
         assert_eq!(joined.lumps().map_or(0, |l| l.len()), 15);
     }
+
+    /// #35280: `merged_topology` (which feeds `inspect.measure` top-level counts and `face_types`)
+    /// must not drop small real features or weld their distinct vertices because the rest of the
+    /// body is large. Repro 1: a 0.05 mm cube boss on a 60000 x 40000 x 25000 mm block must count
+    /// 11 faces (plane: 11), 24 edges, 16 vertices. Repro 2: a 30 mm square lofted to a 0.00004 mm
+    /// square 20 mm above it must count 6 faces (plane: 6), 12 edges, 8 vertices.
+    #[test]
+    fn small_features_on_large_parts_keep_their_merged_topology_counts() {
+        use solidcore_record::{Loop2, Plane, Vec2};
+
+        // Repro 1: 0.05 mm boss on a 60 m block vs on a 60 mm block.
+        for (len, wid, ht, bx, by) in [(60_000.0, 40_000.0, 25_000.0, 30_000.0, 20_000.0), (60.0, 40.0, 25.0, 30.0, 20.0)] {
+            let base = crate::box_solid(Vec3::ZERO, Vec3::new(len, wid, ht)).unwrap();
+            let boss = crate::box_solid(Vec3::new(bx, by, ht), Vec3::new(bx + 0.05, by + 0.05, ht + 0.05)).unwrap();
+            let joined = crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap();
+            let m = measure(&joined).unwrap();
+            assert_eq!((m.faces, m.edges, m.vertices), (11, 24, 16), "raw counts at scale {len}");
+            assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (11, 24, 16), "merged counts at scale {len}: {:?}", m.merged);
+            assert_eq!(m.merged.face_types.get("plane").copied(), Some(11), "plane count at scale {len}: {:?}", m.merged.face_types);
+        }
+
+        // Repro 2: 30 mm square lofted to a 0.00004 mm square 20 mm above it.
+        let square =
+            |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let xy = Plane::named("XY").unwrap();
+        let bot = (xy, square(0.0, 0.0, 30.0, 30.0));
+        let top = (Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..xy }, square(14.99998, 14.99998, 15.00002, 15.00002));
+        let frustum = crate::loft(&[bot, top]).unwrap();
+        let m = measure(&frustum).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "raw loft counts");
+        assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (6, 12, 8), "merged loft counts: {:?}", m.merged);
+        assert_eq!(m.merged.face_types.get("plane").copied(), Some(6), "loft plane count: {:?}", m.merged.face_types);
+    }
 }

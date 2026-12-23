@@ -101,6 +101,9 @@ pub(crate) struct Counts {
     pub prefetched_taken: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
+    /// Bodies whose display units `Model::release_left` read to tell which meshes the design
+    /// holds, before charging the cache for the others (#34467).
+    pub release_display_bodies_read: usize,
     /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
     pub feature_maps: usize,
     /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
@@ -169,6 +172,7 @@ thread_local! {
             driven_step_evals: 0,
             prefetched_taken: 0,
             release_states_scanned: 0,
+            release_display_bodies_read: 0,
             feature_maps: 0,
             held_states_read: 0,
             literal_reads: 0,
@@ -394,6 +398,7 @@ pub(crate) fn add(delta: Counts) {
         driven_step_evals,
         prefetched_taken,
         release_states_scanned,
+        release_display_bodies_read,
         feature_maps,
         held_states_read,
         literal_reads,
@@ -449,6 +454,7 @@ pub(crate) fn add(delta: Counts) {
         c.driven_step_evals += driven_step_evals;
         c.prefetched_taken += prefetched_taken;
         c.release_states_scanned += release_states_scanned;
+        c.release_display_bodies_read += release_display_bodies_read;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
         c.literal_reads += literal_reads;
@@ -9825,6 +9831,7 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
     let mut model = Model::new();
     model.evaluate(&doc);
     model.release_left();
+    let mut display_reads = Vec::new();
     for k in 1..20 {
         doc.add_feature(
             FeatureKind::Box {
@@ -9842,7 +9849,16 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
         model.evaluate(&doc);
         let work = counted(|| model.release_left());
         assert_eq!(work.release_states_scanned, 0, "step {k}: appending must prove every noted solid held via its witness");
+        let again = counted(|| model.release_left());
+        display_reads.push((model.state().bodies.len(), work.release_display_bodies_read, again.release_display_bodies_read));
     }
+    // Charging the cache for the meshes the design does not hold reads the bodies of the one
+    // state the feature added, not every body of every earlier state, and none when nothing
+    // changed (#34467).
+    assert!(
+        display_reads.iter().all(|&(bodies, read, again)| read <= bodies && again == 0),
+        "per step (bodies in the new state, bodies read, bodies read again with nothing changed): {display_reads:?}"
+    );
     assert_eq!(model.state().bodies.len(), 20);
     // Editing the first feature replaces every historical state, so old solids actually depart.
     let FeatureKind::Box { length, .. } = &mut doc.feature_mut(first).unwrap().kind else { panic!("box") };
