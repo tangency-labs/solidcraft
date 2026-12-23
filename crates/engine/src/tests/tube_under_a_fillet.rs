@@ -83,3 +83,54 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
+
+/// The step's wall is `h` high and stands `w` back from the block's front, and both its long edges
+/// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
+/// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
+/// two circles touch halfway up, their centres 2 `r` apart. The foot's round runs past the block's
+/// front, which cuts it off. SolidCraft 0.70.0 built these; main refused them for the material
+/// behind the wall's plane.
+#[test]
+fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
+    for (w, h, r) in [(1.742, 7.558, 4.355), (2.409, 6.598, 4.818)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[5, w, 10], [5, w, 10.0 + h]], "radius": r}));
+        // the section over the floor in strips up the wall: where its front is, `y` from the
+        // block's front
+        let top = w + r;
+        let foot = top - (4.0 * r * r - (h - 2.0 * r).powi(2)).sqrt();
+        let strips = 200_000_u32;
+        let section: f64 = (0..strips)
+            .map(|i| {
+                let z = h * (f64::from(i) + 0.5) / f64::from(strips);
+                let front = if z < h / 2.0 { foot + (r * r - (z - r).powi(2)).sqrt() } else { top - (r * r - (z - (h - r)).powi(2)).sqrt() };
+                (20.0 - front.max(0.0)) * h / f64::from(strips)
+            })
+            .sum();
+        let expected = 30.0 * (200.0 + section);
+        let built = volume(&mut s);
+        assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
+    }
+}
+
+/// The part of [`a_fillet_over_a_tube_leaves_nothing_in_its_bores`] with the wall's top edge
+/// rounded first, so that the wall runs on into a face that turns back: the fillet over the tube
+/// at the wall's foot would still fill the bores, and is still refused.
+#[test]
+fn a_round_on_the_wall_s_top_does_not_let_the_bores_be_filled() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-5.2, 22], [-10, 10], [-30, 10]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -5.2, 22]], "radius": 3}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.628, "height": 1.0544, "base": [8.7405, -11.8487, 9], "axis": [0, 0, 1], "operation": "join"}));
+    for x in [8.4265, 9.0545] {
+        run(&mut s, "solid.cylinder", json!({"radius": 0.1884, "height": 65, "base": [x, -11.8487, -5], "axis": [0, 0, 1], "operation": "cut"}));
+    }
+    let before = volume(&mut s);
+    let said = s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 3.672})).unwrap_err().to_string();
+    assert!(said.contains("boss inside its band"), "{said}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
