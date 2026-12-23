@@ -151,7 +151,7 @@ fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
     assert!(matches!(refused[..], [e] if e.contains("moved no face onto its new surface")), "{refused:?}");
-    let saved = 1600.000_005;
+    let saved = 1_600.000_005;
     assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
