@@ -11,7 +11,10 @@ soon as those are built, and the LATE ones when the build is done.
 nextest needs a list of the test binaries, which it can make only once everything is built. So the
 early part starts from the list of an earlier build (LIST, which `save` writes on main's target/
 disk), and nothing in it is trusted:
-  - a binary runs only after this build reported it as built or up to date;
+  - a binary runs only after this build reported it as built or up to date, and from the path
+    reported (the hash in its name changes with a manifest);
+  - what the build scripts hand to their crates (the commit, among others) and the folders they
+    write to are this build's, not the list's: nextest sets them for the tests;
   - when the build is done, nextest makes the real list. Unless the early part's entries and the
     build's own data are the same there, the early results are thrown away and every test runs;
   - every binary of the real list that the early part did not run, runs then;
@@ -55,7 +58,10 @@ def saved_list(path=LIST):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        needed(data)  # reads every field the early part uses
+        needed(data)  # with the next line, reads every field the early part uses
+        for info in scripts(data).values():
+            info["envs"].items()
+        script_dirs(data).items()
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return data if data["rust-binaries"] else None
@@ -66,17 +72,57 @@ def part(data, keep):
     return {**data, "rust-binaries": {k: v for k, v in data["rust-binaries"].items() if keep(k)}}
 
 
+def named(binary):
+    """A test binary of a list by what it is; its file name also has a hash."""
+    return f"{binary['package-id']} {binary['kind']} {binary['binary-name']}"
+
+
 def needed(data):
-    """Every executable the tests of `data` run: the test binaries and the programs they start."""
+    """Every executable the tests of `data` run: the test binaries, by what they are, and the
+    programs they start, by path."""
     meta = data["rust-build-meta"]
     programs = {os.path.join(meta["target-directory"], b["path"]) for bs in meta["non-test-binaries"].values() for b in bs if b["kind"] == "bin-exe"}
-    return programs | {b["binary-path"] for b in data["rust-binaries"].values()}
+    return programs | {named(b) for b in data["rust-binaries"].values()}
 
 
-def same(early, real):
-    """Whether the real list has every entry of `early` as it was run, built the same way."""
-    return early["rust-build-meta"] == real["rust-build-meta"] and all(
-        real["rust-binaries"].get(k) == v for k, v in early["rust-binaries"].items())
+def built(message):
+    """The test binary a message of cargo is about, as `named` has it."""
+    target = message["target"]
+    kind = target["kind"][0]
+    return f"{message['package_id']} {'lib' if kind.endswith('lib') else kind} {target['name']}"
+
+
+def scripts(data):
+    """What each package's build script handed to its crate, by package: {"envs": {name: value}}."""
+    return data["rust-build-meta"].get("build-script-info") or {}
+
+
+def script_dirs(data):
+    """The folder each package's build script writes to, by package, from the target directory."""
+    return data["rust-build-meta"].get("build-script-out-dirs") or {}
+
+
+def take_script(data, message):
+    """Puts what cargo says of a build script into `data`, where that has the script."""
+    package = message["package_id"]
+    if package in scripts(data):
+        scripts(data)[package]["envs"] = dict(message["env"])
+    if package in script_dirs(data):
+        script_dirs(data)[package] = os.path.relpath(message["out_dir"], data["rust-build-meta"]["target-directory"])
+
+
+def difference(early, real, at=""):
+    """Where `real` first differs from `early`, or None. Only the test binaries may be more."""
+    if isinstance(early, dict) and isinstance(real, dict):
+        more = [] if at == "/rust-binaries" else sorted(real.keys() - early.keys())
+        for key in [*early, *more]:
+            if key not in early or key not in real:
+                return f"{at}/{key}"
+            found = difference(early[key], real[key], f"{at}/{key}")
+            if found:
+                return found
+        return None
+    return None if early == real else at
 
 
 def nextest(what, name, data, args):
@@ -138,6 +184,9 @@ def run(args):
     saved = saved_list()
     early = part(saved, lambda k: k not in LATE) if saved else None
     waiting = needed(early) if early and early["rust-binaries"] else None
+    if waiting is not None:
+        binaries = {named(b): b for b in early["rust-binaries"].values()}
+        waiting |= scripts(early).keys() | script_dirs(early).keys()
     if waiting is None:
         say("no list from an earlier build: every test runs after the build")
     build = subprocess.Popen(["cargo", "test", *KINDS, "--profile", "ci", "--locked", "--no-run", "--message-format", "json-render-diagnostics"],
@@ -148,17 +197,25 @@ def run(args):
             if first or waiting is None or not line.startswith("{"):
                 continue
             message = json.loads(line)
-            if message.get("reason") == "compiler-artifact" and message.get("executable"):
-                waiting.discard(message["executable"])
-                if not waiting:
-                    first = start("early", early, args, max(1, (os.cpu_count() or 1) * 7 // 10))
+            if message.get("reason") == "build-script-executed":
+                take_script(early, message)
+                waiting.discard(message["package_id"])
+            elif message.get("reason") == "compiler-artifact" and message.get("executable"):
+                if message["profile"]["test"] and built(message) in binaries:
+                    binaries[built(message)]["binary-path"] = message["executable"]
+                    waiting.discard(built(message))
+                else:
+                    waiting.discard(message["executable"])
+            if not waiting:
+                first = start("early", early, args, max(1, (os.cpu_count() or 1) * 7 // 10))
         code = build.wait()
         if code != 0:
             say("the build failed")
             return code if code not in (0, TESTS_FAILED) else 1
         real = real_list()
-        if first and not same(early, real):
-            say("the build differs from the list: the early results are thrown away and every test runs")
+        differs = difference(early, real) if first else None
+        if differs:
+            say(f"the build differs from the list at {differs}: the early results are thrown away and every test runs")
             stop(first)
             first = None
         elif waiting and not first:

@@ -1438,17 +1438,21 @@ impl ConcaveTrim {
     /// Runs `f` with the concave-overflow trim on; if a session took that trim and then failed
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
-    /// failure).
+    /// failure). All of it once more at a looser tolerance where that is what is left to try
+    /// ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        let trim = Self::on();
-        match f(&trim) {
-            Err(e)
-                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-            {
-                f(&Self::with(false))
+        or_at_a_looser_tolerance(|| {
+            let trim = Self::on();
+            match f(&trim) {
+                Err(e)
+                    if trim.taken.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    f(&Self::with(false))
+                }
+                other => other,
             }
-            other => other,
-        }
+        })
     }
 }
 
@@ -1937,6 +1941,10 @@ fn pass_on(
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
+        // read as the blends are prepared
+        if tolerance_try() == ToleranceTry::Looser {
+            s.set_tolerance_factor(LOOSER);
+        }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -4107,11 +4115,92 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToleranceTry {
+    /// None yet: outside the blend.
+    Outside,
+    /// The first, at the tolerance worked out from the edges.
+    First,
+    /// The second, at [`LOOSER`] times it.
+    Looser,
+}
+
+/// How much looser the second try of [`or_at_a_looser_tolerance`] is: the factor the first
+/// already has over how accurately the edges are known (`TOL_FACTOR`), once more. The edges and
+/// vertices it leaves stay some 16 times the body's tolerance, far inside the check's bound on
+/// them (1000 times).
+const LOOSER: f64 = 4.0;
+
+thread_local! {
+    static TOLERANCE_TRY: std::cell::Cell<ToleranceTry> =
+        const { std::cell::Cell::new(ToleranceTry::Outside) };
+}
+
+fn tolerance_try() -> ToleranceTry {
+    TOLERANCE_TRY
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(ToleranceTry::First)
+}
+
+/// `run` in the try `state`, the state before put back after it.
+fn in_tolerance_try<T>(state: ToleranceTry, run: impl FnOnce() -> T) -> T {
+    let was = TOLERANCE_TRY.try_with(|c| c.replace(state));
+    let made = run();
+    if let Ok(was) = was {
+        let _ = TOLERANCE_TRY.try_with(|c| c.set(was));
+    }
+    made
+}
+
+/// Whether `e` is how a blend is refused whose pieces miss each other at a corner: the corner's
+/// edges are not made, or the body they leave is not closed or not valid.
+fn apart_at_a_corner(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::BlendFailed {
+            class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
+            ..
+        } | Error::NotSolid
+            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
+    )
+}
+
+/// (not upstream, tangency-labs/solidcraft#36577) `run`, a whole blend; where it is refused
+/// because its pieces miss each other at a corner ([`apart_at_a_corner`]), once more with its
+/// blends approximated to [`LOOSER`] times the tolerance. Two edges of a body meet to within
+/// their own tolerances only, and their blends' ends miss each other by several times that: on
+/// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
+/// Only a refused blend comes to it, its result passes the checks every blend's does, and where
+/// it does not build the first refusal stands. A blend inside a blend is part of its try.
+fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if tolerance_try() != ToleranceTry::Outside {
+        return run();
+    }
+    let refused = match in_tolerance_try(ToleranceTry::First, &run) {
+        Err(e) if apart_at_a_corner(&e) => e,
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match in_tolerance_try(ToleranceTry::Looser, || {
+        crate::attempts::run("ops.blend.looser_tolerance", &run)
+    }) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
 /// with the split as the last thing tried. Where that does not build either, the first
-/// refusal stands.
+/// refusal stands, and the whole of it may be tried once more at a looser tolerance
+/// ([`or_at_a_looser_tolerance`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -4131,26 +4220,28 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
-    if seam_split() != SeamSplit::Off {
-        return run();
-    }
-    match with_seam_split(SeamSplit::Watching(false), run) {
-        (Err(refused), SeamSplit::Watching(true))
-            if !matches!(
-                refused,
-                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-            ) =>
-        {
-            match with_seam_split(SeamSplit::Armed, run).0 {
-                Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Err(_) => Err(refused),
-            }
+    or_at_a_looser_tolerance(|| {
+        if seam_split() != SeamSplit::Off {
+            return run();
         }
-        (made, _) => made,
-    }
+        match with_seam_split(SeamSplit::Watching(false), run) {
+            (Err(refused), SeamSplit::Watching(true))
+                if !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+            {
+                match with_seam_split(SeamSplit::Armed, run).0 {
+                    Ok(made) => Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => Err(e),
+                    Err(_) => Err(refused),
+                }
+            }
+            (made, _) => made,
+        }
+    })
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.
