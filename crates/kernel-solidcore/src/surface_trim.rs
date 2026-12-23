@@ -1942,7 +1942,7 @@ mod tests {
             assert!(measure(&ts).unwrap().bbox.min.z > -1e-6);
             assert_eq!(missed, [false, false]);
         }
-        let arc = Seg2::Arc { center: Vec2::new(3.0, 5.0), radius: 3.0 * 2.0_f64.sqrt(), start: -PI / 4.0, sweep: PI };
+        let arc = Seg2::Arc { center: Vec2::new(3.0, 5.0), radius: 3.0 * 2.0_f64.sqrt(), start: 3.0 * PI / 4.0, sweep: -PI };
         let hooked = folded(vec![line((-7.0, 1.0), (0.0, 8.0)), arc]);
         let (tf, ts, missed) = mutual_trim_noted(&wide, &hooked, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), kw, true).unwrap();
         let want = 6.0 * 2.0_f64.sqrt() * (8.0 + 3.0 * PI);
