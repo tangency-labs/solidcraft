@@ -14639,3 +14639,111 @@ fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
         assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
     }
 }
+
+/// Where each body's centre of mass is, by name.
+fn centres(s: &mut Session) -> BTreeMap<String, String> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    bodies
+        .iter()
+        .map(|b| {
+            let at = |k: usize| b["center_of_mass"][k].as_f64().unwrap().round();
+            (b["name"].as_str().unwrap().to_string(), format!("{} {} {}", at(0), at(1), at(2)))
+        })
+        .collect()
+}
+
+/// A 5 x 5 x 40 post, patterned 4 along X at 20, and all four patterned 3 along Y at 30.
+fn railing(s: &mut Session) -> Value {
+    run(s, "solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [0, 0, 0], "body_name": "Post"}));
+    run(s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}));
+    let second = json!({"bodies": ["Post", "Post (2)", "Post (3)", "Post (4)"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
+    run(s, "solid.pattern.rectangular", second.clone());
+    second
+}
+
+fn redefine_pattern(s: &mut Session, feature: &str, params: &Value) -> Result<Value, String> {
+    let p = json!({"feature": feature, "command": "solid.pattern.rectangular", "params": params});
+    s.execute("timeline.redefine", &p).map_err(|e| e.to_string())
+}
+
+fn errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.clone()).collect()
+}
+
+/// A later pattern leaves out a body that is missing because an earlier one skips that instance,
+/// says so, and takes it back with the instance (#37850). Every other body keeps its name and
+/// place. Each post is 5 x 5 x 40 = 1000 mm³: 4 x 3 = 12 of them, and 3 x 3 = 9 with one skipped.
+#[test]
+fn a_pattern_of_a_pattern_leaves_out_a_skipped_instance_and_takes_it_back() {
+    let mut s = Session::default();
+    let second = railing(&mut s);
+    // A third pattern of one of the second's copies of the instance to be skipped.
+    let third = json!({"bodies": ["Post", "Post (3) (2)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 100});
+    run(&mut s, "solid.pattern.rectangular", third);
+    let all = centres(&mut s);
+    assert_eq!(all.len(), 14, "{all:?}");
+    assert!(rel(volume(&mut s), 14_000.0) < 1e-9);
+
+    let mut first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "skip": [3]});
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    // What OK sends for the second pattern: the objects it has, the missing one among them.
+    for again in [false, true] {
+        if again {
+            redefine_pattern(&mut s, "RectangularPattern2", &second).unwrap();
+        }
+        assert_eq!(errors(&s), Vec::<String>::new());
+        let warnings: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert!(warnings.iter().any(|w| w.contains("`Post (3)` is skipped in RectangularPattern1")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("`Post (3) (2)` is skipped in RectangularPattern1")), "{warnings:?}");
+        let left = centres(&mut s);
+        assert_eq!(left.len(), 10, "{left:?}");
+        assert!(left.iter().all(|(name, at)| all.get(name) == Some(at)), "{left:?} of {all:?}");
+        assert!(rel(volume(&mut s), 10_000.0) < 1e-9);
+    }
+
+    first["skip"] = json!([]);
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_eq!(centres(&mut s), all);
+}
+
+/// A body that is missing for another reason still fails the later pattern (#22822), and so does
+/// one whose objects are all skipped.
+#[test]
+fn a_pattern_of_a_pattern_still_fails_for_a_lower_count_or_nothing_left() {
+    let mut s = Session::default();
+    railing(&mut s);
+    let fewer = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    redefine_pattern(&mut s, "RectangularPattern1", &fewer).unwrap();
+    let failed = errors(&s).join(" ");
+    assert!(failed.contains("unknown body `Post (4)`"), "{failed}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [0, 0, 0], "body_name": "Post"}));
+    let mut first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20});
+    run(&mut s, "solid.pattern.rectangular", first.clone());
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post (3)"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    first["skip"] = json!([3]);
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    let failed = errors(&s).join(" ");
+    assert!(failed.contains("`Post (3)` is skipped in RectangularPattern1"), "{failed}");
+}
+
+/// `pattern-of-pattern-skipped-source-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
+/// run`): a 5 x 5 x 40 post, patterned 4 along X at 20 with the third instance skipped
+/// afterwards, and the four posts patterned 2 along Y at 3 and joined. 0.69.0 refused the second
+/// pattern over the missing post, so it saved the three posts of the first, 3000 mm³. Now each is
+/// joined with its copy, which overlaps it by 2: three of 5 x 8 x 40 = 1600, 4800 mm³.
+#[test]
+fn a_pattern_over_a_skipped_instance_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-of-pattern-skipped-source-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 3000.0) < 1e-9, "shown as 0.69.0 saved it at first");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Post came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(centres(&mut s).len(), 3);
+    assert!(rel(volume(&mut s), 4800.0) < 1e-9, "rebuilt: {}", volume(&mut s));
+}
