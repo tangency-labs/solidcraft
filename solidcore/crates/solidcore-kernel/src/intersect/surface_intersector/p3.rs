@@ -4155,12 +4155,15 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let tol = EFF_ZERO * (1.0 + size) * 100.0;
         let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
 
-        // check NextTSP to see if its crossing a boundary
+        // Not upstream (#36044): check NextTSP to see if it is leaving a boundary
+        // (`bi_norm` points inward, so `bi_norm * d < -ang_tol` means heading out of
+        // the domain; checking `d.abs()` stopped traces still within boundary tolerance
+        // that were strictly entering the domain).
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
         let d = next_tsp.uv_deriv(s);
         if on
-            && ((bi_norm.x != 0.0 && d.x.abs() > ang_tol)
-                || (bi_norm.y != 0.0 && d.y.abs() > ang_tol))
+            && ((bi_norm.x != 0.0 && bi_norm.x * d.x < -ang_tol)
+                || (bi_norm.y != 0.0 && bi_norm.y * d.y < -ang_tol))
         {
             on_boundary = true;
         }
@@ -5189,6 +5192,29 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
+    }
+
+    /// Issue #36044: a trace step still within boundary tolerance of a domain side it is
+    /// strictly entering (`bi_norm * d > ang_tol`, such as the first step leaving a grazing
+    /// boundary start) must keep tracing rather than stopping as if leaving the domain.
+    #[test]
+    fn test_point_on_boundary_entering_domain_is_not_done() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        let p0 = si.alloc_point(crossing(&si, 0.0, 0.0));
+        si.add_point_to_curve(p0).expect("curve");
+        // Still within boundary tolerance of u = 0.0 (bi_norm.x = +1), but d.x = +1 > 0
+        // heads strictly into the domain.
+        let next = si.alloc_point(crossing(&si, 1.0e-10, 1.0e-10));
+        assert_eq!(si.test_point(k, next).expect("test"), Some(false));
+
+        // Flipping the tangent so it leaves u = 0.0 (`bi_norm.x * d.x = -1 < -ang_tol`)
+        // must still stop on the boundary.
+        let mut leaving = crossing(&si, 1.0e-10, 1.0e-10);
+        *leaving.uv_deriv_mut(SrfIndex::First) = -leaving.uv_deriv(SrfIndex::First);
+        let next_out = si.alloc_point(leaving);
+        assert_eq!(si.test_point(k, next_out).expect("test"), Some(true));
     }
 
     #[test]
