@@ -455,3 +455,74 @@ fn a_rounded_edge_with_a_hole_through_it_is_not_left_behind() {
     }
     assert!(made > 0, "no move is made");
 }
+
+/// A block's corner rounded with a joined cylinder, whose seam splits the round, and a hole through
+/// the round: a side moved out takes the round along or is refused, and never leaves a step beside it.
+/// The side moved is the one at the seam. Against the block drawn at its new length.
+#[test]
+fn a_corner_rounded_with_a_joined_cylinder_and_a_hole_through_it_leaves_no_step() {
+    let [y, z] = [38.738_907, 15.350_736];
+    let block = |x: f64, round: f64, bore: f64, along: [f64; 2]| {
+        let [cx, cy] = [28.010_78 - round, y - round];
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": x, "width": y, "height": z, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x - round, cy, -1], "length": round + 1.0, "width": round + 1.0, "height": z + 2.0, "operation": "cut", "targets": ["A"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [x - round, cy, 0], "radius": round, "height": z, "operation": "join", "targets": ["A"]}));
+        let on = [cx + round * along[0], cy + round * along[1]];
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [on[0] - 60.0 * along[0], on[1] - 60.0 * along[1], 6.2], "axis": [along[0], along[1], 0], "radius": bore, "height": 120, "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+    let mut made = 0;
+    for (round, bore, degrees, d) in
+        [(5.915_241, 0.324_373, 54.05_f64, 3.526), (3.429_735, 0.451_084, 19.2, 0.996), (4.332_576, 0.7, 40.0, 1.461), (4.332_576, 0.7, 40.0, -1.1)]
+    {
+        let turn = degrees * std::f64::consts::PI / 180.0;
+        let along = [cad_geom::det::cos(turn), cad_geom::det::sin(turn)];
+        let x = 28.010_78;
+        let mut s = block(x, round, bore, along);
+        let before = sheet(&mut s).0;
+        let out = s.execute("solid.offset_face", &json!({"faces": [[x, 4.6, 1.5]], "distance": d}));
+        let (now, want) = (sheet(&mut s).0, sheet(&mut block(x + d, round, bore, along)).0);
+        let kept = if out.is_ok() { want } else { before };
+        assert!(rel(now, kept) < 1e-6, "{round} {d}: {now} against {kept}, {out:?}");
+        made += usize::from(out.is_ok());
+    }
+    assert!(made >= 2, "only {made} moves are made");
+}
+
+/// The inside corner of an L rounded with a cylinder cut or with Fillet, and a hole through the round: a
+/// side moved in takes the round along. Against the L drawn with the side in its new place.
+#[test]
+fn an_inside_corner_with_a_hole_through_its_round_follows() {
+    let part = |y: f64, cut: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": y, "height": 12, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 20, "width": 30.0 - y, "height": 12, "operation": "join", "targets": ["A"]}));
+        if cut {
+            run(&mut s, "solid.box", json!({"corner": [20, y, 0], "length": 2, "width": 2, "height": 12, "operation": "join", "targets": ["A"]}));
+            run(&mut s, "solid.cylinder", json!({"base": [22, y + 2.0, -1], "radius": 2, "height": 14, "operation": "cut", "targets": ["A"]}));
+        } else {
+            run(&mut s, "solid.fillet", json!({"edges": [[20, y, 6]], "radius": 2}));
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.5858, -4.4142, 6], "axis": [1, 1, 0], "radius": 0.4, "height": 60, "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+    for cut in [true, false] {
+        let mut s = part(15.0, cut);
+        run(&mut s, "solid.offset_face", json!({"faces": [[39, 15, 2]], "distance": -1.2}));
+        let (now, want) = (sheet(&mut s), sheet(&mut part(13.8, cut)));
+        assert!(rel(now.0, want.0) < 1e-6, "cut {cut}: {} against {}", now.0, want.0);
+    }
+}

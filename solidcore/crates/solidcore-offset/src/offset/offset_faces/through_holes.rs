@@ -223,6 +223,94 @@ fn sheet(k: &mut Kernel, surface: Surface, boundary: Vec<Curve>, tolerance: f64)
     Ok(b)
 }
 
+/// The curved surfaces of the faces `around` a hole, each once; none for faces of one surface that
+/// do not carry it over the same extent.
+fn curved_surfaces(k: &Kernel, b: &Brep, around: &[Vec<FaceId>]) -> Result<Vec<Surface>> {
+    let mut own = Vec::new();
+    for same in around {
+        let mut found: Option<Surface> = None;
+        let mut alike = true;
+        for &f in same {
+            let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+                continue;
+            };
+            match &found {
+                None => found = Some(surface.clone_for_evaluation()?),
+                Some(first) => alike &= first.approx_eq(k, surface)?,
+            }
+        }
+        own.extend(found.filter(|s| alike && !matches!(s.kind(), SurfaceKind::Plane(_))));
+    }
+    Ok(own)
+}
+
+/// Gives the filled face `f` the surface among `own` that it lies on, as it was before the hole was
+/// filled, where another face of the body still has that surface. Running a patch into a face
+/// lengthens the face's surface past it. The two halves of a round that the seam of its cylinder
+/// splits are told by their one surface, so a half with a longer one was no part of the round, and
+/// the round stayed behind. A face that took the patch's sense keeps its surface: its own one faces
+/// the other way.
+fn give_back(k: &mut Kernel, b: &mut Brep, f: FaceId, own: &[Surface], tol: f64) -> Result<()> {
+    for surface in own {
+        if !on_target(k, b, f, std::slice::from_ref(surface), tol)? {
+            continue;
+        }
+        let same = match crate::topology::face::p2::surface(b, f)? {
+            Some(now) => now.approx_eq(k, surface)?,
+            None => true,
+        };
+        if same || !faces_as(k, b, f, surface)? {
+            return Ok(());
+        }
+        let mut shared = false;
+        for g in all_faces(b, None)? {
+            if g != f {
+                if let Some(other) = crate::topology::face::p2::surface(b, g)? {
+                    shared |= other.approx_eq(k, surface)?;
+                }
+            }
+        }
+        if !shared {
+            return Ok(());
+        }
+        let surface = surface.copy(k)?;
+        return crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
+            let face_ref = (env.key_of)(EntityRef::Face(f));
+            crate::topology::brep::p2::replace_surface(
+                k,
+                b,
+                env,
+                f,
+                surface,
+                face_ref,
+                crate::topology::brep::p2::OldSurface::Delete,
+                true,
+            )
+            .map(drop)
+        });
+    }
+    Ok(())
+}
+
+/// Whether `surface` faces the same way as face `f`'s own in the middle of the face's domain.
+fn faces_as(k: &Kernel, b: &Brep, f: FaceId, surface: &Surface) -> Result<bool> {
+    let Some(own) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    let domain = crate::topology::face::p2::uv_domain(b, f)?;
+    let (from, to) = (domain.min(), domain.max());
+    let at = Point2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+    let on = own.evaluate_point(k, at)?;
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    let foot = surface.drop_point::<NoObject>(k, on, &natural, &DropPointOptions::default())?;
+    if !foot.success {
+        return Ok(false);
+    }
+    let one = own.evaluate_normal(k, at, Limit::Left, Limit::Left)?;
+    let other = surface.evaluate_normal(k, foot.result_uv, Limit::Left, Limit::Left)?;
+    Ok(one.dot(other) > 0.0)
+}
+
 /// An edge the wall cut in two, as it ends on the wall: the piece, its vertex on the wall, and
 /// the faces beside it (their places in the hole's faces around).
 struct Cut {
@@ -519,7 +607,7 @@ impl Drill {
 impl OffsetFacesExecutive {
     /// (not in the fork) The move `how` of the faces marked moved, made with the holes through
     /// rounds filled and drilled again after it. `None` where there is no such hole, one does not
-    /// fill, or a drill does not go through.
+    /// fill, no round follows, or a drill does not go through.
     ///
     /// # Errors
     ///
@@ -568,6 +656,11 @@ impl OffsetFacesExecutive {
         }
         let moved = marked_moved(b)?;
         self.follow_with_picked(k, b, &moved, Vec::new(), Move::By { distance, tol }, tol)?;
+        // the hole kept a round beside the moved faces from following, and with the hole filled
+        // none follows: it would stay behind, beside a step
+        if self.followed == 0 {
+            return Ok(None);
+        }
         for drill in drills.iter().rev() {
             let past = distance.abs() + drill.cylinder.radius();
             if !drill.cut(k, b, past, tol)? {
@@ -586,6 +679,7 @@ impl OffsetFacesExecutive {
     fn fill(k: &mut Kernel, b: &mut Brep, hole: ThroughHole) -> Result<Option<Drill>> {
         let supports: Vec<FaceId> = hole.around.iter().flatten().copied().collect();
         let tolerance = b.tolerance();
+        let own = curved_surfaces(k, b, &hole.around)?;
         let editing = b.editing_enabled();
         crate::topology::brep::p5::remove_faces(k, b, editing, &hole.wall)?;
         let mut laid = Vec::new();
@@ -607,6 +701,12 @@ impl OffsetFacesExecutive {
         super::stitch_and_orient(k, b, &super::StitchAndOrientOptions::default())?;
         b.refresh_cached_topology();
         remove_patch_rims(k, b, &supports, &laid)?;
+        b.refresh_cached_topology();
+        for f in supports.into_iter().chain(laid) {
+            if b.face(f).is_ok() {
+                give_back(k, b, f, &own, tolerance)?;
+            }
+        }
         b.refresh_cached_topology();
         Ok(Some(hole.drill))
     }
