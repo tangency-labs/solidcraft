@@ -1,6 +1,6 @@
 //! A body or component whose geometry came in from an import with flaws: the warning mark at
 //! the end of its Browser row and what its tooltip says (`solidcraft_doc::import_defects`). A body
-//! whose flaws were all repaired has the tooltip alone.
+//! whose flaws leave nothing to do has the tooltip alone.
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_engine::doc::import_defects;
@@ -10,8 +10,8 @@ use solidcraft_engine::doc::{Document, Model, ModelBody};
 use crate::ui_kit::StatusTip;
 
 /// What a body's row says about the flaws its import or partial repair noted in the part.
-/// `None` when none remain. Without a [`StatusTip::warning`] when the import repaired them all:
-/// the row then has no mark, and its tooltip says what was done.
+/// `None` when none remain. Without a [`StatusTip::warning`] when none leaves anything to do
+/// ([`import_defects::needs_attention`]): the row then has no mark, and its tooltip lists them.
 pub(crate) fn body_tip(model: &Model, body: &ModelBody) -> Option<StatusTip> {
     let issues = import_defects::body_issues(model, body);
     if issues.is_empty() {
@@ -21,7 +21,7 @@ pub(crate) fn body_tip(model: &Model, body: &ModelBody) -> Option<StatusTip> {
         return Some(tip(&body.name, tr!("browser.defect_body").to_string(), &issues));
     }
     let noted = tip(&body.name, String::new(), &issues);
-    Some(StatusTip { warning: None, tail: format!("{}\n{}", tr!("browser.defect_repaired"), noted.tail), ..noted })
+    Some(StatusTip { warning: None, tail: format!("{}\n{}", tr!("browser.defect_noted"), noted.tail), ..noted })
 }
 
 /// What each component's row says about the parts of it its import could not bring in, by
@@ -82,7 +82,7 @@ mod tests {
         let tip = |name: &str| body_tip(&h.app.session.model, st.body(name).expect(name)).expect("the import noted something");
         let (repaired, flawed) = (tip("cylinder_spline_rims"), tip("Bloco"));
         assert_eq!(repaired.warning, None);
-        assert!(repaired.tail.starts_with("The import repaired small flaws in this part."), "{}", repaired.tail);
+        assert!(repaired.tail.starts_with("The import noted only small flaws in this part."), "{}", repaired.tail);
         assert!(repaired.tail.contains("1 seam edges added"), "{}", repaired.tail);
         assert_eq!(flawed.warning.as_deref(), Some("The import found problems with this part's geometry."));
 

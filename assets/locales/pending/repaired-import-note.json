@@ -1,14 +1,14 @@
 {
   "en": {
-    "browser.defect_repaired": "The import repaired small flaws in this part."
+    "browser.defect_noted": "The import noted only small flaws in this part."
   },
   "de": {
-    "browser.defect_repaired": "Der Import hat kleine Fehler in diesem Teil repariert."
+    "browser.defect_noted": "Beim Import wurden an diesem Teil nur kleine Fehler vermerkt."
   },
   "es": {
-    "browser.defect_repaired": "La importación reparó pequeños defectos en esta pieza."
+    "browser.defect_noted": "La importación solo anotó pequeños defectos en esta pieza."
   },
   "fr": {
-    "browser.defect_repaired": "L’importation a réparé de petits défauts dans cette pièce."
+    "browser.defect_noted": "L’importation n’a relevé que de petits défauts dans cette pièce."
   }
 }
