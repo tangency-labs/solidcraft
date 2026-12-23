@@ -43,7 +43,14 @@ fn units_schemas_and_the_key_check_agree() {
 
 #[test]
 fn units_strict_keeps_todays_errors() {
-    assert_strict_keeps_todays_errors(&[("document.units", json!({})), ("document.units", json!({"units": "furlong"}))]);
+    assert_strict_keeps_todays_errors(&[
+        ("document.units", json!({})),
+        ("document.units", json!({"units": "furlong"})),
+        ("document.units", json!({"units": "MM"})),
+        ("document.units", json!({"units": null})),
+        ("document.units", json!({"units": 5})),
+        ("document.units", json!({"units": ["in"]})),
+    ]);
 }
 
 /// A change that keeps a parameter's value with the old unit, one that keeps none, and the same

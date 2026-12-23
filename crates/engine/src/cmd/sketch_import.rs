@@ -75,13 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The sketch import command for a drawing file name, regardless of extension case.
 pub fn drawing_import_command(path: &str) -> Option<&'static str> {
-    let ext = std::path::Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dxf") {
-        Some("sketch.insert_dxf")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("sketch.insert_svg")
-    } else {
-        None
+    match solidcraft_io::formats::import_for_path(path)?.id {
+        "dxf-sketch" => Some("sketch.insert_dxf"),
+        "svg-sketch" => Some("sketch.insert_svg"),
+        _ => None,
     }
 }
 
