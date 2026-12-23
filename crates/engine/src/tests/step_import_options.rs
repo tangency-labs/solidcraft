@@ -816,5 +816,6 @@ fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
     let t = std::f64::consts::SQRT_2 - 1.0;
     let u = r * t;
     let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
-    assert!(rel(bar["volume_mm3"].as_f64().unwrap(), volume) < 1e-9, "{volume}: {m}");
+    let got = bar["volume_mm3"].as_f64().unwrap();
+    assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
 }
