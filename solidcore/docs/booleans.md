@@ -876,6 +876,17 @@ Read with the tolerance the vertex had when the circle was asked (1e-5), the two
 second edges and the two slivers of the box face between them (5.5e-10 each) faces of the
 intersection and the difference, whose edges the face check takes for coincident.
 
+An edge stands for one edge of the other operand. A plate's hole rim can be a spline up to 2.3e-3
+off the hole's cylinder, within the rim's own tolerance, and a prism raised from the plate's top
+then has that same spline as its rim. The two rims are one edge. Where the spline runs inside the
+cylinder, the circle the cylinder cuts in the prism's end face also lies in that face. It is within
+the tolerance of the plate's rim, but not of the prism's, which is tighter, so it was imprinted
+beside the prism's rim, and the plate's rim was asked to stand for both. A curve that runs along an
+edge of one operand, in a face of the other that has an edge the first is defined as between the
+same two points, is now that edge, where the two are proved together within the face's or the
+curve's tolerance plus the larger of the two edges' (`mate_of_own_edge_in_face`,
+`proto_topology/p2.rs`). Both edges get that larger tolerance when they are related.
+
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:
 a revolved tool's rim (radius 2.1000073) in a 2.1 mm hole's wall, the revolve axis 1.2e-5 off the

@@ -7771,3 +7771,54 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
+
+/// Imports the plate in the STEP text `step`, raises its top face by 5 joined to it, and returns the
+/// volume of the one body left, its number of faces, and whether it is valid.
+fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
+    let mut s = Session::default();
+    let import = json!({"feature": {"type": "import", "name": "Plate", "file": "plate.step", "body_names": ["Plate"], "step": step}});
+    s.execute("timeline.add", &import).unwrap();
+    // 6000 - 160 pi: the hole's wall is the cylinder, whatever its rim is written as
+    let plate = volume(&s, "Plate");
+    assert!((plate - (6000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{plate}");
+    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": 5, "operation": "join", "targets": ["Plate"]});
+    s.execute("solid.extrude", &raise).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    (solidcraft_kernel::measure(body).unwrap().volume, body.face_count(), body.validity().is_empty())
+}
+
+/// #32857: a 30 x 20 x 10 plate with a hole of radius 4 through it, the hole's rim on the top written
+/// as a cubic spline through 18 points of the circle, up to 2.26e-3 mm off the hole's wall between
+/// them. Raising the top by 5 and joining it was refused: where the rim runs inside the wall's
+/// cylinder, the circle that cylinder cuts in the raised part's underside was made a second edge
+/// beside the raised part's own rim, and the plate's rim was asked to stand for both.
+///
+/// The plate has `6000 - 160 pi` mm³ and the raised part `5 (600 - A)`, with `A` the area inside the
+/// spline: `(1/2) ∮ x dy - y dx`, which is `(6 b01 + 3 b02 + b03 + 3 b12 + 3 b13 + 6 b23) / 20` for each
+/// of its 18 Bezier pieces, `bij` the cross product of its control points i and j. Summed in exact
+/// fractions from the poles in the file, `A` is 50.25996686776741 mm² (the circle has
+/// 50.26548245743669), so the whole has 8246.045341086796 mm³. The faces: top, bottom, four sides,
+/// the hole's cylinder, and the raised part's spline wall above it.
+#[test]
+fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
+    let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_18_points.step");
+    let (volume, faces, valid) = top_of_imported_plate_raised(step);
+    let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.25996686776741);
+    assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
+    assert_eq!(faces, 8);
+    assert!(valid);
+}
+
+/// The neighbour of the case above that always joined: the rim through 24 points, up to 5.0e-4 mm
+/// off the wall. The area inside its spline, summed the same way, is 50.264252238541495 mm².
+#[test]
+fn a_top_raised_round_a_hole_whose_rim_is_nearer_its_wall_still_joins() {
+    let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_24_points.step");
+    let (volume, faces, valid) = top_of_imported_plate_raised(step);
+    let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.264252238541495);
+    assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
+    assert_eq!(faces, 8);
+    assert!(valid);
+}
