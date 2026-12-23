@@ -5833,7 +5833,7 @@ fn tangent_matched_distance(
 /// are consumed, so a line offset after the curve it ends on still sees that curve.
 /// Where the chain that ends before a helper line (see [`chain`]) can't be offset, the one that goes
 /// on along it is tried.
-fn offset_group(
+fn offset_group_or_along(
     sk: &mut Sketch,
     ids: &[String],
     selection: &[usize],
@@ -5843,20 +5843,20 @@ fn offset_group(
     // Only a chain of construction curves can meet a helper line.
     let construction = ids.first().and_then(|id| sk.curve_index(id)).and_then(|c| sk.curves.get(c)).is_some_and(|c| c.construction);
     if !(options.chain && construction) {
-        return offset_group_with(sk, ids, selection, eligible, options, false);
+        return offset_group(sk, ids, selection, eligible, options, false);
     }
     let mut tried = sk.clone();
-    match offset_group_with(&mut tried, ids, selection, eligible, options, false) {
+    match offset_group(&mut tried, ids, selection, eligible, options, false) {
         Ok(made) => {
             *sk = tried;
             Ok(made)
         }
-        Err(refused) => offset_group_with(sk, ids, selection, eligible, options, true).map_err(|_| refused),
+        Err(refused) => offset_group(sk, ids, selection, eligible, options, true).map_err(|_| refused),
     }
 }
 
-/// [`offset_group`] with the chain that ends before a helper line, or with `helpers` goes on along it.
-fn offset_group_with(
+/// One try of [`offset_group_or_along`]: the chain ends before a helper line, or with `helpers` goes on along it.
+fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
     selection: &[usize],
@@ -6017,7 +6017,7 @@ fn offset_rung(
     options: OffsetOptions,
     names: &[String],
 ) -> Result<(Vec<Side>, Vec<String>)> {
-    let (mut group, strays) = offset_group(sk, ids, selection, eligible, options)?;
+    let (mut group, strays) = offset_group_or_along(sk, ids, selection, eligible, options)?;
     let output = group.first().and_then(|side| side.curves.first()).ok_or_else(|| bad(cmd, "offset produced no curves"))?;
     let sources = sk
         .offsets
