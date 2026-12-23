@@ -812,15 +812,55 @@ fn a_trimmed_surface_over_a_ruled_surface_is_bounded_by_its_curves() {
     assert!(rel(area, 400.0) < 1e-9, "area {area}");
 }
 
-/// A ruled surface whose curves are missing, are itself or are not curves is refused with a
-/// warning, never a panic.
+/// A ruled surface whose curves are missing, are itself, are not curves or are not pointers at
+/// all is refused with a warning that names it, never a panic.
 #[test]
 fn a_ruled_surface_with_bad_curves_is_refused() {
-    for params in ["1,1,0,0", "999,3,0,0", "-1,3,0,0", "3,3,0,0", "1,3,0,0,1e308"] {
+    for params in ["999,1,0,0", "-1,1,0,0", "3,1,0,0", "1,3,0,0", "1,1e308,0,0", "1,0,0,0"] {
         let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), (118, 1, params.to_string())];
-        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)).map(|i| i.bodies.len()));
-        assert!(r.is_ok(), "panicked on {params}");
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)));
+        let Ok(r) = r else { panic!("panicked on {params}") };
+        let warnings = match r {
+            Ok(imp) => {
+                assert!(imp.bodies.is_empty(), "{params}: {:?}", imp.warnings);
+                imp.warnings
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        assert!(warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{params}: {warnings:?}");
     }
+}
+
+/// Between rational curves of unequal weights, the net solidcore makes is the ruled surface,
+/// but its v is not the file's: a point given by the file's (u, v) (as a 142 curve's start is)
+/// is `(1 - v) C1(u) + v C2(u)` (IGES §4.17). C1 is a rational quadratic with middle weight 2,
+/// whose middle point is (10, 0, 20/3); C2 a straight quadratic, whose middle point is
+/// (10, 20, 0); halfway across lies (10, 10, 10/3).
+#[test]
+fn a_ruled_surface_point_between_curves_of_unequal_weights_is_the_files() {
+    let rational = (126, 0, "2,2,0,0,0,0,0.,0.,0.,1.,1.,1.,1.,2.,1.,0.,0.,0.,10.,0.,10.,20.,0.,0.,0.,1.,0.,1.,0.".to_string());
+    let ents = vec![rational, bezier_entity([[0.0, 20.0, 0.0], [10.0, 20.0, 0.0], [20.0, 20.0, 0.0]]), (118, 1, "1,3,0,0".into())];
+    let text = iges_file(&ents);
+    let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
+    let t = Tr {
+        f: &f,
+        o: Out { lines: Vec::new() },
+        warnings: Vec::new(),
+        tol: 1e-5,
+        surf_cache: HashMap::new(),
+        curve_work: 0,
+        composites: Vec::new(),
+        splines: Vec::new(),
+        curves: HashMap::new(),
+    };
+    let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
+    let x = Xf::ID;
+    let p = t.surface_point(5, &x, 0.5, 0.0).unwrap();
+    assert!(near(p, [10.0, 0.0, 20.0 / 3.0]), "{p:?}");
+    let p = t.surface_point(5, &x, 0.5, 1.0).unwrap();
+    assert!(near(p, [10.0, 20.0, 0.0]), "{p:?}");
+    let p = t.surface_point(5, &x, 0.5, 0.5).unwrap();
+    assert!(near(p, [10.0, 10.0, 10.0 / 3.0]), "{p:?}");
 }
 
 /// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
@@ -1147,6 +1187,15 @@ fn separate_named_surfaces_keep_their_names() {
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,7")), (406, 15, "1,4HLeft".into()), (406, 15, "1,5HRight".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
+    // A ruled surface named by a property after its two curves and flags.
+    let ents = vec![
+        line_entity([0.0; 3], [20.0, 0.0, 0.0]),
+        line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]),
+        (118, 1, "1,3,0,0,0,1,7".into()),
+        (406, 15, "1,5HSheer".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Sheer"]);
     // The same two named alike take that name.
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
