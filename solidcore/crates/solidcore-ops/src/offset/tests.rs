@@ -21363,3 +21363,166 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
     }
 }
+
+/// solidcraft#37981: a flat face moved beside a tangent round takes the round along, out or in, as
+/// [`offset_faces`] does. The round stayed where it was, a step as high as the move beside it (the
+/// issue's boss, moved 3: 11736.295 for 11787.566), or the move was refused. The volumes are the
+/// sharp part's less or plus each round's: `(1 - pi/4) r^2` along a straight edge, and round a
+/// circle of radius `R` that area turned about the axis at its centroid, `r (10 - 3 pi) / (12 - 3
+/// pi)` from the sharp corner (Pappus), outside the circle or inside it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
+fn a_flat_face_moved_takes_the_round_beside_it_along() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let block = || make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
+    let boss = || {
+        let pin = crate::make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
+        op(block(), pin, crate::BooleanOp::Union)
+    };
+    let bore = || {
+        let drill = crate::make_cylinder([0.0, 0.0, -6.0], 4.0, 8.0).unwrap();
+        op(block(), drill, crate::BooleanOp::Subtract)
+    };
+    let step = || {
+        let upper = make_box([0.0, -15.0, -1.0], [15.0, 30.0, 7.0]).unwrap();
+        op(block(), upper, crate::BooleanOp::Union)
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    // `side` 1.0 outside the circle, -1.0 inside it
+    let ring = |r: f64, at: f64, side: f64| {
+        let off = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        corner(r) * 2.0 * PI * (at + side * off)
+    };
+    let up = [0.0, 0.0, 1.0];
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        &'a dyn Fn(f64, f64) -> f64,
+        usize,
+    );
+    // the part, a point of the rounded edge, one of the moved face, its normal, the volume by
+    // the round's radius and the move, and the faces
+    let cases: [Case<'_>; 7] = [
+        (
+            "a boss's foot",
+            &boss,
+            [3.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            up,
+            &|r, d| 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + ring(r, 3.0, 1.0),
+            9,
+        ),
+        (
+            "a boss's rim",
+            &boss,
+            [3.0, 0.0, 6.0],
+            [0.0, 0.0, 6.0],
+            up,
+            &|r, d| 9000.0 + 9.0 * PI * (6.0 + d) - ring(r, 3.0, -1.0),
+            9,
+        ),
+        (
+            "a bore's floor",
+            &bore,
+            [4.0, 0.0, -6.0],
+            [0.0, 0.0, -6.0],
+            up,
+            &|r, d| 9000.0 - 16.0 * PI * (6.0 - d) + ring(r, 4.0, -1.0),
+            9,
+        ),
+        (
+            "a bore's mouth",
+            &bore,
+            [4.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            up,
+            &|r, d| 900.0 * (10.0 + d) - 16.0 * PI * (6.0 + d) - ring(r, 4.0, 1.0),
+            9,
+        ),
+        (
+            "a block's top",
+            &block,
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            up,
+            &|r, d| 900.0 * (10.0 + d) - 30.0 * corner(r),
+            7,
+        ),
+        (
+            "a step's floor",
+            &step,
+            [0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0],
+            up,
+            &|r, d| 9000.0 + 2700.0 + 450.0 * d + 30.0 * corner(r),
+            9,
+        ),
+        (
+            "a step's wall",
+            &step,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [-1.0, 0.0, 0.0],
+            &|r, d| 9000.0 + 180.0 * (15.0 + d) + 30.0 * corner(r),
+            9,
+        ),
+    ];
+    for (what, part, edge, on, normal, want, faces) in cases {
+        for r in [0.8, 1.5] {
+            for d in [-2.0, -0.3, 0.3, 1.0, 3.0] {
+                let b = part();
+                let e = edge_at(&b, edge);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                let o = order(&b);
+                let f = through(&b, &o, on);
+                let by = normal.map(|x: f64| x * d);
+                let moved = transform_face(&b, &o, f, by, [0.0; 3], up, 0.0)
+                    .unwrap_or_else(|e| panic!("{what}, round {r}, moved {d}: {e:?}"));
+                assert!(moved, "{what}, round {r}, moved {d}");
+                b.check_solid().unwrap();
+                let (got, want) = (volume(&b), want(r, d));
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "{what}, round {r}, moved {d}: {got} not {want}"
+                );
+                assert_eq!(
+                    b.counts().unwrap()[0],
+                    faces,
+                    "{what}, round {r}, moved {d}"
+                );
+            }
+        }
+    }
+}
+
+/// The same for a turned face: a block's top turned about its middle line, up or down at the
+/// rounded edge, whose corner is then `90 + a` degrees. The turn itself keeps the volume, and a
+/// round of radius `r` in a corner of angle `t` takes `r^2 (cot(t/2) - (pi - t)/2)` off.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
+fn a_flat_face_turned_takes_the_round_beside_it_along() {
+    all_fixes();
+    for a in [-8.0_f64, -3.0, 3.0, 8.0].map(f64::to_radians) {
+        let b = make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
+        let e = edge_at(&b, [15.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[e], &[0.8], &[], Corners::Filled).unwrap();
+        let o = order(&b);
+        let top = through(&b, &o, [0.0; 3]);
+        let y = [0.0, 1.0, 0.0];
+        assert!(transform_face(&b, &o, top, [0.0; 3], [0.0; 3], y, a)
+            .unwrap_or_else(|e| panic!("turned {a}: {e:?}")));
+        b.check_solid().unwrap();
+        let t = PI / 2.0 + a;
+        let want = 9000.0 - 30.0 * 0.64 * (1.0 / (t / 2.0).tan() - (PI - t) / 2.0);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "turned {a}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], 7, "turned {a}");
+    }
+}

@@ -975,7 +975,8 @@ fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Res
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
 /// then translate it. Lengths are in mm. The remaining faces stay on their supports and
-/// extend or trim to meet it. Returns `false` without rebuilding for an invariant support.
+/// extend or trim to meet it, except the tangent rounds beside a flat face: they follow it at
+/// their sizes, as in [`offset_faces`]. Returns `false` without rebuilding for an invariant support.
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid record face, a body that is not an outward solid,
@@ -1061,6 +1062,17 @@ pub fn transform_face_with(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
+        // (solidcraft#37981) a flat face takes the tangent rounds beside it along, as a face
+        // offset does: left where they were, they stood off it by the move, behind a step
+        // nobody asked for. A round that cannot be taken along leaves the move as without this.
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            match transformed_with_rounds(k, b, picked, &surface, contract, expect, kept) {
+                Ok(Ok(false)) => {}
+                Ok(stop) => return Ok(stop),
+                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                Err(_) => {}
+            }
+        }
         if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
             return Ok(Err(status(e, &in_order(order))));
         }
@@ -1071,6 +1083,45 @@ pub fn transform_face_with(
         }
         .map(|()| true))
     })?
+}
+
+/// Moves face `picked` of `b` onto `surface` with the tangent rounds beside it following
+/// ([`OffsetFacesExecutive::move_onto`]): taken off, the face moved, put back at their sizes.
+/// `false`, with `b` as it came in, where no round is beside the face or the body made does not
+/// meet `expect` under `contract`; the operation's error only where the check of the body made
+/// was cancelled or ran out of fuel.
+///
+/// # Errors
+/// The kernel's, from finding the rounds, the move or the proof; `b` is then as it came in.
+fn transformed_with_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    surface: &Surface,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<bool>> {
+    b.with_rollback(
+        |b| {
+            let mut exec = OffsetFacesExecutive::new();
+            let tol = b.tolerance();
+            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+                return Ok(Ok(false));
+            }
+            exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
+            let moved = std::mem::take(b);
+            let made = match contract {
+                Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+                Contract::Closed => replace_closed(k, b, moved, expect)?,
+            };
+            Ok(match made {
+                Ok(()) => Ok(true),
+                Err(e) => ring_failed(e).map_or(Ok(false), Err),
+            })
+        },
+        |r| matches!(r, Ok(Ok(true))),
+    )
 }
 
 /// The topology events that moving the record faces `faces` by `motion` causes, and how much of
