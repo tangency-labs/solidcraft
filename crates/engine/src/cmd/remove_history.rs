@@ -552,7 +552,7 @@ fn trial(
         m
     };
     let probe_state = || probe.get_or_init(evaluate_probe).state();
-    let notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
+    let mut notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
     let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
@@ -620,8 +620,20 @@ fn trial(
     if doc.model_body_component(body) != want.1 {
         return Err(bad(CMD, format!("{name} would move to another component")));
     }
+    if let Some(was) = s.model.state().body(name) {
+        notes.extend(lost_looks((&s.doc, was), (&doc, body)));
+    }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// What to say when faces painted on a body `before` are no longer found on it `after`.
+pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after: (&Document, &solidcraft_doc::ModelBody)) -> Option<String> {
+    match before.0.painted_faces_found(before.1).saturating_sub(after.0.painted_faces_found(after.1)) {
+        0 => None,
+        1 => Some("the appearance of one face could not be kept".into()),
+        lost => Some(format!("the appearance of {lost} faces could not be kept")),
+    }
 }
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and

@@ -247,8 +247,10 @@ fn keeps_net(s: &Session) -> Result<()> {
     }
     Ok(())
 }
+/// The command's parameters as `T`, refused in the contract's words with the parameter named. The
+/// command's own name is left empty: `Session::execute` puts it in.
 fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|e| EngineError::Other(e.to_string()))
+    crate::schema::read("", p)
 }
 fn form(s: &mut Session) -> Result<&mut crate::forms_prototype::Form> {
     let f = raw_form(s)?;
@@ -8504,6 +8506,32 @@ mod tests {
         s.execute("form.prototype.refine", &json!({"faces":[0]})).unwrap();
         let message = s.execute("form.prototype.smooth", &json!({"points":"control"})).unwrap_err().to_string();
         assert!(message.starts_with("select at most256 matching hierarchical targets; ") && message.ends_with(" points would move"), "{message}");
+    }
+    #[test]
+    fn a_form_command_refuses_a_wrong_or_missing_parameter_naming_the_command_and_the_parameter() {
+        // Each call is refused before anything else is looked at. The refusal named neither the
+        // command nor the parameter: it was serde's own text ("invalid type: string \"x\", expected f64").
+        let cases = [
+            ("form.blend.import", json!({}), "invalid parameters for `form.blend.import`: `path` is required"),
+            ("form.prototype.transform", json!({}), "invalid parameters for `form.prototype.transform`: `matrix` is required"),
+            ("form.blend.import", json!({"path":42}), "invalid parameters for `form.blend.import`: `path`"),
+            ("form.pipe", json!({"diameter":"x"}), "invalid parameters for `form.pipe`: `diameter`"),
+            ("form.surface", json!({"body":"Support","face":null}), "invalid parameters for `form.surface`: `face`"),
+            ("form.prototype.match", json!({"body":"Support","edge":"x"}), "invalid parameters for `form.prototype.match`: `edge`"),
+            ("form.refined_weld.remove", json!({"feature":1,"zz":1}), "invalid parameters for `form.refined_weld.remove`: `zz`"),
+        ];
+        let mut wrong = Vec::new();
+        for (command, params, expected) in cases {
+            let mut s = Session::default();
+            let message = s.execute(command, &params).unwrap_err().to_string();
+            // The whole text for a missing parameter, the start of it for the others: the wording of a
+            // type ("must be a number") is the contract's, and is not pinned here.
+            let right = if expected.ends_with("is required") { message == expected } else { message.starts_with(expected) };
+            if !right {
+                wrong.push(format!("{command} {params}: {message}"));
+            }
+        }
+        assert!(wrong.is_empty(), "refusals that do not name the command and the parameter:\n{}", wrong.join("\n"));
     }
     #[test]
     fn smooth_leaves_the_rim_of_a_trim_wall_to_the_form() {
