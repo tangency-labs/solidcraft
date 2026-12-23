@@ -41,6 +41,7 @@ pub mod clamped;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
+pub mod loop_dome;
 pub mod net;
 pub mod ordered_solve;
 pub mod parameter_line;
@@ -56,6 +57,9 @@ pub mod grid;
 pub use grid::Grid;
 #[rustfmt::skip]
 pub mod spline;
+// solidcraft-geom's one-surface fill of a closed loop, on those spline types, moved the same way.
+#[rustfmt::skip]
+pub mod fill;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
