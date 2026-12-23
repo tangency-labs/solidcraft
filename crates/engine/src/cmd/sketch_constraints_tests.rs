@@ -1910,6 +1910,57 @@ fn midpoint_rejects_wrong_picks_without_changing_the_sketch() {
     }
 }
 
+/// MidPoint given another sketch's line by its bare id, while a 3D sketch is edited (#29512): the
+/// refusal says the id is not in that sketch and gives the reference that names the line. It names
+/// a sketch only when exactly one has the id, and the command never picks the sketch itself.
+#[test]
+fn midpoint_refusal_says_how_to_name_a_line_of_another_sketch() {
+    let cmd = "sketch.constraint.midpoint";
+    let design = |names: &[&str]| {
+        let mut s = Session::default();
+        for name in names {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": *name}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]], "ids": ["guide"], "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create3d", json!({"name": "Spatial"}));
+        run(&mut s, "sketch.point", json!({"point": [7, 9], "id": "p", "connect": false}));
+        s
+    };
+    let refused = |s: &mut Session, params: &Value| {
+        let before = s.doc.to_json();
+        let e = s.execute(cmd, params).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before, "{params}: a refusal changes nothing");
+        assert!(e.contains("unknown sketch point or curve `guide`: it is not in the sketch being edited"), "{params}: {e}");
+        e
+    };
+    let forms = [json!({"a": "p", "b": "guide"}), json!({"a": "guide", "b": "p"}), json!({"point": "p", "line": "guide"})];
+
+    for params in &forms {
+        let mut s = design(&["Reference"]);
+        let owner = s.doc.features.iter().find(|f| f.name == "Reference").unwrap().id;
+        let e = refused(&mut s, params);
+        assert!(e.contains("`Reference`"), "{e}");
+        // The reference in the message is what the command takes.
+        let given: Value = serde_json::from_str(&e[e.find('{').unwrap()..=e.rfind('}').unwrap()]).unwrap();
+        assert_eq!(given, json!({"sketch": owner, "curve": "guide"}), "{e}");
+        run(&mut s, cmd, json!({"a": "p", "b": given}));
+        let sk = sketch(&s);
+        let p = sk.point(sk.resolve_point("p").unwrap()).unwrap();
+        assert!(p.dist(Vec2::new(20.0, 20.0)) < 1e-6, "{p:?} should be the middle of the other sketch's line");
+    }
+
+    // Two sketches have the id, or none does: no sketch is named, and the form still is.
+    let cases: [&[&str]; 2] = [&["Reference", "Other"], &[]];
+    for names in cases {
+        for params in &forms {
+            let e = refused(&mut design(names), params);
+            assert!(!e.contains("`Reference`") && !e.contains("`Other`"), "{e}");
+            assert!(e.contains("\"sketch\"") && e.contains("\"curve\""), "{e}");
+        }
+    }
+}
+
 /// A two-curve constraint picked on one curve twice is refused, leaving the sketch and the undo
 /// history as they were. Parallel, collinear, equal or concentric with itself always held (a
 /// constraint that did nothing); perpendicular or tangent to itself never could, and the refusal
@@ -2915,6 +2966,59 @@ fn a_point_placed_by_an_expression_says_so_unfixes_and_refuses_a_move() {
     let e = s.execute("sketch.constraint.fix", &json!({"entities": [pt], "fixed": false})).unwrap_err().to_string();
     assert!(e.contains("equation") && e.contains(&curve), "{e}");
     assert_eq!(serde_json::to_value(sketch(&s)).unwrap(), before, "the sketch does not change");
+}
+
+/// A point already fixed, or placed by an expression, takes a new expression through
+/// `sketch.point` with its own `id`: it keeps its id and the lines on it, follows the new
+/// parameter, and a point that is free still refuses the id as taken.
+#[test]
+fn sketch_point_with_the_id_of_a_held_point_puts_it_on_new_expressions() {
+    let at = |s: &mut Session, id: &str| {
+        run(s, "sketch.inspect", json!({}))["points"].as_array().and_then(|a| a.iter().find(|p| p["id"] == id).cloned()).unwrap_or(Value::Null)
+    };
+    for fixed_by_number in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "35"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], ["w", 15]]}));
+        let corner = if fixed_by_number {
+            // Held by a plain Fix constraint instead of by expressions.
+            run(&mut s, "sketch.point", json!({"point": [12, 12], "id": "corner"}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "corner"}));
+            "corner".to_string()
+        } else {
+            sketch(&s).points.iter().find(|p| p.exprs.is_some()).map(|p| p.id.clone()).expect("the corner placed by `w`")
+        };
+        let corner = corner.as_str();
+        let before = sketch(&s);
+        let r = run(&mut s, "sketch.point", json!({"point": ["k", 8], "id": corner}));
+        assert_eq!(r["point"], corner, "{r}");
+        let moved = at(&mut s, corner);
+        assert_eq!(moved["at"], json!([35.0, 8.0]), "{moved}");
+        assert_eq!(moved["fixed_by"], json!({"x": "k"}), "{moved}");
+        let after = sketch(&s);
+        assert_eq!(after.points.len(), before.points.len(), "no point is drawn");
+        assert_eq!(after.curves.len(), before.curves.len());
+        assert_eq!(after.constraints.len(), before.constraints.len() - usize::from(fixed_by_number), "its other constraints stay");
+        // It follows the new parameter, not the old one.
+        run(&mut s, "parameters.change", json!({"name": "k", "expression": "50"}));
+        assert_eq!(at(&mut s, corner)["at"], json!([50.0, 8.0]));
+        // Plain numbers take the expression off and leave the point fixed there.
+        run(&mut s, "sketch.point", json!({"point": [3, 4], "id": corner}));
+        let plain = at(&mut s, corner);
+        assert_eq!(plain["at"], json!([3.0, 4.0]), "{plain}");
+        assert_eq!(plain["fixed"], true, "{plain}");
+        assert!(plain.get("fixed_by").is_none_or(Value::is_null), "{plain}");
+    }
+    // A free point, or the origin, still refuses the id: nothing is moved by mistake.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [5, 5], "id": "free"}));
+    let before = serde_json::to_value(sketch(&s)).unwrap();
+    for id in ["free", "origin"] {
+        assert!(s.execute("sketch.point", &json!({"point": [9, 9], "id": id})).is_err(), "{id}");
+    }
+    assert_eq!(serde_json::to_value(sketch(&s)).unwrap(), before);
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
