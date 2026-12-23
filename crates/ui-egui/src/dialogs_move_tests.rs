@@ -1332,6 +1332,53 @@ fn editing_a_translation_reopens_in_translate_and_keeps_its_parameter() {
     assert!((min_x - 25.0).abs() < 1e-6, "the move follows gap: {min_x}");
 }
 
+/// #32161: an edited move switched to Point to Point starts again from the body's original
+/// place, so its From point is picked where the body stood before the move. A new Move window
+/// switched the same way keeps the move made so far.
+#[test]
+fn an_edited_move_switched_to_point_to_point_starts_from_the_original_place() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let id = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": ["30 mm", "0 mm", "0 mm"]})).unwrap()["feature"].as_u64().unwrap();
+    // A new window with a translation typed keeps it when it switches.
+    let mut fresh = move_dialog(TRANSLATE);
+    if let Kind::Move { x, .. } = &mut fresh.kind {
+        *x = "30 mm".into();
+    }
+    switch_type(&h.app, &mut fresh, POINT_TO_POINT);
+    assert!(chain(&fresh).is_some(), "a new window keeps the move made so far");
+    // The edited move drops it, for Point to Point and for Point to Position.
+    h.app.edit_feature(id);
+    h.settle();
+    let mut d = h.app.dialog.clone().unwrap();
+    assert!(d.editing.is_some());
+    let mut to_position = d.clone();
+    switch_type(&h.app, &mut to_position, POINT_TO_POSITION);
+    assert!(chain(&to_position).is_none(), "Point to Position starts from the original place too");
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    assert!(chain(&d).is_none(), "the edited move starts again from the original place");
+    // A click on the body's corner where it stood before the move picks From there.
+    h.app.dialog = Some(d);
+    h.app.cam.distance = 200.0;
+    h.settle();
+    let corner = h.call("ui.at", json!({ "world": [20, 20, 20] }))["result"].clone();
+    h.step(&json!({ "click": corner })).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    let from = &d.inputs[1].items;
+    assert!(
+        matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(20.0, 20.0, 20.0)) < 1e-6),
+        "From is the corner of the body in its original place: {from:?}"
+    );
+    // The corner goes to (70, 20, 20): 50 mm from the original place, not 50 mm further than the old move.
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(70.0, 20.0, 20.0) }];
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK closes the edit: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let min_x = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().bounds().min.x;
+    assert!((min_x - 50.0).abs() < 1e-6, "the body is moved 50 mm from where it was made: {min_x}");
+}
+
 /// Free Move without a turn switched to Translate keeps X, Y and Z as typed: a parameter in them
 /// still drives the move. They were folded into numbers, so the move stopped following it.
 #[test]

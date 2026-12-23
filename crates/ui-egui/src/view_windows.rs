@@ -34,7 +34,7 @@ pub(crate) struct Windows {
     choices: Vec<WindowChoice>,
     foreign_views: Vec<(WindowId, DesignView)>,
     strip_order: std::collections::BTreeMap<u64, Vec<u64>>,
-    clean: std::collections::BTreeSet<(u64, WindowId)>,
+    pub(crate) clean: std::collections::BTreeSet<(u64, WindowId)>,
     root_placement: Option<WindowPlacement>,
     pending_root_placement: Option<(u64, WindowPlacement)>,
     pending_child_placements: std::collections::BTreeSet<(u64, WindowId)>,
@@ -117,7 +117,7 @@ pub(crate) fn shows_tool(app: &SolveApp) -> bool {
     app.view_windows.shows_tool(app.docs.current_tab())
 }
 
-fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
+pub(crate) fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
     ViewportId::from_hash_of(("solidcraft-view-window", tab, id))
 }
 
@@ -876,6 +876,12 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     crate::view_tiles::focus_pressed(app);
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);
+    // Search commands opened by its key; without a ribbon there is no closed field to draw.
+    if crate::shortcut_box::open_here(app) {
+        crate::shortcut_box::show(app, ui.ctx());
+    } else {
+        crate::shortcut_box::dismiss_elsewhere(app, ui.ctx());
+    }
 }
 
 pub(crate) fn child_options(app: &SolveApp) -> WindowOptions {
@@ -886,12 +892,15 @@ fn options_command(app: &mut SolveApp, command: &str, request: Value) -> Result<
     use solidcraft_engine::schema::tab_windows::{TabWindowOptionsReply, TabWindowSetOptionsParams};
     let change: TabWindowSetOptionsParams = serde_json::from_value(request).map_err(|error| error.to_string())?;
     let tab = app.docs.current_tab();
+    if change.window == Some(0) {
+        return Err("main_window_has_no_options".into());
+    }
     let window = change
         .window
         .or(app.view_windows.painting)
         .or_else(|| app.view_windows.last_focus.filter(|(owner, _)| *owner == tab).map(|(_, id)| id))
         .filter(|id| *id != 0)
-        .ok_or("window_not_found")?;
+        .ok_or("no_pop_out_window")?;
     let current = if app.view_windows.painting == Some(window) {
         app.view_windows.painting_options.as_mut()
     } else {
@@ -956,6 +965,9 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, request: Value) -> Resu
         }
         "tab.window.rename" => {
             let name = request.get("name").and_then(Value::as_str).ok_or("invalid_window_name")?;
+            if id == 0 {
+                return Err("cannot_rename_main_window".into());
+            }
             with_strip(app, Some(id), |app| {
                 if !app.docs.views.rename_window(name) {
                     return Err("invalid_window_name".into());
@@ -1857,6 +1869,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
     let open_windows = documents::view_window_ids(app);
     app.view_windows.tool_owner.retain(|tab, id| open_windows.contains(&(*tab, *id)));
     app.view_windows.clean.retain(|(tab, id)| if *id == 0 { app.docs.tab_open(*tab) } else { open_windows.contains(&(*tab, *id)) });
+    crate::shortcut_box::retain_window(app, &open_windows);
     let root = app.docs.active_tab();
     let root_home = app.home.open;
     let mut old = std::mem::take(&mut app.view_windows.hosts);
