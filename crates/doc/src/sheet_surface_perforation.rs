@@ -389,9 +389,9 @@ mod tests {
             outline: None,
             model,
         };
-        // A small field cut into the solid, and an annotation field of about 1.2 million holes.
+        // A small field cut into the solid, and an annotation field of about 10.4 million holes.
         sheet.perforations.push(field(10, 2.0, 20.0, true));
-        sheet.perforations.push(field(11, 0.02, 0.07, false));
+        sheet.perforations.push(field(11, 0.02, 0.024, false));
         sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
         sheet.perforation_joints.push((11, sheet.sheet.joints.len()));
         let refusal = sheet.build().expect_err("a field over the limit is refused");

@@ -10799,14 +10799,14 @@ fn a_perforation_of_more_holes_than_a_sheet_takes_is_refused() {
     let mut s = Session::default();
     sheet_with_a_field_outline(&mut s);
     let mut wrong = Vec::new();
-    let mut outlined = json!({"diameter": "0.02", "pitch": "0.045", "margin": "0"});
+    let mut outlined = json!({"diameter": "0.02", "pitch": "0.025", "margin": "0"});
     // The outline is 50 x 30 of the flat's 100 x 60: its field is a quarter of the flat's.
     let whole_flat = outlined.clone();
     outlined["sketch"] = json!("Field");
     outlined["profiles"] = json!([{"point": [15, 15]}]);
     let too_many = [
-        json!({"diameter": "0.02", "pitch": "0.04", "margin": "0"}),
-        json!({"diameter": "0.02", "pitch": "0.04", "margin": "0", "pattern": "square"}),
+        json!({"diameter": "0.02", "pitch": "0.024", "margin": "0"}),
+        json!({"diameter": "0.02", "pitch": "0.024", "margin": "0", "pattern": "square"}),
         json!({"diameter": "0.0001", "pitch": "0.0002", "margin": "0", "cut": "annotate"}),
         json!({"diameter": "1e-300", "pitch": "2e-300"}),
         whole_flat,
@@ -10827,6 +10827,12 @@ fn a_perforation_of_more_holes_than_a_sheet_takes_is_refused() {
     }
     if let Err(e) = s.execute("sheet.perforate", &outlined) {
         wrong.push(format!("the same pitch on the outline: {e}"));
+    }
+    // A sheet of about a million holes, 1010 x 1010 at 1 mm pitch, is in use and is taken.
+    let mut big = Session::default();
+    outline_blank(&mut big, json!([[0, 0], [1010, 0], [1010, 1010], [0, 1010]]));
+    if let Err(e) = big.execute("sheet.perforate", &json!({"diameter": "0.5", "pitch": "1", "margin": "0"})) {
+        wrong.push(format!("a million holes: {e}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

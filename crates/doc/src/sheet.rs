@@ -1040,8 +1040,10 @@ impl PolyRegion {
 
 /// The most holes one perforation field lays out in the flat. Its grid is walked hole by hole, and
 /// every use of the flat (the flat pattern, the DXF, a measure) holds every hole, so a pitch tiny
-/// beside the flat would otherwise run for hours and ask for gigabytes.
-pub const MAX_PERFORATION_HOLES: f64 = 1_000_000.0;
+/// beside the flat would otherwise run for hours and ask for gigabytes. Sheets of nine million holes are used and stay in:
+/// measured in the `ci` profile, such a field took 16 s and 1.7 GB to measure and 29 s and 4 GB to write as DXF (a 1 GB file),
+/// and one of 20 million holes took 35 s and 3.7 GB, then 64 s and 8.9 GB.
+pub const MAX_PERFORATION_HOLES: f64 = 10_000_000.0;
 
 /// The refusal for a field that lays out more holes than [`MAX_PERFORATION_HOLES`].
 pub fn perforation_too_many() -> String {
