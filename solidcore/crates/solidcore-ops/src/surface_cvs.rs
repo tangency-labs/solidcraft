@@ -1337,7 +1337,7 @@ fn splice_judged(
         f.nurbs.clone_from(&new_face.nurbs);
         f.domain = new_face.domain;
         // whether the sheet is on the face's own parameters ([`sheet_sided_loop`])
-        let own_box = !edit.in_order && !planar(old_face);
+        let own_box = !edit.in_order && !planar(old_face) && old_face.domain == new_face.domain;
         let on = GapFace::new(&new_face.surface, new_face.domain)?;
         if let Some(Loop::Edges { edges }) = f.loops.first_mut() {
             for (p, (u, (_, side))) in edges.iter_mut().zip(&old_loop).enumerate() {

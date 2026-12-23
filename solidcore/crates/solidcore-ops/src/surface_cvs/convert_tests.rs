@@ -1124,11 +1124,15 @@ fn converted_faces_take_knot_edits_one_after_another() {
 /// is one face's boundary, along the other's side at the other's own parameters. Both are still their
 /// surfaces' whole boxes after, with every face beside them: the top and a side refitted to two spans
 /// each way, and a corner of the top pushed 0.01 mm along the top's first edge, which takes the two
-/// sides' corners along. The refit is of the box and the trapezoid, whose two faces hold
-/// their corners at the same numbers: a rounding between them, and that edit is refused (`CornerHeld`).
+/// sides' corners along. The box's and the trapezoid's two faces hold their
+/// corners at the same numbers; where there is a rounding between them the refit may be refused
+/// (`CornerHeld`). The moved corner leaves the sides ruled, so the section's area grows evenly from the
+/// outline's to that of the outline with the corner moved: the volume is 8 times their mean.
 #[test]
 fn faces_edited_together_stay_their_whole_boxes() {
-    use crate::surface_cvs::{edit_faces, move_face_cvs, EdgeKind, EditLimits, FaceRebuild};
+    use crate::surface_cvs::{
+        edit_faces, move_face_cvs, EdgeKind, EditLimits, EditRefusal, FaceRebuild,
+    };
     let mut failed = Vec::new();
     for (name, corners, gap) in outlines() {
         let run = || {
@@ -1143,18 +1147,21 @@ fn faces_edited_together_stay_their_whole_boxes() {
                 tolerance: 1e-6,
                 keep: None,
             };
-            if matches!(name, "box" | "trapezoid") {
-                let (after, report) = edit_faces(&record, &[twice(top), twice(side)], &limits)
-                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-                assert!(
-                    report.edges.iter().any(|e| e.kind == EdgeKind::Inner),
-                    "{name}: {report:?}"
-                );
-                for f in 0..after.faces.len() {
-                    whole(&after, f, &format!("{name}, refitted"));
+            let refitted = edit_faces(&record, &[twice(top), twice(side)], &limits);
+            match refitted {
+                Ok((after, report)) => {
+                    assert!(
+                        report.edges.iter().any(|e| e.kind == EdgeKind::Inner),
+                        "{name}: {report:?}"
+                    );
+                    for f in 0..after.faces.len() {
+                        whole(&after, f, &format!("{name}, refitted"));
+                    }
+                    let body = Body::from_record(&after, true).unwrap().0;
+                    solid_of(&body, volume, &format!("{name}, refitted"));
                 }
-                let body = Body::from_record(&after, true).unwrap().0;
-                solid_of(&body, volume, &format!("{name}, refitted"));
+                Err(EditRefusal::CornerHeld { .. }) if !matches!(name, "box" | "trapezoid") => {}
+                Err(e) => panic!("{name}: {e:?}"),
             }
 
             // the top's last corner: never the collapsed side's
@@ -1173,6 +1180,15 @@ fn faces_edited_together_stay_their_whole_boxes() {
             for f in 0..moved.faces.len() {
                 whole(&moved, f, &format!("{name}, a corner moved"));
             }
+            let there = whole(&moved, top, name).net.points[i * net.cols + j];
+            assert_eq!(there, to, "{name}");
+            let far = |c: &[f64; 2]| (c[0] - p[0]).hypot(c[1] - p[1]);
+            let mut upper = corners.clone();
+            let corner = upper.iter_mut().find(|c| far(c) < 1e-6).unwrap();
+            *corner = [to[0], to[1]];
+            let body = Body::from_record(&moved, true).unwrap().0;
+            let want = 2.0 * (twice_area(&corners) + twice_area(&upper));
+            solid_of(&body, want, &format!("{name}, a corner moved"));
         };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
             failed.push(name);
