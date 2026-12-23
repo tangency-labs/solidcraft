@@ -1850,7 +1850,10 @@ fn sum_pieces(
         // expansion that holds only where the integrand is smooth across the step.
         // Also at its crossings of the bands' floors, where its iso-u base changes.
         let mut knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
-        if iso.rough && !banded {
+        // (a straight trim of a plane is taken by one 3-point Gauss piece between its knots,
+        // `integrate_piece`: exact there, with no estimate that would halve a piece across a
+        // corner, so it keeps every knot)
+        if iso.rough && !banded && !(iso.polynomial && straight(trim)) {
             knots = fewer_breaks(&knots);
         }
         let mut u_at = Vec::new();
@@ -1976,7 +1979,8 @@ const ROUGH_ESTIMATE: f64 = 5e-2;
 const ROUGH_PIECES: usize = 4;
 
 /// The breaks [`rough_volume`] starts a trim's pieces at, of all its `breaks`: evenly many
-/// between each two, the ends included. A fitted trim has a knot every few degrees, across
+/// between each two, the ends included. Only for a trim whose pieces are halved by their
+/// estimate, never for one a fixed rule takes knot by knot. A fitted trim has a knot every few degrees, across
 /// which it is smooth, and a piece whose estimate is over the accuracy, at a break left out or
 /// anywhere else, is halved as any other.
 fn fewer_breaks(breaks: &[f64]) -> Vec<f64> {
@@ -6172,6 +6176,94 @@ mod tests {
             assert!(few.len() <= ROUGH_PIECES + 1, "{n} breaks: {few:?}");
             if n <= ROUGH_PIECES + 1 {
                 assert_eq!(few, breaks);
+            }
+        }
+    }
+
+    /// A flat face whose one trim, of degree 1, goes round the whole outline: an L of six corners
+    /// and a comb of twenty. By [`rough_volume`]'s rule too, the area is the outline's (the
+    /// shoelace formula's), and so is the volume below the plane `z = 1`: a piece across a
+    /// corner would be read by a rule exact only between two knots (28 for the L's 51).
+    #[test]
+    fn a_rough_volume_keeps_every_corner_of_a_flat_faces_trim() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::plane::p1::Plane;
+        let k = Kernel::default();
+        let mut plane = Plane::from_normal(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+        plane.set_out_of_bounds_enabled(true);
+        let surface = Surface::from(plane);
+        let l = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 3.0),
+            (3.0, 3.0),
+            (3.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let mut comb = vec![(0.0, 0.0), (9.0, 0.0)];
+        for tooth in (0..5).rev() {
+            let x = 2.0 * f64::from(tooth);
+            comb.extend([(x + 1.0, 8.0), (x, 8.0)]);
+            if tooth > 0 {
+                comb.extend([(x, 1.0), (x - 1.0, 1.0)]);
+            }
+        }
+        for (outline, area) in [(l.to_vec(), 51.0), (comb, 44.0)] {
+            let mut points: Vec<Point3> = outline
+                .iter()
+                .map(|&(x, y)| Point3::new(x, y, 0.0))
+                .collect();
+            points.push(points[0]);
+            let shoelace: f64 = points
+                .windows(2)
+                .map(|p| 0.5 * (p[0].x * p[1].y - p[1].x * p[0].y))
+                .sum();
+            assert!((shoelace - area).abs() < 1e-12, "{shoelace}");
+            let knots: Vec<f64> = (0..points.len()).map(|i| i as f64).collect();
+            let mut multiplicities = vec![1; points.len()];
+            multiplicities[0] = 2;
+            multiplicities[points.len() - 1] = 2;
+            let trim = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 2,
+                    degree: 1,
+                    control_points: &points,
+                    form: BSplineCurveForm::default(),
+                    knot_multiplicities: &multiplicities,
+                    knots: &knots,
+                    knot_type: KnotType::default(),
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            );
+            for rough in [false, true] {
+                let m = boundary_properties_by(
+                    &k,
+                    &surface,
+                    std::slice::from_ref(&trim),
+                    &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+                    &Extent3d::from_points(
+                        Point3::new(0.0, 0.0, 1.0),
+                        Point3::new(10.0, 10.0, 1.0),
+                    ),
+                    OrientType::Same,
+                    ROUGH_ACCURACY,
+                    Point3::ZERO,
+                    100.0,
+                    0.0,
+                    PPF_AREA | crate::topology::face::p2::PPF_VOLUME,
+                    rough,
+                )
+                .unwrap();
+                assert!((m.area.abs() - area).abs() < 1e-9, "{rough}: {}", m.area);
+                assert!(
+                    (m.volume.abs() - area).abs() < 1e-9,
+                    "{rough}: {}",
+                    m.volume
+                );
             }
         }
     }
