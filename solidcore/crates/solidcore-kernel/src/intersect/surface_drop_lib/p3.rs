@@ -3314,6 +3314,8 @@ impl Surface {
                         end.uv_pd = saved_end.uv_pd;
                         // (not upstream: with the knot lines and seam-exit state of its UV point)
                         end.on_knot_line = saved_end.on_knot_line;
+                        // (not upstream: nor may a midpoint's reading beside a pole stay on it)
+                        end.beside_pole = saved_end.beside_pole;
                         if seam_wrap.any() {
                             end.on_boundary = saved_end.on_boundary;
                             end.on_seam = saved_end.on_seam;

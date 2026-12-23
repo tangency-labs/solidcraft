@@ -4468,3 +4468,58 @@ fn a_slit_beside_a_pole_keeps_its_two_sides() {
         }
     }
 }
+
+/// A rational trim that starts beside the pole its loop's meridian ends on, its middle control
+/// point far outside the face's box though the trim is in it (#29854). By control points alone
+/// the loop fits the box better with that trim a whole turn back, but it then runs clockwise,
+/// round the rest of the sphere: the trim's own parameter stands, whatever the box.
+#[test]
+fn a_rational_trim_beside_a_pole_keeps_its_place_though_its_hull_is_wide() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let off = FRAC_PI_2 - 2e-5 / radius;
+    let meridian = Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[0., FRAC_PI_2], [0., -FRAC_PI_2]],
+    };
+    // u from 1 up to about 1.05 and back, its middle control point at u = 6
+    let arc = Curve2::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[1., -off, 1.], [0.06, 0., 0.01], [1., off, 1.]],
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let part = |edge: u32, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward: true,
+        tolerance: 4e-5,
+        given: Some(given),
+    };
+    let face_box = [[0., 1.1], [-FRAC_PI_2, FRAC_PI_2]];
+    for l in [
+        vec![part(0, &meridian), part(1, &arc)],
+        vec![part(1, &arc), part(0, &meridian)],
+    ] {
+        let loops = std::slice::from_ref(&l);
+        let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+        for (use_, pc) in l.iter().zip(pcs) {
+            let want = if use_.edge == 0 { 0. } else { 1. };
+            let u = eval(pc, 0.).unwrap()[0];
+            assert!(
+                (u - want).abs() < 1e-9,
+                "edge {} starts at u = {u}, not {want}",
+                use_.edge
+            );
+        }
+        let (_, area) = walk(&l, pcs);
+        assert!(area > 0., "area {area}");
+    }
+}

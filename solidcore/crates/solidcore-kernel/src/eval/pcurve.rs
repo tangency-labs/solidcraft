@@ -1390,6 +1390,10 @@ struct On {
     face: Option<[[f64; 2]; 2]>,
 }
 
+/// One way to place a loop's trims by whole periods ([`On::close`]): how badly it fits the face's
+/// box, whether it turns the right way, its moves beside the pole and at it, and the offsets.
+type Placed = (u64, bool, [usize; 2], Vec<f64>);
+
 impl On {
     fn new(s: &Surface) -> Result<Self> {
         let flat = flat_patch(s);
@@ -1804,7 +1808,7 @@ impl On {
     /// normal) by more than rounding are taken, else the nearest. A seam used twice from pole to
     /// pole thus encloses its face, never nothing. Where only the use before a junction ends at
     /// the pole and the next starts beside it, the parameter of the next is known, so a move
-    /// there is taken only for a better fit or turn.
+    /// there is taken only where the loop turns clockwise without one, to turn it round.
     fn close(&self, uses: &mut [(Curve2, bool)], tol: f64) -> Result<()> {
         let n = uses.len();
         let mut ends = Vec::new();
@@ -1864,7 +1868,11 @@ impl On {
                 free.retain(|&(_, starts_there)| starts_there);
             }
             // After each later pole one period less, none or more: the right turn, then the
-            // fewest moves, those of uses that start beside the pole counted first.
+            // fewest moves. A use that starts beside the pole has its own parameter: its offset
+            // stays where continuity puts it, unless the loop then has the wrong turn and a move
+            // there gives the right one with no worse fit. The fit alone doesn't decide it: it
+            // measures a trim by its control points, and a rational trim's can lie far outside
+            // the face's box though the trim is in it.
             if !free.is_empty() && free.len() <= 6 {
                 // Less than this is rounding: a loop that encloses nothing (a seam's two uses
                 // on one line) has no turn, whatever the sign of its area.
@@ -1902,7 +1910,8 @@ impl On {
                         ((b - a - width).abs() / period * 1e6).round() as u64
                     }
                 };
-                let mut best: Option<(u64, bool, [usize; 2], Vec<f64>)> = None;
+                // the best with no move beside the pole, and the best with one
+                let mut best: [Option<Placed>; 2] = [None, None];
                 for combo in 0..3usize.pow(free.len() as u32) {
                     let (mut code, mut moved, mut add) = (combo, [0, 0], 0.0);
                     let mut extra = shift.clone();
@@ -1920,13 +1929,26 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
-                    if best.as_ref().is_none_or(|(f, r, m, _)| {
+                    let [kept, turned] = &mut best;
+                    let slot = if moved[0] == 0 {
+                        kept
+                    } else if right {
+                        turned
+                    } else {
+                        continue;
+                    };
+                    if slot.as_ref().is_none_or(|(f, r, m, _)| {
                         fit < *f || (fit == *f && ((right && !r) || (right == *r && moved < *m)))
                     }) {
-                        best = Some((fit, right, moved, extra));
+                        *slot = Some((fit, right, moved, extra));
                     }
                 }
-                if let Some((_, _, _, extra)) = best {
+                let [kept, turned] = best;
+                let turned = turned.filter(|(fit, ..)| {
+                    kept.as_ref()
+                        .is_none_or(|(kept_fit, right, ..)| !right && fit <= kept_fit)
+                });
+                if let Some((_, _, _, extra)) = turned.or(kept) {
                     shift = extra;
                 }
             }
