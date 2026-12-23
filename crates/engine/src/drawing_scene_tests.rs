@@ -4570,7 +4570,7 @@ fn a_sketch_line_gives_way_to_text_and_the_later_sketch_wins() {
     let drawn = sketches.map(|object| object_at(object, ObjectKind::Sketch, [0.0, 50.0], [100.0, 50.0]));
     let over = |kind: ObjectKind| {
         let objects = [object_at(1, kind, [40.0, 45.0], [60.0, 55.0]), drawn[0], drawn[1]];
-        pick(d, &scene, &objects, Vec2::new(50.0, 50.0), 1.0).map(|hit| hit.object)
+        pick(d, &scene, &objects, &[], Vec2::new(50.0, 50.0), 1.0).map(|hit| hit.object)
     };
     for kind in [ObjectKind::View, ObjectKind::Dimension, ObjectKind::CentreLine, ObjectKind::SheetImage, ObjectKind::TitleBlock] {
         assert_eq!(over(kind), Some(sketches[1]), "{kind:?}");
@@ -8658,8 +8658,8 @@ fn sheet_fill_paints_between_views_and_sketches_in_physical_paper_coordinates() 
 
 /// Sheet sketches, a view's sketch and fills are sheet objects (#19046). Each box is round what it
 /// draws where the sheet draws it: a view's sketch through its view's frame, to the view's centre, and
-/// each is listed where its group paints. Until the sheet page acts on them, `hit` passes them over,
-/// so a click on a view's sketch still finds the view under it. The sketch an object names, a fill's
+/// each is listed where its group paints. By their boxes alone `hit` passes them over; [`pick`] takes
+/// them by their lines and regions. The sketch an object names, a fill's
 /// own for a fill, opens for editing with its owner, as a double-click on it will.
 #[test]
 fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_under_them() {
@@ -8696,7 +8696,7 @@ fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_
     assert!((line.size().x.hypot(line.size().y) - 25.0).abs() < 1e-9, "{line:?}");
     let hit_at = |p: Vec2| hit(&shown.objects, p, 0.5).map(|h| (h.object, h.kind));
     assert_eq!(hit_at(line.center()), Some((front, ObjectKind::View)), "a click on the view's sketch finds the view");
-    assert!(hit_at(Vec2::new(35.0, 20.0)).is_none_or(|h| h.1 != ObjectKind::Fill), "the fill isn't hit yet");
+    assert!(hit_at(Vec2::new(35.0, 20.0)).is_none_or(|h| h.1 != ObjectKind::Fill), "no fill by its box");
     assert!(hit_at(Vec2::new(18.0, 12.0)).is_none_or(|h| h.1 != ObjectKind::Sketch), "nor the sheet's sketch");
     let view_box = object(front, ObjectKind::View).boundary_mm.unwrap();
     assert_eq!(hit_at(view_box.center()), Some((front, ObjectKind::View)), "the view elsewhere");
@@ -8765,11 +8765,10 @@ fn a_fill_pick_takes_the_innermost_profile_under_the_point_and_searches_once() {
 
 /// A fill pick refuses, in the engine's own words, where no fill can go: off every closed profile
 /// (beside an open corner, far away, at a point that isn't a number), in a region whose edges are
-/// pieces of curves, in a view's sketch and in no sketch. A view's sketch is refused by
-/// `drawing.sketch.fill` in the same words.
+/// pieces of curves, and in no sketch.
 #[test]
-fn a_fill_pick_refuses_open_profiles_crossing_curves_view_sketches_and_hostile_points() {
-    let (mut s, sheet, [front, _]) = front_and_top();
+fn a_fill_pick_refuses_open_profiles_crossing_curves_and_hostile_points() {
+    let (mut s, sheet, _) = front_and_top();
     let sketch = ring_disc_and_corner(&mut s, sheet);
     let why = |s: &mut Session, sketch: u64, p: Vec2| fill_profile_at(s, sketch, p).unwrap_err().to_string();
     for p in [Vec2::new(75.0, 15.0), Vec2::new(300.0, 30.0), Vec2::new(f64::NAN, 20.0), Vec2::new(f64::INFINITY, 0.0)] {
@@ -8784,18 +8783,95 @@ fn a_fill_pick_refuses_open_profiles_crossing_curves_view_sketches_and_hostile_p
     let choices = &listed["fill_profiles"];
     assert!(choices["boundaries"].as_array().unwrap().is_empty() && choices["uncertified"].as_u64() > Some(0), "{listed}");
     assert_eq!(why(&mut s, crossed, Vec2::new(120.0, 265.0)), UNCERTIFIED_FILL_REGION, "never the rectangle round it");
+    assert!(fill_profile_at(&mut s, sheet, Vec2::new(20.0, 15.0)).is_err(), "a sheet is no sketch");
+}
+
+/// A fill on a view's sketch: the ring between a 40 x 20 rectangle and a circle of radius 5, picked in
+/// the sketch's own millimetres. The view at 1:2 paints it at a quarter of its area, where the sketch
+/// is. The hatch's spacing and pen are paper sizes, the same once the view is 1:1; moving the view
+/// draws nothing again.
+#[test]
+fn a_fill_on_a_views_sketch_follows_the_view_with_its_hatch_in_paper_sizes() {
+    use crate::schema::drawing_fill::Boundary;
+    let (mut s, sheet, [front, _]) = front_and_top();
     let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
-    let on_view = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[20,10],"radius":5}));
     run(&mut s, "sketch.finish", json!({}));
-    let words = "not supported yet: a fill on a view sketch";
-    assert_eq!(why(&mut s, on_view, Vec2::new(5.0, 5.0)), words);
-    let boundary = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(on_view)}))["fill_profiles"]["boundaries"][0].clone();
-    let before = s.doc.clone();
-    let refused = s.execute("drawing.sketch.fill", &json!({"sketch":ids::encode(on_view),"boundary":boundary,"paint":{"kind":"solid"}}));
-    assert!(refused.unwrap_err().to_string().contains(words));
-    assert!(Arc::ptr_eq(&before, &s.doc));
-    assert_eq!(why(&mut s, sheet, Vec2::new(20.0, 15.0)), "owning sheet sketch does not exist");
+    let ring = fill_profile_at(&mut s, sketch, Vec2::new(3.0, 3.0)).unwrap();
+    let area = 800.0 - std::f64::consts::PI * 25.0;
+    assert!((ring.region.area() - area).abs() < 1e-6, "{}", ring.region.area());
+    let boundary = serde_json::to_value(Boundary::from(ring.boundary)).unwrap();
+    let fill = w38d_create_fill(&mut s, sketch, &boundary, json!({"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25}));
+    assert!(s.drawing("test").unwrap().sheet_fill(fill).unwrap().on_view);
+    // How far apart the hatch's lines are, and the pens they are drawn with.
+    let hatch = |shown: &SheetScene| {
+        let group = shown.scene.groups.iter().find(|group| group.object == fill && group.kind == ObjectKind::Fill).unwrap();
+        let mut across = Vec::new();
+        for item in &group.items {
+            let Item::Stroke { path, width_mm, .. } = item else { panic!("a line hatch draws only lines") };
+            assert_eq!(*width_mm, 0.25);
+            let at = path[0].start();
+            across.push((at.y - at.x) / std::f64::consts::SQRT_2);
+        }
+        across.sort_by(f64::total_cmp);
+        across.windows(2).map(|two| two[1] - two[0]).filter(|gap| *gap > 1e-6).fold(f64::INFINITY, f64::min)
+    };
+    let origin = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        s.drawing_scenes.views[&front].drawn.frame.unwrap().paper_map().apply(Vec2::ZERO) + d.view_centre(front).unwrap()
+    };
+    let half = settled(&mut s, sheet);
+    assert_eq!(half.fills[0].status, FillStatus::Drawn);
+    assert!((half.fills[0].region.as_ref().unwrap().area() - area / 4.0).abs() < 1e-6);
+    let painted = half.objects.iter().find(|o| o.object == fill && o.kind == ObjectKind::Fill).unwrap().bounds_mm;
+    let place = Aabb2 { min: origin(&s), max: origin(&s) + Vec2::new(20.0, 10.0) };
+    assert!(place.min.dist(painted.min) < 0.5 && place.max.dist(painted.max) < 0.5, "{painted:?} at {place:?}");
+    let spacing = hatch(&half);
+    let solves = s.drawing_scenes.fill_solves;
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"place":{"at":[200,150]}}}));
+    let moved = extract(&mut s, sheet).unwrap();
+    assert!(moved.stale_fills.is_empty(), "a moved view only moves its fill");
+    assert_eq!(s.drawing_scenes.fill_solves, solves);
+    let to = moved.objects.iter().find(|o| o.object == fill && o.kind == ObjectKind::Fill).unwrap().bounds_mm;
+    assert!((to.min - painted.min).dist(Vec2::new(50.0, 0.0)) < 1e-9, "{painted:?} to {to:?}");
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"scale":"1:1"}}));
+    let full = settled(&mut s, sheet);
+    assert!(full.stale_fills.is_empty());
+    assert!((full.fills[0].region.as_ref().unwrap().area() - area).abs() < 1e-6, "the fill follows its view's scale");
+    assert!((hatch(&full) - spacing).abs() < 1e-9, "the hatch keeps its spacing: {spacing} to {}", hatch(&full));
+    assert_eq!(bytes(&full.scene), bytes(&built(&s, sheet).scene), "the page's sheet is the one an export builds");
+}
+
+/// A click takes a fill where it is painted: not in its hole, where the view under it is, nor on its
+/// sketch's line, which is the sketch. The smaller of a fill and the view it is on wins.
+#[test]
+fn a_click_takes_a_fill_only_where_it_is_painted() {
+    use crate::schema::drawing_fill::Boundary;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[20,10],"radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ring = fill_profile_at(&mut s, sketch, Vec2::new(3.0, 3.0)).unwrap();
+    let boundary = serde_json::to_value(Boundary::from(ring.boundary)).unwrap();
+    let fill = w38d_create_fill(&mut s, sketch, &boundary, json!({"kind":"solid"}));
+    let shown = settled(&mut s, sheet);
+    let d = s.drawing("test").unwrap().clone();
+    let origin = s.drawing_scenes.views[&front].drawn.frame.unwrap().paper_map().apply(Vec2::ZERO) + d.view_centre(front).unwrap();
+    // Sketch millimetres are half on paper.
+    let at = |x: f64, y: f64| {
+        let p = origin + Vec2::new(x, y) * 0.5;
+        pick(&d, &shown.scene, &shown.objects, &shown.fills, p, 0.2).map(|hit| (hit.object, hit.kind))
+    };
+    assert_eq!(at(3.0, 3.0), Some((fill, ObjectKind::Fill)));
+    assert_eq!(at(20.0, 10.0), Some((front, ObjectKind::View)), "the hole is not the fill");
+    assert_eq!(at(25.0, 10.0), Some((sketch, ObjectKind::Sketch)), "its line is the sketch");
+    assert_eq!(at(70.0, 10.0), Some((front, ObjectKind::View)), "beside it");
+    let told = run(&mut s, "drawing.scene.hit", json!({"sheet":ids::encode(sheet),"point_mm":[origin.x + 1.5, origin.y + 1.5],"band_mm":0.2}));
+    assert_eq!(told["hit"]["object"], ids::encode(fill), "{told}");
 }
 
 #[test]

@@ -1,8 +1,14 @@
 # Fills and hatch patterns on a sheet
 
-A fill belongs to one saved sheet sketch. It keeps the identities of its complete
-outer boundary and every hole. It uses paper XY millimetres from the sheet's
-lower-left corner, independently of display units and view scale.
+A fill belongs to one saved sketch of a sheet or of a view. It keeps the identities
+of its complete outer boundary and every hole. On a sheet's sketch it uses paper XY
+millimetres from the sheet's lower-left corner, independently of display units.
+
+On a view's sketch it uses the model's millimetres, as the sketch does, up to 100 m
+from the sketch's origin. The fill moves, scales and turns with its view. Its
+pattern does not: the spacing, the angle and the pen are paper sizes, so a hatch
+looks the same on a view at 1:1 and one at 1:10. While the view isn't drawn, the
+fill isn't either, and says so.
 
 These commands extend the [sheet-sketch receiver](drawing-sheet-sketches.md).
 They use the open drawing's history; they do not create or evaluate model features.
@@ -17,13 +23,12 @@ Call `drawing.fill.profiles` with its exact encoded sketch ID. Its
 An incomplete profile search refuses the inspection instead of offering guesses.
 
 A Fill tool picks by a point instead. The engine's `fill_profile_at` takes the
-innermost closed profile under a paper point: in a ring between a rectangle and
-a circle, the ring, not the rectangle round it. It answers with the same
+innermost closed profile under a point, in the sketch's own millimetres: in a ring
+between a rectangle and a circle, the ring, not the rectangle round it. It answers with the same
 complete boundary. It refuses with "No closed region here." where no closed
 profile holds the point, and names a region whose edges are only pieces of
-curves. A view's sketch holds no fill yet, and is refused in the same words as
-`drawing.sketch.fill` uses. The sketch is searched once and kept until an edit
-changes it, so the tool may ask on every pointer move.
+curves. The sketch is searched once and kept until an edit changes it, so the tool
+may ask on every pointer move.
 
 Copy one complete boundary into `drawing.sketch.fill`. For example, replace the
 IDs and boundary below with values returned by inspection:

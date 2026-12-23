@@ -2265,7 +2265,14 @@ fn w38d_record_fixture(hole: bool) -> (crate::Document, u64, crate::WholeProfile
         .boundary;
     let region = drawing.sheet_fill_region(&doc, 41, &boundary).unwrap();
     drawing.patterns.push(Arc::new(PatternSnapshot { id: 71, pattern: crate::drawing::hatch::Pattern::lines_45() }));
-    drawing.fills.push(Arc::new(SketchFill { id: 70, sketch: 41, boundary: boundary.clone(), paint: FillPaint::Solid, last_region: region }));
+    drawing.fills.push(Arc::new(SketchFill {
+        id: 70,
+        sketch: 41,
+        boundary: boundary.clone(),
+        paint: FillPaint::Solid,
+        last_region: region,
+        on_view: false,
+    }));
     drawing.validate().unwrap();
     doc.put_drawing(Arc::new(drawing));
     (doc, id, boundary)
@@ -2347,18 +2354,23 @@ fn a_templates_format_brings_its_fills_and_compares_in_any_order() {
     assert_eq!((again.fills.len(), again.patterns.len()), (3, 1), "the old fills go, and the pattern is the one it has");
 }
 
-/// A fill's region is in its sketch's units and goes on paper as it is. A view sketch's are model
-/// millimetres in its view, so a fill on one is refused until fills are placed through their view.
+/// A fill on a view's sketch says so in the file, so a version without them keeps it aside rather
+/// than refuse the drawing. One on a sheet's own sketch is saved as it always was, and a fill that
+/// says otherwise than its sketch is refused.
 #[test]
-fn a_fill_on_a_view_sketch_is_refused_until_fills_go_through_their_view() {
+fn a_fill_says_when_its_sketch_is_a_views() {
     let (doc, id, _) = w38d_record_fixture(false);
     let mut drawing = (**doc.drawing(id).unwrap()).clone();
+    assert!(file(&drawing)["fills"][0].get("on_view").is_none());
     let (view, _) = iso_view(&drawing);
     Arc::make_mut(&mut drawing.sketches[0]).owner = Owner::View(view);
     let why = drawing.validate().unwrap_err().to_string();
-    assert!(why.contains("not supported yet: a fill on a view sketch"), "{why}");
-    drawing.fills.clear();
+    assert!(why.contains("it says it is on a view when its sketch isn't, or the reverse"), "{why}");
+    Arc::make_mut(&mut drawing.fills[0]).on_view = true;
     drawing.validate().unwrap();
+    let value = file(&drawing);
+    assert_eq!(value["fills"][0]["on_view"], true);
+    assert_eq!(read(&value).unwrap().fills, drawing.fills);
 }
 
 #[test]

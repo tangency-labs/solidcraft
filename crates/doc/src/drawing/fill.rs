@@ -57,9 +57,14 @@ pub struct SketchFill {
     pub sketch: u64,
     pub boundary: WholeProfileBoundary,
     pub paint: FillPaint,
-    /// Last complete admitted region, retained across loss and save/reopen.
-    /// Its validity is checked independently of the live source association.
+    /// Last complete admitted region, retained across loss and save/reopen, in its sketch's own
+    /// millimetres. Its validity is checked independently of the live source association.
     pub last_region: Region2,
+    /// Its sketch is a view's, so the region is in the model's millimetres and its view puts it on
+    /// paper. Saved so that a version without fills on views keeps the fill aside unread, rather
+    /// than refuse the whole drawing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_view: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +88,7 @@ pub struct ResolvedSketchFill {
     pub sheet: u64,
     pub id: u64,
     pub sketch: u64,
+    /// In its sketch's own millimetres: paper's, or the model's for a view's sketch.
     pub region: Region2,
     pub paint: FillPaint,
     pub status: FillRegionStatus,
@@ -266,9 +272,10 @@ pub(super) fn check_drawing(drawing: &Drawing) -> Result<()> {
         pattern.pattern.validate().map_err(|e| invalid(format!("pattern {}: {e}", ids::encode(pattern.id))))?;
     }
     for fill in &drawing.fills {
-        if let Some(why) = drawing.fill_refusal(fill.sketch) {
-            return Err(DocError::Invalid(named(drawing, fill, why)));
-        }
+        let owner = drawing.sheet_sketch(fill.sketch).map(|sketch| sketch.owner);
+        require(owner.is_some(), || named(drawing, fill, "owning sheet sketch does not exist"))?;
+        let on_view = matches!(owner, Some(Owner::View(_)));
+        require(fill.on_view == on_view, || named(drawing, fill, "it says it is on a view when its sketch isn't, or the reverse"))?;
         crate::profile_refs::validate_whole(std::slice::from_ref(&fill.boundary))?;
         check_region(&fill.last_region).map_err(|e| invalid(named(drawing, fill, e)))?;
         if let FillPaint::Hatch { pattern, pen_width_mm } = &fill.paint {
@@ -368,17 +375,6 @@ impl Drawing {
         }
         let uncertified = certified.iter().filter(|at| at.is_none()).count();
         Ok(SheetFillProfiles { profiles, uncertified, searched, certified })
-    }
-
-    /// Why sketch `sketch` can hold no fill, or None when it can: the one rule every fill keeps
-    /// (`check_drawing`) and a fill pick asks before it searches.
-    pub fn fill_refusal(&self, sketch: u64) -> Option<&'static str> {
-        match self.sheet_sketch(sketch).map(|record| record.owner) {
-            None => Some("owning sheet sketch does not exist"),
-            // Its region would go on paper unscaled and unplaced: model millimetres, not paper.
-            Some(Owner::View(_)) => Some("not supported yet: a fill on a view sketch"),
-            Some(Owner::Sheet(_)) => None,
-        }
     }
 
     pub fn sheet_fill_region(&self, design: &Document, sketch: u64, boundary: &WholeProfileBoundary) -> Result<Region2> {

@@ -769,7 +769,7 @@ fn piece_segs(piece: &PlanarPiece, exact: bool) -> Option<Vec<Seg2>> {
 
 /// `region` through the paper map `map`, flattening any arc whose centre or radius lies past the
 /// paper scene's coordinate bound into chords (#34580).
-fn similar(region: &Region2, map: &Similarity2) -> Region2 {
+pub(crate) fn similar(region: &Region2, map: &Similarity2) -> Region2 {
     let ring = |l: &Loop2| Loop2 {
         segs: l
             .segs

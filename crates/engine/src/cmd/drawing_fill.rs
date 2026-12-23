@@ -18,7 +18,7 @@ use crate::{Result, Session};
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.sketch.fill", "Fill Sheet Sketch", crate::checked!("drawing.sketch.fill", create)).begins_edit()
         .in_drawing().doc_only().icon("sketch").contract(&contract::CREATE).output(output_schema_for::<contract::Readings>)
-        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid}, {kind: hatch, pattern: exact pattern id, pen_width_mm} or {kind: builtin_hatch, pattern: lines_45|cross_hatch, pen_width_mm}, which imports that built-in as a new pattern snapshot. Saves one fill in paper millimetres, with its new snapshot, in one drawing undo step."),
+        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid}, {kind: hatch, pattern: exact pattern id, pen_width_mm} or {kind: builtin_hatch, pattern: lines_45|cross_hatch, pen_width_mm}, which imports that built-in as a new pattern snapshot. Saves one fill, with its new snapshot, in one drawing undo step. On a view's sketch the fill follows the view's place, scale and turn; the pattern's spacing and the pen stay paper millimetres."),
     CommandSpec::new("drawing.fill.edit", "Edit Sheet Fill", crate::checked!("drawing.fill.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .in_drawing().doc_only().icon("sketch").contract(&contract::EDIT).output(output_schema_for::<contract::Readings>)
         .params("fill: exact fill id; boundary?, paint?: replacements. A replacement boundary must match one complete current profile. Unchanged edits add no undo step."),
@@ -82,6 +82,10 @@ fn admit_paint(drawing: &Drawing, id: u64, region: Region2, cmd: &str) -> Result
     let fill = drawing.sheet_fill(id).ok_or_else(|| bad(cmd, "the fill disappeared before paint admission"))?;
     let record = drawing.sheet_sketch(fill.sketch).ok_or_else(|| bad(cmd, "the owning sheet sketch disappeared"))?;
     let sheet = drawing.sketch_sheet(record).ok_or_else(|| bad(cmd, "the owning sheet sketch's owner disappeared"))?;
+    let region = match record.owner.view() {
+        Some(view) => crate::drawing_scene::fill::sized(drawing, view, &region).map_err(|why| bad(cmd, why))?,
+        None => region,
+    };
     let resolved = ResolvedSketchFill {
         drawing: drawing.id,
         sheet,
@@ -127,7 +131,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             drawing.patterns.push(snapshot);
             drawing.patterns.sort_by_key(|record| record.id);
         }
-        drawing.fills.push(Arc::new(SketchFill { id: fill, sketch, boundary, paint, last_region }));
+        let on_view = drawing.sheet_sketch(sketch).is_some_and(|record| record.owner.view().is_some());
+        drawing.fills.push(Arc::new(SketchFill { id: fill, sketch, boundary, paint, last_region, on_view }));
         drawing.fills.sort_by_key(|record| record.id);
         admit_paint(drawing, fill, region, cmd)
     })?;

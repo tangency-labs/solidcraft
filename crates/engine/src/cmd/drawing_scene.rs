@@ -119,7 +119,7 @@ fn hit(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.drawing(HIT)?.clone();
     let sheet = crate::drawing_scene::sheet_id(&d, &request.sheet, HIT)?;
     let built = crate::drawing_scene::as_shown(s, &d, sheet)?;
-    let found = crate::drawing_scene::pick(&d, &built.scene, &built.objects, request.point_mm.0, request.band_mm);
+    let found = crate::drawing_scene::pick(&d, &built.scene, &built.objects, &built.fills, request.point_mm.0, request.band_mm);
     let hit = found.map(|h| HitResult { object: ids::encode(h.object), kind: h.kind, on_edge: h.on_edge });
     serde_json::to_value(SheetHitResult { hit, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }

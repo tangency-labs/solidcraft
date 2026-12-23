@@ -420,6 +420,8 @@ pub struct FillState {
     pub fill: u64,
     pub sketch: u64,
     pub status: FillStatus,
+    /// The region it paints, on paper; none when it isn't drawn.
+    pub region: Option<Region2>,
 }
 
 /// One sheet drawn at once ([`build`]).
@@ -559,6 +561,11 @@ pub struct Hit {
 /// A point or a band that isn't a finite number, or a band below 0, hits nothing. One pass over the
 /// objects, cheap enough for every hover.
 pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
+    boxed_hit(objects, point_mm, band_mm).map(|(_, hit)| hit)
+}
+
+/// [`hit`], with the area of the box it is by.
+fn boxed_hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<(f64, Hit)> {
     if !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
         return None;
     }
@@ -577,17 +584,31 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
             found = Some((area, Hit { object: object.object, kind: object.kind, on_edge }));
         }
     }
-    found.map(|(_, hit)| hit)
+    found
 }
 
 /// What a click at `point_mm` takes on a sheet of `d` drawn as `scene`: a sketch by its lines, within
-/// `band_mm`, else what [`hit`] finds. A line gives way to text and tables drawn there, never to the
-/// box round a view, a dimension or a picture, so a sketch over a view can be picked and the view
-/// inside it still can. Only the sketches whose box holds the point have their lines measured.
-pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
-    let boxed = hit(objects, point_mm, band_mm);
+/// `band_mm`, else the smaller of the fill painted there and what [`hit`] finds. A line gives way to
+/// text and tables drawn there, never to the box round a view, a dimension or a picture, so a sketch
+/// over a view can be picked and the view inside it still can. A fill is only where its region of
+/// `fills` is, so the hole in one is not it. Only the sketches and fills whose box holds the point
+/// have their lines and regions measured.
+pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], fills: &[FillState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
+    let sized = boxed_hit(objects, point_mm, band_mm);
+    let boxed = sized.map(|(_, hit)| hit);
     if !boxed.is_none_or(|hit| gives_way_to_lines(hit.kind)) || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
         return boxed;
+    }
+    let mut smallest = sized.map(|(area, _)| area);
+    let mut under = boxed;
+    for object in objects.iter().filter(|o| o.kind == ObjectKind::Fill && o.bounds_mm.contains(point_mm) && d.has_object(o.object)) {
+        let Some(region) = fills.iter().find(|fill| fill.fill == object.object).and_then(|fill| fill.region.as_ref()) else { continue };
+        let area = object.bounds_mm.size().x * object.bounds_mm.size().y;
+        // `<=`: of two the same size, the one painted later is on top.
+        if smallest.is_none_or(|smallest| area <= smallest) && region.contains(point_mm) {
+            smallest = Some(area);
+            under = Some(Hit { object: object.object, kind: ObjectKind::Fill, on_edge: false });
+        }
     }
     let mut found: Option<(f64, u64)> = None;
     for object in objects.iter().filter(|o| o.kind == ObjectKind::Sketch && o.bounds_mm.inflated(band_mm).contains(point_mm)) {
@@ -602,7 +623,7 @@ pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], point_mm: Vec2,
             found = Some((distance, object.object));
         }
     }
-    found.map(|(_, object)| Hit { object, kind: ObjectKind::Sketch, on_edge: true }).or(boxed)
+    found.map(|(_, object)| Hit { object, kind: ObjectKind::Sketch, on_edge: true }).or(under)
 }
 
 /// Whether the box of an object of `kind` is mostly empty paper, a picture or the model's lines, so
@@ -1182,11 +1203,15 @@ fn built_sheet(
     let records = sketches_on(drawing, sheet);
     let sketched = records.iter().map(|record| (record.id, draw_sketch(s, drawing, record)));
     let fills = fills_on(drawing, sheet);
+    let frames: BTreeMap<u64, ViewFrame> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let mut regions = BTreeMap::new();
     for record in &fills {
         regions.entry(record.sketch).or_insert_with(|| drawing.resolve_sheet_fill_regions(&s.doc, record.sketch).map_err(|e| e.to_string()));
     }
-    let filled = fills.iter().map(|record| (record.id, draw_fill(drawing, record, regions.get(&record.sketch))));
+    let filled = fills.iter().map(|record| {
+        let place = FillPlace::of(drawing, record, |view| frames.get(&view).copied());
+        (record.id, draw_fill(drawing, record, regions.get(&record.sketch), place))
+    });
     assembly.add_fills(filled);
     assembly.add_sketches(sketched, |view| view_turn(drawing, view));
     assembly.add_symbols(&symbols_on(drawing, sheet), &texts);
@@ -1504,30 +1529,59 @@ pub fn sketch_world(s: &Session, drawing: u64, sketch: u64) -> Arc<ModelState> {
 #[derive(Clone, Debug)]
 struct DrawnFill {
     sketch: u64,
-    group: Option<Group>,
+    /// Its paint and the region it covers, on paper; a view's about its view's centre, as the view's
+    /// lines are.
+    painted: Option<(Group, Region2)>,
     status: FillStatus,
+    /// The view its sketch is on, and where that put it.
+    place: Option<FillPlace>,
+}
+
+/// Where a fill on a view's sketch goes: its view, and the sketch's place about the view's centre
+/// ([`sketch::placement`]), none while the view isn't drawn. It changes with the view's scale, turn
+/// and lines, and a hatch is laid in it, so the fill is then drawn again; moving the view only moves
+/// the paint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FillPlace {
+    view: u64,
+    map: Option<Similarity2>,
+}
+
+impl FillPlace {
+    /// None for a fill on a sheet's own sketch, which is on paper as it is.
+    fn of(d: &Drawing, fill: &SketchFill, frame: impl Fn(u64) -> Option<ViewFrame>) -> Option<FillPlace> {
+        let view = d.sheet_sketch(fill.sketch)?.owner.view()?;
+        Some(FillPlace { view, map: frame(view).and_then(|frame| sketch::placement(&frame, view_turn(d, view), Vec2::ZERO).ok()) })
+    }
 }
 
 type FillRegions = std::result::Result<Vec<ResolvedSketchFill>, String>;
 
-fn draw_fill(drawing: &Drawing, record: &SketchFill, regions: Option<&FillRegions>) -> DrawnFill {
+fn draw_fill(drawing: &Drawing, record: &SketchFill, regions: Option<&FillRegions>, place: Option<FillPlace>) -> DrawnFill {
     let result = regions
         .ok_or_else(|| "fill region result is absent".to_string())
         .and_then(|regions| regions.as_ref().map_err(Clone::clone))
         .and_then(|regions| regions.iter().find(|region| region.id == record.id).ok_or_else(|| "selected fill result is absent".to_string()))
-        .and_then(|resolved| fill::paper_group(drawing, resolved).map(|group| (group, &resolved.status)).map_err(reason));
+        .and_then(|resolved| match place {
+            None => Ok(resolved.clone()),
+            Some(FillPlace { map: Some(map), .. }) => Ok(fill::on_paper(resolved, &map)),
+            Some(FillPlace { map: None, .. }) => Err(NOT_DRAWN.to_string()),
+        })
+        .and_then(|resolved| fill::paper_group(drawing, &resolved).map(|group| (group, resolved)).map_err(reason));
     match result {
-        Ok((group, status)) => DrawnFill {
+        Ok((group, resolved)) => DrawnFill {
             sketch: record.sketch,
-            group: Some(group),
-            status: match status {
+            painted: Some((group, resolved.region)),
+            status: match resolved.status {
                 FillRegionStatus::Current => FillStatus::Drawn,
-                FillRegionStatus::LostBoundary(why) => FillStatus::LostBoundary(why.clone()),
+                FillRegionStatus::LostBoundary(why) => FillStatus::LostBoundary(why),
             },
+            place,
         },
         Err(why) => DrawnFill {
             sketch: record.sketch,
-            group: None,
+            painted: None,
+            place,
             status: FillStatus::Failed(format!(
                 "drawing {} sketch {} fill {}: {why}",
                 ids::encode(drawing.id),
@@ -3290,16 +3344,28 @@ impl Assembly {
         states
     }
 
-    /// Adds physical fill paint before sketch strokes, through the same whole-sheet admission. Each
-    /// fill drawn is a sheet object round its paint, so [`hit`] finds it (a fill is the sheet's:
-    /// one on a view's sketch is refused).
+    /// Adds physical fill paint before sketch strokes, through the same whole-sheet admission: a
+    /// sheet's as it is, a view's to its view's centre, in its view's band. Each fill drawn is a sheet
+    /// object round its paint.
     fn add_fills<F: Borrow<DrawnFill>>(&mut self, fills: impl Iterator<Item = (u64, F)>) {
         for (fill, drawn) in fills {
             let drawn = drawn.borrow();
             let mut status = drawn.status.clone();
-            if let Some(group) = &drawn.group {
-                match self.admit(group, &[], DrawnFor::Sheet, || group.clone()) {
-                    Ok(bounds_mm) => self.objects.extend(SheetObject::on_paper(fill, group.kind, bounds_mm, None).map(banded(DrawnFor::Sheet))),
+            let mut region = None;
+            if let Some((group, painted)) = &drawn.painted {
+                let (of, centre) = match drawn.place {
+                    None => (DrawnFor::Sheet, Some(Vec2::ZERO)),
+                    Some(place) => (DrawnFor::View, self.placed.get(&place.view).map(|(_, centre)| *centre)),
+                };
+                let admitted = match centre {
+                    None => Err(LeftOut::Invalid(NOT_DRAWN.into())),
+                    Some(centre) => self.admit(group, &[], of, || moved(group, centre)).map(|bounds_mm| (bounds_mm, centre)),
+                };
+                match admitted {
+                    Ok((bounds_mm, centre)) => {
+                        self.objects.extend(SheetObject::on_paper(fill, group.kind, bounds_mm, None).map(banded(of)));
+                        region = Similarity2::new(1.0, 0.0, centre).map(|to| crate::drawing_view::similar(painted, &to));
+                    }
                     Err(LeftOut::TooManyRecords) => {
                         status =
                             FillStatus::Failed(format!("fill {}: with its paint the sheet exceeds {MAX_RECORDS} paper records", ids::encode(fill)));
@@ -3307,7 +3373,7 @@ impl Assembly {
                     Err(LeftOut::Invalid(error)) => status = FillStatus::Failed(format!("fill {}: {error}", ids::encode(fill))),
                 }
             }
-            self.fills.push(FillState { fill, sketch: drawn.sketch, status });
+            self.fills.push(FillState { fill, sketch: drawn.sketch, status, region });
         }
     }
 
@@ -4558,8 +4624,15 @@ impl Cache {
         self.sketches.get(&id).is_some_and(|e| Arc::ptr_eq(&e.source, source) && Arc::ptr_eq(&e.context, context))
     }
 
-    fn fresh_fill(&self, id: u64, source: &Arc<SourceInputs>, context: &Arc<SketchContext>) -> bool {
-        self.fills.get(&id).is_some_and(|entry| Arc::ptr_eq(&entry.source, source) && Arc::ptr_eq(&entry.context, context))
+    fn fresh_fill(&self, d: &Drawing, fill: &SketchFill, source: &Arc<SourceInputs>, context: &Arc<SketchContext>) -> bool {
+        self.fills.get(&fill.id).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.source, source) && Arc::ptr_eq(&entry.context, context) && entry.drawn.place == self.fill_place(d, fill)
+        })
+    }
+
+    /// Where `fill` goes with its view as it was last drawn ([`FillPlace`]).
+    fn fill_place(&self, d: &Drawing, fill: &SketchFill) -> Option<FillPlace> {
+        FillPlace::of(d, fill, |view| self.views.get(&view)?.drawn.frame)
     }
 
     fn sketch_inputs(&mut self, doc: &Arc<Document>, drawing: &Arc<Drawing>) -> (Arc<SourceInputs>, Arc<SketchContext>) {
@@ -4787,7 +4860,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let stale_sketches = sketches.iter().filter(|record| !cache.fresh_sketch(record.id, &source, &context)).map(|record| record.id).collect();
     let kept: BTreeSet<u64> = d.sketches.iter().map(|record| record.id).collect();
     cache.sketches.retain(|id, _| kept.contains(id));
-    let stale_fills = fills.iter().filter(|fill| !cache.fresh_fill(fill.id, &source, &context)).map(|fill| fill.id).collect();
+    let stale_fills = fills.iter().filter(|fill| !cache.fresh_fill(&d, fill, &source, &context)).map(|fill| fill.id).collect();
     let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.id).collect();
     cache.fills.retain(|id, _| kept.contains(id));
     let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.sketch).collect();
@@ -5073,13 +5146,13 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
 fn fills_waiting(s: &mut Session, d: &Arc<Drawing>) -> bool {
     let Some(sheet) = s.drawing_scenes.sheet else { return false };
     let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, d);
-    fills_on(d, sheet).iter().any(|record| !s.drawing_scenes.fresh_fill(record.id, &source, &context))
+    fills_on(d, sheet).iter().any(|record| !s.drawing_scenes.fresh_fill(d, record, &source, &context))
 }
 
 fn step_fill(s: &mut Session, d: &Arc<Drawing>) {
     let Some(sheet) = s.drawing_scenes.sheet else { return };
     let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, d);
-    let fill_waiting: Vec<_> = fills_on(d, sheet).into_iter().filter(|record| !s.drawing_scenes.fresh_fill(record.id, &source, &context)).collect();
+    let fill_waiting: Vec<_> = fills_on(d, sheet).into_iter().filter(|record| !s.drawing_scenes.fresh_fill(d, record, &source, &context)).collect();
     let Some(record) = fill_waiting.first() else { return };
     let fresh_regions = s
         .drawing_scenes
@@ -5095,7 +5168,7 @@ fn step_fill(s: &mut Session, d: &Arc<Drawing>) {
         }
     }
     let regions = s.drawing_scenes.fill_regions.get(&record.sketch).map(|entry| &entry.regions);
-    let drawn = draw_fill(d, record, regions);
+    let drawn = draw_fill(d, record, regions, s.drawing_scenes.fill_place(d, record));
     let cache = &mut s.drawing_scenes;
     cache.serial = cache.serial.wrapping_add(1);
     cache.fills.insert(record.id, FillEntry { source, context, drawn, serial: cache.serial });

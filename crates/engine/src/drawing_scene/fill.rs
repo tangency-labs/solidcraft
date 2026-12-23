@@ -5,10 +5,12 @@
 
 use std::sync::Arc;
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 use solidcraft_doc::drawing::{Drawing, FillPaint, FillPick, ResolvedSketchFill, SheetFillProfile, SheetFillProfiles};
 use solidcraft_doc::ids;
+use solidcraft_geom::Similarity2;
 use solidcraft_geom::paper::{GridItem, Group, Item, MAX_RECORDS, ObjectKind, Piece, Scene};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::hatch::Mark;
 
 use super::{SketchContext, SourceInputs};
@@ -46,6 +48,25 @@ fn dot_item(at: Vec2, width: f64) -> std::result::Result<Item, String> {
 }
 use crate::params::bad;
 
+/// `resolved` with its region through `place`, its view's place for its sketch
+/// ([`super::sketch::placement`]). Only the region is scaled: a hatch's spacing and pen are paper
+/// sizes, so they are the same on a view at any scale.
+pub(super) fn on_paper(resolved: &ResolvedSketchFill, place: &Similarity2) -> ResolvedSketchFill {
+    ResolvedSketchFill { region: crate::drawing_view::similar(&resolved.region, place), ..resolved.clone() }
+}
+
+/// `region` of a sketch on view `view` at the view's scale and turn, about its own middle: enough to
+/// say whether its paint can be made, before the view is drawn.
+pub(crate) fn sized(drawing: &Drawing, view: u64, region: &Region2) -> std::result::Result<Region2, String> {
+    let factor = drawing.resolve_view(view).map_err(|error| error.to_string())?.scale.value.factor();
+    let angle = super::view_turn(drawing, view).to_radians();
+    let turned = Similarity2::new(factor, angle, Vec2::ZERO).ok_or("a view's turn is a finite number of degrees")?;
+    let middle = turned.apply(region.bounds().center());
+    let place = Similarity2::new(factor, angle, -middle).ok_or("the region's place on paper isn't finite")?;
+    Ok(crate::drawing_view::similar(region, &place))
+}
+
+/// The paint of `resolved`, whose region is on paper: a view's comes through [`on_paper`] first.
 pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<Group> {
     let error = |message: String| {
         bad(
@@ -123,20 +144,16 @@ pub(super) struct PickEntry {
     profiles: std::result::Result<Arc<SheetFillProfiles>, String>,
 }
 
-/// The profile of sheet sketch `sketch`, of the drawing open, that a fill picked at `point_mm` on
-/// paper takes ([`SheetFillProfiles::at`]): the innermost profile that holds the point, with the
-/// complete boundary `drawing.sketch.fill` saves and the region it paints. The sketch's profiles
-/// are searched once for its drawing as it is, kept in the sheet's cache and keyed as its strokes
-/// are, so a Fill tool may ask on every hover: it searches again only after an edit. Refused, in
-/// the engine's words, for a sketch that can hold no fill ([`Drawing::fill_refusal`]: a view's, or
-/// one that is gone), a search the sketch's curves refuse, a region whose edges are not whole
-/// curves ([`UNCERTIFIED_FILL_REGION`]), and a point in no closed region or not a finite number
-/// ([`NO_FILL_REGION`]).
+/// The profile of sketch `sketch`, of the drawing open, that a fill picked at `point_mm`, in the
+/// sketch's own millimetres, takes ([`SheetFillProfiles::at`]): the innermost profile that holds the
+/// point, with the complete boundary `drawing.sketch.fill` saves and the region it paints, in the
+/// same millimetres. The sketch's profiles are searched once for its drawing as it is, kept in the
+/// sheet's cache and keyed as its strokes are, so a Fill tool may ask on every hover: it searches
+/// again only after an edit. Refused, in the engine's words, for a sketch that is gone, a search the
+/// sketch's curves refuse, a region whose edges are not whole curves ([`UNCERTIFIED_FILL_REGION`]),
+/// and a point in no closed region or not a finite number ([`NO_FILL_REGION`]).
 pub fn fill_profile_at(s: &mut Session, sketch: u64, point_mm: Vec2) -> Result<SheetFillProfile> {
     let d = s.drawing(super::CMD)?.clone();
-    if let Some(why) = d.fill_refusal(sketch) {
-        return Err(EngineError::Other(why.into()));
-    }
     let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, &d);
     let cache = &mut s.drawing_scenes;
     let entry = match cache.fill_pick.take() {
