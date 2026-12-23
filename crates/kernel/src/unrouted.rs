@@ -82,6 +82,18 @@ pub fn loft_sheet_space_with_rails_joined(
     solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
+pub fn loft_sheet_space_connected(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+    faced: bool,
+    homogeneous_spacing: bool,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_space_with_rails_legacy_sides(
@@ -124,9 +136,9 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
 }
 
 /// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
-pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
