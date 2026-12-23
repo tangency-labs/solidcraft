@@ -12,7 +12,9 @@
 //! on (a hole's or pocket's walls and floor, a boss's sides and top), its rim reaching into
 //! the round's band. Each is watched by a probe a little inside it by its far
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
-//! reaches. The round is made as before; a probe that changed side means the island was lost.
+//! reaches, and by more of them round that face's own rim, since a round can cover the middle
+//! of a short boss and not its far side (solidcraft#36825). The round is made as before; a probe
+//! that changed side means the island, or a piece of it, was lost.
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
@@ -38,13 +40,14 @@ pub enum BandFeatureKind {
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
 ///
-/// Where one does, each island's probe is classified against the body (a hole's in its void,
-/// a boss's in its material; an island whose probe reads otherwise is not watched), the round
-/// is made as before on a copy (`normal`, given the copy and its order), and the probes are
-/// classified again. An island whose probe is read on the other side was lost: the round is
-/// refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On, or one
-/// that cannot be read, keeps the round as main makes it. Otherwise the round stands, its
-/// refusal included, and `body` holds it, installed only if nothing changed it meanwhile
+/// Where one does, each island's probes are classified against the body (a hole's in its void,
+/// a boss's in its material; an island whose first probe reads otherwise is not watched, nor is
+/// any other probe that reads otherwise than the first), the round is made as before on a copy
+/// (`normal`, given the copy and its order), and the probes are classified again. An island with
+/// a probe read on the other side was lost, or a piece of it: the round is refused
+/// ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On, or one that cannot
+/// be read, keeps the round as main makes it. Otherwise the round stands, its refusal included,
+/// and `body` holds it, installed only if nothing changed it meanwhile
 /// ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
@@ -109,15 +112,43 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each island watched by its probe: a hole's in its void, a boss's in its material
+    // each island watched by its probes: a hole's in its void, a boss's in its material. All are
+    // read in one call: the body is prepared for classifying once, not once a probe
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let mut read = match copy.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let mut watched = Vec::new();
+    let mut probes: Vec<[f64; 3]> = Vec::new();
     for island in islands {
-        let kind = match copy.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(PointClass::Outside) => BandFeatureKind::Hole,
-            Ok(PointClass::Inside) => BandFeatureKind::Boss,
+        let first = read.next();
+        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
+        let kind = match first {
+            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
+            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
+            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
-        watched.push((kind, island));
+        watched.push((kind, island.at));
+        probes.push([island.probe.x, island.probe.y, island.probe.z]);
+        for (probe, side) in island.around.iter().zip(around) {
+            let same = match side {
+                Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
+                Ok(PointClass::Inside) => kind == BandFeatureKind::Boss,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(_) | Err(_) => false,
+            };
+            if same {
+                watched.push((kind, island.at));
+                probes.push([probe.x, probe.y, probe.z]);
+            }
+        }
     }
     if watched.is_empty() {
         return Ok(None);
@@ -126,10 +157,15 @@ pub(super) fn round_over(
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     let made = normal(&plain, &plain_order)?;
-    for (kind, island) in &watched {
-        // only a probe read on the other side is a loss: one read On, or not read at all
-        // (a classification that fails), keeps the round as main makes it
-        let now = match plain.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
+    // only a probe read on the other side is a loss: one read On, or not read at all (a
+    // classification that fails), keeps the round as main makes it
+    let read = match plain.classify_points(&probes) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    for ((kind, at), now) in watched.iter().zip(read) {
+        let now = match now {
             Ok(now) => now,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
@@ -141,7 +177,7 @@ pub(super) fn round_over(
         if lost {
             return Err(Error::BandFeatureLost {
                 kind: *kind,
-                at: [island.at.x, island.at.y, island.at.z],
+                at: [at.x, at.y, at.z],
             });
         }
     }
