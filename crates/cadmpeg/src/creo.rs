@@ -155,7 +155,7 @@ pub(crate) fn say_first(imported: &mut crate::Imported, file: &str, assembly: bo
         });
     }
     for (item, body) in (1u64..).zip(&records.bodies) {
-        let Some(brep) = body.brep.as_ref().filter(|b| body.sheet || b.regions.len() <= 1) else { continue };
+        let Some(brep) = body.brep.as_ref().filter(|_| body.is_open()) else { continue };
         let name = Some(body.name.as_str()).filter(|n| !n.is_empty()).or(body.path.last().map(String::as_str)).unwrap_or("a part");
         let faces = brep.faces.len();
         let detail = format!(
