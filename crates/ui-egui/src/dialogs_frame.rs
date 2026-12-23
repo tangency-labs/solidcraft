@@ -2232,7 +2232,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         }
         MemberProfile::Custom { regions, label, origin } => {
             m.section_source = crate::frame_section_picker::SectionSource::File;
-            m.picker.load_saved_custom(regions, label, origin.as_ref());
+            m.picker.load_saved_custom(regions, label, origin.as_ref(), app.session.path.as_deref());
         }
     }
     m.anchor = anchor_index(*anchor).unwrap_or(0);

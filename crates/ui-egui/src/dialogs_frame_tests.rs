@@ -4376,3 +4376,18 @@ fn frame_section_picker_companion_sheet_renders_for_sketch_and_file_modes() {
     assert_eq!(m.picker.loaded.as_ref().map(|l| l.file_name.as_str()), Some("picked.dxf"));
     assert!(m.picker.file_selected.is_empty(), "opening a file must not auto-select a section");
 }
+
+#[test]
+fn a_saved_section_file_on_a_server_not_allowed_is_not_read() {
+    // The path came with the design, so Edit Feature must not reach a network share for it:
+    // the picker treats the source file as missing.
+    let source = solidcraft_engine::doc::frame::ProfileSource {
+        file_name: "section.dxf".into(),
+        file_path: Some(r"\\some-server\share\section.dxf".into()),
+        ..Default::default()
+    };
+    let mut picker = crate::frame_section_picker::SectionPicker::default();
+    picker.load_saved_custom(&[], "section.dxf", Some(&source), None);
+    assert!(picker.source_missing, "a refused path counts as a missing source file");
+    assert!(picker.file_path.is_none());
+}

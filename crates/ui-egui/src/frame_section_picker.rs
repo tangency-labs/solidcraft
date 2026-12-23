@@ -213,8 +213,11 @@ impl SectionPicker {
         }
     }
 
-    /// Seed the picker from an already-saved `MemberProfile::Custom` during Edit Feature.
-    pub fn load_saved_custom(&mut self, regions: &[Region2], label: &str, source: Option<&ProfileSource>) {
+    /// Seed the picker from an already-saved `MemberProfile::Custom` during Edit Feature. `design` is
+    /// the open design's path: the saved file path came with the design, so it is read only when
+    /// [`vfs::check_design_path`](solidcraft_engine::io::vfs::check_design_path) allows it (no
+    /// server that isn't allowed yet); a refused path counts as a missing source file.
+    pub fn load_saved_custom(&mut self, regions: &[Region2], label: &str, source: Option<&ProfileSource>, design: Option<&str>) {
         let dxf_units = source.and_then(|s| s.units.as_deref()).and_then(DxfUnitMode::parse).unwrap_or(DxfUnitMode::File);
         let saved_layers: Option<BTreeSet<String>> = source.and_then(|s| s.layers.as_ref()).map(|v| v.iter().cloned().collect());
         let layers_vec: Option<Vec<String>> = saved_layers.as_ref().map(|set| set.iter().cloned().collect());
@@ -231,6 +234,7 @@ impl SectionPicker {
         // at the saved indices are still the saved section: the embedded regions are the member's
         // definition, which an edit of its path, anchor or angle must not swap.
         if let Some(path) = source.and_then(|s| s.file_path.as_deref()).filter(|p| !p.trim().is_empty())
+            && solidcraft_engine::io::vfs::check_design_path(path, design).is_ok()
             && let Ok(inspected) = inspect_path(path, None, dxf_units, layers_vec.as_deref())
             && !inspected.sketches.is_empty()
         {
