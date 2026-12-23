@@ -59,18 +59,23 @@ fn pieces(b: &Brep) -> Result<Vec<Vec<FaceId>>> {
     Ok(out)
 }
 
-/// Each piece of the sheet `b` (faces that share a vertex) as a sheet of its own; none for a
-/// sheet in one piece.
+/// How many pieces (faces that share a vertex) the sheet `b` has.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub fn sheet_piece_count(b: &Brep) -> Result<usize> {
+    Ok(pieces(b)?.len())
+}
+
+/// Each piece of the sheet `b` (faces that share a vertex) as a sheet of its own. Copies `b`
+/// once a piece, so ask [`sheet_piece_count`] first where the count alone may do.
 ///
 /// # Errors
 ///
 /// Those of the topology queries, the copies and the face deletion.
 pub fn sheet_pieces(k: &mut Kernel, b: &Brep) -> Result<Vec<Brep>> {
-    let count = pieces(b)?.len();
-    if count < 2 {
-        return Ok(Vec::new());
-    }
-    (0..count)
+    (0..sheet_piece_count(b)?)
         .map(|i| {
             let mut c = brep_copy(k, b)?;
             c.set_editing_enabled(true);

@@ -33,7 +33,9 @@ use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
-use solidcore::offset::offset_executive::by_piece::{joined, sheet_pieces, thickened_apart};
+use solidcore::offset::offset_executive::by_piece::{
+    joined, sheet_piece_count, sheet_pieces, thickened_apart,
+};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -64,7 +66,7 @@ use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body, with_body_proof};
+use crate::session::{note, note_back, read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -1388,28 +1390,25 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
-        let pieces = sheet_pieces(k, b)?;
-        if pieces.is_empty() {
-            thicken_sheet(k, b, thickness, symmetric)
-        } else {
-            thicken_pieces(k, b, pieces, thickness, symmetric)
+        match sheet_piece_count(b)? {
+            0 | 1 => thicken_sheet(k, b, thickness, symmetric),
+            count => thicken_pieces(k, b, count, thickness, symmetric),
         }
     })?
 }
 
-/// The sheet `b` of several `pieces` thickened as [`thicken`] does (solidcraft#36824): at once
-/// where that gives a solid for each piece and the solids lie apart. Otherwise the pieces are
-/// thickened one by one and joined, as the offset's merge can lose material, or keep a piece as
-/// faces inside it, where their solids meet. A refused piece
-/// or union refuses the sheet: what the merge made of it at once is not known to be right.
+/// The sheet `b` of `count` pieces, two or more, thickened as [`thicken`] does
+/// (solidcraft#36824): at once where that gives a solid for each piece and the solids lie apart.
+/// Otherwise the pieces are thickened one by one and joined, as the offset's merge can lose
+/// material, or keep a piece as faces inside it, where their solids meet. A refused piece or
+/// union refuses the sheet: what the merge made of it at once is not known to be right.
 fn thicken_pieces(
     k: &mut Kernel,
     b: &mut Brep,
-    pieces: Vec<Brep>,
+    count: usize,
     thickness: f64,
     symmetric: bool,
 ) -> solidcore::Result<Result<()>> {
-    let count = pieces.len();
     let mut at_once = brep_copy(k, b)?;
     let whole = match thicken_sheet(k, &mut at_once, thickness, symmetric)? {
         Ok(()) if thickened_apart(k, &at_once, count)? => {
@@ -1418,12 +1417,21 @@ fn thicken_pieces(
         }
         r => r,
     };
+    let whole_note = note();
     let mut made = Vec::with_capacity(count);
-    for mut piece in pieces {
+    for mut piece in sheet_pieces(k, b)? {
         match thicken_sheet(k, &mut piece, thickness, symmetric)? {
             Ok(()) => made.push(piece),
             // the refusal of the sheet at once, where it has one, names faces of the sheet
-            Err(e) => return Ok(Err(whole.err().unwrap_or(e))),
+            Err(e) => {
+                return Ok(Err(match whole {
+                    Err(at_once) => {
+                        note_back(whole_note);
+                        at_once
+                    }
+                    Ok(()) => e,
+                }))
+            }
         }
     }
     match joined(k, made) {
