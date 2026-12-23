@@ -4309,6 +4309,14 @@ impl<'target> FilletSession<'target> {
         self.executive.polygons_at_their_limit
     }
 
+    /// Not the fork's: whether the blends take some polygon face nearly whole, a strip of it
+    /// narrower than the fit margin left, none past its limit
+    /// ([`FilletExecutive::polygons_near_their_limit`]).
+    #[must_use]
+    pub fn polygons_near_their_limit(&self) -> bool {
+        self.executive.polygons_near_their_limit
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;
@@ -10384,7 +10392,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
 ///
 /// # Errors
 /// Those of the topology walks and the seam and tangency tests.
-pub(crate) fn runs_on_across_seams(
+pub fn runs_on_across_seams(
     k: &Kernel,
     target: &mut Brep,
     edges: &[EdgeId],

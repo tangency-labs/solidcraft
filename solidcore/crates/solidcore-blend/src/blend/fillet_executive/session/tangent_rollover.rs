@@ -1674,6 +1674,7 @@ fn sides_wholly_off(
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
+    let mut first_section: Option<TsectPnt> = None;
     let mut previous: Option<TsectPnt> = None;
     let last = ts.len().saturating_sub(1);
     for (index, &t) in ts.iter().enumerate() {
@@ -1729,7 +1730,28 @@ fn sides_wholly_off(
         if wholly_off.iter().all(|&w| !w) {
             return Ok(None);
         }
+        if index == 0 {
+            first_section = Some(section.clone());
+        }
         previous = Some(section);
+    }
+    clear_rails_entering_face_past_ends(
+        k,
+        target,
+        &mut copy,
+        solver,
+        inputs,
+        &curve,
+        ivl,
+        onto,
+        over_smooth,
+        tolerance,
+        first_section.as_ref(),
+        previous.as_ref(),
+        &mut wholly_off,
+    )?;
+    if wholly_off.iter().all(|&w| !w) {
+        return Ok(None);
     }
     Ok(Some(Sides {
         curve,
@@ -1739,6 +1761,110 @@ fn sides_wholly_off(
         onto_edge_only,
         onto,
     }))
+}
+
+/// Clears `wholly_off[rail]` for sharp-edge rollover candidates (`onto[rail] == true`, i.e.
+/// concave rounds whose far edge is sharp) when a straight filleted edge's rail actually enters
+/// its own face past an end vertex along the edge's line continuation (e.g. a concave fillet
+/// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
+/// Smooth-edge rollovers (`!onto[rail]`) are never touched.
+///
+/// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
+/// the side edges' actual backward excursion without overshooting into unrelated parts of a
+/// face far beyond them.
+///
+/// # Errors
+/// Those of the trace-reach setup, section solves, and point classifications.
+fn clear_rails_entering_face_past_ends(
+    k: &Kernel,
+    target: &mut Brep,
+    copy: &mut Option<Brep>,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    curve: &Curve,
+    ivl: crate::geom::extent1d::Extent1d,
+    onto: [bool; 2],
+    over_smooth: bool,
+    tolerance: f64,
+    first_section: Option<&TsectPnt>,
+    last_section: Option<&TsectPnt>,
+    wholly_off: &mut [bool; 2],
+) -> Result<()> {
+    const EXT_SAMPLES: u32 = SAMPLES * 2;
+    let has_onto_off = |wo: &[bool; 2]| onto.iter().zip(wo.iter()).any(|(&o, &w)| o && w);
+    if !has_onto_off(wholly_off) {
+        return Ok(());
+    }
+    if solver.base().trace_reach_along <= 0.0 && k.fixes.fillet_trace_reaches_rails {
+        let on = copy_of(copy, target)?;
+        super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
+    }
+    let reach_along = solver.base().trace_reach_along;
+    if !reach_along.is_finite() || reach_along <= 0.0 {
+        return Ok(());
+    }
+    let p0 = curve.evaluate_point(k, ivl.min())?;
+    let p1 = curve.evaluate_point(k, ivl.max())?;
+    let chord = p1 - p0;
+    let len = chord.length();
+    if len <= tolerance
+        || probe(curve.is_line(k, LINE_SAMPLES, CURVE_TOL))?
+            .flatten()
+            .is_none()
+    {
+        return Ok(());
+    }
+    let Ok(dir) = chord.unitize() else {
+        return Ok(());
+    };
+    let line = Curve::from(crate::curve::line::Line::infinite(p0, dir, 3, false));
+    let past = read_past(solver, inputs, onto)?;
+    let probe_reach = 0.5 * reach_along;
+    for (backward, seed) in [(true, first_section), (false, last_section)] {
+        if !has_onto_off(wholly_off) {
+            break;
+        }
+        let mut prev_ext = seed.cloned();
+        for step in 1..=EXT_SAMPLES {
+            k.check_cancelled(OP)?;
+            let dist = probe_reach * (f64::from(step) / f64::from(EXT_SAMPLES));
+            let s = if backward { -dist } else { len + dist };
+            let on: &mut Brep = if over_smooth {
+                &mut *target
+            } else {
+                copy_of(copy, target)?
+            };
+            let Some(section) = ball_section_at(
+                k,
+                on,
+                solver,
+                &line,
+                s,
+                prev_ext.as_ref(),
+                SeamDomain::Extended,
+            )?
+            else {
+                break;
+            };
+            if !is_ball_at(k, on, solver, &inputs.offsets, past, &line, s, &section)? {
+                break;
+            }
+            for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
+                if *off_face && onto.get(rail) == Some(&true) {
+                    let on = copy_of(copy, target)?;
+                    let cl = classify(k, on, face, section.uv_pos(side_of(rail)), tolerance)?;
+                    if !off(cl) {
+                        *off_face = false;
+                    }
+                }
+            }
+            prev_ext = Some(section);
+            if !has_onto_off(wholly_off) {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether an end section's contact `uv` on rail `rail`, classified on its face, lies by its

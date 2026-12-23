@@ -839,6 +839,7 @@ fn state() -> FilletExecutive<Handle> {
         rollover_adjusting: false,
         rail_retry: None,
         polygons_at_their_limit: false,
+        polygons_near_their_limit: false,
     }
 }
 
