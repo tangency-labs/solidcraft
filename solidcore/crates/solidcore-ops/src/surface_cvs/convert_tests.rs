@@ -254,19 +254,16 @@ fn keeps_the_edit_nets(record: &Brep, faces: &[usize], what: &str) -> ([usize; 2
     let mut counts = [0, 0];
     for &f in faces {
         let now = face_surface_net(&after, f, 1 << 16).unwrap();
-        match face_edit_net(record, f, 1 << 16) {
-            Ok(before) => {
-                assert!(
-                    one_net(&before, &now) && !now.trimmed,
-                    "{what} face {f}: {before:?} became {now:?}"
-                );
-                counts[0] += 1;
-            }
-            Err(_) => {
-                assert_eq!(surface_kind(&record.faces[f].surface), "plane", "{what}");
-                assert!(now.trimmed, "{what} face {f}: {now:?}");
-                counts[1] += 1;
-            }
+        if let Ok(before) = face_edit_net(record, f, 1 << 16) {
+            assert!(
+                one_net(&before, &now) && !now.trimmed,
+                "{what} face {f}: {before:?} became {now:?}"
+            );
+            counts[0] += 1;
+        } else {
+            assert_eq!(surface_kind(&record.faces[f].surface), "plane", "{what}");
+            assert!(now.trimmed, "{what} face {f}: {now:?}");
+            counts[1] += 1;
         }
         let off = edges_off(&after, f, &after.faces[f].surface);
         assert!(off <= after.tolerance, "{what} face {f}: edges {off} off");
