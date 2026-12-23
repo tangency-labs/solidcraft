@@ -2582,7 +2582,8 @@ fn mixed_saddle_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
+/// `dropped`, unless a first round runs on into it, which then does not go first
+/// ([`chain_as_one`]). Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
 /// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
 /// result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
@@ -2729,6 +2730,13 @@ fn overflow_first(
         untagged(&mut fresh)?;
         return Ok(Ok(fresh));
     }
+    // the picks a round of a lead edge runs on into, which going first it must not take whole
+    let run_on = run_on_from_lead(k, &mut fresh, &again, sizes, &goes_first)?;
+    let mut whole = if run_on.is_empty() {
+        None
+    } else {
+        Some((brep_copy(k, &fresh)?, k.blend_face_log.clone()))
+    };
     let lead_pass = together(
         &lead,
         section(&lead_sizes),
@@ -2756,6 +2764,17 @@ fn overflow_first(
             }
         }
         if !left {
+            let taken = if run_on.contains(&i) {
+                whole.take()
+            } else {
+                None
+            };
+            if let Some((whole, log)) = taken {
+                // the faces logged so far are the pass's just given up
+                k.blend_face_log = log;
+                let all = (edges, sizes, edge_turns);
+                return chain_as_one(k, b, whole, all, i, section, turn, contract, trim);
+            }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
             }
@@ -2778,6 +2797,145 @@ fn overflow_first(
     }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))
+}
+
+/// The picks (by their places in `edges`) that do not go first and that a round going first runs on
+/// into tangentially ([`chains_among`]), no smaller than it, along other faces (#37198). A round
+/// going first ends at such a pick's vertex and is carried on straight past it. Where that takes
+/// the pick whole, what it takes is not what the pick's own round does, whose ball turns with the
+/// pick's faces. A pick between the same two faces, or on the same line, is the same round run
+/// on, and one of a smaller size can lie in the larger round.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn run_on_from_lead(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+    goes_first: &[bool],
+) -> solidcore::Result<Vec<usize>> {
+    let chains = chains_among(k, b, edges, BAND_CHAIN_TANGENCY)?;
+    let picks: Vec<(EdgeId, f64, bool, usize)> = edges
+        .iter()
+        .zip(sizes)
+        .zip(goes_first)
+        .zip(chains)
+        .map(|(((&e, &size), &first), chain)| (e, size, first, chain))
+        .collect();
+    let mut found = Vec::new();
+    for (i, &(e, size, first, chain)) in picks.iter().enumerate() {
+        if first {
+            continue;
+        }
+        let mut turns = false;
+        for &(lead, lead_size, lead_first, lead_chain) in &picks {
+            if !lead_first || lead_chain != chain {
+                continue;
+            }
+            if size < lead_size || same_round_run_on(k, b, lead, e)? {
+                turns = false;
+                break;
+            }
+            turns = true;
+        }
+        if turns {
+            found.push(i);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether edges `a` and `b` of one chain lie between the same two faces, or are both straight
+/// along one direction: a round of one, carried on past its end, is the other's.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn same_round_run_on(k: &Kernel, body: &Brep, a: EdgeId, b: EdgeId) -> solidcore::Result<bool> {
+    let faces = |e: EdgeId| -> solidcore::Result<HashSet<FaceId>> {
+        Ok(edge::faces(body, e, None)?.into_iter().collect())
+    };
+    if faces(a)? == faces(b)? {
+        return Ok(true);
+    }
+    let direction = |e: EdgeId| -> solidcore::Result<Option<Vec3>> {
+        let Some(curve) = edge::curve(body, e)? else {
+            return Ok(None);
+        };
+        if !matches!(curve.kind(), solidcore::curve::curve::CurveKind::Line(_)) {
+            return Ok(None);
+        }
+        let interval = edge::interval(body, e)?;
+        let run =
+            curve.evaluate_point(k, interval.max())? - curve.evaluate_point(k, interval.min())?;
+        Ok(run.unitize().ok())
+    };
+    Ok(match (direction(a)?, direction(b)?) {
+        (Some(a), Some(b)) => a.cross(b).length() <= BAND_CHAIN_TANGENCY,
+        _ => false,
+    })
+}
+
+/// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
+/// copy in `b`'s order), where the round going first took pick `i` whole that it runs on into
+/// ([`run_on_from_lead`]): a ball rolled along both leaves neither sharp. Where that does not
+/// build, a refusal: that of pick `i` alone where it is too large there, which names the pick and
+/// the size that fits (#37198).
+#[allow(clippy::too_many_arguments)] // as overflow_first
+fn chain_as_one(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mut whole: Brep,
+    all: (&[EdgeId], &[f64], &[EdgeEndTurns]),
+    i: usize,
+    section: fn(&[f64]) -> Section<'_>,
+    turn: Turn,
+    contract: Contract,
+    trim: &ConcaveTrim,
+) -> solidcore::Result<Result<Brep>> {
+    let (edges, sizes, edge_turns) = all;
+    let (order, copied) = (b.edge_list(), whole.edge_list());
+    let again: Option<Vec<EdgeId>> = edges
+        .iter()
+        .map(|e| {
+            let at = order.iter().position(|x| x == e)?;
+            copied.get(at).copied()
+        })
+        .collect();
+    let Some(again) = again else {
+        return Ok(Err(Error::Exception));
+    };
+    let turns: Vec<(EdgeId, EdgeEndTurns)> = again
+        .iter()
+        .copied()
+        .zip(edge_turns.iter().copied())
+        .collect();
+    let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
+    let refused = match pass_or_refuse(k, &mut whole, one)? {
+        Ok(_) => {
+            untagged(&mut whole)?;
+            return Ok(Ok(whole));
+        }
+        Err(e @ Error::TooLarge { .. }) => return Ok(Err(e)),
+        Err(e) => e,
+    };
+    let (Some(e), Some(size)) = (edges.get(i), sizes.get(i)) else {
+        return Ok(Err(refused));
+    };
+    let alone = together(
+        std::slice::from_ref(e),
+        section(std::slice::from_ref(size)),
+        turn,
+        &[],
+        &[],
+        contract,
+        trim,
+    );
+    let alone = b.with_rollback_untouched(|probe| pass_or_refuse(k, probe, alone), |_| false)?;
+    Ok(Err(match alone {
+        Err(e @ Error::TooLarge { .. }) => e,
+        _ => refused,
+    }))
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).
