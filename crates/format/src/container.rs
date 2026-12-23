@@ -27,7 +27,7 @@ pub enum Compression {
 /// limit the app lets the user raise takes effect at once.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// The most entries a container holds.
+    /// The most entries a container holds: at most 65,534, what a ZIP without ZIP64 can say.
     pub max_entries: usize,
     /// The most bytes all parts may expand to, and all payloads may resolve to.
     pub max_expanded: fn() -> usize,
@@ -197,8 +197,11 @@ impl Writer {
     /// Check the budget for a new part without changing the writer on refusal.
     fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
         let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;
-        if expanded > (self.limits.max_expanded)() || self.names.len() >= self.limits.max_entries {
+        if expanded > (self.limits.max_expanded)() {
             return Err(invalid("package too large"));
+        }
+        if self.names.len() >= self.limits.max_entries {
+            return Err(invalid(format!("too many parts for one file, which holds at most {}", self.limits.max_entries)));
         }
         Ok(expanded)
     }

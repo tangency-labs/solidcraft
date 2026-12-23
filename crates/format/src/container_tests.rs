@@ -42,7 +42,8 @@ fn budgets_are_kept_when_writing() {
     for i in 0..7 {
         writer.part(&format!("{i}.json"), b"x", false).unwrap();
     }
-    assert_eq!(writer.part("one-more.json", b"x", false), Err(FormatError::Invalid("package too large".into())));
+    let refused = writer.part("one-more.json", b"x", false).unwrap_err().to_string();
+    assert_eq!(refused, "too many parts for one file, which holds at most 8");
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
