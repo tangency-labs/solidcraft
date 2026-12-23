@@ -1,0 +1,1 @@
+boolean: a ball joined to or intersected with an obliquely swept circle of its own radius is cut along their two exact great circles (#35904)

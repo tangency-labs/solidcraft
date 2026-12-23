@@ -5016,6 +5016,24 @@ impl Surface {
             *out = section;
             return Ok(());
         }
+        // (not upstream, solidcraft#35904) A ball on the axis of a circle extruded obliquely, of
+        // the same radius, meets it in two great circles (`surface::ball_extrusion`).
+        {
+            use crate::surface::ball_extrusion::intersect as great_circles;
+            let circles = match (self.kind(), other.kind()) {
+                (SurfaceKind::BSpline(s), SurfaceKind::Sphere(b)) => {
+                    great_circles(k, s, uv_domain, b, (other, other_uv_domain), tolerance)
+                }
+                (SurfaceKind::Sphere(b), SurfaceKind::BSpline(s)) => {
+                    great_circles(k, s, other_uv_domain, b, (self, uv_domain), tolerance)
+                }
+                _ => Ok(None),
+            };
+            if let Some(circles) = native_failure(circles)?.flatten() {
+                *out = circles;
+                return Ok(());
+            }
+        }
         // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
         // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
         {

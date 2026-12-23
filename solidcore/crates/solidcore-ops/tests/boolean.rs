@@ -4934,6 +4934,40 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
     }
 }
 
+/// #35904: the same operands union and intersect. The tube's side and the ball meet in two
+/// great circles (the cap's circle and its mirror image in the plane square to the path), taken
+/// exactly, so neither operation is refused: the union is the closed form of
+/// [`tilted_tube_and_ball`], and the intersection the two volumes less the union.
+#[test]
+fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
+    all_fixes();
+    let body = traced_operands("issue_35905_tilted_tube_and_ball");
+    for (key, deg) in [
+        ("tube_0_75deg", 0.75),
+        ("tube_1deg", 1.0),
+        ("tube_1_5deg", 1.5),
+    ] {
+        let (tube, union) = tilted_tube_and_ball(deg);
+        for (op, want) in [
+            (BooleanOp::Union, union),
+            (BooleanOp::Intersect, tube + 4.0 * PI / 3.0 - union),
+        ] {
+            let r = boolean(body(key), body("ball"), op);
+            let r = match r {
+                Ok(Some(r)) => r,
+                Ok(None) => panic!("{deg}° {op:?}: empty"),
+                Err(e) => panic!("{deg}° {op:?}: {e}"),
+            };
+            let v = volume(&r);
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "{deg}° {op:?}: {v}, want {want}"
+            );
+            assert_eq!(r.solid_count().unwrap(), 1, "{deg}° {op:?}");
+        }
+    }
+}
+
 #[test]
 fn truly_empty_differences_and_intersections_are_not_refuted() {
     all_fixes();
