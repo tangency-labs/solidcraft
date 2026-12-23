@@ -613,7 +613,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             }
             geom3.retain(|g| keep.contains(&g.layer));
         }
-        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+        let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
         };
         // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
@@ -630,13 +630,17 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         };
         let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        // `at_z` moves the placed drawing up or down, as `at` moves it across.
+        let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
+        // The pivot's height stays 0, so `center` brings the middle of the box to the origin in X and
+        // Y only and both keep the file's own heights (scaled); `at_z` is what moves them.
         let pivot = match str_(p, "align") {
-            None | Some("origin") => [0.0, 0.0],
-            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            None | Some("origin") => [0.0, 0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0],
             Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
-        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y, at_z]);
         let flatten = num_any(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
@@ -899,7 +903,8 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     for t in texts {
         let Geom2::Text { text, at, height, angle: own } = t else { continue };
         let mark = sk.added_mark();
-        let source = LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+        let source =
+            LinkSource::Text { text, at, height, angle: own + angle, font: None, color: None, style: Default::default(), exprs: Default::default() };
         if super::sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
             n += 1;
         } else {
@@ -1661,6 +1666,47 @@ mod tests {
         assert_eq!(arcs.len(), 2);
     }
 
+    /// Place by Middle centres the drawing in X and Y only, as before; both Place by choices keep
+    /// the file's own heights (scaled about 0), and `at_z` moves them.
+    #[test]
+    fn place_by_middle_keeps_the_heights_and_at_z_moves_them() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nENDSEC\n0\nEOF\n";
+        let ends = |extra: serde_json::Value| {
+            let mut params = json!({"text": dxf, "three_d": true, "by_layer": false});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+            let w = sk.wires.iter().find(|w| w.fit.len() == 2).expect("the line is a 3D wire");
+            (w.fit[0], w.fit[1])
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        let (a, b) = ends(json!({"align": "origin"}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({"align": "center"}));
+        near(a.x, -5.0);
+        near(a.y, -5.0);
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        // At twice the size the heights scale about 0, as they always did.
+        let (a, b) = ends(json!({"align": "center", "scale": 2}));
+        near(a.z, 3960.0);
+        near(b.z, 4000.0);
+        // `at_z` moves the placed heights, whichever Place by is chosen.
+        let (a, b) = ends(json!({"align": "center", "at_z": -1980}));
+        near(a.z, 0.0);
+        near(b.z, 20.0);
+        let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
+        near(a.z, 1985.0);
+        near(b.z, 2005.0);
+    }
+
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is
     /// out of range is a line, and arcs past the sketch's size budget are left out and counted while
     /// the lines still come in.
@@ -2321,8 +2367,16 @@ EOF
                 design_copies::record();
                 let mut doc = (*s.doc).clone();
                 let mut sk = sketch_store::read(&doc, id).unwrap().clone();
-                let source =
-                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                let source = LinkSource::Text {
+                    text,
+                    at,
+                    height,
+                    angle: own + angle,
+                    font: None,
+                    color: None,
+                    style: Default::default(),
+                    exprs: Default::default(),
+                };
                 if sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
                     sketch_store::write(&mut doc, id, sk).unwrap();
                     *s.doc_mut() = doc;
