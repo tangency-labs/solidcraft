@@ -141,7 +141,9 @@ const MIN_STATIONS: usize = 12;
 const HERMITE_WEIGHT: f64 = 0.05;
 /// How much heavier the fairing is asked again, in turn, when the normal equations are singular
 /// to rounding: along an edge of many knots, the control points only the fairing holds are held so
-/// weakly that the factorisation finds no positive pivot.
+/// weakly that the factorisation finds no positive pivot. Near that, the factorisation goes through
+/// but rounding decides those points and the fill comes out wrinkled: one refused only because it
+/// folds is asked again at the first of these ([`iso_fill`]).
 const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
 /// above one (each order's right-hand side reads the lower derivatives of the last solution).
@@ -1619,8 +1621,10 @@ pub fn iso_fill(
         )));
     }
     let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
-    // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`].
-    let mut attempt = |align: bool| -> SplineResult<IsoFill> {
+    // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
+    // `heavier` as in [`solve`]: above one, the spaces are not refined.
+    let only_folds = std::cell::Cell::new(false);
+    let mut attempt = |align: bool, heavier: f64| -> SplineResult<IsoFill> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
@@ -1639,7 +1643,7 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec)?;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier)?;
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1664,7 +1668,8 @@ pub fn iso_fill(
                 };
                 return finished(quilt, report);
             }
-            if !refine {
+            if !refine || heavier > 1.0 {
+                only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
                 let jumps =
                     report.jumps.get(2..=order).filter(|_| order >= 2).map(|j| format!(", jumps of orders 2 to {order} {j:?}")).unwrap_or_default();
                 let folded = if folded { ", and it folds" } else { "" };
@@ -1678,10 +1683,25 @@ pub fn iso_fill(
         }
     };
     // Near breaks are kept while the fit works with them: making them one changes the fill.
-    match attempt(false) {
-        Err(first) if cornered && sides.len() <= 4 => attempt(true).map_err(|_| first),
-        out => out,
+    let first = match attempt(false, 1.0) {
+        Err(first) => first,
+        made => return made,
+    };
+    let folds_only = only_folds.get();
+    if cornered
+        && sides.len() <= 4
+        && let Ok(made) = attempt(true, 1.0)
+    {
+        return Ok(made);
     }
+    // A fill that folds and misses nothing else may be rounding's work, not the loop's: the same
+    // edges moved by a rounding error then fill. A heavier fairing settles it on the coarsest
+    // space, and what the fill must hold is checked as before.
+    let [heavier, _] = HEAVIER_FAIRING;
+    if folds_only && let Ok(made) = attempt(false, heavier) {
+        return Ok(made);
+    }
+    Err(first)
 }
 
 /// Whether the spans may be halved in the `wanted` directions (both when the patches share one
@@ -1856,8 +1876,9 @@ fn stations(
     Ok(out)
 }
 
-/// The fill's free control points by least squares (module docs), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult<(Quilt, Achieved, Along)> {
+/// The fill's free control points by least squares (module docs), the fairing
+/// `heavier` times its least weight (more where that is singular), and what they achieve.
+fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1927,13 +1948,18 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
 
         let weighted = |k: f64| least_squares(&quilt, &rows, &energy, regularization * k, origin);
         // Only a solve that fails is weighted again: every other fill keeps its points.
-        let solved = match weighted(1.0) {
+        let solved = match weighted(heavier) {
             Ok(solved) => solved,
-            Err(first) => HEAVIER_FAIRING.iter().find_map(|k| weighted(*k).ok()).ok_or(first)?,
+            Err(first) => HEAVIER_FAIRING.iter().filter(|k| **k > heavier).find_map(|k| weighted(*k).ok()).ok_or(first)?,
         };
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
+        // With a heavier fairing the rounds hardly move the fill: one that folds or misses its
+        // neighbours after the first does after the last, so the others are not spent on it.
+        if heavier > 1.0 && (quilt.patches.iter().any(folds) || along.angle.iter().any(|a| *a > spec.angle_tol)) {
+            break;
+        }
         let relinearise = top >= 2 || !spec.points.is_empty();
         if !relinearise && round == 0 {
             break;
