@@ -5036,6 +5036,58 @@ mod tests {
         assert!(message.contains("walls cross"), "{message}");
     }
 
+    /// A plate 60 wide from `up` to `up + 30` at `x`, with a V-groove down to `up + floor`:
+    /// its flat floor `width` wide, its mouth 10 wider.
+    fn grooved(x: f64, width: f64, floor: f64, up: f64) -> Vec<Curve> {
+        let (f, top) = (width / 2.0, up + 30.0);
+        outline(
+            x,
+            &[
+                [-30.0, up],
+                [30.0, up],
+                [30.0, top],
+                [f + 5.0, top],
+                [f, up + floor],
+                [-f, up + floor],
+                [-f - 5.0, top],
+                [-30.0, top],
+            ],
+        )
+    }
+
+    /// The quadratic across three sections is one parabola, through the middle section at a
+    /// parameter u that is near 1/2 (the sections are 30 apart and differ by at most a few mm).
+    /// Through the floor widths a, b, b it is b + (a - b)(t - u)(t - 1)/u, least at
+    /// t = (1 + u)/2, where it is b - (a - b)(1 - u)^2/(4u). For 10, 0.5, 0.5 and u = 1/2 that
+    /// is 0.5 - 9.5/8 = -0.69: the floor's ends pass each other, and both sides of the groove
+    /// leave it upwards, so they cross. It stays negative for every u below 0.8. For 10, 5, 5 it
+    /// is 5 - 5/8 = 4.4, and the groove stays open.
+    #[test]
+    fn a_loft_of_a_groove_whose_flat_floor_turns_round_is_refused() {
+        let sections = |widths: [f64; 3], floors: [f64; 3], up: f64| -> Vec<Vec<Curve>> {
+            [0.0, 30.0, 60.0]
+                .into_iter()
+                .zip(widths.into_iter().zip(floors))
+                .map(|(x, (width, floor))| grooved(x, width, floor, up))
+                .collect()
+        };
+        // A floor at one height is a plane; one at 12, 18 and 15 is a curved wall, whose
+        // equal coordinates rounding can part, more or less with where the sections lie.
+        for floors in [[15.0, 15.0, 15.0], [12.0, 18.0, 15.0]] {
+            for up in [0.0, 5.0] {
+                let message = loft(&sections([10.0, 0.5, 0.5], floors, up), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{floors:?} {up}: {message}"
+                );
+                let open = loft(&sections([10.0, 5.0, 5.0], floors, up), 2, true);
+                assert!(open.is_ok(), "{floors:?} {up}: {:?}", open.err());
+            }
+        }
+    }
+
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
     /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
     /// the point there and not the profile's start, from which its angles are measured.
