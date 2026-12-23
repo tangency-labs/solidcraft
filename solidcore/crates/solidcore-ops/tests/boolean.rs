@@ -16,13 +16,12 @@ use solidcore_ops::boolean::{
     boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::surface_intersection::{intersect, Method, Patch, PatchSpec};
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
     blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
     Corners, Error, PointClass,
 };
-use solidcore_record::brep::{Brep as Record, Curve as RecordCurve, Surface};
+use solidcore_record::brep::{Brep as Record, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 fn all_fixes() {
@@ -4461,73 +4460,6 @@ fn one_valid_solid_of_volume(r: &Body, counts: [usize; 3], want: f64, rel: f64) 
     );
 }
 
-/// What the public surface intersection finds of the torus and the cylinder of #37600, the
-/// cylinder's axis `d` from the torus's: each curve's kind, deviation and ends, and each
-/// touching point, by both intersectors at the boolean's 5e-6 and at the default tolerance.
-fn torus_cylinder_curves(d: f64) -> Vec<String> {
-    let torus = Patch::new(&PatchSpec::Torus {
-        center: [0.0; 3],
-        xaxis: [1.0, 0.0, 0.0],
-        yaxis: [0.0, 1.0, 0.0],
-        major_radius: 10.0,
-        minor_radius: 2.5,
-        major_deg: [0.0, 360.0],
-        minor_deg: [0.0, 360.0],
-    })
-    .unwrap();
-    let (sin, cos) = det::sin_cos(0.6131);
-    let cylinder = Patch::new(&PatchSpec::Cylinder {
-        origin: [d, 0.0, -1.0],
-        xaxis: [cos, sin, 0.0],
-        yaxis: [-sin, cos, 0.0],
-        radius: 4.0,
-        angle_deg: [0.0, 360.0],
-        height: [0.0, 11.0],
-    })
-    .unwrap();
-    let mut lines = Vec::new();
-    for method in [Method::Global, Method::Advanced] {
-        for tolerance in [Some(5e-6), None] {
-            let found = match intersect(&torus, &cylinder, method, tolerance) {
-                Ok(found) => found,
-                Err(e) => {
-                    lines.push(format!("  {method:?} {tolerance:?}: {e:?}"));
-                    continue;
-                }
-            };
-            lines.push(format!(
-                "  {method:?} {tolerance:?}: {} curves, points {:?}",
-                found.curves.len(),
-                found.points
-            ));
-            for c in &found.curves {
-                let ends = match &c.curve {
-                    RecordCurve::Spline { points, .. } => {
-                        format!("{:?} to {:?}", points.first(), points.last())
-                    }
-                    RecordCurve::RationalSpline { homogeneous, .. } => {
-                        format!(
-                            "{:?} to {:?} (times w)",
-                            homogeneous.first(),
-                            homogeneous.last()
-                        )
-                    }
-                    other @ (RecordCurve::Line { .. }
-                    | RecordCurve::Circle { .. }
-                    | RecordCurve::Ellipse { .. }
-                    | RecordCurve::Polyline { .. }
-                    | RecordCurve::SurfaceIntersection { .. }) => format!("{other:?}"),
-                };
-                lines.push(format!(
-                    "    {:?}, deviation {}, {ends}",
-                    c.curve_type, c.deviation
-                ));
-            }
-        }
-    }
-    lines
-}
-
 /// #37600: a torus (major 10, minor 2.5) and a cylinder (radius 4, z from -1 to 10) whose wall is
 /// 1e-7 to 4e-6 past the outer equator where the torus's two seams meet. The two surfaces cross
 /// in a saddle there, so the branches of the intersection pass that point by about 2e-3 and none
@@ -4537,8 +4469,10 @@ fn torus_cylinder_curves(d: f64) -> Vec<String> {
 /// above and below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that
 /// circle, from z = -1 (or -h) to h; the integrand has a kink where h = 1.
 #[test]
-#[allow(clippy::disallowed_methods, clippy::too_many_lines)] // the test's closed form
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
+    // the fixes the application runs with: this workspace's tests have none unless named
+    all_fixes();
     // the integral of f over [a, b] (Simpson)
     let integral = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
         let n = 2000;
@@ -4556,9 +4490,6 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             * step
             / 3.0
     };
-    // every case is run before any fails, and the failure lists them all
-    let mut report = Vec::new();
-    let mut failures = 0;
     for past in [1e-7, 1e-6, 4e-6] {
         let d = 8.5 + past;
         let held = |t: f64| {
@@ -4572,10 +4503,6 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             + integral(-kink, kink, &held)
             + integral(kink, PI / 2.0, &held);
         let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
-        report.push(format!(
-            "past {past}: torus {torus}, cylinder {cylinder}, shared {shared}"
-        ));
-        report.extend(torus_cylinder_curves(d));
         for (op, want) in [
             (BooleanOp::Union, torus + cylinder - shared),
             (BooleanOp::Subtract, torus - shared),
@@ -4587,42 +4514,16 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             // the cylinder's own seam turned away from the contact
             b.transform(&solidcore_ops::affine::rotation(base, [0.0, 0.0, 1.0], 0.6131).unwrap())
                 .unwrap();
-            let out = match boolean(a, b, op) {
-                Ok(Some(out)) => out,
-                Ok(None) => {
-                    failures += 1;
-                    report.push(format!("  {op:?}: no body, by integration {want}"));
-                    continue;
-                }
-                Err(e) => {
-                    failures += 1;
-                    report.push(format!("  {op:?}: {e:?}"));
-                    continue;
-                }
-            };
-            let check = out.check(CheckLevel::All).unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{past} {op:?}: {}", report.text);
             let v = out.volume(1e-11).unwrap();
-            let faces = out.counts().unwrap()[0];
-            let near = |x: f64| (v - x).abs() <= 1e-6 * x;
-            // which operand came out alone
-            let survivor = if near(torus) {
-                "the torus alone"
-            } else if near(cylinder) {
-                "the cylinder alone"
-            } else {
-                "neither operand alone"
-            };
-            if !(check.is_valid() && near(want)) {
-                failures += 1;
-            }
-            report.push(format!(
-                "  {op:?}: volume {v}, by integration {want}, {faces} faces, {survivor}, valid {}: {}",
-                check.is_valid(),
-                check.text
-            ));
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "{past} {op:?}: volume {v}, by integration {want}"
+            );
         }
     }
-    assert!(failures == 0, "{failures} failed\n{}", report.join("\n"));
 }
 
 /// A box cut from z = 12 up, its bottom face on the stadium's flat bottom, which lies 3.756e-11
