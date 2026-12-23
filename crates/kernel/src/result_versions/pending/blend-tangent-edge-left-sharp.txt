@@ -1,1 +1,0 @@
-blend: a round is refused where the round beside it, run past its end, would take all of a tangent edge picked with it, which was left without a blend
