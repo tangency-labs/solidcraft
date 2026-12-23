@@ -139,9 +139,11 @@ fn a_barrel_s_end_moved_out_stays_on_the_barrel() {
 
 /// #37284: a ring's flat with a pin on it, a fillet round the pin's foot, moved out by Transform Face:
 /// the fillet runs on into the flat smoothly, and the ring's wall carries on round its tube all the
-/// same. It ran on straight, 1606.447577 against 1584.484643. The ring above the flat, the pin of
-/// radius 0.8 from the flat down to z -2.6, and the fillet of 0.32 (Pappus: its section's area
-/// (1 - pi / 4) r^2, that section's centroid r (10 - 3 pi) / (3 (4 - pi)) out from the pin).
+/// same. It ran on straight, 1606.447577 against 1581.396332 for a move of 1.6. Transform Face leaves
+/// the fillet where it is, on a plain block's flat too, so the flat has a pit down to it round the
+/// pin: the ring above the flat less that pit, the pin of radius 0.8 from its old foot down to z -2.6, and
+/// the fillet of 0.32 (Pappus: its section's area (1 - pi / 4) r^2, that section's centroid
+/// r (10 - 3 pi) / (3 (4 - pi)) out from the pin).
 #[test]
 fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
     let half = (16.0_f64 - 1.6 * 1.6).sqrt();
@@ -157,7 +159,7 @@ fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
         run(&mut s, "solid.fillet", json!({"edges": [[-9.2, 0, 1.6]], "radius": r}));
         run(&mut s, "solid.transform_face", json!({"face": [0, 10, 1.6], "translate": [0, 0, -d]}));
         let z = 1.6 - d;
-        let want = ring(z) + PI * 0.64 * (z + 2.6) + fillet;
+        let want = ring(z) - PI * (0.8 + r).powi(2) * d + PI * 0.64 * 4.2 + fillet;
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
         assert!(rel(volume(&mut s), want) < 1e-8, "{d}: {} against {want}", volume(&mut s));
     }
