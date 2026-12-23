@@ -1,0 +1,453 @@
+//! Tests of neighbours carried on along the parameter lines they run along, on curved surfaces, as
+//! one edge. The sheets and their `[s, h]` are those of the module `ends_tests`: every line of one
+//! `h` is a circle about z, a parameter line but (away from an equator) no geodesic, and every line
+//! of one `s` a ruling or a meridian, both.
+
+use super::ends_tests::{
+    area, assert_grown, circle, cone, cylinder_part, every, sphere, torus, On, PI,
+};
+use super::*;
+
+/// The sheet over `s` -7 to 7 and `h` 0 to 10.
+fn square(on: &On) -> Vec<Curve> {
+    vec![
+        on.line([-7.0, 0.0], [7.0, 0.0]),
+        on.line([7.0, 0.0], [7.0, 10.0]),
+        on.line([7.0, 10.0], [-7.0, 10.0]),
+        on.line([-7.0, 10.0], [-7.0, 0.0]),
+    ]
+}
+
+/// How far `s` runs from the side `s` = 7 to the same side moved `d`, at `h`, and the width there
+/// of a length 1 of `s`. The points `d` from a ruling of the cylinder are the ruling `d` on. On the
+/// cone unrolled they are the straight line `d` beside it, at the angle asin(d / r) from it seen
+/// from the apex, `r` = R - h away with R = 18 sqrt 5. On the sphere of radius 20 they are the
+/// circle `d` from a meridian, whose longitude past it, `a`, has cos(h / 20) sin a = sin(d / 20).
+/// `None` for the torus, whose meridians' parallels have no such form.
+fn beside(on: &On, d: f64, h: f64) -> Option<(f64, f64)> {
+    let r = 18.0 * 5f64.sqrt();
+    match on.name {
+        "cylinder" | "spline cylinder" => Some((d, 1.0)),
+        "cone" => Some((r * det::asin(d / (r - h)), (r - h) / r)),
+        "sphere" => {
+            let c = det::cos(h / 20.0);
+            Some((20.0 * det::asin(det::sin(d / 20.0) / c), c))
+        }
+        _ => None,
+    }
+}
+
+/// The area between the side `s` = 7 and the same side moved `d`, from `h` = `lo` to 10:
+/// the integral of the length between them, by Simpson's rule (its error far below 1e-9).
+fn side_strip(on: &On, d: f64, lo: f64) -> Option<f64> {
+    let n = 64;
+    let step = (10.0 - lo) / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let (s, width) = beside(on, d, lo + step * f64::from(i))?;
+        let weight = match i {
+            0 => 1.0,
+            i if i == n => 1.0,
+            i if i % 2 == 1 => 4.0,
+            _ => 2.0,
+        };
+        sum += weight * s * width;
+    }
+    Some(sum * step / 3.0)
+}
+
+fn grown_by(
+    k: &mut Kernel,
+    on: &On,
+    (b, f): (&Brep, FaceId),
+    at: [f64; 2],
+    d: f64,
+    how: Continuity,
+) -> TrimExtension {
+    let e = on.edge(k, b, at[0], at[1]);
+    extend_trim_on_surface(k, b, f, e, d, how)
+        .unwrap_or_else(|e| panic!("{} {at:?} {d} {how:?}: {e:?}", on.name))
+}
+
+/// Four edges, none of them new, and every corner on one of the circles `h` = `lo` and `hi`.
+fn assert_square(on: &On, out: &TrimExtension, lo: f64, hi: f64) {
+    let (b, name) = (&out.brep, on.name);
+    assert_eq!((b.edge_list().len(), out.added.len()), (4, 0), "{name}");
+    let (lo, hi) = ((on.at)(0.0, lo).z, (on.at)(0.0, hi).z);
+    for v in b.vertex_list() {
+        let z = b.vertex(v).expect("vertex").point.z;
+        let off = (z - lo).abs().min((z - hi).abs());
+        assert!(off < 2e-6, "{name}: a corner at z = {z}");
+    }
+}
+
+/// A side that is a ruling or a meridian moved out 2, either one, on every surface: the circles
+/// beside it run on along themselves, each still one edge, to the corners [`beside`] puts there,
+/// and the sheet gains [`side_strip`]. Along their geodesics they would leave the circles.
+#[test]
+fn a_neighbour_on_a_parameter_line_runs_on_along_it() {
+    let mut k = Kernel::default();
+    for on in every(&k) {
+        let (mut b, f) = on.face(&mut k, square(&on));
+        for (way, how) in [
+            (1.0, Continuity::Natural),
+            (-1.0, Continuity::Tangent),
+            (1.0, Continuity::Curvature),
+        ] {
+            let mut out = grown_by(&mut k, &on, (&b, f), [7.0 * way, 5.0], 2.0, how);
+            assert_square(&on, &out, 0.0, 10.0);
+            // the whole circle's arc is one edge, out past the old corner
+            let rim = on.edge(&k, &out.brep, 6.0 * way, 0.0);
+            assert_eq!(rim, on.edge(&k, &out.brep, 8.0 * way, 0.0), "{}", on.name);
+            if let Some(gain) = side_strip(&on, 2.0, 0.0) {
+                assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [4, 0]);
+                for h in [0.0, 10.0] {
+                    let (s, _) = beside(&on, 2.0, h).expect("closed form");
+                    on.assert_corners(&out.brep, &[[way * (7.0 + s), h]]);
+                }
+            }
+        }
+    }
+}
+
+/// Two neighbouring sides moved 2 one after the other, in both orders: the second pick moves all
+/// of its side, the first extension's share too. The lower side is 14 of the strip a length wide,
+/// and [`side_strip`] from `h` = -2 is the rest: in one order as it is, in the other where the
+/// moved ruling runs on straight as the ruling's own parallel does (the cylinder and the cone).
+#[test]
+fn two_neighbouring_sides_extend_in_either_order() {
+    let mut k = Kernel::default();
+    let (low, side) = ([0.0, 0.0], [7.0, 5.0]);
+    for on in every(&k) {
+        let (mut b, f) = on.face(&mut k, square(&on));
+        let ruled = on.name.contains("cylinder") || on.name == "cone";
+        for picks in [[low, side], [side, low]] {
+            let how = Continuity::Natural;
+            let one = grown_by(&mut k, &on, (&b, f), picks[0], 2.0, how);
+            let mut two = grown_by(&mut k, &on, (&one.brep, one.face), picks[1], 2.0, how);
+            assert_square(&on, &two, -2.0, 10.0);
+            let low_side = on.edge(&k, &two.brep, -6.0, -2.0);
+            let name = on.name;
+            assert_eq!(low_side, on.edge(&k, &two.brep, 8.0, -2.0), "{name}");
+            let strip = side_strip(&on, 2.0, -2.0).filter(|_| ruled || picks[0] == low);
+            if let Some(strip) = strip {
+                let gain = 14.0 * (on.strip)(2.0) + strip;
+                assert_grown(&k, name, (&mut b, f), &mut two, gain, [4, 0]);
+            }
+        }
+    }
+}
+
+/// All four sides, each moved 1.5 after the last, on every surface: four edges after each, and
+/// every one of them the whole side for the next pick. On the cylinder the sheet is 17 by 13.
+#[test]
+fn four_sides_extend_one_after_the_other() {
+    let mut k = Kernel::default();
+    for on in every(&k) {
+        let (b, f) = on.face(&mut k, square(&on));
+        let mut now = (b, f);
+        for at in [[7.0, 5.0], [0.0, 10.0], [-7.0, 5.0], [0.0, 0.0]] {
+            let out = grown_by(&mut k, &on, (&now.0, now.1), at, 1.5, Continuity::Natural);
+            let counts = (out.brep.edge_list().len(), out.added.len());
+            assert_eq!(counts, (4, 0), "{} {at:?}", on.name);
+            now = (out.brep, out.face);
+        }
+        if on.name.contains("cylinder") {
+            let a = area(&k, &mut now.0, now.1);
+            assert!((a - 17.0 * 13.0).abs() < 1e-4, "{}: {a}", on.name);
+        }
+    }
+}
+
+/// A side cut slantwise runs along no parameter line: beside the picked one it is still carried on
+/// along its geodesic, now as one edge. Drawn from (2, 10) to (7, 0) it runs on to about (8, -2)
+/// (straight on in the surface, not in `[s, h]`: within 0.5).
+#[test]
+fn a_side_on_no_parameter_line_runs_on_as_one_edge() {
+    let mut k = Kernel::default();
+    for on in [cone(&k, 1.0), sphere(&k), torus(&k, false), torus(&k, true)] {
+        // the right side leans out towards the picked one, 1 in 2
+        let outline = vec![
+            on.line([-7.0, 0.0], [7.0, 0.0]),
+            on.line([7.0, 0.0], [2.0, 10.0]),
+            on.line([2.0, 10.0], [-7.0, 10.0]),
+            on.line([-7.0, 10.0], [-7.0, 0.0]),
+        ];
+        let (b, f) = on.face(&mut k, outline);
+        let out = grown_by(&mut k, &on, (&b, f), [0.0, 0.0], 2.0, Continuity::Natural);
+        let counts = (out.brep.edge_list().len(), out.added.len());
+        assert_eq!(counts, (4, 0), "{}", on.name);
+        // one edge from the top through the old corner on
+        let side = on.edge(&k, &out.brep, 4.5, 5.0);
+        assert_eq!(side, on.edge(&k, &out.brep, 7.0, 0.0), "{}", on.name);
+        let curve = out.brep.edge(side).expect("edge").curve.as_ref();
+        let curve = curve.expect("curve");
+        let ivl = curve.natural_interval();
+        let past = (on.at)(8.0, -2.0);
+        let near = [ivl.min(), ivl.max()]
+            .map(|t| (curve.evaluate_point(&k, t).expect("an end") - past).length());
+        assert!(near[0].min(near[1]) < 0.5, "{}: {near:?}", on.name);
+    }
+}
+
+/// A side along a parameter line is told from one that is only near it: the lower circle drawn
+/// 1e-4 lower at its middle than at its ends (100 times the tolerance) is no parameter line, one
+/// drawn 1e-7 lower is.
+#[test]
+fn a_parameter_line_is_met_within_the_tolerance() {
+    let mut k = Kernel::default();
+    let on = cone(&k, 1.0);
+    let (b, _) = on.face(&mut k, square(&on));
+    let edge = *b.edge_list().first().expect("an edge");
+    let whole = on.surface.natural_uv_domain_with_nurb(&k).expect("a box");
+    for (sag, along) in [(1e-7, true), (1e-4, false)] {
+        let curve = on.curve(|t| [-7.0 + 14.0 * t, -sag * det::sin(PI * t)]);
+        let u = Use {
+            edge,
+            interval: curve.natural_interval(),
+            curve,
+            same: true,
+        };
+        let c = ends::Corner {
+            at: u.end(&k).expect("its end"),
+            out: Vec3::ZERO,
+            carried: Vec3::ZERO,
+            neighbour: &u,
+            before: true,
+            met: false,
+        };
+        let held = lies_along(&k, &on.surface, &whole, &c, 1e-6).expect("read");
+        assert_eq!(held.is_some(), along, "{sag}");
+    }
+}
+
+/// Two curves the intersector takes for meeting, up to a thousandth apart: a line that passes
+/// 5e-4 beyond an arc's end doesn't meet it, one that crosses it 5e-4 inside its end does, there.
+#[test]
+fn a_near_miss_is_no_meeting() {
+    let k = Kernel::default();
+    let arc = circle(20.0, 4.0, -7.0, 7.0);
+    let ivl = arc.natural_interval();
+    let end = arc.evaluate_point(&k, ivl.max()).expect("its end");
+    let tangent = arc.evaluate(&k, ivl.max(), 1, true, true).expect("read");
+    let way = tangent.get(1).expect("a tangent").unitize().expect("unit");
+    for (off, meets) in [(5e-4, false), (-5e-4, true)] {
+        let foot = end + way * off;
+        let line = super::super::segment(foot + Vec3::Z * 2.0, foot - Vec3::Z * 2.0);
+        let line = line.expect("a line").curve;
+        let span = line.natural_interval();
+        let near = (foot, ivl.max(), span.evaluate(0.5));
+        let met = held(&k, &line, &arc, near, 1e-6).expect("read");
+        assert_eq!(met.is_some(), meets, "{off}");
+        if let Some((p, _, _)) = met {
+            // the chord's 5e-4 along the tangent: the arc is (5e-4)^2 / 40 below it
+            assert!((p - foot).length() < 1e-6, "{off}: {p:?}");
+        }
+    }
+}
+
+/// The side `s` = 7 of the cone's square moved out 2 beside the circle `h` = 0, whose corner a
+/// face of another body has too: that circle stays the edge it was, and its geodesic, straight on
+/// the cone unrolled and square to the side, is an edge of its own to the moved side's end,
+/// sqrt(r^2 + 2^2) from the apex with `r` = 18 sqrt 5. The circle `h` = 10 still runs on as one.
+#[test]
+fn a_neighbour_whose_corner_is_shared_keeps_it() {
+    let mut k = Kernel::default();
+    let on = cone(&k, 1.0);
+    let (b, f) = on.face(&mut k, square(&on));
+    let (side, rim) = (on.edge(&k, &b, 7.0, 5.0), on.edge(&k, &b, 0.0, 0.0));
+    let beside = Neighbours {
+        kept: &[rim],
+        all_carried: false,
+    };
+    let how = Continuity::Natural;
+    let out = extend_trim_keeping_on_surface(&mut k, &b, f, side, 2.0, how, beside);
+    let out = out.unwrap_or_else(|e| panic!("{e:?}"));
+    let counts = (out.brep.edge_list().len(), out.added.len());
+    assert_eq!(counts, (5, 1));
+    let r = 18.0 * 5f64.sqrt();
+    let end = [7.0 + r * det::atan2(2.0, r), r - (r * r + 4.0).sqrt()];
+    on.assert_corners(&out.brep, &[[7.0, 0.0], end]);
+    let top = on.edge(&k, &out.brep, -6.0, 10.0);
+    assert_eq!(top, on.edge(&k, &out.brep, 8.0, 10.0));
+}
+
+/// A circle near a pole never gets far from a meridian: the circle 27.4 up from the equator of the
+/// sphere of radius 20 is about 4 from the pole all round, and a meridian moved out 6 passes the
+/// pole at 6. The circle is carried on along its geodesic instead, square to the meridian, to the
+/// moved side's own end: the sheet gains the whole strip between the meridian and its parallel.
+#[test]
+fn a_line_that_never_meets_the_moved_side_is_not_followed() {
+    let mut k = Kernel::default();
+    let on = sphere(&k);
+    let top = 27.4;
+    let outline = vec![
+        on.line([-7.0, 0.0], [7.0, 0.0]),
+        on.line([7.0, 0.0], [7.0, top]),
+        on.line([7.0, top], [-7.0, top]),
+        on.line([-7.0, top], [-7.0, 0.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let mut out = grown_by(&mut k, &on, (&b, f), [7.0, 5.0], 6.0, Continuity::Natural);
+    let gain = top * (on.strip)(6.0);
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [4, 0]);
+}
+
+/// Lines that bend towards each other can meet the moved side the wrong way round where the
+/// geodesics leaving the same corners do not. On the cone unrolled, `r` = 18 sqrt 5 + h from its
+/// apex, a straight side from (7, -6) to (-3, 4) moves out 8.4 between the ruling `s` = 7 and the
+/// circle `h` = 4: the circle bends in and passes the ruling before the moved side. Its tangent
+/// does not, so the sheet gains the trapezoid between the ruling and that tangent.
+#[test]
+fn lines_that_cross_before_the_moved_side_are_not_followed() {
+    let mut k = Kernel::default();
+    let on = cone(&k, -1.0);
+    let r = 18.0 * 5f64.sqrt();
+    let flat = |[s, h]: [f64; 2]| {
+        let (sin, cos) = det::sin_cos(s / r);
+        [(r + h) * cos, (r + h) * sin]
+    };
+    let (from, to) = (flat([7.0, -6.0]), flat([-3.0, 4.0]));
+    let run = [to[0] - from[0], to[1] - from[1]];
+    let slant = on.curve(move |t| {
+        let (x, y) = (from[0] + run[0] * t, from[1] + run[1] * t);
+        [r * det::atan2(y, x), det::hypot(x, y) - r]
+    });
+    let outline = vec![
+        on.line([-8.0, -10.0], [7.0, -10.0]),
+        on.line([7.0, -10.0], [7.0, -6.0]),
+        slant,
+        on.line([-3.0, 4.0], [-8.0, 4.0]),
+        on.line([-8.0, 4.0], [-8.0, -10.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let middle = [from[0] + 0.5 * run[0], from[1] + 0.5 * run[1]];
+    let at = [
+        r * det::atan2(middle[1], middle[0]),
+        det::hypot(middle[0], middle[1]) - r,
+    ];
+    let d = 8.4;
+    let mut out = grown_by(&mut k, &on, (&b, f), at, d, Continuity::Natural);
+    // along the side and square to it, out: a unit direction of the unrolled plane that leans by
+    // `a` along the side for each 1 out runs `a d` along it on the way to the moved side
+    let length = det::hypot(run[0], run[1]);
+    let u = [run[0] / length, run[1] / length];
+    let n = [-u[1], u[0]];
+    let lean = |v: [f64; 2]| (v[0] * u[0] + v[1] * u[1]) / (v[0] * n[0] + v[1] * n[1]);
+    let (ruling, tangent) = (
+        [det::cos(7.0 / r), det::sin(7.0 / r)],
+        [det::sin(3.0 / r), det::cos(3.0 / r)],
+    );
+    let moved = length + d * (lean(tangent) - lean(ruling));
+    let gain = 0.5 * d * (length + moved);
+    assert!(moved > 0.0 && moved < 1.0, "{moved}");
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [5, 0]);
+}
+
+/// A line can run into the face's own outline where the geodesic passes it: on the cone unrolled
+/// the circle `h` = 0 past (7, 0) would cross the finger 0.15 above it, 4.5 to 5.5 on, and its
+/// tangent there is t^2 / (2 r) above the circle, 0.25 and more. So the lower side leaves its line,
+/// and the upper one, in nobody's way, stays on the circle `h` = 3. With x along the tangent, the
+/// sheet gains what lies between it, at `r` from the apex, and the circle of radius `a` = r + 3:
+/// the integral of sqrt(a^2 - x^2) - r over x from 0 to 6.
+#[test]
+fn a_line_through_the_outline_is_not_followed() {
+    let mut k = Kernel::default();
+    let on = cone(&k, -1.0);
+    let corners = [
+        [-7.0, -8.0],
+        [12.5, -8.0],
+        [12.5, 0.15],
+        [11.5, 0.15],
+        [11.5, -6.0],
+        [-5.0, -6.0],
+        [-5.0, 0.0],
+        [7.0, 0.0],
+        [7.0, 3.0],
+        [-7.0, 3.0],
+    ];
+    let next = corners.iter().cycle().skip(1);
+    let outline = corners.iter().zip(next).map(|(a, b)| on.line(*a, *b));
+    let outline = outline.collect();
+    let (mut b, f) = on.face(&mut k, outline);
+    let mut out = grown_by(&mut k, &on, (&b, f), [7.0, 1.5], 6.0, Continuity::Natural);
+    let r = 18.0 * 5f64.sqrt();
+    let a = r + 3.0;
+    let turn = det::asin(6.0 / a);
+    let gain = 0.5 * (6.0 * (a * a - 36.0).sqrt() + a * a * turn) - 6.0 * r;
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [10, 0]);
+    let low = [7.0 + r * det::atan2(6.0, r), (r * r + 36.0).sqrt() - r];
+    on.assert_corners(&out.brep, &[low, [7.0 + r * turn, 3.0]]);
+}
+
+/// Lines whose corners lie past the surface the face is built on are not followed: a square's side
+/// moved out 2 to `s` = 9 on the cylinder, over all of it and over a part that ends at 22
+/// degrees from the middle, `s` = 7.68.
+#[test]
+fn lines_past_the_built_surface_are_not_followed() {
+    let mut k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let outline = vec![
+        on.line([-7.0, 5.0], [7.0, 5.0]),
+        on.line([7.0, 5.0], [7.0, 15.0]),
+        on.line([7.0, 15.0], [-7.0, 15.0]),
+        on.line([-7.0, 15.0], [-7.0, 5.0]),
+    ];
+    let (b, f) = on.face(&mut k, outline);
+    let whole = on.surface.natural_uv_domain_with_nurb(&k).expect("a box");
+    let loops = loops_of(&k, &b, f).expect("its loops");
+    let outer = loops.first().expect("an outer loop");
+    let side = on.edge(&k, &b, 7.0, 10.0);
+    let asked = Asked {
+        own: &on.surface,
+        whole: &whole,
+        outer,
+        at: outer.iter().position(|u| u.edge == side).expect("on it"),
+        distance: 2.0,
+        left: winds_left(&k, &b, f, true).expect("its winding"),
+        all_carried: false,
+        tol: 1e-6,
+    };
+    let ways = ways_of(&k, &asked, |_| Ok(false)).expect("read");
+    assert!(ways.iter().all(|way| way.is_line()), "{ways:?}");
+    let part = cylinder_part(&k, Extent2d::from_bounds(68.0, 0.0, 112.0, 30.0));
+    for (bound, along) in [(&on.surface, true), (&part, false)] {
+        let trim = trimmed(&k, &on.surface, Some(bound), &asked, ways).expect("a trim");
+        assert_eq!(trim.on_a_line(), along);
+    }
+}
+
+/// Where the moved edge has no continuation at its end, a line that passes beyond the end makes no
+/// corner: the circle at height 10 passes the ruling `s` = 9 drawn up to 9.5. On the cylinder up to
+/// 30 the ruling runs on to it; on the one that ends at 9.8 it cannot.
+#[test]
+fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
+    let k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let moved = on.line([9.0, 0.0], [9.0, 9.5]);
+    let tip = Tip {
+        moved: &moved,
+        end: (on.at)(9.0, 9.5),
+        t: moved.natural_interval().max(),
+        away: Vec3::Z,
+    };
+    let low = cylinder_part(&k, Extent2d::from_bounds(0.0, 0.0, 180.0, 9.8));
+    for (surface, meets) in [(&on.surface, true), (&low, false)] {
+        let dom = surface.natural_uv_domain_with_nurb(&k).expect("a box");
+        let curve = circle(20.0, 10.0, 7.0, 12.0);
+        let from = curve.natural_interval().min();
+        let speed = curve.evaluate(&k, from, 1, false, true).expect("read");
+        let carry = Carry {
+            rate: speed.get(1).expect("a tangent").length(),
+            curve,
+            from,
+            line: true,
+        };
+        let at = (on.at)(7.0, 10.0);
+        let met = corner(&k, surface, &dom, at, &carry, tip, 4.0, 1e-6).expect("read");
+        assert_eq!(met.is_some(), meets);
+        if let Some(met) = met {
+            assert!((met.point - (on.at)(9.0, 10.0)).length() < 2e-6);
+        }
+    }
+}

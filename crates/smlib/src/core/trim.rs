@@ -121,17 +121,21 @@ pub(crate) fn untrim_face(
 ///
 /// The distance is met where `measure` says (all along the edge, what
 /// [`crate::Brep::extend_sheet`] asks, or at the middle of its side), with ops' note on the
-/// extension ([`solidcore_ops::extend::extend_sheet_measured`]).
+/// extension ([`solidcore_ops::extend::extend_sheet_measured`]). The sides nearest the points
+/// `kept` keep their corners ([`solidcore_ops::extend::extend_sheet_keeping`]); a point no longer
+/// near an edge (its side cut away by an extension before this one) names none.
 pub(crate) fn extend_sheet_measured(
     sheet: &Body,
     point: [f64; 3],
+    kept: &[[f64; 3]],
     tol: f64,
     distance: f64,
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
     const CALL: &str = "smlib_extend_sheet";
-    if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
+    let finite = point.iter().chain(kept.iter().flatten()).all(|x| x.is_finite());
+    if !finite || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
@@ -142,20 +146,28 @@ pub(crate) fn extend_sheet_measured(
     } else {
         (0..order.edges.len()).collect()
     };
-    let mut distances = Vec::with_capacity(candidates.len());
-    for &e in &candidates {
-        let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, point))?;
-        distances.push(at.map(|c| c.distance));
+    let nearest = |p: [f64; 3]| -> Result<Option<usize>> {
+        let mut distances = Vec::with_capacity(candidates.len());
+        for &e in &candidates {
+            let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, p))?;
+            distances.push(at.map(|c| c.distance));
+        }
+        Ok(nearest_within(distances, tol).and_then(|i| candidates.get(i).copied()))
+    };
+    let edge = nearest(point)?.ok_or(Error::NoMatch { point: 0 })?;
+    let mut sides = Vec::with_capacity(kept.len());
+    for &p in kept {
+        sides.extend(nearest(p)?);
     }
-    let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: 0 })?;
-    let edge = *candidates.get(picked).ok_or(Error::NoMatch { point: 0 })?;
     let how = match how {
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
         Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_measured(sheet, &order, edge, distance, how, measure))
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || {
+        solidcore_ops::extend::extend_sheet_keeping(sheet, &order, edge, &sides, distance, how, measure)
+    })
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the

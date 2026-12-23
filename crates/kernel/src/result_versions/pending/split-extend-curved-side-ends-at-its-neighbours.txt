@@ -1,0 +1,1 @@
+split: an extension in a trim builds a curved sheet's side whose neighbours miss the moved side itself (at a rounded or an inside corner), refused before (#37051)
