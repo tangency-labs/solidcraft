@@ -144,6 +144,67 @@ fn shared_edge_ways_of(mine: &[(Vec2, Vec2)], others: &[(Vec2, Vec2)], e: Vec2, 
     (along, across)
 }
 
+/// The stretches of the straight edges of piece `a` of a flat that piece `b` shares across the
+/// bend whose zone is `zone` (a piece's sides along another's), each as its two ends. Across and
+/// on one line as [`shared_edge_ways`] reads them. Empty for a zone of no length.
+#[must_use]
+pub fn shared_sides(a: &Region2, b: &Region2, zone: &Zone) -> Vec<[Vec2; 2]> {
+    let Some(e) = way(zone) else { return Vec::new() };
+    let others = lines(b);
+    let mut out = Vec::new();
+    for (p, q) in lines(a) {
+        let Some(d) = (q - p).normalized() else { continue };
+        if d.dot(e).abs() >= SQUARE {
+            continue;
+        }
+        for &(u, v) in &others {
+            if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
+                continue;
+            }
+            let (s, t) = ((u - p).dot(d), (v - p).dot(d));
+            let (from, to) = (s.min(t).max(0.0), s.max(t).min(p.dist(q)));
+            if to - from > ON_LINE {
+                out.push([p + d * from, p + d * to]);
+            }
+        }
+    }
+    out
+}
+
+/// `stretches` with those that lie on one line and overlap or meet end to end made one.
+#[must_use]
+pub fn join_stretches(mut stretches: Vec<[Vec2; 2]>) -> Vec<[Vec2; 2]> {
+    let join = |[p, q]: [Vec2; 2], [u, v]: [Vec2; 2]| -> Option<[Vec2; 2]> {
+        let d = (q - p).normalized()?;
+        if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
+            return None;
+        }
+        let (len, s, t) = (p.dist(q), (u - p).dot(d), (v - p).dot(d));
+        if s.max(t) < -ON_LINE || s.min(t) > len + ON_LINE {
+            return None;
+        }
+        Some([p + d * s.min(t).min(0.0), p + d * s.max(t).max(len)])
+    };
+    let mut out = Vec::new();
+    while let Some(mut stretch) = stretches.pop() {
+        loop {
+            let before = stretches.len();
+            stretches.retain(|&other| match join(stretch, other) {
+                Some(longer) => {
+                    stretch = longer;
+                    false
+                }
+                None => true,
+            });
+            if stretches.len() == before {
+                break;
+            }
+        }
+        out.push(stretch);
+    }
+    out
+}
+
 /// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
 /// cutting either flange back past its existing outline before the corner closed.
 ///
