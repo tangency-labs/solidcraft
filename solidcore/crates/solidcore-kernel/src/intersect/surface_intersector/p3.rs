@@ -6424,6 +6424,88 @@ mod tests {
         }
     }
 
+    /// A crease is not a corner: where the sheet itself turns by 3 degrees at its `C0` knot line
+    /// `v = 1`, the plane across it gives one curve with no kink the curve's check refuses, held to
+    /// the tolerance of the exact broken line. A jump in speed alone still turns the trim's corner
+    /// (`crossing_a_c0_knot_line_turns_a_corner_without_notching_the_uv_trim`). The sheet is
+    /// `x = u`, `y = 6 v`, flat before the line and rising by `6 tan 3 degrees` over it.
+    #[test]
+    fn a_crease_of_the_surface_leaves_no_kink_in_the_curve() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        let slope = 3f64.to_radians().tan();
+        let rows: Vec<Vec<CPoint>> = [0.0, 5.0, 10.0]
+            .iter()
+            .map(|&u| {
+                [0.0f64, 3.0, 6.0, 9.0, 12.0]
+                    .iter()
+                    .map(|&y| CPoint::new(u, y, (y - 6.0).max(0.0) * slope, 1.0))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        )
+        .expect("sheet net");
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        // the plane y = 2 x + 1, upright
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0).unitize().expect("u"),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
+        ));
+        let d0 = sheet.natural_uv_domain_with_nurb(&k).expect("d0");
+        let d1 = plane.natural_uv_domain_with_nurb(&k).expect("d1");
+        for swapped in [false, true] {
+            let ((a, da), (b, db)) = if swapped {
+                ((&plane, &d1), (&sheet, &d0))
+            } else {
+                ((&sheet, &d0), (&plane, &d1))
+            };
+            let sols = a
+                .global_surface_intersect(&k, da, b, db, [true, true], Some(1e-5), None)
+                .expect("intersect");
+            assert_eq!(sols.curves_3d.len(), 1, "swapped {swapped}");
+            let CurveKind::BSpline(curve) = sols.curves_3d[0].kind() else {
+                panic!("expected a B-spline curve");
+            };
+            let (knots, _) = curve.knots(None).expect("knots");
+            let ivl = curve.natural_interval();
+            for &knot in knots.iter().filter(|&&t| t > ivl.min() && t < ivl.max()) {
+                let left = curve.evaluate(knot, 1, false, false).expect("left")[1]
+                    .unitize()
+                    .expect("left tangent");
+                let right = curve.evaluate(knot, 1, true, false).expect("right")[1]
+                    .unitize()
+                    .expect("right tangent");
+                assert!(
+                    left.dot(right) > COSINE_TOL,
+                    "a kink at {knot}, swapped {swapped}"
+                );
+            }
+            for i in 0..=2000 {
+                let t = ivl.min() + f64::from(i) / 2000.0 * ivl.length();
+                let p = curve.evaluate_point(t).expect("sample");
+                let off = (p.y - 2.0 * p.x - 1.0)
+                    .abs()
+                    .max((p.z - (p.y - 6.0).max(0.0) * slope).abs());
+                assert!(off < 2e-5, "{off:e} from the broken line at {t}");
+            }
+        }
+    }
+
     /// Regression for #32914 follow-ups:
     /// 1. A step starting within parameter zero of a `C0` knot line is leaving that line, not
     ///    crossing it, so `crossed_sorted` must not clip it back onto the knot.
