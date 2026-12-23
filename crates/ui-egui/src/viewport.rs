@@ -14033,7 +14033,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if three_d || crate::sketch_move_ui::enabled(&d.extra))
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
-                if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
+                if add
+                    && !cand.as_ref().is_some_and(|(hit, _)| crate::snap_wake::held_through(app, hit, &hits))
+                    && crate::dialogs_move::add_body_click(app, &hits, allow_toggle)
+                {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.
                 } else if let Some((Hit::PatternOpening { handle }, None)) = &cand {
                     crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !add || allow_toggle);

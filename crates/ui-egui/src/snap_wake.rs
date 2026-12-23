@@ -124,6 +124,23 @@ pub(crate) fn holding(app: &SolveApp, keep: bool) -> bool {
         && app.dialog.as_ref().is_some_and(|d| placement(d) && takes(app, d) && visible_markers(app, Some(d)).next().is_some())
 }
 
+/// Move also uses Shift to add a body. The body in front is not what the
+/// user picked when a held marker reaches through it. Keep Shift-click on a
+/// face's own center available for body selection (#14205).
+pub(crate) fn held_through(app: &SolveApp, hit: &Hit, hits: &[Hit]) -> bool {
+    let Hit::Vertex { body, point } = hit else { return false };
+    if !app.viewport.holding_points {
+        return false;
+    }
+    let in_front = hits.iter().find_map(|h| match h {
+        Hit::Face { body, index, .. } => Some((body, index)),
+        _ => None,
+    });
+    let crossed =
+        in_front.is_some_and(|(front, face)| front != body || matches!(&app.viewport.woken.item, Some(Sel::Face { index, .. }) if index != face));
+    shown(app).iter().any(|(at, p)| at == point && &p.body == body && (crossed || p.kind == SnapKind::AxisMiddle))
+}
+
 /// Whether a sketch tool that places points is active (2D or 3D).
 fn sketch_drawing(app: &SolveApp) -> bool {
     app.session.active_sketch.is_some() && app.tool.as_ref().is_some_and(|t| crate::sketch_tools::places_points(t) || crate::sketch3d::drawing(app))
