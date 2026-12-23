@@ -75,7 +75,7 @@ fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
     let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
     // The host's two-point inset, then the chips' 6..34: one point under them is well above the
     // two-point idle bar.
-    let t = solidcraft_ui_egui::theme::Tokens::get();
+    let t = solidcraft_theme::Tokens::get();
     let bar_y = strip.top() + t.space_2 + 6.0 + 28.0 + 1.0;
     h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
     h.frames(2);
