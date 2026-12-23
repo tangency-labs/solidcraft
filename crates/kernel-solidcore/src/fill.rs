@@ -374,7 +374,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     let projection = Projection { origin: fill.fill.origin, axes: fill.fill.axes };
     let surface = crate::surfaces::spline_surface(&fill.fill.surface);
     let facing = Facing { ccw: fill.fill.counter_clockwise, sheet: None };
-    let made = patch_body(body, &record, chain, surface, facing, &Pcurves::Projected(&projection), face_tolerance(body))?;
+    let made = patch_body(body, &record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), face_tolerance(body))?;
     Ok((made, fill))
 }
 
@@ -737,7 +737,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         Some(p) => Pcurves::Projected(p),
         None => Pcurves::Computed,
     };
-    patch_body(body, record, chain, surface, Facing { ccw, sheet }, &pcurves, face_tolerance(body))
+    patch_body(body, record, chain, &[chain.len()], surface, Facing { ccw, sheet }, &pcurves, face_tolerance(body))
 }
 
 /// The closed loop of `record`'s edges picked by points on them (the edge nearest each, within
@@ -754,6 +754,11 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
             picked.push(e);
         }
     }
+    closed_chain(record, picked)
+}
+
+/// The closed loop the edges `picked` of `record` form ([`picked_loop`]).
+fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, bool)>> {
     let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
     let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for &e in &picked {
@@ -849,21 +854,51 @@ impl Side {
 /// that the loop's points lie on. Samples alone are never trusted: a spline can bulge out of the
 /// plane between them.
 fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Result<Option<b::Surface>> {
+    Ok(flat_loop(record, chain, sides, tol).map(|f| f.surface()))
+}
+
+/// A loop that lies in a plane ([`planar`]).
+struct FlatLoop {
+    /// Points along its edges, in the loop's order.
+    points: Vec<Vec3>,
+    /// The points' mean.
+    mean: Vec3,
+    /// The plane's unit normal, about which the loop runs counter-clockwise.
+    normal: Vec3,
+}
+
+impl FlatLoop {
+    fn surface(&self) -> b::Surface {
+        let n = self.normal;
+        let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let u = (t - n * t.dot(n)).normalized().unwrap_or(t);
+        let arr = |p: Vec3| [p.x, p.y, p.z];
+        b::Surface::Plane { origin: arr(self.mean), u_axis: arr(u), v_axis: arr(n.cross(u)) }
+    }
+}
+
+/// The plane [`planar`] finds for a loop, with the points it was fitted to.
+fn flat_loop(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Option<FlatLoop> {
     const SAMPLES: usize = 16;
     let mut pts = Vec::with_capacity(sides.len() * SAMPLES);
     for side in sides.iter_mut() {
         for k in 0..SAMPLES {
-            let Some(p) = side.point(k as f64 / SAMPLES as f64) else { return Ok(None) };
-            pts.push(p);
+            pts.push(side.point(k as f64 / SAMPLES as f64)?);
         }
     }
     let mean = pts.iter().fold(Vec3::ZERO, |s, p| s + *p) * (1.0 / pts.len().max(1) as f64);
     let area = pts.iter().zip(pts.iter().cycle().skip(1)).fold(Vec3::ZERO, |n, (p, q)| n + (*p - mean).cross(*q - mean));
-    let Some(n) = area.normalized() else { return Ok(None) };
+    let n = area.normalized()?;
+    lies_flat(record, chain, &pts, mean, n, tol).then_some(FlatLoop { points: pts, mean, normal: n })
+}
+
+/// Whether the edges `chain`, with points `pts` along them, certainly lie within `tol` of the
+/// plane through `mean` with unit normal `n` ([`planar`]).
+fn lies_flat(record: &b::Brep, chain: &[(usize, bool)], pts: &[Vec3], mean: Vec3, n: Vec3, tol: f64) -> bool {
     let off = |p: Vec3| (p - mean).dot(n).abs();
     let on = |p: [f64; 3]| off(Vec3::new(p[0], p[1], p[2])) <= tol;
     if !pts.iter().all(|p| off(*p) <= tol) {
-        return Ok(None);
+        return false;
     }
     let holds = |s: &b::Surface| -> bool {
         let (o, normal) = match s {
@@ -876,24 +911,127 @@ fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f6
         let Some(q) = normal else { return false };
         pts.iter().all(|p| (*p - o).dot(q).abs() <= tol && (*p - n * (*p - mean).dot(n) - o).dot(q).abs() <= tol)
     };
-    for &(e, _) in chain {
-        let Some(edge) = record.edges.get(e) else { return Ok(None) };
-        let certified = match &edge.curve {
+    chain.iter().all(|&(e, _)| {
+        let Some(edge) = record.edges.get(e) else { return false };
+        match &edge.curve {
             b::Curve::Line { start, end } => on(*start) && on(*end),
             b::Curve::Polyline { points } | b::Curve::Spline { points, .. } => points.iter().all(|p| on(*p)),
             b::Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|h| h[3] > 0.0 && on([h[0] / h[3], h[1] / h[3], h[2] / h[3]])),
             b::Curve::Circle { frame, radius } => conic_on(frame, [*radius; 2], &on, n, tol),
             b::Curve::Ellipse { frame, radii } => conic_on(frame, *radii, &on, n, tol),
             b::Curve::SurfaceIntersection { surfaces, .. } => surfaces.iter().any(|s| holds(s)),
+        }
+    })
+}
+
+/// Loops of free edges in one plane, one around the others: the edges of one missing flat face.
+pub(crate) struct HoledLoop {
+    /// The loops, by their place in the list given: the outline first, then its holes.
+    pub(crate) loops: Vec<usize>,
+    /// The outline's edges run counter-clockwise about the plane's normal, then each hole's
+    /// clockwise.
+    chain: Vec<(usize, bool)>,
+    /// How many edges of `chain` each loop has.
+    lengths: Vec<usize>,
+    surface: b::Surface,
+    /// How far the edges may lie from the plane.
+    tolerance: f64,
+}
+
+/// The loops of `loops` (each its edges in `body`'s record, in any order) that bound one flat
+/// face together: an outline and the loops straight inside it in its plane. A loop in a hole of
+/// that face is the outline of its own (a pin in a bore), flat like the face around it. A loop
+/// with none inside or around it, one that does not close or is not flat is in no group: it is
+/// patched by itself.
+pub(crate) fn holed_loops(body: &Body, loops: &[Vec<usize>]) -> Result<Vec<HoledLoop>> {
+    struct Candidate {
+        index: usize,
+        chain: Vec<(usize, bool)>,
+        flat: FlatLoop,
+        area: f64,
+        low: Vec3,
+        high: Vec3,
+    }
+    if loops.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let record = crate::native::brep_record(body)?;
+    // An imported edge may lie off its plane by the tolerance it states.
+    let tolerance = loops.iter().flatten().filter_map(|&e| record.edges.get(e)).map(|e| e.tolerance).fold(planarity_tolerance(body), f64::max);
+    let mut flats: Vec<Candidate> = Vec::new();
+    for (index, edges) in loops.iter().enumerate() {
+        let Ok(chain) = closed_chain(&record, edges.clone()) else { continue };
+        let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(&record, e, forward)).collect::<Result<Vec<_>>>() else { continue };
+        let Some(flat) = flat_loop(&record, &chain, &mut sides, tolerance) else { continue };
+        let around = flat.points.iter().zip(flat.points.iter().cycle().skip(1));
+        let area = around.fold(Vec3::ZERO, |s, (p, q)| s + (*p - flat.mean).cross(*q - flat.mean)).dot(flat.normal);
+        let (low, high) = flat.points.iter().fold((flat.mean, flat.mean), |(l, h), p| (l.min(*p), h.max(*p)));
+        flats.push(Candidate { index, chain, flat, area, low, high });
+    }
+    // The loops of one boundary do not cross, so most of a loop's points in another is all of it.
+    let within = |a: &Candidate, z: &Candidate| {
+        let apart = [(a.low.x, a.high.x, z.low.x, z.high.x), (a.low.y, a.high.y, z.low.y, z.high.y), (a.low.z, a.high.z, z.low.z, z.high.z)];
+        a.area < z.area
+            && apart.iter().all(|&(lo, hi, l, h)| lo <= h + tolerance && hi >= l - tolerance)
+            && lies_flat(&record, &a.chain, &a.flat.points, z.flat.mean, z.flat.normal, tolerance)
+            && a.flat.points.iter().filter(|p| encloses(&z.flat, **p)).count() * 2 > a.flat.points.len()
+    };
+    let around: Vec<Vec<usize>> =
+        flats.iter().enumerate().map(|(i, a)| flats.iter().enumerate().filter(|&(j, z)| i != j && within(a, z)).map(|(j, _)| j).collect()).collect();
+    let mut out = Vec::new();
+    for (j, (outline, outside)) in flats.iter().zip(&around).enumerate() {
+        if outside.len() % 2 == 1 {
+            continue;
+        }
+        let holes: Vec<&Candidate> =
+            flats.iter().zip(&around).filter(|(_, a)| a.len() == outside.len() + 1 && a.contains(&j)).map(|(hole, _)| hole).collect();
+        if holes.is_empty() && outside.is_empty() {
+            continue;
+        }
+        let mut group = HoledLoop {
+            loops: vec![outline.index],
+            chain: outline.chain.clone(),
+            lengths: vec![outline.chain.len()],
+            surface: outline.flat.surface(),
+            tolerance,
         };
-        if !certified {
-            return Ok(None);
+        for hole in holes {
+            group.loops.push(hole.index);
+            group.lengths.push(hole.chain.len());
+            if hole.flat.normal.dot(outline.flat.normal) > 0.0 {
+                group.chain.extend(hole.chain.iter().rev().map(|&(e, forward)| (e, !forward)));
+            } else {
+                group.chain.extend_from_slice(&hole.chain);
+            }
+        }
+        out.push(group);
+    }
+    Ok(out)
+}
+
+/// Whether `p`, a point of the loop's plane, is inside the loop's polygon: a ray from it in the
+/// plane crosses the polygon an odd number of times.
+fn encloses(around: &FlatLoop, p: Vec3) -> bool {
+    let n = around.normal;
+    let Some(u) = (if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).cross(n).normalized() else { return false };
+    let v = n.cross(u);
+    let at = |q: Vec3| ((q - p).dot(u), (q - p).dot(v));
+    let mut inside = false;
+    for (a, z) in around.points.iter().zip(around.points.iter().cycle().skip(1)) {
+        let ((ax, ay), (zx, zy)) = (at(*a), at(*z));
+        if (ay > 0.0) != (zy > 0.0) && ax + (zx - ax) * ay / (ay - zy) > 0.0 {
+            inside = !inside;
         }
     }
-    let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let Some(u) = (t - n * t.dot(n)).normalized() else { return Ok(None) };
-    let arr = |p: Vec3| [p.x, p.y, p.z];
-    Ok(Some(b::Surface::Plane { origin: arr(mean), u_axis: arr(u), v_axis: arr(n.cross(u)) }))
+    inside
+}
+
+/// The flat face with holes the loops of `group` bound, on `body`'s own edges ([`holed_loops`]).
+pub(crate) fn patch_holed_loop(body: &Body, group: &HoledLoop) -> Result<Body> {
+    let record = crate::native::brep_record(body)?;
+    let facing = Facing { ccw: true, sheet: None };
+    let tol = face_tolerance(body).max(group.tolerance);
+    patch_body(body, &record, &group.chain, &group.lengths, group.surface.clone(), facing, &Pcurves::Computed, tol)
 }
 
 /// A conic lies within `tol` of the plane (normal `n`) when its centre does and its axes, scaled by
@@ -985,14 +1123,17 @@ fn keep_tolerances(made: &mut crate::sew::Assembled, record: &b::Brep, chain: &[
     }
 }
 
-/// The one-face sheet on `surface` bounded by the loop `chain` of `record`'s own edges, facing
+/// The one-face sheet on `surface` bounded by the loops `chain` of `record`'s own edges (one after
+/// another, `lengths` edges each: the outer one, then any holes, clockwise), facing
 /// as `facing` says (a patch's face along the surface's natural normal), each edge's pcurve the
 /// exact projection where the surface is a height field. Its history is over
 /// `[body]`: the face is new, each edge the body's own.
+#[allow(clippy::too_many_arguments)]
 fn patch_body(
     body: &Body,
     record: &b::Brep,
     chain: &[(usize, bool)],
+    lengths: &[usize],
     surface: b::Surface,
     facing: Facing,
     pcurves: &Pcurves,
@@ -1028,10 +1169,17 @@ fn patch_body(
     // chain runs counter-clockwise about the sheet's natural normal, so the two agree when it
     // also does about the fill's). Its loop runs counter-clockwise about that normal.
     let forward = facing.sheet.is_none_or(|sheet| sheet == facing.ccw);
+    let mut uses = uses.into_iter();
+    let mut loops: Vec<Vec<PartUse>> = lengths.iter().map(|n| uses.by_ref().take(*n).collect()).collect();
     if facing.ccw != forward {
-        uses = uses.into_iter().rev().map(|u| PartUse { forward: !u.forward, ..u }).collect();
+        for uses in &mut loops {
+            uses.reverse();
+            for u in uses {
+                u.forward = !u.forward;
+            }
+        }
     }
-    let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward, loops: vec![uses] }], tolerance: tol }, false)?;
+    let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward, loops }], tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
     if facing.sheet.is_some() {
         keep_tolerances(&mut made, record, chain);
