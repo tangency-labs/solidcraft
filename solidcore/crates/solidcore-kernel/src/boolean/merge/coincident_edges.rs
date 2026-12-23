@@ -159,6 +159,18 @@ pub(crate) fn face_has_back_to_back_sibling(
     Ok(false)
 }
 
+/// Whether `face` or `other_face` is one side of a zero-width slit in its own B-rep.
+fn beside_slit(
+    k: &crate::Kernel,
+    primary: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    Ok(face_has_back_to_back_sibling(k, primary, face)?
+        || face_has_back_to_back_sibling(k, other, other_face)?)
+}
+
 /// The two end vertices of an edge, `None` for an edge without both or a closed edge.
 fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
     let vs = edge::vertices(b, e, None)?;
@@ -240,7 +252,9 @@ pub(crate) fn relate_coincident_edges_with_kernel(
             // (e.g. two back-to-back slit faces sharing the same geometric edge).
             let mut mate_coincident = false;
             for mf in edge::faces(other, mate, None)? {
-                if same_analytic_faces_coincide(k, primary, face, other, mf)? {
+                if same_analytic_faces_coincide(k, primary, face, other, mf)?
+                    && beside_slit(k, primary, face, other, other_face)?
+                {
                     mate_coincident = true;
                     break;
                 }
@@ -269,7 +283,9 @@ pub(crate) fn relate_coincident_edges_with_kernel(
                 // `other_face` (prevents ping-pong across back-to-back slit faces).
                 let mut mate_coincident = false;
                 for mf in edge::faces(primary, mate, None)? {
-                    if same_analytic_faces_coincide(k, primary, mf, other, other_face)? {
+                    if same_analytic_faces_coincide(k, primary, mf, other, other_face)?
+                        && beside_slit(k, primary, face, other, other_face)?
+                    {
                         mate_coincident = true;
                         break;
                     }

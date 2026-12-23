@@ -1617,6 +1617,16 @@ fn mark_edges_beside_common(
     Ok(())
 }
 
+/// Whether one of the faces at the primary edge `e` is a side of a zero-width slit.
+fn borders_slit(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    for f in edge::faces(b, e, None)? {
+        if crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(k, b, f)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not upstream (#21822): joins the faces kept on the two sides of a common edge where one
 /// side keeps them on an edge beside it ([`edges_beside`]). Where no face of the other edge of a
 /// common pair is copied and an edge beside it has a face that is, the common edge is mated with
@@ -1715,6 +1725,9 @@ fn remate_edges_beside(
                 let (kept_b, del_b) = face_counts(primary, beside)?;
                 if mated.contains(&beside) || kept_b != 1 || del_b == 0 {
                     continue;
+                }
+                if !borders_slit(&*kernels.primary, primary, e)? {
+                    break;
                 }
                 if let Some(gap) = proved(primary, beside, other, oe)? {
                     found = Some(((e, oe), (beside, oe), gap));
