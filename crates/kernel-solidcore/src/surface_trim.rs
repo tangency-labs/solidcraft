@@ -877,11 +877,11 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, left: Option
     let mut out = None;
     let mut refused = None;
     let mut missed = false;
-    for (k, s) in sides(x, &gap)?.into_iter().enumerate() {
+    for (k, s) in sides(x, gap)?.into_iter().enumerate() {
         if k > 0 && (!every || s.corners.iter().any(|v| corners.contains(v))) {
             continue;
         }
-        let heads = if k == 0 { Some(true) } else { heads_toward(x, &s.mids, &gap)? };
+        let heads = if k == 0 { Some(true) } else { heads_toward(x, &s.mids, gap)? };
         if heads == Some(false) {
             continue;
         }
