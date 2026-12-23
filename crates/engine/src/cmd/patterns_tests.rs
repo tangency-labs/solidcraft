@@ -3195,6 +3195,31 @@ fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
     assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-6);
 }
 
+/// `pattern-full-turn-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: a 6 × 20 × 20
+/// boss joined to a 120 × 120 × 5 plate, centred 45 mm along the 360 mm square above, and five
+/// instances of it over 360.003 mm. The last copy lies 0.003 mm past the original, within the
+/// 360 × 0.00001 + 0.000001 = 0.003601 mm that now counts as on it. 0.70.0 joined it: the plate,
+/// 72000, four bosses of 2400 and a sliver of 0.003 × 20 × 20 = 1.2 make 81601.2. Opened now, the
+/// rebuild says the body came out differently and keeps it as saved; Undo shows it without the
+/// copy, at 81600.
+#[test]
+fn a_full_turn_saved_by_0_70_0_loses_the_sliver_on_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-full-turn-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-3;
+    let saved = volume(&mut opened);
+    assert!(near(saved, 81_601.2), "shown as 0.70.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(near(kept, 81_601.2), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!(near(rebuilt, 81_600.0), "rebuilt: {rebuilt}");
+}
+
 /// #18476: a pattern of a feature follows a bend from where the feature sits, not from the
 /// path's start. A 6 × 2 × 2 bar centred at (40, 0, 1) is 40 mm along an L (100 mm along x,
 /// then 80 mm up y). One copy 80 mm on is 20 mm up the second side, centred at (100, 20, 1),
