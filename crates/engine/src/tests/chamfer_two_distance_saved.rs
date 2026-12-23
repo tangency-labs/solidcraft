@@ -92,6 +92,28 @@ fn a_thin_wall_open_at_a_variable_round_saved_by_0_69_0_stays_square() {
     assert!(near(got, 5_848.837_739_155), "{got}");
 }
 
+/// SolidCraft 0.69.0 saved `shell-split-rim-at-variable-round-0.69.0.sc`: a prism 5 high with its
+/// upright edge of 57.526 degrees rounded from 6.402 to 2.871, shelled 0.7385 with the round open.
+/// The wall's end meets the round almost tangent at one rail, and there the kernel splits their
+/// curve in two: at x = 10.70942 in 0.69.0, at 10.71058 now, both on the one curve that ends at the
+/// rail, x = 10.71354. The shape is the same, so nothing is said to have come out differently, and
+/// the part still follows its wall: at 0.8 of it, it is what 0.69.0 makes of it.
+#[test]
+fn a_curve_split_in_another_place_than_0_69_0_split_it_is_no_difference() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-split-rim-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let near = |got: f64, before: f64| ((got - before) / before).abs() < 1e-8;
+    let got = volume(&mut opened);
+    assert!(near(got, 2_635.214_509), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.5908 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, 2_136.833_513), "{got}");
+}
+
 /// A Shell opened at a variable round ends the walls beside it square, as before the round was
 /// built on its cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
 /// walls either side of 1.435, where the insets of the two sides begin to cross the round. The
