@@ -288,6 +288,8 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// Allowed model IDs configured in Preferences → Assistant for this agent (empty: show all).
+    pub visible_models: Vec<String>,
 }
 
 impl PanelView {
@@ -297,6 +299,7 @@ impl PanelView {
         let permission_agent =
             if app.agent_chat.state().running() { Some(app.agent_chat.running_id.clone()) } else { current.as_ref().map(|e| e.id.clone()) };
         let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
+        let visible_models = permission_agent.as_deref().map(|id| super::visible_models_for(&app.preferences, id).to_vec()).unwrap_or_default();
         let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
@@ -326,6 +329,7 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            visible_models,
         }
     }
 }
@@ -465,7 +469,10 @@ fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
         if let Err(reason) = app.dispatch_panel_layout(action) {
             app.agent_chat.open = was_open;
             let _ = crate::panel_runtime::refresh_production(app);
-            app.set_status(solidcraft_engine::panels::commands::error_text(reason), true);
+            let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+            let subject = crate::panel_runtime::PanelSubject::Panel(tr!(language, "ui.assistant"));
+            let message = crate::panel_runtime::panel_error_message(language, subject, &reason);
+            app.set_localized_status(message, true);
         }
         return;
     }
@@ -1491,7 +1498,10 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                                         view,
                                         ui,
                                         focused && input_enabled,
-                                        tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                        &crate::tool_modifiers::mac_key_names(
+                                            ui.ctx(),
+                                            tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                        ),
                                     )
                                 })
                                 .inner
@@ -1868,6 +1878,20 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
     // The height inside the margins, less a point so rounding never shows a scroll bar.
     let room = (height - 2.0 * f32::from(margin) - 1.0).max(0.0);
     let mut prose_rects = Vec::new();
+    let scroll_id = ui.make_persistent_id(egui::IdSalt::new("sc_agent_chat_scroll"));
+    let conv_id = chat.ensure_conversation_scroll_id();
+    let owner_key = scroll_id.with("conversation_id");
+    let previous_owner = ui.ctx().data(|d| d.get_temp::<u64>(owner_key));
+    if chat.last_scroll_area_id != Some(scroll_id) || previous_owner != Some(conv_id) {
+        if let Some(saved) = chat.scroll_state {
+            saved.store(ui.ctx(), scroll_id);
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<egui::scroll_area::State>(scroll_id));
+        }
+        chat.last_scroll_area_id = Some(scroll_id);
+        ui.ctx().data_mut(|d| d.insert_temp(owner_key, conv_id));
+    }
+    let before_offset_y = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |s| s.clamped_offset().y);
     let conversation = egui::ScrollArea::vertical()
         .id_salt("sc_agent_chat_scroll")
         .min_scrolled_height(0.0)
@@ -1882,6 +1906,10 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
             // Last, so the scroll goes to this area and not to one nested in the conversation.
             scroll_while_selecting(ui);
         });
+    chat.scroll_state = Some(conversation.state);
+    if (conversation.state.clamped_offset().y - before_offset_y).abs() > 0.5 {
+        ui.ctx().request_repaint();
+    }
     solidcraft_ui_registry::publish_rect("agent_chat:conversation", conversation.inner_rect);
     quote_selection_overlay(chat, ui, &prose_rects);
     stage_height + conversation.content_size.y
@@ -1925,8 +1953,9 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             || tr_by_id(if chat.detecting.is_some() { "ui.agent_chat_detecting" } else { "ui.agent_chat_none_found_short" }).to_string(),
             |e| e.name.clone(),
         );
+        let visible = &view.visible_models;
         let models = !modern && chat.models_shown();
-        let providers = if models { chat.model_providers() } else { Vec::new() };
+        let providers = if models { chat.model_providers_filtered(visible) } else { Vec::new() };
         let mode_name = (!modern && !chat.modes.is_empty())
             .then(|| chat.modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone()));
         let mode_width = mode_name.as_deref().map(|name| picker_width(ui, name));
@@ -1993,9 +2022,14 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         if models {
             // Models from several providers fold under their providers inside the picker, the
             // current model's provider open.
-            let list = chat.grouped_models();
-            let open = chat.shown_provider().filter(|_| !providers.is_empty());
-            let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
+            let list = chat.grouped_models_filtered(visible);
+            let open = chat.shown_provider_filtered(visible).filter(|_| !providers.is_empty());
+            let cur = list
+                .iter()
+                .find(|(m, _, _, _)| m.id == chat.model)
+                .map(|(_, name, _, _)| name.clone())
+                .or_else(|| chat.models.iter().find(|m| m.id == chat.model).map(|m| m.name.clone()))
+                .unwrap_or_else(|| chat.model.clone());
             let width = picker_width(ui, &cur);
             let choices: Vec<ui_kit::SearchChoice<'_>> = list
                 .iter()
@@ -2025,8 +2059,8 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                 .inner;
             picker.response.backing_on_hover_text(tr!("ui.agent_chat_model_tip"));
             match picker.inner {
-                Some(ui_kit::Picked::Listed(m)) => chat.actions.push(PanelAction::SetModel(m)),
-                Some(ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
+                Some(ui_kit::Picked::Listed(m)) if chat.models.iter().any(|known| known.id == m) => chat.actions.push(PanelAction::SetModel(m)),
+                Some(ui_kit::Picked::Listed(m) | ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
                 None => {}
             }
         }
@@ -2035,7 +2069,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
     }
     if let Some(options) = chat.config_options.clone() {
-        config_selects(chat, ui, &options);
+        config_selects(chat, ui, &options, &view.visible_models);
     } else if let Some(entry) = current.as_ref() {
         service_tier_picker(chat, ui, entry);
     }
@@ -2187,7 +2221,7 @@ const CONFIG_LABEL_CHARS: usize = 64;
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
 #[cfg(not(target_arch = "wasm32"))]
-fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption]) {
+fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption], visible_models: &[String]) {
     let t = Tokens::get();
     let pending = chat.config_pending;
     let strip_width = ui.available_width().min(ui.max_rect().width()).max(0.0);
@@ -2204,7 +2238,7 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
         if !row.is_empty() && used + spacing + width > strip_width {
             ui.horizontal(|ui| {
                 for (option, width) in row.drain(..) {
-                    config_select(chat, ui, option, width, pending);
+                    config_select(chat, ui, option, width, pending, visible_models);
                 }
             });
             used = 0.0;
@@ -2215,16 +2249,24 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     if !row.is_empty() {
         ui.horizontal(|ui| {
             for (option, width) in row {
-                config_select(chat, ui, option, width, pending);
+                config_select(chat, ui, option, width, pending, visible_models);
             }
         });
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool) {
+fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool, visible_models: &[String]) {
     let t = Tokens::get();
-    let current = option.options.iter().find(|choice| choice.value == option.current_value);
+    let is_model = super::is_model_option(option);
+    let custom = chat.custom_models_accepted();
+    let filtered_choices = if is_model { Some(super::filter_visible_config_choices(&option.options, visible_models, custom)) } else { None };
+    let shown_options = filtered_choices.as_deref().unwrap_or(&option.options);
+    let current = option
+        .options
+        .iter()
+        .find(|choice| choice.value == option.current_value)
+        .or_else(|| shown_options.iter().find(|choice| choice.value == option.current_value));
     let label = config_button_label(option, current);
     // Bound both the measurement and the visible label: agent-provided text may be huge.
     // Width follows the current value, leaving short choices room to sit on one line.
@@ -2245,11 +2287,10 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
         .collect::<Vec<_>>()
         .join("\n");
     let mut picked = None;
-    let enabled = !pending && !option.options.is_empty();
+    let enabled = !pending && !shown_options.is_empty();
     let handles = format!("agent_chat:config:{}", option.id);
-    let response = if option.category == "model" {
-        let choices: Vec<ui_kit::SearchChoice<'_>> = option
-            .options
+    let response = if is_model {
+        let choices: Vec<ui_kit::SearchChoice<'_>> = shown_options
             .iter()
             .map(|choice| ui_kit::SearchChoice {
                 value: &choice.value,
@@ -2334,6 +2375,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     });
     response.backing_on_hover_text(tip);
     match picked {
+        Some(ui_kit::Picked::Listed(value)) if is_model && !option.options.iter().any(|choice| choice.value == value) => {
+            chat.actions.push(PanelAction::SetCustomModel(value));
+        }
         Some(ui_kit::Picked::Listed(value)) => chat.actions.push(PanelAction::SetConfigOption { id: option.id.clone(), value }),
         Some(ui_kit::Picked::Custom(value)) => chat.actions.push(PanelAction::SetCustomModel(value)),
         None => {}
@@ -2529,6 +2573,154 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:mode").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:provider").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model").is_none());
+    }
+
+    #[test]
+    fn visible_models_filters_acp_config_model_picker_and_keeps_all_chat_models() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "antigravity".into();
+        app.agent_chat.agent_id = Some("antigravity".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            kind: agents::Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        let choices = [("carbon", "Carbon", None), ("hydrogen", "Hydrogen", None), ("neon", "Neon", None)];
+        app.agent_chat.config_options = Some(vec![option("model", "model", &choices)]);
+        app.agent_chat.models =
+            choices.iter().map(|(id, name, _)| acp::ModelInfo { id: (*id).into(), name: (*name).into(), description: String::new() }).collect();
+        app.agent_chat.model = "carbon".into();
+        app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some(), "selected visible model must appear in header picker");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:carbon").is_none(), "unselected model must not appear in header picker");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:hydrogen").is_none(), "unselected model must not appear in header picker");
+        assert_eq!(app.agent_chat.models.len(), 3, "full agent model list must remain intact for Preferences");
+    }
+
+    /// A running agent that does nothing: enough for [`AgentChat::custom_models_accepted`].
+    struct IdleBackend;
+
+    impl super::super::backend::ChatBackend for IdleBackend {
+        fn poll(&mut self) -> Vec<super::super::backend::Event> {
+            Vec::new()
+        }
+        fn prompt(&mut self, _parts: &[super::super::backend::PromptPart]) {}
+        fn cancel(&mut self) {}
+        fn new_session(&mut self) {}
+        fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
+        fn authenticate(&mut self, _method: &str) {}
+        fn shutdown(&mut self, _wait: bool) {}
+    }
+
+    #[test]
+    fn visible_models_lists_unknown_acp_ids_only_when_typed_ids_are_taken() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "antigravity".into();
+        app.agent_chat.agent_id = Some("antigravity".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            kind: agents::Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        let choices = [("carbon", "Carbon", None), ("neon", "Neon", None)];
+        app.agent_chat.config_options = Some(vec![option("model", "model", &choices)]);
+        app.agent_chat.model = "carbon".into();
+        app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into(), "custom/xenon".into()]);
+        let ctx = crate::fonts::test_context();
+
+        // No agent runs to take a typed ID: the unknown ID is no entry.
+        assert!(!app.agent_chat.custom_models_accepted());
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_none(), "picking it could only fail");
+
+        // An agent whose model option takes typed IDs lists it.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_some());
+    }
+
+    #[test]
+    fn visible_models_filters_legacy_model_picker_and_includes_custom_ids() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "api".into();
+        app.agent_chat.running_endpoint = "https://example.test/v1".into();
+        app.agent_chat.agent_id = Some("api".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "api".into(),
+            name: "API".into(),
+            kind: agents::Kind::Api,
+            base_url: "https://example.test/v1".into(),
+            ..Default::default()
+        });
+        app.agent_chat.models = vec![
+            acp::ModelInfo { id: "alpha".into(), name: "ProviderA · Alpha".into(), description: String::new() },
+            acp::ModelInfo { id: "beta".into(), name: "ProviderB · Beta".into(), description: String::new() },
+            acp::ModelInfo { id: "gamma".into(), name: "ProviderC · Gamma".into(), description: String::new() },
+        ];
+        app.agent_chat.model = "alpha".into();
+
+        // Empty allowlist shows every model across all providers.
+        assert_eq!(grouped_models(&app).len(), 3);
+        assert_eq!(model_providers(&app).len(), 3);
+
+        // Single allowed model collapses providers and restricts the header picker.
+        app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into()]);
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        assert!(model_providers(&app).is_empty(), "single visible model needs no provider sub-menu");
+
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:beta").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:alpha").is_none());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:gamma").is_none());
+
+        // An allowlisted ID the agent doesn't list is no entry while it takes no typed model IDs:
+        // picking it could only fail.
+        app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into(), "custom/delta".into()]);
+        assert!(!app.agent_chat.custom_models_accepted(), "no agent runs to take a typed ID");
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        assert!(model_providers(&app).is_empty());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:beta").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none());
+
+        // Once the agent takes typed model IDs, custom IDs added in Preferences appear in the
+        // filtered list and route through `SetCustomModel`.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta", "custom/delta"]);
+        assert_eq!(listed_models(&app).iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        let other_group = format!("agent_chat:model:group:{}", tr!("ui.agent_chat_provider_other"));
+        if solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none() {
+            click_switcher_control(&mut app, &ctx, 420.0, &other_group);
+        }
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_some());
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model:custom/delta");
+        assert!(matches!(app.agent_chat.actions.pop(), Some(PanelAction::SetCustomModel(id)) if id == "custom/delta"));
     }
 }
 
@@ -3262,7 +3454,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
             ui.horizontal(|ui| {
                 if busy {
                     let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
-                        .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
+                        .backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), tr!("ui.agent_chat_send_now_tip")));
                     solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
                     send_now_clicked = can_send && b.clicked();
                 } else {
@@ -4319,6 +4511,7 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            visible_models: Vec::new(),
         }
     }
 
@@ -4733,5 +4926,183 @@ mod tests {
             let expected: Vec<(bool, Vec<String>)> = expected.into_iter().map(|(t, n)| (t, n.into_iter().map(String::from).collect())).collect();
             assert_eq!(seen, expected);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn seed_long_conversation(chat: &mut AgentChat, count: usize) {
+        chat.open = true;
+        for i in 0..count {
+            chat.items.push(Item::User {
+                text: format!("Question {i} with enough text to wrap and scroll"),
+                image: false,
+                pictures: Vec::new(),
+                context: Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+            chat.items.push(Item::Agent { thought: false, text: format!("Detailed reply {i} line one.\n\nDetailed reply {i} line two.") });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_transcript_with_events(
+        ctx: &egui::Context,
+        chat: &mut AgentChat,
+        view: &PanelView,
+        scope_key: &str,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (f32, bool) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+        let mut repaint = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new().scope_id(egui::Id::unique(("panel-content", scope_key))).max_rect(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                |ui| {
+                    let _ = transcript_body(chat, view, ui);
+                },
+            );
+            repaint = ui.ctx().has_requested_repaint();
+        });
+        output.textures_delta.clear();
+        let offset_y = chat.scroll_state.map_or(0.0, |s| s.clamped_offset().y);
+        (offset_y, repaint)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_transcript_in_scope(ctx: &egui::Context, chat: &mut AgentChat, view: &PanelView, scope_key: &str, size: egui::Vec2) -> (f32, bool) {
+        draw_transcript_with_events(ctx, chat, view, scope_key, size, Vec::new())
+    }
+
+    /// #28309: Switching design tabs in a shared conversation keeps bottom stickiness and current
+    /// scroll position on the very first frame on the new tab and when returning later.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_conversation_keeps_bottom_scroll_across_tab_scope_switches() {
+        let ctx = crate::fonts::test_context();
+        let mut chat = AgentChat::default();
+        seed_long_conversation(&mut chat, 20);
+        let view = plain_view(false);
+        let size = vec2(380.0, 320.0);
+
+        // Settle at the bottom on Tab A.
+        let (mut tab_a_bottom, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-a", size);
+        for _ in 0..3 {
+            (tab_a_bottom, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-a", size);
+        }
+        assert!(tab_a_bottom > 200.0, "expected scrollable transcript: {tab_a_bottom}");
+
+        // Switch to Tab B (fresh scope_id): first frame must stay at the bottom, never jump to 0.0.
+        let (tab_b_first, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-b", size);
+        assert!((tab_b_first - tab_a_bottom).abs() < 1.0, "switching to Tab B lost scroll offset: tab_a={tab_a_bottom}, tab_b_first={tab_b_first}");
+
+        // Append more turns while on Tab A, then switch back to Tab B: Tab B must follow the new
+        // bottom rather than rewinding to its stale earlier offset.
+        seed_long_conversation(&mut chat, 8);
+        let mut tab_a_grown = 0.0;
+        for _ in 0..3 {
+            (tab_a_grown, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-a", size);
+        }
+        assert!(tab_a_grown > tab_a_bottom + 100.0);
+
+        let (tab_b_return, repaint) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-b", size);
+        assert!(
+            (tab_b_return - tab_a_grown).abs() < 1.0,
+            "returning to Tab B rewound to stale offset: grown={tab_a_grown}, tab_b_return={tab_b_return}"
+        );
+        assert!(repaint, "advancing scroll across tab switch must request a repaint");
+    }
+
+    /// #28309: Separate per-tab conversations sharing the same host scope keep independent scroll
+    /// positions instead of overwriting one another.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn per_tab_conversations_keep_independent_scroll_in_same_host_scope() {
+        let ctx = crate::fonts::test_context();
+        let mut chat_a = AgentChat::default();
+        seed_long_conversation(&mut chat_a, 20);
+        let mut chat_b = AgentChat::default();
+        seed_long_conversation(&mut chat_b, 1);
+        let view = plain_view(false);
+        let size = vec2(380.0, 320.0);
+
+        let mut a_bottom = 0.0;
+        for _ in 0..3 {
+            (a_bottom, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        }
+        assert!(a_bottom > 200.0);
+
+        // Rendering shorter chat B in the same host scope drops that host ID's offset to 0.
+        let (b_offset, _) = draw_transcript_in_scope(&ctx, &mut chat_b, &view, "shared-host", size);
+        assert_eq!(b_offset, 0.0);
+
+        // Returning to chat A in the same host scope restores chat A's bottom offset.
+        let (a_restored, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        assert!((a_restored - a_bottom).abs() < 1.0, "per-tab chat A lost its scroll after rendering chat B: expected={a_bottom}, got={a_restored}");
+
+        // #28309: `last_scroll_area_id` must match `ScrollArea`'s own persistent state key so
+        // mid-transcript (non-bottom) offsets restore cleanly across conversations sharing a host.
+        let scroll_key = chat_a.last_scroll_area_id.expect("scroll_id recorded");
+        assert!(egui::scroll_area::State::load(&ctx, scroll_key).is_some(), "scroll_id must match ScrollArea::id_salt state");
+        let _ = draw_transcript_with_events(
+            &ctx,
+            &mut chat_a,
+            &view,
+            "shared-host",
+            size,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(size.x * 0.5, size.y * 0.5)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: vec2(0.0, 120.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+        let (mut a_mid, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        for _ in 0..60 {
+            let (next, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+            let settled = (next - a_mid).abs() < 0.01 && chat_a.scroll_state.is_none_or(|s| s.velocity().length() < 0.01);
+            a_mid = next;
+            if settled {
+                break;
+            }
+        }
+        assert!(a_mid > 0.0 && a_mid < a_bottom - 20.0, "expected scrolled-up chat A offset below {a_bottom}, got={a_mid}");
+
+        let mut chat_c = AgentChat::default();
+        seed_long_conversation(&mut chat_c, 20);
+        let (c_bottom, _) = draw_transcript_in_scope(&ctx, &mut chat_c, &view, "shared-host", size);
+        assert!(c_bottom > 200.0);
+
+        let (a_mid_restored, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        assert!(
+            (a_mid_restored - a_mid).abs() < 1.0,
+            "returning to scrolled-up chat A in shared host lost mid offset: expected={a_mid}, got={a_mid_restored}"
+        );
+    }
+
+    /// #28309: Clearing a conversation forgets saved scroll state cleanly.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn new_chat_resets_conversation_scroll_state() {
+        let ctx = crate::fonts::test_context();
+        let mut chat = AgentChat::default();
+        seed_long_conversation(&mut chat, 20);
+        let view = plain_view(false);
+        let size = vec2(380.0, 320.0);
+
+        let mut bottom = 0.0;
+        for _ in 0..3 {
+            (bottom, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-a", size);
+        }
+        assert!(bottom > 200.0);
+
+        chat.items.clear();
+        chat.reset_scroll();
+        let (after_reset, _) = draw_transcript_in_scope(&ctx, &mut chat, &view, "doc-a", size);
+        assert_eq!(after_reset, 0.0);
     }
 }

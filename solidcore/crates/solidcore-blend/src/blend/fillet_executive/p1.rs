@@ -510,6 +510,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave_overflow_trim: true,
             keep_edges: false,
             split_ends_at_notches: false,
+            tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
             partial_cone_overflow: true,
             took_partial_cone_overflow: false,
@@ -525,6 +526,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             fit_setback: -1.0,
             rollover_adjusting: false,
             rail_retry: None,
+            polygons_at_their_limit: false,
+            polygons_near_their_limit: false,
         }
     }
 

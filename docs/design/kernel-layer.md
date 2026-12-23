@@ -142,7 +142,7 @@ Contents:
 - **Every operation already runs on the record and comes back as one.** A `Body` *is* its
   schema 4 record (`solidcore_record::brep::Brep`, in canonical order). The solidcore forms
   (`Body::smlib`, `Body::ops`) are caches built from that record on first use.
-- **The adapter pattern already exists.** `crates/kernel/src/offset_backend.rs` and
+- **The adapter pattern already exists.** `crates/kernel-solidcore/src/offset_backend.rs` and
   `smlib_boolean.rs` already do what an adapter must do:
   1. send the record in, tagging each face and edge with its record index;
   2. run the operation;
