@@ -253,11 +253,18 @@ fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_set_apart() {
     assert!(reply.get("warnings").is_none(), "{reply}");
     as_saved(&reopened, "saved again");
 
+    // A link gives each loose piece of a body a body of its own, in 0.69.0 too: hub and rim, both moved.
+    let both_moved = |s: &Session, when: &str| {
+        let state = s.model.state();
+        let low: Vec<f64> = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap().min.y).collect();
+        let all: f64 = wheels(s).iter().map(|(_, v)| v).sum();
+        assert!(low.len() == 2 && low.iter().all(|y| (y - 10.0).abs() < 1e-6) && rel(all, 9641.257) < 1e-6, "{when}: {low:?}, {all}");
+    };
     let mut assembly = Session::default();
     run(&mut assembly, "component.insert_design", json!({"path": path}));
-    as_saved(&assembly, "linked");
+    both_moved(&assembly, "linked");
     run(&mut assembly, "component.update_links", json!({"force": true}));
-    as_saved(&assembly, "updated");
+    both_moved(&assembly, "updated");
 }
 
 /// #37253: a file with no room for the state after the pattern doesn't say which piece had which name

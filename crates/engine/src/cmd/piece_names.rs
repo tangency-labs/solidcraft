@@ -51,7 +51,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
                 s.refresh();
                 bodies = state_after(s, *id).map(|state| state.bodies_split_by_join(*id)).unwrap_or_default();
             }
-            if one_as_saved(s, *id, &bodies, states.get(at).and_then(Option::as_deref)) {
+            if one_as_saved(s, *id, &bodies, states.get(at..).unwrap_or_default()) {
                 unsure.retain(|(_, earlier)| !bodies.iter().any(|split| whole(split) == whole(earlier)));
                 for split in &bodies {
                     in_one.entry(whole(split).to_string()).or_default().push(*id);
@@ -109,12 +109,16 @@ fn state_after(s: &Session, id: u64) -> Option<Arc<ModelState>> {
     s.model.result(id).filter(|r| !r.skipped && r.error.is_none()).map(|r| r.state.clone())
 }
 
-/// Have the join of feature `id` keep each body of `splits`, which it split, in one, where `was`, the
-/// saved state after it, has none of the pieces apart and the body is then the one saved. `false`, and
-/// nothing stored, where it isn't.
-fn one_as_saved(s: &mut Session, id: u64, splits: &[SplitBody], was: Option<&ModelState>) -> bool {
-    let Some(was) = was.filter(|_| !splits.is_empty()) else { return false };
-    let one = |split: &SplitBody| was.body(whole(split)).is_some() && split.pieces.iter().skip(1).all(|(name, _)| was.body(name).is_none());
+/// Have the join of feature `id` keep each body of `splits`, which it split, in one, where the saved
+/// state after it, the first of `states`, has none of the pieces apart and the body is then the one
+/// saved. `false`, and nothing stored, where it isn't, or where a later step had them apart after
+/// all: that step names them, and the body was in one only on the way there.
+fn one_as_saved(s: &mut Session, id: u64, splits: &[SplitBody], states: &[Option<Arc<ModelState>>]) -> bool {
+    let Some(was) = states.first().and_then(Option::as_deref).filter(|_| !splits.is_empty()) else { return false };
+    let one = |split: &SplitBody| {
+        was.body(whole(split)).is_some()
+            && split.pieces.iter().skip(1).all(|(name, _)| states.iter().flatten().all(|state| state.body(name).is_none()))
+    };
     if !splits.iter().all(one) {
         return false;
     }
