@@ -298,6 +298,11 @@ pub trait HeldQueries {
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>);
 
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool>;
+
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])>;
@@ -1497,6 +1502,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _plane: &crate::Plane,
         _section: &crate::Loop2,
         _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+    /// last, following guide `rails` if any, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's (#15860).
+    fn loft_sections_to_point(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

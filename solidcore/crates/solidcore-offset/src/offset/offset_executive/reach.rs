@@ -67,7 +67,7 @@ mod opening;
 mod opening_sides;
 mod quadric;
 
-pub(in crate::offset) use opening::{opening_crossing, Held};
+pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
@@ -3753,7 +3753,8 @@ fn corner_with_quadric(
 /// (the tangency tolerance does not apply); a line not established on the enclosures (the
 /// two planes' determinant not certified apart from zero) is not decided, never nowhere.
 /// A skewed plane ([`quadric::Radical::is_skewed`]) is widened as [`radical_plane_piece`]
-/// widens it, its meeting kept only within that reach, and nowhere is not decided for it.
+/// widens it, its meeting kept only within that reach, and nowhere is not decided for it
+/// ([`corner_missed_near`] proves it within a ball).
 fn corner_with_cylinders(
     p: Vec3,
     a: Tangent,
@@ -3783,6 +3784,58 @@ fn corner_with_cylinders(
         CornerMeeting::Within(upper) if upper <= reach => CornerMeeting::Within(upper),
         _ => CornerMeeting::Uncertified,
     }
+}
+
+/// (solidcraft#29697) The ball about the vertex `p` in which the plane `a` and the two quadrics
+/// of a skewed radical plane ([`quadric::Radical::is_skewed`]) are proved to share no point:
+/// a hole's wall that stops short of a shelled part's side, whose stored axis is a rounding
+/// off the hole's. [`corner_with_cylinders`] cannot say so, since the allowance grows with the
+/// distance from `p`; the ball says how far it was counted. `None` for a plane that is not
+/// skewed, or where nothing is proved.
+///
+/// The line of `a` and the bare radical plane passes `q` by `gap` beyond the tolerance.
+/// Raising the radical plane by `d` moves that line within `a`, across itself, by
+/// `d |n_a| / |n_a × n|`, and the distance from `q` changes by no more, so half of `gap`
+/// leaves the height `room = gap |n_a × n| / (2 |n_a|)`. The allowance is quadratic in the
+/// distance with no negative coefficient, so where `reach` spends `spent` of it,
+/// `reach √(room / spent)` spends at most `room` (for `spent ≤ room`). This only picks the
+/// radius: the proof is the last step, the line with the plane widened for the whole ball
+/// still apart from `q`.
+fn corner_missed_near(
+    p: Vec3,
+    a: Tangent,
+    radical: &quadric::Radical,
+    q: &Implicit,
+    tolerance: f64,
+) -> Option<Horizon> {
+    if !radical.is_skewed() {
+        return None;
+    }
+    let pv = Dv::constant(p);
+    let na = Dv::constant(a.raw);
+    let ha = Dv::constant(a.point).sub(pv).dot(na);
+    let (n, h) = radical.over(pv);
+    let line = line_of(pv, (na, ha), (n, h), None)?;
+    let along = along_line(q, &line)?;
+    if !along.a.excludes_zero() {
+        return None;
+    }
+    // the line's point nearest the quadric's axis
+    let nearest = (Di::constant(0.0) - along.b) / (Di::constant(2.0) * along.a);
+    let gap = quadric_gap(q, line.x0.add(line.u.scale(nearest))) - Ivl::from(tolerance);
+    let cross = na.cross(n);
+    let lean = cross.dot(cross).v.sqrt() / na.dot(na).v.sqrt();
+    let room = (Ivl::from(gap.lo) * lean * Ivl::from(0.5)).lo;
+    let reach = round_up(sqrt(line.foot2.v.hi.max(0.0))) + tolerance;
+    let spent = radical.allowance(pv, reach)?;
+    if !(room > 0.0 && spent > 0.0) {
+        return None;
+    }
+    let radius = reach * sqrt(room / spent);
+    let half = radical.allowance(pv, radius)?;
+    let widened = line_of(pv, (na, ha), radical.widened(pv, half), None)?;
+    (line_with_quadric(Some(widened), q, tolerance) == CornerMeeting::Nowhere)
+        .then_some(Horizon { pivot: p, radius })
 }
 
 /// [`corner_with_quadric`] on the line where two planes meet near the vertex, `None` where
@@ -4845,6 +4898,14 @@ pub fn local_extension_reach_across(
                         // their two planes' meetings with the cylinder (one moves: a moved
                         // one tangent to a kept one is not decided there)
                         _ => {
+                            // (solidcraft#18252) a moved quadric that passes the kept one
+                            // beside it near an end of their edge: said so
+                            let misses = |err: SolidError| -> Result<SolidError> {
+                                let (start, end) = edge::start_end_vertices(b, e)?;
+                                let sides = [(own_face, a), (other_face, c)];
+                                let named = side_misses_face(b, sides, &[start, end], &is_moved)?;
+                                Ok(named.unwrap_or(err))
+                            };
                             if let Some(planes) = quadric::Radical::planes(q, r, false) {
                                 // a skewed plane's piece it does not decide goes to the
                                 // certificate, as the pair would without the plane
@@ -4858,7 +4919,12 @@ pub fn local_extension_reach_across(
                                     found => Ok(found),
                                 };
                                 let (reach, apart, crosses) =
-                                    pieces(&piece, bounds, pair, surfaces.as_deref())?;
+                                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                                        Err(err) if skewed && reach_uncertified(&err) => {
+                                            return Err(misses(err)?);
+                                        }
+                                        found => found?,
+                                    };
                                 // a sphere and a cylinder: crossing at an angle where they
                                 // were tangent along their axis circle exactly (the old edge
                                 // on it, the new circles one on each side) and are met in
@@ -4876,14 +4942,8 @@ pub fn local_extension_reach_across(
                                 let piece =
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
-                                    // (solidcraft#18252) a moved quadric that passes the
-                                    // kept one beside it near an end of their edge: said so
                                     Err(err) if reach_uncertified(&err) => {
-                                        let (start, end) = edge::start_end_vertices(b, e)?;
-                                        let sides = [(own_face, a), (other_face, c)];
-                                        let named =
-                                            side_misses_face(b, sides, &[start, end], &is_moved)?;
-                                        return Err(named.unwrap_or(err));
+                                        return Err(misses(err)?);
                                     }
                                     found => found?,
                                 }
@@ -5770,7 +5830,7 @@ fn corner(
                                 let skewed = planes.as_ref().is_some_and(|planes| {
                                     planes.iter().any(quadric::Radical::is_skewed)
                                 });
-                                let decided = planes.map(|planes| {
+                                let decided = planes.as_ref().map(|planes| {
                                     planes
                                         .iter()
                                         .map(|radical| {
@@ -5800,7 +5860,9 @@ fn corner(
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
                                     // (solidcraft#18252) none: the corner's own reason,
                                     // where one is proved
-                                    let Some(meeting) = meeting else {
+                                    if let Some(meeting) = meeting {
+                                        Some(meeting.distance.hi)
+                                    } else {
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
                                         // (solidcraft#29693) or the moved plane past where
@@ -5816,9 +5878,30 @@ fn corner(
                                                 at.tolerance,
                                             )?,
                                         };
-                                        return Err(named.unwrap_or_else(refuse));
-                                    };
-                                    Some(meeting.distance.hi)
+                                        if let Some(named) = named {
+                                            return Err(named);
+                                        }
+                                        // (solidcraft#29697) or nowhere within a ball, as
+                                        // nowhere on a plane that is not skewed
+                                        let near = planes
+                                            .iter()
+                                            .flatten()
+                                            .map(|radical| {
+                                                let on = radical.quadric();
+                                                corner_missed_near(
+                                                    p,
+                                                    plane,
+                                                    radical,
+                                                    on,
+                                                    at.tolerance,
+                                                )
+                                            })
+                                            .collect::<Option<Vec<_>>>()
+                                            .filter(|near| !near.is_empty())
+                                            .ok_or_else(refuse)?;
+                                        horizons.extend(near);
+                                        None
+                                    }
                                 }
                             }
                             _ => return Err(refuse()),
@@ -8605,6 +8688,66 @@ mod tests {
         assert_eq!(far, CornerMeeting::Uncertified, "far");
     }
 
+    /// (solidcraft#29697) A hole r 2.4 whose wall stops 1e-5 short of a part's side r 20, about
+    /// axes a rounding apart, and the raised top z = 76, from the rims' shared vertex: the
+    /// top's line on the radical plane, at `(x² + 20² − 2.4²) / 2x` from the part's axis,
+    /// passes the hole's wall by 1.14e-5, so within a ball about the vertex that holds the
+    /// part many times over (it is 78 across) the three share no point. Not where the walls
+    /// touch, nor 1e7 along the axes, where the rounding is worth more than the gap; and a
+    /// plane on one axis exactly has its answer from [`corner_with_cylinders`]. The same for a
+    /// cone and a cylinder about lines a rounding apart, met on z = 0, and a plane 2 clear of
+    /// the cylinder.
+    #[test]
+    fn walls_a_rounding_off_parallel_that_miss_a_corner_miss_it_within_a_ball() {
+        let quadric = |x: f64, axis: Vec3, radius: f64, tan_angle: f64| Implicit::Cone {
+            origin: Vec3::new(x, 0.0, 0.0),
+            axis,
+            radius,
+            tan_angle,
+        };
+        let flat = |point: Vec3, raw: Vec3| Tangent {
+            point,
+            normal: raw,
+            raw,
+        };
+        let tolerance = 1e-5;
+        let below_one = Vec3::new(0.0, 0.0, 1.0 - 0.5 * f64::EPSILON);
+        let tilted = Vec3::new(4.4e-16, 0.0, 1.0);
+        let missed = |x: f64, axis: Vec3, z: f64| {
+            let hole = quadric(x, Vec3::Z, 2.4, 0.0);
+            let radical = quadric::Radical::of(&hole, &quadric(0.0, axis, 20.0, 0.0)).unwrap();
+            let p = Vec3::new(19.9999975, 0.0, z);
+            let top = flat(Vec3::new(0.0, 0.0, z + 16.0), Vec3::Z);
+            (
+                corner_with_cylinders(p, top, &radical, &hole, tolerance),
+                corner_missed_near(p, top, &radical, &hole, tolerance),
+            )
+        };
+        for axis in [below_one, -below_one, tilted] {
+            let (met, ball) = missed(17.59999, axis, 60.0);
+            assert_eq!(met, CornerMeeting::Uncertified, "{axis:?}");
+            let ball = ball.unwrap();
+            assert_eq!(ball.pivot, Vec3::new(19.9999975, 0.0, 60.0));
+            assert!((1e3..1e6).contains(&ball.radius), "{axis:?}: {ball:?}");
+            assert_eq!(missed(17.6, axis, 60.0).1, None, "touching, {axis:?}");
+            assert_eq!(missed(17.59999, axis, 1e7).1, None, "far, {axis:?}");
+        }
+        assert_eq!(
+            missed(17.59999, Vec3::Z, 60.0),
+            (CornerMeeting::Nowhere, None)
+        );
+
+        let bore = quadric(0.0, tilted, 3.0, 0.0);
+        let radical = quadric::Radical::of(&quadric(0.0, Vec3::Z, 3.0, 1.0), &bore).unwrap();
+        assert!(radical.is_skewed());
+        let near = |x: f64| {
+            let side = flat(Vec3::new(x, 0.0, 0.0), Vec3::X);
+            corner_missed_near(Vec3::new(3.0, 0.0, 0.0), side, &radical, &bore, tolerance)
+        };
+        assert!(near(5.0).unwrap().radius > 1e3);
+        assert_eq!(near(2.0), None, "it meets the bore at y = ±√5");
+    }
+
     /// A round tangent to a bore, both moved out along their normals (a shell's outside
     /// wall, #17158), stays tangent to it along a line, where the three-equation
     /// certificate proves nothing (the two gradients are parallel). Their radical plane
@@ -8982,8 +9125,51 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let off = cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0);
-        assert!(quadric::Radical::of(&cone, &off).is_none());
+        // the axis lines one only within rounding, as a boolean leaves them: the plane holds
+        // the meeting with an allowance far below any tolerance
+        let tilted = Vec3::new(0.0, 2.0 * f64::EPSILON, 1.0);
+        for (origin, axis) in [
+            (Vec3::new(1e-15, -2e-15, -5.0), Vec3::Z),
+            (Vec3::new(1e-15, -2e-15, -5.0), tilted),
+            (Vec3::new(0.0, 0.0, -5.0), -tilted),
+        ] {
+            let near = cylinder(origin, axis, 2.0);
+            for (a, c) in [(&cone, &near), (&near, &cone)] {
+                let radical = quadric::Radical::of(a, c).unwrap();
+                assert!(radical.is_skewed());
+                let half = radical.allowance(edge.0, 2.0 * far).unwrap();
+                assert!(0.0 < half && half < 1e-12, "{half}");
+                match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+                    PieceBound::Value { upper, .. } => {
+                        assert!(far - 1e-12 <= upper && upper < far + 1e-6, "{upper}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // the allowance covers a point of both surfaces: the hole's axis line 1e-10 off along
+        // x, at the point of the hole farthest along x the cone's height is off by as much
+        let near = cylinder(Vec3::new(1e-10, 0.0, -5.0), Vec3::Z, 2.0);
+        let radical = quadric::Radical::of(&cone, &near).unwrap();
+        let met = Vec3::new(2.0 + 1e-10, 0.0, 5.5 - 2.0 * root - (2.0 + 1e-10));
+        let (_, height) = radical.over(Dv::constant(met));
+        let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
+        assert!(height.v.mag() > 9e-11 && height.v.mag() <= half + 1e-15);
+        // the same for a tilt, 1e-10 about the cone's origin, more than a unit vector's rounding
+        let lean = Vec3::new(1e-10, 0.0, 1.0);
+        let near = cylinder(Vec3::ZERO, lean, 2.0);
+        let radical = quadric::Radical::of(&cone, &near).unwrap();
+        let z = 3.5 - 2.0 * root;
+        let met = Vec3::new(2.0 + 1e-10 * z, 0.0, z - 1e-10 * z);
+        let (_, height) = radical.over(Dv::constant(met));
+        let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
+        assert!(height.v.mag() > 6e-11 && height.v.mag() <= half + 1e-15);
+        for off in [
+            cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0),
+            cylinder(Vec3::ZERO, Vec3::new(1e-6, 0.0, 1.0), 2.0),
+        ] {
+            assert!(quadric::Radical::of(&cone, &off).is_none());
+        }
         let line = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 0.0);
         assert!(quadric::Radical::of(&cone, &line).is_none());
     }
