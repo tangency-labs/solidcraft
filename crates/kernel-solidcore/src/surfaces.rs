@@ -4403,8 +4403,12 @@ mod imp {
 
     /// The faces of `sheet` (a run's walls, each from what `prov` says, in its record's order)
     /// imprinted with `cuts` and kept where every cut's `keep` holds of a point inside them: the
-    /// piece between a run's mitres, each face from what its uncut face came from.
+    /// piece between a run's mitres, each face from what its uncut face came from. With no `cuts`
+    /// (a profile kept parallel turns no corner, so its runs meet as they are) it is the whole run.
     fn cut_back(sheet: &SmBrep, prov: &[FaceProv], cuts: &[(Vec3, Vec3)], size: f64) -> Result<(Brep, Vec<FaceProv>)> {
+        if cuts.is_empty() {
+            return Ok((checked(sheet, "sweep mitre")?, prov.to_vec()));
+        }
         let (_, order) = sheet.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let tagged = sheet.tagged(0).map_err(sm("sweep mitre"))?;
         let Some(cut) = tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? else {
@@ -5474,6 +5478,33 @@ mod tests {
         let two = sweep_sheet_points(&Plane::XY, &[bent], &arc).unwrap();
         assert_eq!(two.face_count(), 2 * 40);
         assert_eq!(two.edge_count(), 2 * 41 + 3 * 40, "the walls share their seams");
+    }
+
+    /// A profile kept parallel to itself round a sharp corner slides on without a mitre: a wall for
+    /// each line and each profile segment, joined at the corner. Its area is the line's travel
+    /// square to it, times its length: an upright line 2 long goes along both legs whole, one 2 long
+    /// in x travels 10 in y on each leg of (0, 0), (0, 10), (10, 20), and none of (0, 10) to (25, 10).
+    #[test]
+    fn a_profile_kept_parallel_round_a_corner_joins_its_walls_there() {
+        let options = crate::SweepOptions { orientation: crate::SweepOrientation::Parallel, ..crate::SweepOptions::default() };
+        let path = |points: &[(f64, f64)]| -> Vec<crate::PathSeg> {
+            points.windows(2).map(|w| crate::PathSeg::Line { a: Vec3::new(w[0].0, w[0].1, 0.0), b: Vec3::new(w[1].0, w[1].1, 0.0) }).collect()
+        };
+        let upright = vec![Seg2::Line { a: Vec2::new(0.0, -1.0), b: Vec2::new(0.0, 1.0) }];
+        let level = vec![Seg2::Line { a: Vec2::new(-1.0, 0.0), b: Vec2::new(1.0, 0.0) }];
+        let cases = [
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (10.0, 20.0)]), 2, 2.0 * (10.0 + 200f64.sqrt())),
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (25.0, 10.0)]), 2, 70.0),
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (25.0, 10.0), (25.0, -5.0)]), 3, 100.0),
+            (&level, path(&[(0.0, 0.0), (0.0, 10.0), (10.0, 20.0)]), 2, 40.0),
+        ];
+        for (profile, path, walls, want) in cases {
+            let body = sweep_sheet_with(&Plane::XZ, std::slice::from_ref(profile), &path, &options).unwrap();
+            let area = measure(&body).unwrap().area;
+            assert!((area - want).abs() < 1e-9 * want, "{path:?}: {area}, not {want}");
+            // One wall more for each leg, and the edge the walls share at each corner is one.
+            assert_eq!((body.face_count(), body.edge_count()), (walls, 3 * walls + 1), "{path:?}");
+        }
     }
 
     /// A line swept along a closed 3D sketch spline (eight fit points round a circle of radius 20)
