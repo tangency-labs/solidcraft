@@ -398,51 +398,73 @@ fn same_arc(a: &Implicit, b: &Implicit) -> bool {
         && a1.cross(*a2).length() <= 1e-6
 }
 
-/// How far along its arc the side `side` of `base`, which is the revolved `arc`, may carry on: its
-/// share of the turn the arc leaves open ([`TUBE_SHARE`]), and never to the axis ([`TO_AXIS`]).
-/// `None` for a side round the axis.
+/// The turn from the angle `from` to `to`, the short way round.
+fn short_turn(from: f64, to: f64) -> f64 {
+    use core::f64::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+/// Where on its circle the revolved `arc` that `base` is lies, `inward` of the way from its side
+/// `side` to the one across: the angle from straight away from the axis.
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
-fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Result<Option<f64>> {
-    use core::f64::consts::{PI, TAU};
+/// Those of the evaluation.
+fn place_on_arc(
+    k: &Kernel,
+    base: &Surface,
+    arc: &Implicit,
+    side: BoxSide,
+    inward: f64,
+) -> Result<f64> {
     let &Implicit::Torus {
         centre,
         axis,
         major,
-        minor,
+        ..
     } = arc
     else {
-        return Ok(None);
+        return Ok(0.0);
     };
     let mut carrier = base;
     while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
         carrier = o.base_surface();
     }
     let domain = carrier.natural_uv_domain_with_nurb(k)?;
-    // the place on the circle, from straight away from the axis, a fraction in from the side
-    let angle = |inward: f64| -> Result<f64> {
-        let t = match side {
-            BoxSide::UMin | BoxSide::VMin => inward,
-            BoxSide::UMax | BoxSide::VMax => 1.0 - inward,
-        };
-        let uv = if side.is_u() {
-            domain.evaluate(t, 0.5)
-        } else {
-            domain.evaluate(0.5, t)
-        };
-        let d = carrier.evaluate_point(k, uv)? - centre;
-        let h = d.dot(axis);
-        Ok(det::atan2(h, (d - axis * h).length() - major))
+    let t = match side {
+        BoxSide::UMin | BoxSide::VMin => inward,
+        BoxSide::UMax | BoxSide::VMax => 1.0 - inward,
     };
-    let turn = |from: f64, to: f64| (to - from + PI).rem_euclid(TAU) - PI;
-    let (at, middle, far) = (angle(0.0)?, angle(0.5)?, angle(1.0)?);
-    let out = turn(middle, at);
+    let uv = if side.is_u() {
+        domain.evaluate(t, 0.5)
+    } else {
+        domain.evaluate(0.5, t)
+    };
+    let d = carrier.evaluate_point(k, uv)? - centre;
+    let h = d.dot(axis);
+    Ok(det::atan2(h, (d - axis * h).length() - major))
+}
+
+/// The turn the side `side` of `base`, which is the revolved `arc`, may carry on by, signed: its
+/// share of what the arc leaves open ([`TUBE_SHARE`]), and never to the axis ([`TO_AXIS`]). `None`
+/// for a side round the axis.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Result<Option<f64>> {
+    use core::f64::consts::TAU;
+    let &Implicit::Torus { major, minor, .. } = arc else {
+        return Ok(None);
+    };
+    let at = place_on_arc(k, base, arc, side, 0.0)?;
+    let middle = place_on_arc(k, base, arc, side, 0.5)?;
+    let far = place_on_arc(k, base, arc, side, 1.0)?;
+    let out = short_turn(middle, at);
     if out.abs() < 1e-9 {
         return Ok(None);
     }
-    let held = out.abs() + turn(far, middle).abs();
+    let held = out.abs() + short_turn(far, middle).abs();
     let mut share = TUBE_SHARE * (TAU - held).max(0.0);
     if major.abs() < minor {
         let axis_at = det::acos(-major / minor);
@@ -452,7 +474,7 @@ fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Resul
             share = share.min(if TAU - way < 1e-6 { 0.0 } else { TO_AXIS * way });
         }
     }
-    Ok(Some(share * minor))
+    Ok(Some(share * out.signum()))
 }
 
 /// `base`, the revolved `arc`, carried on past its sides by `margin`, along the arc no farther than
@@ -463,28 +485,30 @@ fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Resul
 ///
 /// Those of [`arc_share`]; for the extension only a cancellation.
 fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Result<Surface> {
+    let &Implicit::Torus { minor, .. } = arc else {
+        return Ok(base.clone());
+    };
     let mut grown = base.clone();
     for side in BoxSide::ALL {
         let Some(share) = arc_share(k, base, arc, side)? else {
             grown = carried_round(k, &grown, &[side], margin)?;
             continue;
         };
-        // a step goes less than half a turn round (its weights), so on in steps
-        let mut left = share.min(margin);
+        // one step goes less than half a turn round (its weights), so on in steps
+        let mut left = (share.abs() * minor).min(margin);
+        let mut at = place_on_arc(k, base, arc, side, 0.0)?;
         for _ in 0..ROUND_TRIES {
             if left <= ARC_TOL {
                 break;
             }
-            let before = arc_share(k, &grown, arc, side)?.unwrap_or(0.0);
-            let next = carried_round(k, &grown, &[side], left)?;
-            let after = arc_share(k, &next, arc, side)?.unwrap_or(0.0);
-            grown = next;
-            // (at least this far: the share is a part of what is open)
-            let gone = before - after;
+            grown = carried_round(k, &grown, &[side], left)?;
+            let now = place_on_arc(k, &grown, arc, side, 0.0)?;
+            let gone = short_turn(at, now) * share.signum() * minor;
             if gone <= ARC_TOL {
                 break;
             }
             left -= gone;
+            at = now;
         }
     }
     match arc_of(k, &grown, 0.1 * ARC_TOL)? {
