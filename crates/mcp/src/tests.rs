@@ -3909,6 +3909,28 @@ fn screenshot_can_leave_the_grid_and_the_axes_out() {
     }
 }
 
+/// Cosmetic thread marks are left out of a headless screenshot unless `threads: true` asks.
+#[test]
+fn headless_screenshot_draws_thread_marks_only_when_asked() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.cylinder", "params": {"diameter": 6.35, "height": 20, "base": [0, 0, 0]}}));
+    let shot = |s: &mut Server, extra: Value| {
+        let mut args = json!({"view": "front", "width": 200, "height": 140, "grid": false, "axes": false});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tool(s, "screenshot", args)["data"].as_str().unwrap_or_default().to_string()
+    };
+    let smooth = shot(&mut s, json!({}));
+    assert!(smooth.starts_with("iVBORw0KGgo"), "not a PNG");
+    tool(&mut s, "execute", json!({"command": "solid.thread", "params": {"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"}}));
+    assert_eq!(shot(&mut s, json!({})), smooth);
+    assert_eq!(shot(&mut s, json!({"threads": false})), smooth);
+    assert_ne!(shot(&mut s, json!({"threads": true})), smooth);
+    assert_eq!(raw_tool(&mut s, "screenshot", json!({"threads": "yes"}))["error"]["code"], -32602);
+}
+
 #[test]
 fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
     if !renders() {
@@ -4054,6 +4076,14 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
+    // Thread marks asked for or left out make it a model render too.
+    for threads in [true, false] {
+        let (calls, r) = shoot(json!({"threads": threads}), true);
+        assert!(r["isError"] != json!(true), "{r}");
+        assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "threads": threads}))]);
+    }
+    let (calls, r) = shoot(json!({"source": "window", "threads": true}), true);
+    assert!(r["isError"] == json!(true) && calls.is_empty(), "{r}");
     // A picture's own Show/Hide and Opacity make it a model render and travel with it.
     let opacity = json!([{"percent": 25, "bodies": ["Shell"]}]);
     let (calls, r) = shoot(json!({"hide": ["Shell"], "isolate": [[4]], "opacity": opacity}), true);
@@ -6293,7 +6323,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
 fn unknown_arguments_list_the_real_ones() {
     let mut s = server();
     for (tool_name, want) in [
-        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "labels"][..]),
+        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "threads", "labels"][..]),
         ("inspect_design", &["measure", "sketches"][..]),
         ("body_topology", &["body"][..]),
     ] {

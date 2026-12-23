@@ -384,6 +384,11 @@ impl Headless {
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let guides =
                     Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+                // Cosmetic thread marks are left out unless the request asks for them.
+                let threads = match p.get("threads").filter(|v| !v.is_null()) {
+                    Some(v) => v.as_bool().ok_or("ui.render: `threads` must be true or false")?,
+                    None => false,
+                };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
@@ -392,7 +397,16 @@ impl Headless {
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
                 let section = s.section.clone();
                 let s = shown.as_ref().unwrap_or(s);
-                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
+                let mut scene = solidcraft_engine::view::scene_with_thread_markings(
+                    s,
+                    &cam,
+                    &section,
+                    solidcraft_engine::view::world_curve_parts,
+                    &solidcraft_engine::view::Palette::DEFAULT,
+                    guides,
+                    threads,
+                )
+                .map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
                 let (png, labels) = if labels {
