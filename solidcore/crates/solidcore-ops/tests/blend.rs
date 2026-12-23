@@ -33347,6 +33347,115 @@ mod pinched_floor {
     }
 }
 
+/// tangency-labs/solidcraft#34107: rounding the rim of an off-axis cylinder cut (`r = 15`,
+/// `z = 10.1`) through a sphere (`R = 25` at origin) must succeed at `r = 2`, `r = 6`, and
+/// `r = 8` (instead of refusing `r = 6` and `r = 8` with `TooLarge { size: 3.714875 }` where
+/// the cylinder's seam at `x = +15, z = 10.1` falls completely inside the blend band past
+/// `r = 297.99 / 80 = 3.724875`), and its volume must be invariant under placing the cylinder
+/// seam in the top gap or rotating the sphere's seam.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact intersection-curve coordinates for edge picking
+fn issue_34107_round_cut_rim_through_sphere_past_seam() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    use std::f64::consts::TAU;
+
+    all_fixes();
+
+    let make_body = |rotate_sphere_z: bool, cyl_ref: [f64; 3]| {
+        let sphere = make_sphere([0.0, 0.0, 0.0], 25.0).unwrap();
+        if rotate_sphere_z {
+            sphere
+                .transform(&[
+                    [0.0, -1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+        }
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, -30.0, 10.1],
+                axis: [0.0, 1.0, 0.0],
+                reference: cyl_ref,
+                radius: 15.0,
+                start: 0.0,
+                end: TAU,
+            }],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(sphere, cyl, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // Exact points on the sphere-cylinder intersection curve x^2+y^2+z^2=625, x^2+(z-10.1)^2=225:
+    let rim_pt = |z: f64, sx: f64, sy: f64| -> [f64; 3] {
+        let x = sx * (225.0 - (z - 10.1) * (z - 10.1)).sqrt();
+        let y = sy * (502.01 - 20.2 * z).sqrt();
+        [x, y, z]
+    };
+
+    let all_picks = [
+        rim_pt(20.0, 1.0, 1.0),
+        rim_pt(20.0, -1.0, 1.0),
+        rim_pt(10.1, -1.0, 1.0),
+        rim_pt(20.0, 1.0, -1.0),
+        rim_pt(20.0, -1.0, -1.0),
+    ];
+
+    let mut prev_vol = f64::INFINITY;
+    for r in [2.0_f64, 6.0, 8.0] {
+        let round_variant = |rotate_sphere: bool, cyl_ref: [f64; 3], label: &str| {
+            let body = make_body(rotate_sphere, cyl_ref);
+            let mut edges = solidcore_ops::pick::edges(&body, &all_picks, 1e-4)
+                .unwrap()
+                .unwrap();
+            edges.sort_unstable();
+            edges.dedup();
+            assert!(!edges.is_empty(), "r={r} ({label}): picked no rim edges");
+            blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r={r} ({label}) failed: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "r={r} ({label}): invalid body: {}",
+                report.text
+            );
+            assert_eq!(
+                body.solid_count().unwrap(),
+                1,
+                "r={r} ({label}): expected 1 solid"
+            );
+            volume(&body)
+        };
+
+        let v_default = round_variant(false, [1.0, 0.0, 0.0], "default");
+        // Seam-invariance oracles: cylinder seam placed in the top gap (+Z), and sphere rotated 90° about Z.
+        let v_cyl_gap = round_variant(false, [0.0, 0.0, 1.0], "cyl seam in gap");
+        let v_rot_sphere = round_variant(true, [1.0, 0.0, 0.0], "rotated sphere");
+
+        assert!(
+            (v_default - v_cyl_gap).abs() < 1e-3,
+            "r={r}: default volume {v_default:.6} vs cyl-in-gap {v_cyl_gap:.6}"
+        );
+        assert!(
+            (v_default - v_rot_sphere).abs() < 1e-3,
+            "r={r}: default volume {v_default:.6} vs rotated-sphere {v_rot_sphere:.6}"
+        );
+        assert!(
+            v_default > 0.0 && v_default < prev_vol,
+            "r={r}: expected strictly decreasing positive volume, got {v_default} vs prev {prev_vol}"
+        );
+        prev_vol = v_default;
+    }
+}
+
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
 /// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
 /// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and

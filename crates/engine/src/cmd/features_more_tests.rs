@@ -493,6 +493,43 @@ fn a_sketch_on_a_top_level_body_beside_a_turned_part_cuts_only_that_body() {
     assert!((body_volume(&s, "Stock") - 1000.0).abs() < 1e-6);
 }
 
+/// A box given both `corner` and `center` that are not the same box, and a scale given `factor`
+/// beside `factors`: one was used and the other dropped without a word.
+#[test]
+fn a_box_or_scale_given_two_ways_that_disagree_is_refused() {
+    let mut s = Session::default();
+    let box_at = |extra: Value| {
+        let mut p = json!({"length": 4, "width": 4, "height": 4});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let e = s.execute("solid.box", &box_at(json!({"corner": [20, 20, 20], "center": [0, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center") && e.contains("22"), "{e}");
+    assert!(s.doc.features.is_empty());
+    // The same box said both ways builds.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0, 0, 0]})));
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [1, 1, 3]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors") && e.contains('3'), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 1, "factors": [1, 1, 3]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    // Agreeing to everyday rounding is the same: a centre given to four decimals places the same
+    // box, and a `factor` of 2 beside `factors` [2.0001, 2, 2] is the same scale. 0.1 % off is not.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0.0001, 0, -0.0001]})));
+    let e = s.execute("solid.box", &box_at(json!({"corner": [-2, -2, -2], "center": [0.01, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    // The tolerance is the box's size along each axis, not its longest: a centre a whole thin side
+    // away from the box at `corner` is a different box however long the box is.
+    let long = |center: [f64; 3]| box_at(json!({"length": 100000, "width": 1, "height": 1, "corner": [0, 0, 0], "center": center}));
+    let e = s.execute("solid.box", &long([50000.0, 1.5, 0.5])).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2, "factors": [2.0001, 2, 2]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [2.01, 2, 2]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors"), "{e}");
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,

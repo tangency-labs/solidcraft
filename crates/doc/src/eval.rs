@@ -277,11 +277,11 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
 /// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
 /// too large, say) stay as they are.
 fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
-    let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    let list = crate::face_numbers::faces(took);
     let note = match took {
         [] => return error,
-        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
-        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+        [_] => format!(" (the pick also takes {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes {list}, which join it on the same surface)"),
     };
     match error {
         kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
@@ -344,6 +344,19 @@ mod grazing_cut_face_tests {
         let kept = kept_refused_with_faces("Body1", refusal(), &[(ambiguous, false)]).to_string();
         assert!(kept.contains(&original));
         assert!(!kept.contains("Near-tangent cut at face"));
+    }
+
+    /// A Delete Face message names the faces the pick took along as people count them, from 1,
+    /// as Select Other lists them, with the index a script gives back (#34670): the face at index
+    /// 7 is "face 8 (index 7)", never a bare "face 7", which Select Other calls a different face.
+    #[test]
+    fn faces_taken_along_are_numbered_from_one_with_their_index() {
+        let one = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7]).to_string();
+        assert!(one.contains("the pick also takes face 8 (index 7), which joins it"), "{one}");
+        let two = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7, 8]).to_string();
+        assert!(two.contains("the pick also takes faces 8, 9 (indices 7, 8), which join it"), "{two}");
+        let none = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[]).to_string();
+        assert!(!none.contains("also takes"), "{none}");
     }
 }
 
@@ -33399,10 +33412,10 @@ fn extrude_to_next(
     extrude_within_reach([start, far])?;
     let along = ss.plane.normal() * toward;
     let face_name = |k: usize, face: usize| -> String {
-        let Some(b) = bodies.get(k) else { return format!("face {face}") };
+        let Some(b) = bodies.get(k) else { return crate::face_numbers::face(face) };
         match crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()) {
             Some(name) => format!("face {name} of {}", b.name),
-            None => format!("face {} of {}", face + 1, b.name),
+            None => format!("{} of {}", crate::face_numbers::face(face), b.name),
         }
     };
     let mut out = Vec::new();
@@ -34822,6 +34835,19 @@ mod repair_mesh_tests {
 fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
     let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_mesh(positions, triangles)?;
     Ok((positions, triangles))
+}
+
+/// Whether Repair mesh would close this mesh: the refusal of an open mesh names the option only
+/// when following that advice converts it (a lone flat sheet stays open after the repair).
+#[cfg(feature = "mesh-convert")]
+fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+    repair_mesh(positions, triangles).is_ok_and(|repair| repair.report.closed())
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
+#[cfg(not(feature = "mesh-convert"))]
+fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
+    false
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
@@ -37636,14 +37662,38 @@ fn eval_feature_kind(
                 Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
+            // An open mesh refused with the repair off names the option that closes it (T-3005):
+            // the refusal alone counted the open edges, and users converted the same mesh again.
+            // Only a refusal about the mesh's edges gets it (not closed, or facets that do not
+            // pair): Repair mesh cannot fix another refusal, such as a tolerance out of range.
+            // A build without mesh repair (no `mesh-convert`) refuses the option, so it gets none,
+            // and so does a mesh the repair would leave open (`repair_closes`, run only here, on
+            // the refusal).
+            let open_hint = |error: DocError| {
+                if *repair || source.body.is_closed_mesh() {
+                    return error;
+                }
+                // The repair is shown to close the mesh (`repair_closes`); whether the closed mesh then
+                // converts is not promised, so the hint names only what the repair does.
+                const HINT: &str = "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+                let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
+                let closes = || repair_closes(positions, triangles);
+                match error {
+                    DocError::Invalid(why) if about_edges(&why) && closes() => DocError::Invalid(why + HINT),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) && closes() => {
+                        DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
+                    }
+                    other => other,
+                }
+            };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
+                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance)?;
+                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
                     if made.facet_faces > 0 {
                         *warning = Some(format!(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
@@ -37896,7 +37946,7 @@ fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_n
 /// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
 fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
     let mut refusal_notes: Vec<String> =
-        report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
+        report.refused.iter().map(|r| format!("SMLib still refuses {} ({:?}): {}", crate::face_numbers::face(r.face), r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
         refusal_notes
             .push(repaired.native_refusal_why().map_or_else(|| "SMLib still refuses it".to_string(), |why| format!("SMLib still refuses it: {why}")));
