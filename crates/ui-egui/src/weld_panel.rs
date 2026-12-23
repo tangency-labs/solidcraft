@@ -133,6 +133,8 @@ pub struct SizeValues {
     pub e: String,
     pub t: String,
     pub w: String,
+    /// How far in from its edge a row of spots lies ([`WeldPanelState::spot_row`]).
+    pub o: String,
 }
 impl Default for SizeValues {
     fn default() -> Self {
@@ -151,6 +153,7 @@ impl Default for SizeValues {
             e: String::new(),
             t: "2.0".into(),
             w: "6.0".into(),
+            o: String::new(),
         }
     }
 }
@@ -216,6 +219,7 @@ pub struct WeldTypeDraft {
     blend_toes: bool,
     process: String,
     overlap: String,
+    spot_look: usize,
 }
 
 /// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
@@ -228,6 +232,15 @@ pub struct SectionSpan {
     pub length: f64,
     pub room: [f64; 2],
     pub of: usize,
+}
+
+/// How a spot weld's row along an edge is laid out (#24180 W48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotRow {
+    /// One spot every `e`.
+    Pitch,
+    /// `n` spots spread evenly.
+    Count,
 }
 
 /// The command adapter consumes the active draft.
@@ -348,6 +361,9 @@ pub struct WeldPanelState {
     pub spot_look: usize,
     /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
     pub spots_grouped: bool,
+    /// The edited spot weld is a row along a picked edge, with its inset `o` and its pitch or count.
+    /// None: a spot at each click, as every spot weld made in the panel.
+    pub spot_row: Option<SpotRow>,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
     pub spot_points: Vec<[f64; 3]>,
     /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
@@ -507,6 +523,7 @@ impl Default for WeldPanelState {
             process_search: String::new(),
             spot_look: 0,
             spots_grouped: false,
+            spot_row: None,
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             symbol_colour: String::new(),
@@ -1037,6 +1054,7 @@ impl WeldPanelState {
             blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
+            spot_look: std::mem::take(&mut self.spot_look),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
         // over to or from them (pg2-4)
@@ -1054,6 +1072,7 @@ impl WeldPanelState {
             self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
+            self.spot_look = draft.spot_look;
             return;
         }
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
