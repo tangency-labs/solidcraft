@@ -1409,24 +1409,39 @@ fn boss_on_disc() -> (Body, Vec<usize>) {
     (part, edges)
 }
 
-/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. From
-/// there they are refused naming 0.5 while they leave some of the wall standing.
+/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. Past
+/// that the two quarter rounds cross on the wall, and the body is the one at the wall's height:
+/// the top's round, then the foot's on the floor and on it ([`boss_rounded_top_then_foot`]).
+///
+/// At r 0.6, heights from the floor, the top's ball centre is at (9.4, 0.4) and the foot's at
+/// (9.4 + sqrt(1.4), 0.6), 1.2 apart: the two touch at height 0.5, on the top's round and past
+/// the 0.4 of wall it leaves. By discs the top takes off pi*1.524425 and the foot adds
+/// pi*1.395555 to the pi*3704 of the part: 11636.05. At r 0.99 the same body may be built, or
+/// the rounds refused naming 0.5.
 #[test]
-fn rounds_that_overlap_on_a_boss_wall_are_refused() {
+fn rounds_that_overlap_on_a_boss_wall_lie_one_on_the_other() {
     all_fixes();
     let (part, edges) = boss_on_disc();
     let c = part.copy().unwrap();
     blend(&c, Blend::Round, &edges, &[0.5], &[], Corners::Filled).unwrap();
     assert!(c.check(CheckLevel::All).unwrap().is_valid());
-    for r in [0.6, 0.99] {
-        let c = part.copy().unwrap();
-        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
-            Err(Error::TooLarge {
-                size,
-                why: Some(RoomReason::BandsOverlap),
-                ..
-            }) if (size - 0.5).abs() < 1e-9 => {}
-            other => panic!("{r}: {other:?}"),
+    assert!((boss_rounded_top_then_foot(0.6, 0.6) - 11_636.05).abs() < 0.01);
+    for picks in [[edges[0], edges[1]], [edges[1], edges[0]]] {
+        for r in [0.6, 0.99] {
+            let c = part.copy().unwrap();
+            match blend(&c, Blend::Round, &picks, &[r], &[], Corners::Filled) {
+                Ok(_) => {
+                    let (got, want) = (volume(&c), boss_rounded_top_then_foot(r, r));
+                    assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+                    assert!(rel(got, want) < 1e-7, "{r}: {got} {want}");
+                }
+                Err(Error::TooLarge {
+                    size,
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                }) if r > 0.6 && (size - 0.5).abs() < 1e-9 => {}
+                other => panic!("{r}: {other:?}"),
+            }
         }
     }
 }
