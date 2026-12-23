@@ -65,7 +65,7 @@ fn an_import_never_shows_another_files_shape() {
     let mut doc = (*s.doc).clone();
     let import = doc.features.iter_mut().find(|f| matches!(f.kind, FeatureKind::Import { .. })).unwrap();
     let id = import.id;
-    let FeatureKind::Import { step: text, .. } = &mut import.kind else { unreachable!() };
+    let FeatureKind::Import { step: text, .. } = &mut import.kind else { panic!("the import is no longer one") };
     *text = step(50).into();
     let mut model = s.model.clone();
     with_spoiled_imports(SpoiledImports::LooseEdge, || model.evaluate(&doc));
