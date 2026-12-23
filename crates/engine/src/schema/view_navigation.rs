@@ -83,10 +83,8 @@ pub struct ZoomTool {
     pub on: Option<bool>,
 }
 
-/// Show or hide a viewport display setting: the Grid, the Ground Shadow or Continuous Orbit. The
-/// three commands read the one key the same way (`cmd/view_navigation.rs`'s `view_toggle`), so one
-/// contract describes all three. Omitting the key asks the UI to toggle the setting; `null` is not
-/// omitting it, which is what the handlers have always refused.
+/// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
+/// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {

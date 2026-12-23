@@ -210,7 +210,7 @@ fn leaves_surface(e: &solidcore_ops::Error) -> bool {
 const PROBES: usize = 32;
 
 /// The parts of the source whose geodesics stay on the face's surface: the source probed at
-/// [`PROBES`] + 1 points (the kernel's offset of a sliver of it there), each change between
+/// [`PROBES`] + 1 points (the kernel's geodesics from both ends of a sliver of it there), each change between
 /// staying and leaving found by bisection, each run pulled in by a millionth of the source's range
 /// at an end found so. Empty when every probe leaves.
 fn staying_runs(s: &Source, sheet: &brep::Brep, distance: f64) -> Result<Vec<[f64; 2]>> {
@@ -218,7 +218,7 @@ fn staying_runs(s: &Source, sheet: &brep::Brep, distance: f64) -> Result<Vec<[f6
     let sliver = (b - a) * 1e-6;
     let stays = |t: f64| -> Result<bool> {
         let r = if t + sliver <= b { [t, t + sliver] } else { [t - sliver, t] };
-        match solidcore_ops::curve::offset_on_surface_over(&s.curve, r, sheet, distance, s.side, distance) {
+        match solidcore_ops::curve::offset_ends_on_surface_over(&s.curve, r, sheet, distance, s.side, distance) {
             Ok(_) => Ok(true),
             Err(e) if leaves_surface(&e) => Ok(false),
             Err(e) => Err(refused(e)),

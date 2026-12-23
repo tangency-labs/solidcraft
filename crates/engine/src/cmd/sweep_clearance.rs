@@ -37,12 +37,13 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
     .params(
         "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; exactly one of direction and joint); \
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
-         against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
+         bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
-         overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps}] (the nearest first); \
-         intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
+         overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
+         from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there)}] (the nearest first); \
+         not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
 
@@ -121,8 +122,18 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
 #[derive(Clone, Copy)]
 enum Seen {
     Overlap,
-    Gap(f64),
+    Gap(Gap),
     Unchecked,
+}
+
+/// A pair that does not overlap at one position.
+#[derive(Clone, Copy)]
+struct Gap {
+    /// The distance (mm).
+    distance: f64,
+    /// The nearest point on each body, the one whose name sorts first (as [`key`] orders the
+    /// pair) first.
+    near: Option<[Vec3; 2]>,
 }
 
 impl Seen {
@@ -130,7 +141,7 @@ impl Seen {
     fn in_contact(self, threshold: f64) -> Option<bool> {
         match self {
             Seen::Overlap => Some(true),
-            Seen::Gap(d) => Some(d < threshold),
+            Seen::Gap(g) => Some(g.distance < threshold),
             Seen::Unchecked => None,
         }
     }
@@ -162,12 +173,19 @@ fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(Strin
     let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
+    let point = |v: Option<&Value>| -> Option<Vec3> {
+        let c = v?.as_array()?;
+        Some(Vec3::new(c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?))
+    };
     for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
         seen.insert(key(&text(o, "a"), &text(o, "b")), Seen::Overlap);
     }
     for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(d) = n.get("distance_mm").and_then(Value::as_f64) {
-            seen.entry(key(&text(n, "a"), &text(n, "b"))).or_insert(Seen::Gap(d));
+        if let Some(distance) = n.get("distance_mm").and_then(Value::as_f64) {
+            let (a, b) = (text(n, "a"), text(n, "b"));
+            // The row's points are on `a` and on `b` as it names them; kept in the order of the key.
+            let near = point(n.get("from")).zip(point(n.get("to"))).map(|(p, q)| if a <= b { [p, q] } else { [q, p] });
+            seen.entry(key(&a, &b)).or_insert(Seen::Gap(Gap { distance, near }));
         }
     }
     for u in reply.get("unchecked").and_then(Value::as_array).into_iter().flatten() {
@@ -184,6 +202,9 @@ struct PairState {
     b: String,
     /// The least distance and the position it was first reached at.
     min: Option<(f64, f64)>,
+    /// The nearest points of the pair where `min` was reached, on `a` and on `b` (in the order
+    /// of the key); none when they overlapped there or the points are not known.
+    near: Option<[Vec3; 2]>,
     intervals: Vec<[f64; 2]>,
     /// The run of positions in contact being followed: its first and last.
     run: Option<(f64, f64)>,
@@ -199,7 +220,7 @@ struct PairState {
 
 impl PairState {
     fn new(a: String, b: String, ignored: bool) -> Self {
-        Self { a, b, min: None, intervals: Vec::new(), run: None, first: None, last_clear: None, unchecked: 0, ignored, frozen: false }
+        Self { a, b, min: None, near: None, intervals: Vec::new(), run: None, first: None, last_clear: None, unchecked: 0, ignored, frozen: false }
     }
 
     fn close_run(&mut self) {
@@ -210,9 +231,9 @@ impl PairState {
 
     /// Takes what was seen at position `x`; true when it is the first position in contact.
     fn observe(&mut self, x: f64, seen: Seen, threshold: f64) -> bool {
-        let distance = match seen {
-            Seen::Overlap => 0.0,
-            Seen::Gap(d) => d,
+        let (distance, near) = match seen {
+            Seen::Overlap => (0.0, None),
+            Seen::Gap(g) => (g.distance, g.near),
             Seen::Unchecked => {
                 self.unchecked += 1;
                 self.close_run();
@@ -222,6 +243,7 @@ impl PairState {
         };
         if self.min.is_none_or(|(least, _)| distance < least) {
             self.min = Some((distance, x));
+            self.near = near;
         }
         if seen.in_contact(threshold) == Some(true) {
             self.run = Some(match self.run {
@@ -506,13 +528,34 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let scene = Scene::of(s, CMD)?;
-    let moving = scene.under(occurrence);
-    if moving.is_empty() {
+    let whole = scene.under(occurrence);
+    if whole.is_empty() {
         return Err(bad(CMD, "the occurrence holds no solid body to sweep"));
     }
+    // The bodies checked: all of the occurrence's, or the ones `bodies` names. The others still
+    // move with it, and are not what it is checked against either.
+    let moving: Vec<String> = if given("bodies") {
+        let mut chosen: HashSet<String> = HashSet::new();
+        let tokens = string_list(CMD, p, "bodies")?;
+        if tokens.is_empty() {
+            return Err(bad(CMD, "`bodies` must name at least one body of the moving occurrence: leave it out to check all of them"));
+        }
+        for token in tokens {
+            let named = scene.resolve(s, &token, CMD)?;
+            let inside: Vec<String> = whole.iter().filter(|b| named.contains(*b)).cloned().collect();
+            if inside.is_empty() {
+                return Err(bad(CMD, format!("`bodies`: `{token}` is not a body of the moving occurrence")));
+            }
+            chosen.extend(inside);
+        }
+        whole.iter().filter(|b| chosen.contains(*b)).cloned().collect()
+    } else {
+        whole.clone()
+    };
     let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
+    let whole_set: HashSet<&str> = whole.iter().map(String::as_str).collect();
     let against = if given("against") { Some(string_list(CMD, p, "against")?) } else { None };
-    let candidates = scene.against(s, against, &moving_set, CMD)?;
+    let candidates = scene.against(s, against, &whole_set, CMD)?;
 
     let mut ignore = Ignore::default();
     match p.get("ignore_after_contact") {
@@ -598,7 +641,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             Vec::new()
         }
         Motion::Joint { .. } => {
-            let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
+            let keep = MAX_KEPT_PLACEMENTS.checked_div(whole.len()).unwrap_or(0);
             let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
             for &x in &positions {
                 if cancelled() {
@@ -713,13 +756,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
     });
     if tested.len() > MAX_PAIRS {
-        return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
+        return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against` or `bodies`", tested.len())));
     }
     if tested.len().saturating_mul(positions.len()) > MAX_MEASUREMENTS {
         return Err(bad(
             CMD,
             format!(
-                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: raise `step` or narrow `against`",
+                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: raise `step` or narrow `against` or `bodies`",
                 tested.len(),
                 positions.len()
             ),
@@ -888,11 +931,19 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             Some((lo, hi)) => Some((lo + hi) / 2.0),
             None => first,
         };
+        // The points are in the order of the pair's key; the reply gives them as `a` and `b`.
+        let [near_a, near_b] = match st.near {
+            Some([p, q]) if st.a <= st.b => [Some([p.x, p.y, p.z]), Some([q.x, q.y, q.z])],
+            Some([p, q]) => [Some([q.x, q.y, q.z]), Some([p.x, p.y, p.z])],
+            None => [None, None],
+        };
         pairs.push(SweepPair {
             a: st.a,
             b: st.b,
             min_clearance: st.min.map(|(least, _)| least),
             at: st.min.map(|(_, at)| at),
+            from: near_a,
+            to: near_b,
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
@@ -904,15 +955,26 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => (&x.a, &x.b).cmp(&(&y.a, &y.b)),
     });
+    let not_checked: Vec<String> = whole.iter().filter(|b| !moving_set.contains(b.as_str())).cloned().collect();
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
         intended,
+        not_checked,
         steps: positions.len(),
         pairs_culled,
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        sampling: format!(
+            "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
+            positions.len(),
+            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
+                "degrees"
+            } else {
+                "mm"
+            }
+        ),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))

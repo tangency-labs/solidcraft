@@ -171,6 +171,98 @@ fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
     }
 }
 
+/// Tubes of radius R inset by 1 to 4% of it, 2π R (H − 2 d), at the fit the feature asks for
+/// (a hundredth of the distance, 0.01 at most): a line that close to the tube's own edge divided
+/// nothing until it was fitted with shorter spans.
+#[test]
+fn tubes_inset_a_little_way_from_their_edges() {
+    let h = 20.0;
+    for r in [5.0, 10.0, 20.0, 50.0] {
+        let body = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, r).segs], 0.0, h).unwrap();
+        for share in [0.01, 0.015, 0.025, 0.035, 0.04] {
+            let d: f64 = r * share;
+            let fit = (d * 1e-2).min(1e-2);
+            let cut = inset_face(&body, 0, d, &[Vec3::new(-r, 0.0, 0.5 * h)], fit).unwrap_or_else(|e| panic!("{r}, {d}: {e}"));
+            let want = 2.0 * PI * r * (h - 2.0 * d);
+            assert!((area(&cut) - want).abs() < fit * 4.0 * PI * r, "{r}, {d}: {} vs {want}", area(&cut));
+        }
+    }
+}
+
+/// Walls of `degrees` of a cylinder of radius R, H = 2 R high, inset by d at the fit the feature
+/// asks for: unrolled, the rectangle (R θ − 2 d) × (H − 2 d). At these distances the cut left a
+/// strip along an edge on until the offsets were fitted with shorter spans.
+#[test]
+fn part_cylinder_walls_inset_a_little_way_from_their_edges() {
+    let mut wrong = Vec::new();
+    for (r, degrees, distances) in [
+        (10.0, 150.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 1.0, 2.0][..]),
+        (10.0, 240.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.0][..]),
+        (40.0, 240.0, &[0.02, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0][..]),
+    ] {
+        let (h, turn) = (2.0 * r, f64::to_radians(degrees));
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
+        let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, h).unwrap();
+        let keep = Vec3::new(r * (0.5 * turn).det_cos(), r * (0.5 * turn).det_sin(), 0.5 * h);
+        for &d in distances {
+            let d: f64 = d;
+            let fit = (d * 1e-2).min(1e-2);
+            let want = (r * turn - 2.0 * d) * (h - 2.0 * d);
+            // Each side of the rectangle lies within the fit of its place.
+            match inset_face(&body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
+                Ok(got) if (got - want).abs() < fit * 2.0 * (r * turn + h) => {}
+                got => wrong.push(format!("radius {r}, {degrees} degrees, {d} mm: {got:?} vs {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is left of a wall of a cylinder of radius `r`, `length` round, under the plane
+/// z = `mid` + `slope` x, inset by `d`: unrolled, over each point s of the foot at least d from
+/// both ends, what lies d above the foot and below every circle of radius d about the top edge.
+fn slanted_inset(r: f64, length: f64, mid: f64, slope: f64, d: f64) -> f64 {
+    let (steps, across) = (4000, 200);
+    let ds = (length - 2.0 * d) / f64::from(steps);
+    let top = |s: f64| mid + slope * r * (s / r).det_cos();
+    (0..steps)
+        .map(|k| {
+            let s = d + (f64::from(k) + 0.5) * ds;
+            let under = (-across..=across).map(|j| f64::from(j) / f64::from(across)).fold(f64::INFINITY, |low, x| {
+                let u = (s + x * d).clamp(0.0, length);
+                low.min(top(u) - (d * d - (u - s) * (u - s)).max(0.0).sqrt())
+            });
+            (under - d).max(0.0) * ds
+        })
+        .sum()
+}
+
+/// The 240 degree wall of radius 40 cut by slanting planes, inset by distances the cut left a strip
+/// on at, against [`slanted_inset`].
+#[test]
+fn walls_cut_by_a_slanting_plane_inset_to_what_lies_the_distance_inside() {
+    let (r, turn) = (40.0, 240.0f64.to_radians());
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
+    let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 80.0).unwrap();
+    let at = |z: f64| Vec3::new(r * (0.5 * turn).det_cos(), r * (0.5 * turn).det_sin(), z);
+    let mut wrong = Vec::new();
+    for (mid, slope) in [(46.0f64, 0.15f64), (40.0, -0.3), (50.0, 0.05)] {
+        let x = Vec3::new(1.0, 0.0, slope).normalized().unwrap();
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, mid), x, y: Vec3::new(0.0, 1.0, 0.0) };
+        let body = trim_keep(&wall, &SplitTool::Plane(plane), TrimKeep::Side(at(1.0))).unwrap();
+        for d in [0.3, 0.69, 1.7, 3.5, 6.0, 9.2, 13.9, 17.0] {
+            let fit = (d * 1e-2f64).min(1e-2);
+            let want = slanted_inset(r, r * turn, mid, slope, d);
+            let keep = at(0.5 * (mid - 0.5 * r * slope));
+            match inset_face(&body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
+                Ok(got) if (got - want).abs() < fit * 450.0 => {}
+                got => wrong.push(format!("{mid} + {slope} x, {d} mm: {got:?} vs {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
     KernelError::Invalid(e.to_string())
 }

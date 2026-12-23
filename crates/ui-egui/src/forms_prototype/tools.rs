@@ -357,7 +357,7 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
     loop_preview::wait_for_worker(app);
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     loop_preview::in_flight(app)
 }
@@ -802,8 +802,8 @@ mod tests {
                 h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
             }
             look_down(&mut h);
-            crate::test_support::click(&mut h, "forms_insert_edge");
-            crate::test_support::click(&mut h, "forms_insert_whole_loop");
+            settled_click(&mut h, "forms_insert_edge");
+            settled_click(&mut h, "forms_insert_whole_loop");
             h.app.forms_prototype.tools.loop_position.choice = 1;
             h.app.forms_prototype.tools.loop_position.distance = "3 mm".into();
             until(&mut h, "the edge curves", curves::current);
@@ -822,8 +822,8 @@ mod tests {
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         h.app.run("form.prototype.refine", json!({"faces":[1],"counts":[2,2]})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         until(&mut h, "the edge curves", curves::current);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
@@ -865,8 +865,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         h.app.forms_prototype.tools.loop_position.distance = "25 %".into();
         until(&mut h, "the edge curves", curves::current);
@@ -898,7 +898,9 @@ mod tests {
         h.app.run("form.prototype.undo", json!({})).unwrap();
         until(&mut h, "the edge curves", curves::current);
 
-        // The click does not outlive the tool being put away.
+        // The click does not outlive the tool being put away. The clicks on the panel come while the
+        // curves are held back, so every other worker answers first.
+        crate::forms_prototype::settle(&mut h);
         let pending = curves::pending_for_test(&mut h.app);
         h.frame_with(crate::test_support::pointer(pos, true));
         h.frame_with(crate::test_support::pointer(pos, false));
