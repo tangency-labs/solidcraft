@@ -1,0 +1,1 @@
+blend: a chamfer that runs into a ball cut or a leaning round hole ends on the one arc where its flat meets it, so another edge can be chamfered with it (#36541)
