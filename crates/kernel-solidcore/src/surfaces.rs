@@ -4164,7 +4164,7 @@ pub fn loft_sheet_space_connected(
             crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
         })
         .collect();
-    let lofted = crate::loft_rails::railed(&lofted_sections, false, &[], crate::RailFit::default())?;
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default())?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
