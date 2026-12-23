@@ -30,9 +30,12 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::Surface;
 
-/// The least sine between the normals at which a crossing is solved: nearer a node the solution
-/// slides along both surfaces.
-const NODE_SINE: f64 = 1e-3;
+/// The least sine between the normals at which a crossing is solved: nearer a node, rounding
+/// slides the solution along both surfaces.
+const NODE_SINE: f64 = 1e-5;
+/// The least sine at which a chosen curve is compared with it: nearer a node every crossing is
+/// close to every other.
+const TOLD_SINE: f64 = 1e-3;
 /// Steps of the solution at most (it converges as Newton's).
 const STEPS: usize = 30;
 /// Where the solution stops moving.
@@ -241,7 +244,7 @@ pub(super) fn strays<O: ClassObject + Copy>(
         let Some(crossing) = SeamCrossing::solve(k, surfaces, domains, &across)? else {
             continue;
         };
-        if !crossing.beside_edge(tol) {
+        if crossing.sine < TOLD_SINE || !crossing.beside_edge(tol) {
             continue;
         }
         let dropped = curve.drop_point(
@@ -500,31 +503,30 @@ pub(super) fn seam_intersection<O: ClassObject + Copy>(
         // (a node may lie at one of them)
         for share in [0.5, 0.375, 0.625] {
             let at = from.0 + (to.0 - from.0) * share;
-            let plane = if at < 0.0 {
-                Some((start, at))
-            } else if at > 1.0 {
-                Some((end, at - 1.0))
-            } else {
-                across_edge(k, brep, uses, at)?.map(|a| (a, 0.0))
-            };
-            let Some((plane, past)) = plane else {
-                continue;
-            };
             let mix = |a: Point2, b: Point2| {
                 Point2::new(a.x + (b.x - a.x) * share, a.y + (b.y - a.y) * share)
             };
-            let guess = Across {
+            let run_on = |plane: Across, past: f64| Across {
                 point: plane.point + plane.along * (past * length),
                 along: plane.along,
                 uv: [mix(from.1.uv[0], to.1.uv[0]), mix(from.1.uv[1], to.1.uv[1])],
             };
-            let chord = distance(from.1.point, to.1.point);
-            if let Some(s) = SeamCrossing::solve(k, surfaces, domains, &guess)? {
-                if distance(s.point, from.1.point) < chord && distance(s.point, to.1.point) < chord
-                {
-                    between = Some((at, s));
-                    break;
+            let solved = if at < 0.0 {
+                solve(&run_on(start, at))?
+            } else if at > 1.0 {
+                solve(&run_on(end, at - 1.0))?
+            } else {
+                match across_edge(k, brep, uses, at)? {
+                    Some(across) => solve(&across)?.filter(|s| s.beside_edge(tol)),
+                    None => None,
                 }
+            };
+            let chord = distance(from.1.point, to.1.point);
+            if let Some(s) = solved.filter(|s| {
+                distance(s.point, from.1.point) < chord && distance(s.point, to.1.point) < chord
+            }) {
+                between = Some((at, s));
+                break;
             }
         }
         if let Some(s) = between {
