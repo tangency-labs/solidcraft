@@ -285,7 +285,7 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
     assert!(section_dialog(&h).2.is_empty(), "no plane picked");
     h.step(&json!({"widget":"Save"})).unwrap();
     h.frames(3);
-    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.as_deref()), Some("select a plane or planar face first"));
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.as_deref()), Some(tr!("section.refs_tip")));
     if let Some(d) = h.app.dialog.as_mut() {
         d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
     }
@@ -1384,4 +1384,248 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert!(h.app.dialog.is_none(), "Done goes through: {:?}", h.app.status);
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
+}
+
+fn bore_block() -> Harness {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+    for (y, z) in [(10, 10), (26, 20)] {
+        h.app.run("solid.cylinder", json!({"base":[-1,y,z],"axis":"X","radius":4,"height":62,"operation":"cut"})).unwrap();
+    }
+    h
+}
+
+fn section_point(x: f64, y: f64, z: f64) -> solidcraft_engine::Sel {
+    solidcraft_engine::Sel::Vertex { body: "Block".into(), point: cad_values::Vec3::new(x, y, z) }
+}
+
+#[test]
+fn section_through_bores_previews_without_features_and_replaces_one_reference() {
+    use crate::dialogs::{self, section};
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let a = dialogs::face_sel(&h.app.session, Vec3::new(30., 10., 14.)).unwrap();
+    let b = dialogs::edge_sel(&h.app.session, Vec3::new(60., 26., 24.)).unwrap();
+    let features = h.app.session.doc.features.len();
+    h.app.session.selection = vec![a.clone()];
+    h.app.start("inspect.section");
+    let mut d = h.app.dialog.take().unwrap();
+    let s = &h.app.session;
+    assert_eq!(d.inputs[0].items, [a.clone()]);
+    assert!(dialogs::apply_commands(&h.app, &d).is_err());
+    let Sel::Edge { body, index, point } = b.clone() else { panic!() };
+    let hit = crate::viewport::Hit::Edge { body, index, mid: point, point: Vec3::new(60., 26., 24.) };
+    let rim = d.candidate(s, &hit).unwrap();
+    let expected = Vec3::new(0., -10., 16.).normalized().unwrap();
+    let (ghost, _) = section::ghost(s, &d, &rim).unwrap();
+    assert!(ghost.normal().dist(expected) < 1e-8, "{ghost:?}");
+    assert!(crate::viewport::section_preview(&h.app, &d).is_empty());
+    assert_eq!(d.inputs[0].items.len(), 1);
+    d.pick(s, rim);
+    let cut = dialogs::section_cut(s, &d).unwrap().0;
+    assert_eq!(cut, ghost);
+    for p in [Vec3::new(60., 10., 10.), Vec3::new(0., 26., 20.)] {
+        assert!(cut.height(p).abs() < 1e-8);
+    }
+    let choices = section::alternatives(s, &hit);
+    assert_eq!(choices.len(), 2);
+    assert!(matches!(choices[0].1,Sel::Vertex{point,..} if point.dist(Vec3::new(60.,26.,20.))<1e-8));
+    assert!(matches!(choices[1].1,Sel::Vertex{point,..} if point.dist(Vec3::new(60.,26.,24.))<1e-8));
+    d.remove_listed(s, 0, 1, &b);
+    d.pick(s, section_point(60., 10., 10.));
+    assert!(d.error.as_deref().is_some_and(|e| e.contains("on the axis")), "{:?}", d.error);
+    assert_eq!(d.inputs[0].items, [a.clone()]);
+    d.pick(s, choices[0].1.clone());
+    assert_eq!(d.inputs[0].items[0], a);
+    assert_eq!(dialogs::section_cut(s, &d).unwrap().0, cut);
+    assert!(s.section.is_empty());
+    h.app.dialog = Some(d);
+    ok(&mut h);
+    let saved = only_cut(&h);
+    assert!(saved.1.dist(expected) < 1e-8);
+    assert_eq!(h.app.session.doc.features.len(), features);
+    dialogs::edit_section_plane(&mut h.app, None);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 2);
+    d.inputs[0].items = vec![b, a];
+    assert!(dialogs::section_cut(&h.app.session, d).unwrap().0.normal().dist(expected) < 1e-8);
+    if let dialogs::Kind::Section { flip, .. } = &mut d.kind {
+        *flip = true;
+    }
+    assert!(crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().unwrap())[0].normal.dist(-expected) < 1e-8);
+    dialogs::cancel(&mut h.app);
+    assert_eq!(only_cut(&h), saved);
+}
+
+#[test]
+fn section_rejects_bad_lines_and_points_without_losing_good_picks() {
+    use crate::dialogs::{self, section_cut};
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    h.app.start("inspect.section");
+    let s = &h.app.session;
+    let mut d = h.app.dialog.take().unwrap();
+    let axis = |name: &str| Sel::Axis { name: name.into(), feature: None };
+    d.pick(s, axis("X"));
+    for (p, msg) in [(Vec3::new(30., 0., 0.), "on one line"), (Vec3::new(60., 18., 30.), "not in one plane")] {
+        d.pick(s, dialogs::edge_sel(s, p).unwrap());
+        assert!(d.error.as_deref().is_some_and(|e| e.contains(msg)), "{:?}", d.error);
+        assert_eq!(d.inputs[0].items, [axis("X")]);
+    }
+    d.pick(s, axis("Y"));
+    assert!(section_cut(s, &d).unwrap().0.normal().dist(Vec3::Z) < 1e-9);
+    d.pick(s, axis("Y"));
+    if let dialogs::Kind::Section { placement, .. } = &mut d.kind {
+        placement.normal = true;
+    }
+    d.pick(s, section_point(14., 0., 0.));
+    let cut = section_cut(s, &d).unwrap().0;
+    assert!(cut.normal().dist(Vec3::X) < 1e-9 && (cut.origin.x - 14.).abs() < 1e-9);
+    d.pick(s, axis("X"));
+    d.pick(s, section_point(14., 0., 0.));
+    d.pick(s, section_point(0., 10., 10.));
+    d.pick(s, section_point(60., 10., 10.));
+    d.pick(s, section_point(30., 10., 10.));
+    assert!(d.error.as_deref().is_some_and(|e| e.contains("on one line")));
+    assert_eq!(d.inputs[0].items.len(), 2);
+    d.pick(s, section_point(0., 26., 20.));
+    assert!(section_cut(s, &d).unwrap().0.normal().dist(Vec3::new(0., -10., 16.).normalized().unwrap()) < 1e-9);
+    d.pick(s, axis("X"));
+    assert_eq!(d.inputs[0].items.len(), 3);
+}
+
+#[test]
+fn section_snapping_the_pivot_preserves_depth_until_a_tilt() {
+    use crate::dialogs::{self, Kind};
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("inspect.section");
+    let s = &h.app.session;
+    let mut d = h.app.dialog.take().unwrap();
+    if let Kind::Section { placement, .. } = &mut d.kind {
+        placement.target = 2;
+    }
+    d.pick(s, section_point(3., 4., 10.));
+    if let Kind::Section { placement, .. } = &mut d.kind {
+        placement.target = 1;
+    }
+    d.pick(s, section_point(7., 18., 25.));
+    let centre = dialogs::section_shown(&h.app, &d).unwrap().0;
+    assert!(centre.dist(Vec3::new(7., 18., 10.)) < 1e-9);
+    h.app.dialog = Some(d);
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:X Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"30 deg"})).unwrap();
+    h.frames(3);
+    let (p, n) = dialogs::section_shown(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(p.dist(centre) < 1e-8 && (n.y + 0.5).abs() < 1e-9, "{p:?} {n:?}");
+}
+
+#[test]
+fn section_uses_bore_axes_in_the_rotated_occurrence() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    let mut h = harness();
+    h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+    for (y, z) in [(10, 10), (26, 20)] {
+        h.app.run("solid.cylinder", json!({"base":[-1,y,z],"axis":"X","radius":4,"height":62,"operation":"cut"})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence":"Part:1","grounded":false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":"Part:1","origin":[0,0,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.app.session.selection =
+        [Vec3::new(-10., 30., 14.), Vec3::new(-26., 30., 24.)].map(|p| dialogs::face_sel_shown(&h.app.session, p).unwrap()).into();
+    h.app.start("inspect.section");
+    let d = h.app.dialog.as_ref().unwrap();
+    let cut = dialogs::section_cut(&h.app.session, d).unwrap().0;
+    assert!(cut.normal().dist(Vec3::new(10., 0., 16.).normalized().unwrap()) < 1e-8, "{cut:?}");
+    assert!(cut.height(Vec3::new(-26., 60., 20.)).abs() < 1e-8);
+}
+
+/// Exercise the viewport's actual snap priority. The edge first supplies its axis,
+/// then wakes a separate centre for the second pick.
+#[test]
+fn section_hover_wakes_the_other_bores_centre_before_click() {
+    use crate::dialogs::{self, section};
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, snap::SnapKind};
+    let mut h = bore_block();
+    h.app.preferences.snap_points = true;
+    h.call("ui.camera", json!({"yaw":-1.05,"pitch":0.36,"distance":125,"target":[30,18,15]}));
+    h.app.start("inspect.section");
+    h.frames(5);
+    h.step(&json!({"click":{"world":[60,10,14]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":{"world":[60,26,24]}})).unwrap();
+    h.frames(3);
+    let at = Vec3::new(60., 26., 20.);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs);
+    assert!(h.app.viewport.woken.points.iter().any(|pt| pt.kind == SnapKind::Centre && pt.at.dist(at) < 1e-8), "{:?}", h.app.viewport.woken);
+    h.step(&json!({"move":{"world":[60,26,20]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let hover = section::hover(&h.app, d).unwrap();
+    assert!(matches!(hover,Sel::Vertex{point,..} if point.dist(at)<1e-8), "{hover:?}");
+    let (preview, _) = section::ghost(&h.app.session, d, &hover).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1);
+    assert!(h.app.session.section.is_empty());
+    h.step(&json!({"click":{"world":[60,26,20]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items[1], hover);
+    assert_eq!(dialogs::section_cut(&h.app.session, d).unwrap().0, preview);
+}
+
+#[test]
+fn section_support_projects_the_pivot_and_takes_x_from_a_line_or_a_second_point() {
+    use crate::dialogs::section_cut;
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let p = section_point(5., 7., 20.);
+    h.app.session.selection = vec![p.clone(), xy.clone(), Sel::Axis { name: "Y".into(), feature: None }];
+    h.app.start("inspect.section");
+    let d = h.app.dialog.as_mut().unwrap();
+    let first = section_cut(&h.app.session, d).unwrap().0;
+    assert_eq!(first.origin, Vec3::new(5., 7., 0.));
+    assert!(first.x.dist(Vec3::Y) < 1e-9);
+    d.take_box(&h.app.session, vec![xy, p, section_point(5., 22., 10.)], false);
+    assert_eq!(section_cut(&h.app.session, d).unwrap().0, first);
+    d.take_box(&h.app.session, vec![section_point(6., 10., 14.)], true);
+    assert_eq!(section_cut(&h.app.session, d).unwrap().0, first);
+    assert_eq!(d.inputs[0].items.len(), 3);
+}
+
+#[test]
+fn section_pivot_fields_move_the_handle_in_cut_coordinates_without_clipping_again() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    h.call("ui.resize", json!({"width":1440,"height":1080}));
+    h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-10 mm");
+    h.frames(5);
+    let initial = crate::viewport::section_planes(&h.app)[0];
+    h.step(&json!({"click":{"handle":"dialog:section:section.refs_pivot"}})).unwrap();
+    h.frames(4);
+    for (field, text) in [("X", "5 mm + 2 mm"), ("Y", "18 mm")] {
+        h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.frames(3);
+    }
+    let cut = crate::viewport::section_planes(&h.app)[0];
+    assert_eq!((cut.origin, cut.normal), (initial.origin, initial.normal));
+    let p = dialogs::section_shown(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().0;
+    assert!(p.dist(Vec3::new(7., 18., 10.)) < 1e-8, "{p:?}");
 }
