@@ -92,10 +92,13 @@ impl FilletLaw {
     /// with its end radius, so a law whose slopes differ there has a corner inside the edge.
     /// A knot within `EFF_ZERO` of `at` is taken for it.
     ///
+    /// The law read is the one [`FilletLaw::of_radii`] makes, which never jumps inside the edge:
+    /// the curve's construction reduces a knot held more than `degree` times to `degree` and
+    /// takes the mean of the control radii there (`correct_curve_knots`).
+    ///
     /// # Errors
     /// [`SolidError::InvalidInput`] for an `at` that is not inside (0, 1), or within `EFF_ZERO`
-    /// of an end, and for a law that jumps at `at`; those of
-    /// [`FilletLaw::of_radii`] and of the knot insertion.
+    /// of an end; those of [`FilletLaw::of_radii`] and of the knot insertion.
     pub fn radii_from(
         degree: usize,
         knots: &[f64],
@@ -119,11 +122,11 @@ impl FilletLaw {
             .zip(&mults)
             .find(|(u, _)| (**u - at).abs() <= EFF_ZERO);
         let (at, held) = near.map_or((at, 0), |(&u, &m)| (u, m));
-        // an end's knot, or one at which the law jumps, holds more than `degree`
+        // only an end's knot holds more than `degree`: `of_radii` leaves no jump inside
         if held > degree {
             return Err(SolidError::invalid_input(
                 OP_FROM,
-                "a closed law is read on from a place inside its edge where it does not jump",
+                "a closed law is read on from a place inside its edge, clear of its ends",
             ));
         }
         if held < degree {
@@ -426,8 +429,12 @@ mod tests {
         for at in [0.0, 1.0, f64::NAN, hair, 1.0 - hair] {
             assert!(FilletLaw::radii_from(1, &bent, &[1.0, 2.0, 1.0], false, at).is_err());
         }
-        // 1 -> 2, then 3 -> 4: it jumps at a half
+        // 1 -> 2, then 3 -> 1, a jump at a half: the law made of it has the mean there,
+        // (2 + 3) / 2, and is read on from it, 2.5 -> 1 -> 2.5
         let jumps = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
-        assert!(FilletLaw::radii_from(1, &jumps, &[1.0, 2.0, 3.0, 4.0], false, 0.5).is_err());
+        let (knots, radii) =
+            FilletLaw::radii_from(1, &jumps, &[1.0, 2.0, 3.0, 1.0], false, 0.5).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
+        assert_eq!(radii, [2.5, 1.0, 2.5]);
     }
 }

@@ -18,6 +18,7 @@
 //! | [`turn_rim`]              | the seams beside a rim turned, and the rim with its law    |
 //! | [`TurnedRim`]             | the rim after the turn, and the surfaces to put back       |
 //! | `smooth_place` (private)  | where on the edge the vertex goes                          |
+//! | `one_placed` (private)    | whether two surfaces are one, their seams on one ruling    |
 //!
 //! Circles only. A law with corners runs in its edge curve's own parameter
 //! ([`FilletLaw::along_arc_length`] declines it), so the rim must have the same parameter after
@@ -60,20 +61,40 @@ pub struct TurnedRim {
     pub edge: EdgeId,
     /// The law along it: at every point of the rim the radius it had there.
     pub law: FilletLaw,
-    /// The faces whose seams were turned, each with the surface it had.
-    was: Vec<(FaceId, Surface)>,
+    /// The turns made.
+    turns: Vec<Turn>,
+}
+
+/// A face's seam turned for the round.
+#[derive(Debug)]
+struct Turn {
+    /// The surface the face had.
+    was: Surface,
+    /// That surface turned, as the face was given it.
+    turned: Surface,
+    /// The other faces that lay on the turned surface already: their seams were not turned.
+    others: Vec<FaceId>,
 }
 
 impl TurnedRim {
-    /// The seams put back once the round is built: each turned face still in the body is given
-    /// the surface it had ([`turn_seam`]).
+    /// The seams put back once the round is built: each face on a turned surface is given the
+    /// surface it had ([`turn_seam`]). The faces are found by that surface (`one_placed`), as
+    /// `chain_seams::seams_back` finds a cylinder's: the round cuts the wall along its rail and
+    /// deletes a piece, so what is left of the wall need not be the face that was turned.
     ///
     /// # Errors
-    /// Those of [`turn_seam`]. After an error the caller gives the body up.
+    /// Those of [`turn_seam`] and of comparing the surfaces. After an error the caller gives the
+    /// body up.
     pub fn seams_back(&self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
-        for (f, was) in &self.was {
-            if b.face_list().contains(f) {
-                turn_seam(k, b, *f, was.clone())?;
+        for turn in &self.turns {
+            for f in b.face_list().to_vec() {
+                let on = match b.face(f)?.surface.as_ref() {
+                    Some(s) => !turn.others.contains(&f) && one_placed(k, s, &turn.turned)?,
+                    None => false,
+                };
+                if on {
+                    turn_seam(k, b, f, turn.was.clone())?;
+                }
             }
         }
         Ok(())
@@ -117,10 +138,22 @@ pub fn turn_rim(
     };
     let mut faces = edge::faces(b, rim, None)?;
     faces.sort();
-    let mut was = Vec::new();
-    for (f, own, turned) in turns {
-        turn_seam(k, b, f, turned)?;
-        was.push((f, own));
+    let mut made = Vec::new();
+    for (f, was, turned) in turns {
+        let mut others = Vec::new();
+        for &g in b.face_list() {
+            if let Some(s) = b.face(g)?.surface.as_ref() {
+                if g != f && one_placed(k, s, &turned)? {
+                    others.push(g);
+                }
+            }
+        }
+        turn_seam(k, b, f, turned.clone())?;
+        made.push(Turn {
+            was,
+            turned,
+            others,
+        });
     }
     // the rim as the body now has it: the closed edge between the same faces at the new vertex
     let mut found = None;
@@ -156,7 +189,7 @@ pub fn turn_rim(
     Ok(Some(TurnedRim {
         edge: e,
         law: FilletLaw::of_radii(degree, &knots, &radii, backwards)?,
-        was,
+        turns: made,
     }))
 }
 
@@ -248,6 +281,32 @@ fn axis_of(s: &Surface) -> Option<Axis2Placement> {
         SurfaceKind::SurfOfRevolution(r) => Some(*r.position()),
         _ => None,
     }
+}
+
+/// Whether `a` and `b` are one surface of revolution placed alike, to the bit: the same
+/// placement, and so the same seam, and the same radii or, for a surface with no more to go by,
+/// the same generating curve. Their domains are not compared.
+fn one_placed(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+    if axis_of(a).is_none() || axis_of(a) != axis_of(b) {
+        return Ok(false);
+    }
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
+    Ok(match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            same(a.base_radius(), b.base_radius()) && same(a.semi_angle_deg(), b.semi_angle_deg())
+        }
+        (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) => {
+            same(a.major_radius(), b.major_radius()) && same(a.minor_radius(), b.minor_radius())
+        }
+        (SurfaceKind::Sphere(a), SurfaceKind::Sphere(b)) => same(a.radius(), b.radius()),
+        (SurfaceKind::SurfOfRevolution(a), SurfaceKind::SurfOfRevolution(b)) => {
+            match (a.gen_curve(), b.gen_curve()) {
+                (Some(a), Some(b)) => a.approx_eq(k, b)?,
+                _ => false,
+            }
+        }
+        _ => false,
+    })
 }
 
 /// The quarter of a closed edge at which its vertex lies farthest from the law's corners: those

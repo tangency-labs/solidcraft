@@ -4975,8 +4975,10 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
         true,
     )
     .unwrap();
+    // the rim is picked opposite its vertex, where the wall's seam ends too: at the middle knot
+    // the curve is (q3 + 4 q4 + q5) / 6, the start's mirror image
     let start = [end[0], 0.0, 60.0];
-    let e = edge_at(&b, start);
+    let e = edge_at(&b, [-end[0], 0.0, 60.0]);
     let before = b.to_record().unwrap().0;
     // the round's own failure is kept as the cause, a failure with no reason of its own
     match fillet_variable_from(&b, e, start, 1, &middle, &[1.0, 2.0, 1.0]) {
@@ -5064,6 +5066,28 @@ fn off_the_rim(rim: f64, theta: f64, r2: f64, r3: f64) -> f64 {
     2.0 * PI * (rim * area * r2 + moment * r3)
 }
 
+/// The vertices of `b` on the circle of radius `r` about the z axis in the plane z = 0.
+fn vertices_on_ring(b: &Body, r: f64) -> Vec<Vec3> {
+    let (_, brep) = kernel_copy(b);
+    brep.vertex_list()
+        .iter()
+        .map(|&v| brep.vertex(v).unwrap().point)
+        .filter(|p| p.z.abs() < 1e-6 && ((p.x * p.x + p.y * p.y).sqrt() - r).abs() < 1e-6)
+        .collect()
+}
+
+/// A body with a circular rim, for [`a_round_turning_where_the_rim_closes`].
+struct Rim<'a> {
+    made: &'a dyn Fn() -> Body,
+    /// The rim's radius and height.
+    rim: f64,
+    z: f64,
+    /// The radius of the wall's other rim, at z = 0.
+    far: f64,
+    /// The angle at which a straight wall leaves the flat face at the rim.
+    wall: Option<f64>,
+}
+
 /// A variable round of a circular rim whose radius turns where the rim closes, `lo` at the
 /// rim's vertex, `hi` halfway round and `lo` back at the vertex, builds (#29647, #24765): one
 /// valid solid, the same as the law a quarter round on, whose corners both lie inside the
@@ -5079,100 +5103,156 @@ fn off_the_rim(rim: f64, theta: f64, r2: f64, r3: f64) -> f64 {
 ///
 /// The radius lies where the law puts it: the round leaves the flat top, square to the wall, r
 /// from the rim, so its edge there runs through 20 - 1 at the rim's vertex and 20 - 2 opposite
-/// on the cylinder. And the wall's seam is back where it was: its foot, where a round of the
-/// bottom rim starts its law, is the vertex at (20, 0, 0).
-#[test]
-fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
-    type Case<'a> = (&'a dyn Fn() -> Body, f64, f64, Option<f64>, [f64; 2]);
-    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
-    all_fixes();
+/// on the cylinder. And the wall's seam is back where it was: its other end, where a round of the
+/// wall's other rim starts its law, is the vertex it was, on the cylinder (20, 0, 0).
+fn a_round_turning_where_the_rim_closes(body: &Rim<'_>, [lo, hi]: [f64; 2]) {
+    let &Rim {
+        made,
+        rim,
+        z,
+        far,
+        wall,
+    } = body;
     let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
     let turned = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
-    let half_torus = || {
-        let torus = make_torus([0.0; 3], 30.0, 8.0).unwrap();
-        let below = make_box([-39.0, -39.0, -9.0], [78.0, 78.0, 9.0]).unwrap();
-        boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
-    };
-    let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
-    let cone = || make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
-    // the cone's wall leaves its top at the angle whose cosine is -15 / sqrt(15^2 + 50^2)
-    let leaning = PI - det::atan2(50.0, 15.0);
-    // the body, the rim's radius and height, the wall's angle where it is straight, the radii
-    let cases: [Case<'_>; 5] = [
-        (&cylinder, 20.0, 60.0, Some(PI / 2.0), [1.0, 2.0]),
-        (&cylinder, 20.0, 60.0, Some(PI / 2.0), [2.0, 4.0]),
-        (&cone, 10.0, 50.0, Some(leaning), [0.5, 1.0]),
-        (&half_torus, 22.0, 0.0, None, [1.1, 2.2]),
-        (&half_torus, 38.0, 0.0, None, [1.1, 2.2]),
-    ];
-    for (made, rim, z, wall, [lo, hi]) in cases {
-        let what = format!("rim {rim}, {lo} to {hi}");
-        let at = [0.0, -rim, z];
-        let b = made();
-        let whole = volume(&b);
-        rim_round(&b, at, &middle, &[lo, hi, lo]).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
-        let v = volume(&b);
+    let what = format!("rim {rim}, {lo} to {hi}");
+    let at = [0.0, -rim, z];
+    let b = made();
+    let whole = volume(&b);
+    let ends = vertices_on_ring(&b, far);
+    rim_round(&b, at, &middle, &[lo, hi, lo]).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+    let v = volume(&b);
 
-        let mean = (lo + hi) / 2.0;
-        let quarter = made();
-        rim_round(&quarter, at, &turned, &[mean, hi, lo, mean]).unwrap();
-        let q = volume(&quarter);
-        assert!(rel(v, q) < 1e-7, "{what}: {v} against the turned law's {q}");
+    let mean = (lo + hi) / 2.0;
+    let quarter = made();
+    rim_round(&quarter, at, &turned, &[mean, hi, lo, mean]).unwrap();
+    let q = volume(&quarter);
+    assert!(rel(v, q) < 1e-7, "{what}: {v} against the turned law's {q}");
 
-        if let Some(theta) = wall {
-            let r2 = (lo * lo + lo * hi + hi * hi) / 3.0;
-            let r3 = (lo + hi) * (lo * lo + hi * hi) / 4.0;
-            let want = whole - off_the_rim(rim, theta, r2, r3);
-            let round = 2.0 * PI * rim;
-            let slope = (hi - lo) / (round / 2.0);
-            let within = round * r2 * slope * slope;
-            assert!(
-                (v - want).abs() < within,
-                "{what}: {v}, want {want} within {within}"
-            );
-        } else {
-            let constant = |r: f64| {
-                let b = made();
-                let e = edge_at(&b, at);
-                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
-                volume(&b)
-            };
-            let (most, least) = (constant(lo), constant(hi));
-            assert!(
-                least < v && v < most,
-                "{what}: {v} not in {least} to {most}"
-            );
-        }
+    if let Some(theta) = wall {
+        let r2 = (lo * lo + lo * hi + hi * hi) / 3.0;
+        let r3 = (lo + hi) * (lo * lo + hi * hi) / 4.0;
+        let want = whole - off_the_rim(rim, theta, r2, r3);
+        let round = 2.0 * PI * rim;
+        let slope = (hi - lo) / (round / 2.0);
+        let within = round * r2 * slope * slope;
+        assert!(
+            (v - want).abs() < within,
+            "{what}: {v}, want {want} within {within}"
+        );
+    } else {
+        let constant = |r: f64| {
+            let b = made();
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            volume(&b)
+        };
+        let (most, least) = (constant(lo), constant(hi));
+        assert!(
+            least < v && v < most,
+            "{what}: {v} not in {least} to {most}"
+        );
+    }
 
-        if rim == 20.0 {
-            let (k, brep) = kernel_copy(&b);
-            let off = |p: Vec3| {
-                brep.edge_list()
-                    .iter()
-                    .map(|&e| {
-                        let near = edge_closest_point(&k, &brep, e, p).unwrap();
-                        near.closest.distance
-                    })
-                    .fold(f64::INFINITY, f64::min)
-            };
-            for p in [Vec3::new(20.0 - lo, 0.0, z), Vec3::new(hi - 20.0, 0.0, z)] {
-                assert!(off(p) < 1e-4, "{what}: no edge at {p:?}, {} off", off(p));
-            }
-            let foot = Vec3::new(20.0, 0.0, 0.0);
-            let feet: Vec<_> = brep
-                .vertex_list()
+    if rim == 20.0 {
+        let (k, brep) = kernel_copy(&b);
+        let off = |p: Vec3| {
+            brep.edge_list()
                 .iter()
-                .map(|&v| brep.vertex(v).unwrap().point)
-                .filter(|p| p.z.abs() < 1e-6)
-                .collect();
-            assert!(
-                feet.len() == 1 && feet[0].distance(foot) < 1e-6,
-                "{what}: the seam's foot is at {feet:?}"
-            );
+                .map(|&e| {
+                    let near = edge_closest_point(&k, &brep, e, p).unwrap();
+                    near.closest.distance
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for p in [Vec3::new(20.0 - lo, 0.0, z), Vec3::new(hi - 20.0, 0.0, z)] {
+            assert!(off(p) < 1e-4, "{what}: no edge at {p:?}, {} off", off(p));
         }
     }
+
+    let back = vertices_on_ring(&b, far);
+    assert!(
+        !ends.is_empty()
+            && back.len() == ends.len()
+            && ends
+                .iter()
+                .all(|p| back.iter().any(|q| q.distance(*p) < 1e-6)),
+        "{what}: the seam ended at {ends:?}, and now at {back:?}"
+    );
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a cylinder's top rim, of two sizes.
+#[test]
+fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let body = Rim {
+        made: &cylinder,
+        rim: 20.0,
+        z: 60.0,
+        far: 20.0,
+        wall: Some(PI / 2.0),
+    };
+    let foot = vertices_on_ring(&cylinder(), 20.0);
+    assert!(
+        foot.len() == 1 && foot[0].distance(Vec3::new(20.0, 0.0, 0.0)) < 1e-6,
+        "{foot:?}"
+    );
+    a_round_turning_where_the_rim_closes(&body, [1.0, 2.0]);
+    a_round_turning_where_the_rim_closes(&body, [2.0, 4.0]);
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a cone's top rim. Its wall leaves the top at the
+/// angle whose cosine is -15 / sqrt(15^2 + 50^2).
+#[test]
+fn a_variable_round_of_a_cone_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &|| make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+        rim: 10.0,
+        z: 50.0,
+        far: 25.0,
+        wall: Some(PI - det::atan2(50.0, 15.0)),
+    };
+    a_round_turning_where_the_rim_closes(&body, [0.5, 1.0]);
+}
+
+/// The upper half of a torus (major 30, minor 8), cut at its equator.
+fn half_torus() -> Body {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+    let torus = make_torus([0.0; 3], 30.0, 8.0).unwrap();
+    let below = make_box([-39.0, -39.0, -9.0], [78.0, 78.0, 9.0]).unwrap();
+    boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a half torus's inner rim.
+#[test]
+fn a_variable_round_of_a_half_torus_inner_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &half_torus,
+        rim: 22.0,
+        z: 0.0,
+        far: 38.0,
+        wall: None,
+    };
+    a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a half torus's outer rim.
+#[test]
+fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &half_torus,
+        rim: 38.0,
+        z: 0.0,
+        far: 22.0,
+        wall: None,
+    };
+    a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
 }
 
 /// A radius law smooth inside a rim that turns only where the rim closes builds too, from
