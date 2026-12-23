@@ -202,8 +202,14 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
 /// came from (face certificates: sketches and press-pulls attach to them), and the body keeps
 /// the lines its faces were split along on purpose.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked.
+pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     let _span = solidcraft_profile::span("kernel", "shell");
-    crate::offset_backend::shell(b, open, thickness)?.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)
+    let (made, walls) = crate::offset_backend::shell_with_walls(b, open, thickness)?;
+    Ok((made.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)?, walls))
 }
 
 /// Grow the closed solid `b` by `distance` along its faces' outward normals (negative: shrink it),
@@ -283,6 +289,17 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: 
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
     Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
+}
+
+/// [`draft`] of the faces given by their numbers in `b`'s face order (Parting Draft), handed to
+/// SMLib by index.
+///
+/// # Errors
+/// A face number past the body's faces; those of [`draft`].
+pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "draft");
+    b.require_brep("draft")?;
+    crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
 /// Move the faces at the given points along their outward normals by `distance` (negative: into

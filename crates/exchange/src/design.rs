@@ -179,6 +179,7 @@ impl Design {
                             tool_sheet: solidcraft_doc::SplitSheet::default(),
                             tool_faces: Vec::new(),
                             tool_bodies: Vec::new(),
+                            tool_body_features: Vec::new(),
                             sketch: None,
                             line: None,
                             curves: Vec::new(),
@@ -251,9 +252,13 @@ fn checked_tolerance(t: Tolerance) -> Result<Tolerance> {
     if ok {
         Ok(t)
     } else {
-        Err(Error::Invalid(format!(
-            "chord tolerance {t:?} is out of range (relative {:e} to {}, absolute {MIN_TOLERANCE_MM} to {MAX_TOLERANCE_MM} mm)",
-            RELATIVE_TOLERANCE.0, RELATIVE_TOLERANCE.1
-        )))
+        // The value as it was given, with its unit and the range that applies to it: not the enum's debug
+        // text (`Absolute(0.0)`), which names neither.
+        Err(Error::Invalid(match t {
+            Tolerance::Relative(r) => {
+                format!("relative chord tolerance {r} is out of range: {:e} to {} of each body's size", RELATIVE_TOLERANCE.0, RELATIVE_TOLERANCE.1)
+            }
+            Tolerance::Absolute(a) => format!("chord tolerance {a} mm is out of range: {MIN_TOLERANCE_MM} to {MAX_TOLERANCE_MM} mm"),
+        }))
     }
 }
