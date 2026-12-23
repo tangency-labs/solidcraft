@@ -11112,6 +11112,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
+        crate::sketch_palette::construction_policy(app, command, params);
     }
     exact_regions(d, &mut cmds);
     crate::op_auto::scope_targets(app, d, &mut cmds)?;
