@@ -215,8 +215,9 @@ fn classic_radiance(d: [f32; 3]) -> [f32; 3] {
         let (x, z) = (d[0] / d[1], d[2] / d[1]);
         l += CLASSIC_SOFTBOX.2 * inside(x, CLASSIC_SOFTBOX.0, CLASSIC_SOFT * 4.0) * inside(z, CLASSIC_SOFTBOX.1, CLASSIC_SOFT * 4.0);
     }
-    let azimuth = d[0].atan2(d[2]).to_degrees();
-    let elevation = d[1].clamp(-1.0, 1.0).asin().to_degrees();
+    // The map runs once round from behind the part, so the angles follow from the place in it.
+    let (u, v) = uv(d);
+    let (azimuth, elevation) = (360.0 - 360.0 * u, 90.0 - 180.0 * v);
     for (centre, half, el, glow) in CLASSIC_PANELS {
         let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
         l += glow * inside(off, [-half, half], CLASSIC_SOFT * 60.0) * inside(elevation, el, CLASSIC_SOFT * 60.0);
