@@ -36523,6 +36523,97 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
     }
 }
 
+/// A triangular prism with its sharp upright edge rounded by a radius that grows or shrinks along
+/// it, shelled inward with that round open: it builds whichever end the larger radius is at, and
+/// to the same volume. The walls' ends at the round are trimmed at each corner of the prism's lid
+/// and floor, where the round carries on tangent from the edge and must not be taken for a face
+/// that crosses it. That was asked at the edge's far end for one of the edge's two faces, so the
+/// shell with the larger radius on top was refused where its mirror image built: of a body read
+/// back from its record, as a design's is, whose edges' faces come in another order than those of
+/// the body as extruded. So both are shelled.
+///
+/// At each height the round leaves out `c r²` of the corner, `c` from the rounded prism's own
+/// volume. The walls end square at the round's two rails, `r` from the balls' centre line, so the
+/// cavity is the triangle in by the wall on its three sides, less the corner of that triangle
+/// beyond the centre line, `(r - wall)² / tan(half the angle)`, plus what the round and its two
+/// rails enclose, `(1 / tan(half the angle) - c) r²`, from the floor's top to the lid's underside.
+#[test]
+fn a_prism_shelled_open_at_its_variable_round_builds_from_either_end() {
+    all_fixes();
+    let side = 60.0;
+    for (degrees, length, small, large, wall) in [
+        (28.631_623_812_979_64_f64, 12.0, 4.3025, 7.8807, 2.5591),
+        (37.710_814_528_616_45, 5.0, 1.9657, 5.0883, 0.949),
+        (41.238_262_201_499_104, 8.0, 2.2777, 5.576, 1.5197),
+    ] {
+        let angle = degrees.to_radians();
+        let half = 0.5 * angle;
+        let corners = [
+            [0.0; 3],
+            [side, 0.0, 0.0],
+            [side * angle.cos(), side * angle.sin(), 0.0],
+        ];
+        let outline: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 3],
+            })
+            .collect();
+        let across = side * half.cos();
+        // the triangle `depth` deep from the sharp corner
+        let triangle = |depth: f64| depth * depth * half.tan();
+        for (r0, r1) in [(small, large), (large, small)] {
+            let case = format!("{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}");
+            let b = &extrude(
+                &outline,
+                [0.0, 0.0, 1.0],
+                length,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+            fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+            // the integral of `(r - less)²` from height `from` to `to`
+            let squares = |from: f64, to: f64, less: f64| {
+                let r = |z: f64| r0 + (r1 - r0) * z / length - less;
+                (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
+            };
+            let rounded = volume(b);
+            let c = (triangle(across) * length - rounded) / squares(0.0, length, 0.0);
+            // the round is the one face that is not flat
+            let (record, order) = b.to_record().unwrap();
+            let read = Body::from_record(&record, true).unwrap();
+            let round: Vec<usize> = (0..record.faces.len())
+                .filter(|&i| {
+                    !matches!(
+                        record.faces[i].surface,
+                        solidcore_record::brep::Surface::Plane { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(round.len(), 1, "{case}");
+            let (low, high) = (wall, length - wall);
+            let cavity = triangle(across - wall / half.sin() - wall) * (high - low)
+                - squares(low, high, wall) / half.tan()
+                + (1.0 / half.tan() - c) * squares(low, high, 0.0);
+            let want = rounded - cavity;
+            for (b, order, from) in [(b, &order, "as made"), (&read.0, &read.1, "read back")] {
+                solidcore_ops::shell(b, order, &round, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, {from}: {e}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}, {from}: {}", report.text);
+                let got = volume(b);
+                assert!(
+                    rel(got, want) < 1e-7,
+                    "{case}, {from}: volume {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
 /// A concave round along a short straight edge between orthogonal planes whose ends meet
 /// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
 /// the rail on the planar annulus lies strictly past the inner end of the blended edge
