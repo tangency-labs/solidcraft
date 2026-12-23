@@ -798,10 +798,12 @@ fn coaxial_band_witness(
         let ray = (point.0 - wall_at.0, point.1 - wall_at.1);
         let length = det::hypot(ray.0, ray.1);
         let gap = length - wall_radius;
-        // a third of the way along, the arc is at least `5 δ / 9` off the other surface (`δ` at
-        // the line of centres, none at a crossing): under a quarter of `δ`, this is no such arc
-        // (a NaN gap gives no side)
-        if gap.is_nan() || gap.abs() <= 0.25 * apart {
+        // a third of the way along a whole band, the arc is `8 δ / 9` off the other surface (`δ`
+        // at the line of centres, none at a crossing), and half of one is no less than `5 δ / 9`
+        // off. A torus's seam beside a crossing leaves a part with less: `0.13 δ` for one that
+        // starts nine tenths of the way out. Under a twentieth, the point is as good as on the
+        // other surface and gives no side (nor does a NaN gap)
+        if gap.is_nan() || gap.abs() <= 0.05 * apart {
             continue;
         }
         // from the half plane to space, through a point of the lower circle

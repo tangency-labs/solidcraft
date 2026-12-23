@@ -5771,7 +5771,7 @@ mod tests {
         let error = sphere
             .drop_curve::<NoObject>(
                 &k,
-                &sphere.natural_uv_domain(),
+                &sphere.natural_uv_domain_with_nurb(&k).unwrap(),
                 &circle,
                 &circle.natural_interval(),
                 2e-5,
