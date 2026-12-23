@@ -198,7 +198,7 @@ fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
         run(&mut s, "sketch.line", json!({"points": line, "construction": true, "ids": ["helper"]}));
         let points = json!([[0, 40], [-6, 40], [0, 68], [6, 68], [0, 96]]);
         let made = run(&mut s, "sketch.spline.control_point", json!({"points": points, "construction": true, "connect": false}));
-        let mut picks = vec![made["curve"].as_str().unwrap().to_string()];
+        let mut picks = ids(&made["curves"]);
         picks.extend(pick_line.then(|| "helper".to_string()));
         s.execute("sketch.offset", &json!({"curves": picks, "distance": 1, "symmetric": true})).map(|_| {
             let sk = sketch(&s);
