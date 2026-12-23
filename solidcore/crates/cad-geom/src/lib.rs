@@ -42,6 +42,7 @@ pub mod endpoint_incidence;
 pub mod exact;
 pub mod expected_measure;
 pub mod extrude;
+pub mod facet_side;
 pub mod facing;
 pub mod flat_loop;
 pub mod forms;
