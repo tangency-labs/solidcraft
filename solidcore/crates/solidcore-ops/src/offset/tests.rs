@@ -21901,6 +21901,11 @@ fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
             crate::BooleanOp::Subtract,
         )
     };
+    let narrow = || {
+        let block = make_box([0.0; 3], [35.0, 15.0, 15.0]).unwrap();
+        let hollow = make_box([15.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        op(block, hollow, crate::BooleanOp::Subtract)
+    };
     // a piece whose side is flush with the block's
     let flush = || {
         with(
@@ -21948,6 +21953,13 @@ fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
             34.0 * 400.0 - 100.0,
         ),
         ("a flush piece whole", flush(), 20.0, 8.0, 28.0 * 400.0),
+        (
+            "far wall of a small hollow",
+            narrow(),
+            35.0,
+            -20.0,
+            15.0 * 225.0,
+        ),
     ] {
         let o = order(&b);
         let picked = [through(&b, &o, [x, 10.0, 10.0])];

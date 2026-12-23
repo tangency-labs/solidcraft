@@ -32,6 +32,32 @@ fn faces_0_69_0_moved_over_a_whole_piece_make_one_block_when_the_step_runs_again
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #38145: `offset-onto-a-piece-0.70.0.sc`, saved by SolidCraft 0.70.0. Beside a 20 cube lie two
+/// 2 x 5 x 5 pieces, from 22 to 24 and from 25 to 27. In `P` the cube's side is moved 5, onto the
+/// second one's near face, in `N` 7, onto its far face; 0.70.0 left what was moved over as hollows.
+/// Opened, both are shown as saved, and the rebuild keeps them so and says it; Undo shows a block of
+/// 25 with the second piece on it, and one of 27, with no step failed.
+#[test]
+fn faces_0_70_0_moved_exactly_onto_a_piece_leave_no_hollow_when_the_step_runs_again() {
+    let holds = |s: &mut Session, want: [f64; 2], when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        let got = ["P", "N"].map(|name| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["volume_mm3"].as_f64()).unwrap());
+        assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{when}: {got:?} not {want:?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-onto-a-piece-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (piece, saved) = (50.0, [10_000.0, 10_700.0]);
+    holds(&mut s, saved, "shown as 0.70.0 saved them");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(["P came out differently", "N came out differently"].iter().all(|m| said.contains(m)), "{said}");
+    holds(&mut s, saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, [25.0 * 400.0 + piece, 27.0 * 400.0], "rebuilt");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// Two pieces that end up crossing are not one inside the other, and neither is dropped. In `N`
 /// the inner 10 cube's underside goes 25 down, out through the outer cube's floor: the walls
 /// (64000 - 8000), the bar in the hollow (100 x 15) and the bar below the cube (100 x 10). In `P`

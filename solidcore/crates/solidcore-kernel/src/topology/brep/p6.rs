@@ -2555,7 +2555,8 @@ pub(crate) fn every_shell_closed(brep: &Brep) -> Result<bool> {
 
 /// For each of `skins` (the region inside a closed skin, its shell on that side, and the one on the
 /// other side), the places in `skins` of those it lies inside: a ray from a point of its outside
-/// shell, fired at another's inside shell as `nest_shells` fires it, tells.
+/// shell, fired at another's inside shell, tells ([`fire_at_skin`]: not where that point is on the
+/// other).
 fn skin_containers(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -2678,7 +2679,9 @@ fn nest_radius(k: &mut Kernel, brep: &mut Brep) -> Result<f64> {
     Ok(bbox.sphere_bound().radius)
 }
 
-/// The region `target` has on the side a nesting ray from `point` first meets it from.
+/// The region `target` has on the side a nesting ray from `point` first meets it from, `None` where
+/// it meets none. A point on `target` itself has no side: that is an error
+/// ([`TopologyFailure::HitAtRayStart`]), not the answer of a ray the other way.
 fn fire_at_skin(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -2689,20 +2692,22 @@ fn fire_at_skin(
     radius: f64,
 ) -> Result<Option<RegionId>> {
     let zone_tolerance = brep.tolerance();
-    fire_nest_ray(ray, zone_tolerance, |direction, state| {
-        let editing = brep.editing_enabled();
-        brep.set_editing_enabled(false);
-        let input = ShellRayInput {
-            start: point,
-            direction,
-            zone_tolerance,
-            sphere_bound: Some(radius),
-            state,
-        };
-        let attempt = target.ray_fire(k, brep, query, input);
-        brep.set_editing_enabled(editing);
-        attempt
-    })
+    let editing = brep.editing_enabled();
+    brep.set_editing_enabled(false);
+    let input = ShellRayInput {
+        start: point,
+        direction: ray,
+        zone_tolerance,
+        sphere_bound: Some(radius),
+        state: ShellRayState {
+            region: None,
+            classification: PointClassification::<CacheObject>::new(zone_tolerance),
+        },
+    };
+    let attempt = target.ray_fire(k, brep, query, input);
+    brep.set_editing_enabled(editing);
+    attempt.status?;
+    Ok(attempt.state.region)
 }
 
 /// Not upstream (tangency-labs/solidcraft#37378): the closed skins of `brep` that are not in the
