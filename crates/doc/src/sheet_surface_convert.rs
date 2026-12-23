@@ -7102,6 +7102,7 @@ mod settled_again_tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let corner = Vec2::new(length, 0.0);
         let rip = Rip {
