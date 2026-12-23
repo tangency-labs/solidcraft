@@ -2,7 +2,7 @@ use super::*;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet};
 use solidcraft_geom::paper::{ObjectKind, Scene};
-use solidcraft_geom::title_block::default_block;
+use solidcraft_geom::title_block::iso_7200_block;
 
 /// A stroke's pieces as numbers (a line's ends, an arc's centre, radius, start and sweep), whether
 /// it is closed, and its width.
