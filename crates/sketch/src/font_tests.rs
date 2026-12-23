@@ -908,6 +908,15 @@ fn missing_characters_are_named_with_the_installed_fonts_that_have_them() {
         named(&['\u{25B6}', '\u{2161}', '\u{2713}', '\u{E123}'], &[("Test Arrows", &['\u{25B6}', '\u{2713}']), ("Test Numerals", &['\u{2161}'])])
     );
     assert_eq!(searched("\u{E123}"), named(&['\u{E123}'], &[]));
+    // The face its family gives lacks what another face of it has: choosing the family wouldn't help, so the file is named.
+    std::fs::write(folder.0.join("c.ttf"), build_font("Test Split", &[glyph('A')])).unwrap();
+    std::fs::write(folder.0.join("d.ttf"), build_font("Test Split", &[glyph('\u{2605}')])).unwrap();
+    let file = folder.0.join("d.ttf").display().to_string();
+    assert_eq!(searched("\u{2605}"), named(&['\u{2605}'], &[(file.as_str(), &['\u{2605}'])]));
+    // A font without a space draws its box or `?` there, so the space is named.
+    let tiny = folder.font();
+    let spaced = sketch_text_missing_characters_in(&[], Some(&tiny), "H O", false, false).unwrap();
+    assert_eq!(spaced.characters, [' ']);
     // Characters that print nothing aren't named, and a complex script has its own note.
     assert_eq!(searched("A\u{200B}\u{FE0F}\tB"), None);
     assert_eq!(searched("A\u{0915}B"), None);
