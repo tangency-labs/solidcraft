@@ -1480,6 +1480,9 @@ impl SurfaceSheet {
         if !offset.is_finite() {
             return err("the flange offset must be a finite length");
         }
+        if !(radius >= 0.0) {
+            return err("the bend radius must not be negative");
+        }
         if radius == 0.0 {
             return err(crate::sheet::KNIFE_EDGE);
         }

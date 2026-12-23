@@ -1,1 +1,0 @@
-blend: an intersection trace whose last singular point lies within ten tolerances short of a found curve's end has reached that junction, and ends there on its own line (or at the end, where the branch curves off its line)

@@ -26,9 +26,9 @@ use crate::schema::edit::{
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
-    EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
-    SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
-    read_item,
+    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
+    SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
+    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -163,7 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<TimelineGroupMade>)
-        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (features and joints leave any other timeline folder)"),
+        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (left out: the innermost folder that already holds all the features and groups given, else the top level; null: the top level) (features and joints leave any other timeline folder)"),
     CommandSpec::new("timeline.ungroup", "Remove Feature Folders", crate::checked!("timeline.ungroup", ungroup))
         .icon("folder")
         .doc_only()
@@ -327,8 +327,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&SHARP_EDGES_CONTRACT)
-        .output(output_schema_for::<SelectSetResult>)
-        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
+        .output(output_schema_for::<SharpEdgesResult>)
+        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool, convexity?: convex | concave | any (default any: convex takes the outward corners only, the edges to break or round, concave the inward ones; sharp edges that cannot be classified are in neither and come back as unclassified: [{body, edge}]) → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
     CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop))
         .icon("select")
         .noundo()
@@ -636,6 +636,8 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
     s.exploded = snap.exploded;
+    // A view deleted since has no id to name: the placements decide, as they did before this was kept.
+    s.exploded_view = snap.exploded_view.filter(|id| s.doc.assembly.exploded.iter().any(|v| v.id == *id));
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -847,6 +849,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::joints::delete_joints(s.doc_mut(), &joints);
+    s.visibility.hidden_joints.retain(|hidden| !joints.contains(hidden));
     let mut gone = Vec::new();
     for id in ids {
         if s.doc.feature(id).is_some() {
@@ -1098,6 +1101,36 @@ fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: ObjectId, cmd: 
     bad(cmd, format!("timeline folder `{name}` must contain one contiguous run of features"))
 }
 
+/// Why the new folder `made` cannot be made: the folder `broken` of `folders` would not hold one
+/// run of features. A folder around the new one, or the new one itself, was given features that
+/// are not next to each other; any other folder would lose features from between those it keeps.
+fn cannot_group(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId, cmd: &str) -> EngineError {
+    match split_folder(folders, made, broken) {
+        Some(name) => bad(
+            cmd,
+            format!(
+                "grouping these features would split timeline folder `{name}`: it would keep features on both sides of them. Make the new folder inside `{name}` instead (`parent`: {broken})"
+            ),
+        ),
+        None => not_contiguous(folders, broken, cmd),
+    }
+}
+
+/// The name of the folder `broken` when making the folder `made` would split it: `broken` is
+/// neither `made` nor a folder around it, so it only lost features.
+fn split_folder(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId) -> Option<&str> {
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = folders.iter().map(|folder| (folder.id, folder.parent)).collect();
+    let mut at = Some(made);
+    for _ in 0..=folders.len() {
+        let Some(id) = at else { break };
+        if id == broken {
+            return None;
+        }
+        at = parents.get(&id).copied().flatten();
+    }
+    folders.iter().find(|folder| folder.id == broken).map(|folder| folder.name.as_str())
+}
+
 /// The design's folders once `folder` is added, taking its features and joints out of any other
 /// folder and becoming the parent of the folders `groups` (whose features and joints it then holds
 /// through them), and the first folder that would no longer be one run of features, if any.
@@ -1163,11 +1196,10 @@ impl Session {
         let trial = solidcraft_doc::TimelineGroup { id: TRIAL_FOLDER, name: String::new(), parent, features: features.to_vec(), joints: Vec::new() };
         let (folders, broken) = folders_with(&self.doc, trial, &[]);
         let broken = broken?;
-        if broken == TRIAL_FOLDER {
-            return Some("The features aren't next to each other in the history".into());
-        }
-        let name = folders.iter().find(|folder| folder.id == broken).map_or("", |folder| folder.name.as_str());
-        Some(format!("Folder {name} would no longer hold one run of features"))
+        Some(match split_folder(&folders, TRIAL_FOLDER, broken) {
+            Some(name) => format!("Grouping these features would split folder {name}"),
+            None => "The features aren't next to each other in the history".into(),
+        })
     }
 }
 
@@ -1187,7 +1219,9 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = s.doc_mut().new_object_id()?;
     let parent = match p.get("parent") {
-        Some(Value::Null) | None => None,
+        // Features of one folder are grouped inside it: a folder outside it would split it (#35975).
+        None => solidcraft_doc::common_timeline_group(&s.doc.timeline_groups, &features, &groups),
+        Some(Value::Null) => None,
         Some(_) => Some(timeline_group_id_field(s, p, "parent", cmd)?),
     };
     if let Some(parent) = parent
@@ -1198,7 +1232,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = solidcraft_doc::TimelineGroup { id, name: name.clone(), parent, features, joints };
     let (folders, broken) = folders_with(&s.doc, folder, &groups);
     if let Some(broken) = broken {
-        return Err(not_contiguous(&folders, broken, cmd));
+        return Err(cannot_group(&folders, id, broken, cmd));
     }
     s.doc_mut().timeline_groups = folders;
     reply(cmd, TimelineGroupMade { group: id, name, parent, groups, param_warnings: Vec::new() })
@@ -2336,7 +2370,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
-        note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        note: r.and_then(|r| r.info_note(&s.doc)),
         report: feature_report(s, &f.kind, f.id),
     })
 }
@@ -3185,7 +3219,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             turn,
             tangent_chain,
             edge_radii,
-            overflow,
+            overflow: _,
             saved_radii: _,
         } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
@@ -3221,9 +3255,6 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 FilletTurn::Mitre => warnings.push("dropped fillet turn setting (`mitre`), which chamfer does not support".into()),
                 FilletTurn::Swept => warnings.push("dropped fillet turn setting (`swept`), which chamfer does not support".into()),
             }
-            if *overflow != FilletOverflow::NEW {
-                warnings.push("dropped fillet overflow setting (`roll_past`), which chamfer does not support".into());
-            }
             Ok((
                 BlendTarget::Fillet,
                 BlendTarget::Chamfer,
@@ -3238,11 +3269,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
+                    // As a new chamfer: past the far edge, which is also what `roll_past` asks.
+                    overflow: FilletOverflow::NEW_CHAMFER,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -3639,13 +3672,31 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
     // The normal angle is judged on the faces' exact surfaces at stations along each edge's own
     // curve (the continuity analysis's measure), never on the mesh.
     let tolerances = crate::kernel::ContinuityTolerances { angle_deg: TANGENT_DEG, ..Default::default() };
+    let convexity = request.convexity.unwrap_or(EdgeConvexity::Any);
+    let min_angle = TANGENT_DEG.to_radians();
     let mut items = Vec::new();
+    let mut unclassified = Vec::new();
     for body in bodies {
         let report = crate::kernel::seam_diagnostics(&body.body, &[], crate::kernel::DEFAULT_SAMPLES, tolerances)?;
+        // Classify each sharp edge three ways (outward, inward, unknown) on the exact faces at the
+        // least angle that is no tangent (the threshold itself is applied to `worst` below, on the
+        // continuity analysis's points). Edges the kernel cannot classify go to `unclassified` and
+        // never into either selection.
+        let query = (convexity != EdgeConvexity::Any).then(|| solidcraft_kernel::query::Query::of(&body.body));
+        let accept = query.is_some().then(|| (body.body.ray_tolerance().max(body.body.size() * 1e-9) * 10.0).max(1e-9));
         for seam in &report.seams {
             let worst = seam.normal_angle_deg.value;
             if seam.order.is_none() || !(worst > angle.max(TANGENT_DEG)) {
                 continue;
+            }
+            if let (Some(q), Some(accept)) = (&query, accept) {
+                let Some(outward) = q.sharp_edge_side(seam.edge, min_angle, accept) else {
+                    unclassified.push(UnclassifiedEdge { body: body.name.clone(), edge: seam.edge });
+                    continue;
+                };
+                if outward != (convexity == EdgeConvexity::Convex) {
+                    continue;
+                }
             }
             let Some(point) = seam.points.get(seam.points.len() / 2) else { continue };
             items.push(Sel::Edge { body: body.name.clone(), index: seam.edge, point: *point });
@@ -3662,7 +3713,13 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
             |body: &str, index: usize| s.selection.iter().any(|x| matches!(x, Sel::Edge { body: b, index: i, .. } if b == body && *i == index));
         items.retain(|x| !matches!(x, Sel::Edge { body, index, .. } if picked(body, *index)));
     }
-    select_set(s, &json!({"items": items, "add": add}))
+    let mut reply = select_set(s, &json!({"items": items, "add": add}))?;
+    if !unclassified.is_empty()
+        && let Some(map) = reply.as_object_mut()
+    {
+        map.insert("unclassified".into(), serde_json::to_value(&unclassified).map_err(|e| bad(CMD, e.to_string()))?);
+    }
+    Ok(reply)
 }
 
 /// `select.edge_loop`: the loop of edges around one of an edge's faces, from the body's exact
@@ -4158,24 +4215,26 @@ fn newly_broken_in_history_with_left_out(
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
         return newly_broken(before, after, &include_left_out);
     }
-    let whole = |doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model| {
-        let mut doc = doc.clone();
-        doc.marker = None;
-        // A copy keeps nothing on its own: it keeps what the model keeps, so a delete checked
-        // ahead finds this build there when it runs (#9917).
-        let mut copy = model.clone();
-        copy.keep(model.kept());
-        copy.evaluate(&doc);
-        copy
-    };
     // Only a feature that fails after the change can be newly broken: when none does, the
     // history before it needn't be built again (#9917: each build ran every boolean after the
     // marker, half a minute on a large design).
-    let after = whole(after_doc, after);
+    let after = whole_history(after_doc, after);
     if after.results.iter().all(|r| r.error.is_none() && (!include_left_out(r.id) || r.state.pattern_left_out(r.id).is_empty())) {
         return Vec::new();
     }
-    newly_broken(&whole(before_doc, before), &after, &include_left_out)
+    newly_broken(&whole_history(before_doc, before), &after, &include_left_out)
+}
+
+/// `doc` built to the end of its history, the marker left out, on a copy of `model`.
+fn whole_history(doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model) -> solidcraft_doc::Model {
+    let mut doc = doc.clone();
+    doc.marker = None;
+    // A copy keeps nothing on its own: it keeps what the model keeps, so a delete checked
+    // ahead finds this build there when it runs (#9917).
+    let mut copy = model.clone();
+    copy.keep(model.kept());
+    copy.evaluate(&doc);
+    copy
 }
 
 /// Whether `after_doc` differs from `before_doc` only in sketch constraints and dimensions (and
@@ -4222,6 +4281,91 @@ fn only_constraints_changed(
     })
 }
 
+// A Join consumes its tools. Moving a blend across it can change which body owns the
+// very same edges. Only change the body scope if every persistent name survives on
+// exactly one input (or, moving later, the joined result). Never repick by proximity.
+fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc::Model, from: usize, to: usize) -> Option<()> {
+    let f = next.features.get_mut(to)?;
+    let (body, edges) = match &mut f.kind {
+        FeatureKind::Chamfer { body, edges, .. } | FeatureKind::Fillet { body, edges, .. } => (body, edges),
+        _ => return None,
+    };
+    let owner = body.as_ref()?;
+    if edges.is_empty() || f.edge_names.len() != edges.len() || f.edge_names.iter().any(String::is_empty) {
+        return None;
+    }
+    let crossed = if to < from { old.features.get(to..from)? } else { old.features.get(from + 1..=to)? };
+    let state = after.state_before(f.id);
+    let mut found = None;
+    for step in crossed {
+        let FeatureKind::Combine { target, tools, operation: Operation::Join, keep_tools: false, placement, .. } = &step.kind else { continue };
+        if !placement.is_empty() {
+            continue;
+        }
+        let candidates = if to < from && owner == target {
+            tools.as_slice()
+        } else if to > from && tools.contains(owner) {
+            std::slice::from_ref(target)
+        } else {
+            continue;
+        };
+        for candidate in candidates {
+            let Some(b) = state.body(&candidate.0) else { continue };
+            let names = solidcraft_doc::naming::edge_names(b);
+            if f.edge_names.iter().all(|n| names.iter().filter(|x| *x == n).count() == 1) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(candidate.clone());
+            }
+        }
+    }
+    *body = Some(found?);
+    f.edge_refs = solidcraft_doc::edge_refs(&state, body, &solidcraft_doc::plain(edges));
+    Some(())
+}
+
+/// `next` with the chamfer or fillet `id`, moved from `from` to `to`, on the body that owns its
+/// named edges there ([`blend_across_join`]), and `next`'s model rebuilt with it: when the blend
+/// built before the move, fails after it, and builds on that body. Judged over the whole history,
+/// as the move's check is, so a history marker that skips the blend changes nothing. `None` keeps
+/// the move as asked, the blend on the body it had: a transfer that does not build is never kept,
+/// even by a move made with `allow_errors`.
+fn blend_moved_across_join(
+    s: &Session,
+    next: &Document,
+    after: &solidcraft_doc::Model,
+    id: u64,
+    from: usize,
+    to: usize,
+) -> Option<(Document, solidcraft_doc::Model)> {
+    if !matches!(next.features.get(to)?.kind, FeatureKind::Chamfer { .. } | FeatureKind::Fillet { .. }) {
+        return None;
+    }
+    let rolled = s.doc.marker.is_some() || next.marker.is_some();
+    let builds = |m: &solidcraft_doc::Model| m.result(id).is_some_and(|r| r.error.is_none() && !r.skipped);
+    let whole;
+    let moved_whole = if rolled {
+        whole = whole_history(next, after);
+        &whole
+    } else {
+        after
+    };
+    if !moved_whole.result(id).is_some_and(|r| r.error.is_some()) {
+        return None;
+    }
+    let built = if rolled { builds(&whole_history(&s.doc, &s.model)) } else { builds(&s.model) };
+    if !built {
+        return None;
+    }
+    let mut moved = next.clone();
+    blend_across_join(&s.doc, &mut moved, moved_whole, from, to)?;
+    let mut rebuilt = after.clone();
+    rebuilt.evaluate(&moved);
+    let builds_now = if rolled { builds(&whole_history(&moved, &rebuilt)) } else { builds(&rebuilt) };
+    builds_now.then_some((moved, rebuilt))
+}
+
 pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -4254,6 +4398,9 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     // The check becomes the session model. Carry the batch's results across the clone (#33072).
     after.keep(s.model.kept());
     after.evaluate(&next);
+    if let Some((moved, rebuilt)) = blend_moved_across_join(s, &next, &after, id, from, to) {
+        (next, after) = (moved, rebuilt);
+    }
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
     let allow = allow_errors(p, cmd)?;

@@ -3009,6 +3009,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::highlight_point(painter, sp);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if crate::tools::is_constraint_pick_tool(t)
+            && let Some(sp) = serde_json::from_str(id).ok().and_then(|pick| crate::tools::external_pick_screen_pos(app, &pick, proj))
+        {
+            // A body's edge selected before Curvature started, lit where the other constraints light it.
+            crate::tools::highlight_point(painter, sp);
         } else if let Ok(pick) = serde_json::from_str::<Value>(id)
             && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
             && let Some(curve) = pick.get("curve").and_then(Value::as_str)

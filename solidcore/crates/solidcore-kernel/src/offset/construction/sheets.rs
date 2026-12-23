@@ -73,6 +73,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
+use crate::geom::certified::{next_down, next_up};
 use crate::geom::nurbs_enclosure::{knot_cuts, partials_over_piece, Shift};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -307,6 +308,11 @@ fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result
     let (vb, _) = breakpoints(s.v_knots(), q)?;
     let rational = s.is_rational();
     let exact_bilinear_triangle = is_exact_bilinear_triangle(s)?;
+    if let Some(rows) = PatchRows::of(s, &ub, &vb)? {
+        let out = (0..rows.strips.len()).map(|iu| rows.row(iu));
+        let out = out.collect::<Result<Vec<_>>>()?;
+        return Ok((ub, vb, out));
+    }
     let bez = decompose_srf(s)?;
     if bez.len() + 1 != ub.len() {
         return Err(invalid("Bezier patches do not match the u breakpoints"));
@@ -369,6 +375,150 @@ fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result
         out.push(prow);
     }
     Ok((ub, vb, out))
+}
+
+/// The Bezier pieces of the degree-`deg` B-spline on the knots `kn` with the `width` numbers wide
+/// control points `net`: each piece's `deg + 1` points in a row. The steps of [`decompose_srf`] in one
+/// direction, so the same numbers. `None` for a knot repeated more often than the degree inside, or
+/// for points that are not as many as the knots ask.
+fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<Vec<Vec<Vec3>>> {
+    let last = kn.len().checked_sub(1)?;
+    if deg == 0 || width == 0 || net.len() != kn.len().checked_sub(deg + 1)? * width {
+        return None;
+    }
+    let size = (deg + 1) * width;
+    let mut piece = net.get(..size)?.to_vec();
+    let mut pieces = Vec::new();
+    let (mut from, mut to) = (deg, deg + 1);
+    let mut shares = vec![(0.0, 0.0); deg];
+    while to < last {
+        let first = to;
+        while to < last && kn.get(to)? == kn.get(to + 1)? {
+            to += 1;
+        }
+        let times = to - first + 1;
+        if to < last && times > deg {
+            return None;
+        }
+        let missing = deg.saturating_sub(times);
+        let mut next = if to < last {
+            let start = to.checked_sub(deg)? * width;
+            net.get(start..start + size)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        if times < deg {
+            let (start, long) = (*kn.get(from)?, *kn.get(to)? - *kn.get(from)?);
+            for i in times + 1..=deg {
+                let share = long / (*kn.get(from + i)? - start);
+                *shares.get_mut(i - times - 1)? = (share, 1.0 - share);
+            }
+            for i in 1..=missing {
+                let least = times + i;
+                for j in (least..=deg).rev() {
+                    let &(share, rest) = shares.get(j - least)?;
+                    let (before, here) = piece.split_at_mut_checked(j * width)?;
+                    let before = before.get((j - 1) * width..)?;
+                    for (a, &b) in here.iter_mut().take(width).zip(before) {
+                        *a = *a * share + b * rest;
+                    }
+                }
+                if to < last {
+                    let at = (missing - i) * width;
+                    let ends = piece.get(deg * width..)?;
+                    for (a, &b) in next.get_mut(at..at + width)?.iter_mut().zip(ends) {
+                        *a = b;
+                    }
+                }
+            }
+        }
+        pieces.push(std::mem::replace(&mut piece, next));
+        from = to;
+        to += 1;
+    }
+    Some(pieces)
+}
+
+/// The patches of a polynomial net, which are its points' own: the numbers [`decompose_srf`] gives,
+/// without a surface made for each patch (a fit asks for all the patches of every net it tries), a
+/// row of them at a time, so that rows can be made beside each other and none kept.
+struct PatchRows<'a> {
+    s: &'a Nurb,
+    ub: &'a [f64],
+    vb: &'a [f64],
+    exact_bilinear_triangle: bool,
+    /// The net cut into Bezier pieces along u: each strip's `p + 1` rows of points.
+    strips: Vec<Vec<Vec3>>,
+}
+
+impl<'a> PatchRows<'a> {
+    /// The rows of `s`, whose breakpoints are `ub` and `vb`. `None` for a rational net, where
+    /// [`bezier_pieces`] gives none in either direction, or not a patch for each pair of spans.
+    fn of(s: &'a Nurb, ub: &'a [f64], vb: &'a [f64]) -> Result<Option<Self>> {
+        if s.is_rational() {
+            return Ok(None);
+        }
+        let mut net = Vec::new();
+        for i in 0..=s.n() {
+            for j in 0..=s.m() {
+                net.push(coordinates(s.cpt(i, j)?, false)?.0);
+            }
+        }
+        let Some(strips) = bezier_pieces(&net, s.m() + 1, s.u_knots(), s.degrees().0) else {
+            return Ok(None);
+        };
+        let made = Self {
+            s,
+            ub,
+            vb,
+            exact_bilinear_triangle: is_exact_bilinear_triangle(s)?,
+            strips,
+        };
+        // the knots along v are every strip's, so what the first one gives all do
+        let whole = made.strips.len() + 1 == ub.len() && made.pieces(0).is_some();
+        Ok(whole.then_some(made))
+    }
+
+    /// Strip `iu` cut along v, each piece's points by v first, then by u.
+    fn pieces(&self, iu: usize) -> Option<Vec<Vec<Vec3>>> {
+        let (strip, width) = (self.strips.get(iu)?, self.s.m() + 1);
+        let (p, q) = self.s.degrees();
+        let across: Vec<Vec3> = (0..width)
+            .flat_map(|j| (0..=p).filter_map(move |i| strip.get(i * width + j).copied()))
+            .collect();
+        bezier_pieces(&across, p + 1, self.s.v_knots(), q)
+            .filter(|pieces| pieces.len() + 1 == self.vb.len())
+    }
+
+    /// The patches of the u span `iu`.
+    fn row(&self, iu: usize) -> Result<Vec<Patch>> {
+        let (p, q) = self.s.degrees();
+        let (Some(pieces), Some(&u0), Some(&u1)) =
+            (self.pieces(iu), self.ub.get(iu), self.ub.get(iu + 1))
+        else {
+            return Err(invalid("Bezier patches do not match the breakpoints"));
+        };
+        let mut row = Vec::new();
+        for (piece, vs) in pieces.iter().zip(self.vb.windows(2)) {
+            let &[v0, v1] = vs else {
+                return Err(invalid("v breakpoint"));
+            };
+            let form = |of: fn(&Vec3) -> f64| {
+                let mut c = Vec::new();
+                for i in 0..=p {
+                    c.extend((0..=q).filter_map(|j| piece.get(j * (p + 1) + i)).map(of));
+                }
+                Bernstein2::new(p, q, c)
+            };
+            row.push(Patch {
+                range: [u0, u1, v0, v1],
+                exact_bilinear_triangle: self.exact_bilinear_triangle,
+                p: [form(|c| c.x)?, form(|c| c.y)?, form(|c| c.z)?],
+                w: None,
+            });
+        }
+        Ok(row)
+    }
 }
 
 /// A surface's u and v breakpoints and its Bezier patches `[iu][iv]`.
@@ -1271,7 +1421,11 @@ fn strip_of(
         return Ok(None);
     };
     k.check_cancelled(OP)?;
-    let flat = patches_in(&band, Some(strip))?;
+    // the pole tests compare the strip's control points, so each span is restricted to the strip
+    let flat: Vec<Patch> = patches_in(&band, Some(strip))?
+        .iter()
+        .map(Piece::restricted)
+        .collect();
     // the strip as the pole tests read a net: `[iu][iv]`, one span deep
     let ps: Vec<Vec<Patch>> = match side {
         PoleSide::U0 | PoleSide::U1 => vec![flat],
@@ -2257,15 +2411,10 @@ fn greville_of(k: &[f64], deg: usize) -> Vec<f64> {
         .collect()
 }
 
-/// The control points of the degree-[`DEGREE`] B-spline on the knots `k` taking the
-/// values `values[i]` at `params[i]` (Greville abscissae: the collocation matrix is
-/// banded, `|j - i| <= DEGREE`, and totally positive, so elimination needs no pivoting;
-/// de Boor, A Practical Guide to Splines, XIII).
-fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3>> {
-    interpolate_1d_held(DEGREE, k, params, values, &[])
-}
-
-/// [`interpolate_1d`] of degree `deg` with the control points `held[i]` (where `Some`) given: their rows
+/// The control points of the degree-`deg` B-spline on the knots `k` taking the values `values[i]` at
+/// `params[i]` (Greville abscissae: the collocation matrix is banded, `|j - i| <= deg`, and totally
+/// positive, so elimination needs no pivoting; de Boor, A Practical Guide to Splines, XIII), with the
+/// control points `held[i]` (where `Some`) given: their rows
 /// are the unit rows, in place of their abscissae's collocation. The other rows are a
 /// collocation matrix of the other control points at their own Greville abscissae, still
 /// totally positive, and a unit row has its one entry on the diagonal, so elimination
@@ -2277,85 +2426,125 @@ fn interpolate_1d_held(
     values: &[Vec3],
     held: &[Option<Vec3>],
 ) -> Result<Vec<Vec3>> {
-    let n = params.len();
-    if values.len() != n || k.len() != n + deg + 1 || held.len() > n {
-        return Err(invalid("interpolation sizes"));
-    }
-    let knots = KnotVector::from_slice(k)?;
-    let width = 2 * deg + 1;
-    // row i holds columns i - deg ..= i + deg at offsets 0 ..= 2 deg
-    let mut band = vec![0.0; n * width];
-    for (i, &t) in params.iter().enumerate() {
-        if held.get(i).is_some_and(Option::is_some) {
-            *band
-                .get_mut(i * width + deg)
-                .ok_or_else(|| invalid("band"))? = 1.0;
-            continue;
+    Collocation::of(deg, k, params, held)?.solve(values)
+}
+
+/// The collocation matrix of [`interpolate_1d_held`] eliminated once, for every curve on the same
+/// knots and abscissae: a net's columns all share one, and its rows another.
+struct Collocation<'a> {
+    deg: usize,
+    n: usize,
+    /// The upper triangle left by the elimination, row `i`'s columns `i - deg ..= i + deg` at
+    /// offsets `0 ..= 2 deg`.
+    band: Vec<f64>,
+    /// What row `c + 1 + s` had of row `c` taken from it, at `c deg + s`.
+    taken: Vec<f64>,
+    held: &'a [Option<Vec3>],
+}
+
+impl<'a> Collocation<'a> {
+    fn of(deg: usize, k: &[f64], params: &[f64], held: &'a [Option<Vec3>]) -> Result<Self> {
+        let n = params.len();
+        if k.len() != n + deg + 1 || held.len() > n {
+            return Err(invalid("interpolation sizes"));
         }
-        let basis = knots.basis_eval(deg, t, Side::Left)?;
-        for (jj, &b) in basis.values.iter().take(deg + 1).enumerate() {
-            let col = (basis.span + jj)
-                .checked_sub(deg)
-                .ok_or_else(|| invalid("basis span"))?;
-            let off = (col + deg)
-                .checked_sub(i)
-                .filter(|&o| o < width)
-                .ok_or_else(|| invalid("collocation outside its band"))?;
-            *band
-                .get_mut(i * width + off)
-                .ok_or_else(|| invalid("band"))? = b;
-        }
-    }
-    let at = |band: &[f64], r: usize, c: usize| -> f64 {
-        (c + deg)
-            .checked_sub(r)
-            .filter(|&o| o < width)
-            .and_then(|o| band.get(r * width + o))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    let mut rhs: Vec<Vec3> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| held.get(i).copied().flatten().unwrap_or(v))
-        .collect();
-    for c in 0..n {
-        let pivot = at(&band, c, c);
-        if !positive(pivot.abs()) {
-            return Err(invalid("singular collocation"));
-        }
-        let pivot_row = rhs.get(c).copied().ok_or_else(|| invalid("rhs"))?;
-        for r in c + 1..n.min(c + deg + 1) {
-            let f = at(&band, r, c) / pivot;
-            if f == 0.0 {
+        let knots = KnotVector::from_slice(k)?;
+        let width = 2 * deg + 1;
+        let mut made = Self {
+            deg,
+            n,
+            band: vec![0.0; n * width],
+            taken: vec![0.0; n * deg],
+            held,
+        };
+        for (i, &t) in params.iter().enumerate() {
+            if held.get(i).is_some_and(Option::is_some) {
+                *made
+                    .band
+                    .get_mut(i * width + deg)
+                    .ok_or_else(|| invalid("band"))? = 1.0;
                 continue;
             }
-            for cc in c..n.min(c + deg + 1) {
-                let v = at(&band, r, cc) - f * at(&band, c, cc);
-                if let Some(slot) = (cc + deg)
-                    .checked_sub(r)
-                    .filter(|&o| o < width)
-                    .and_then(|o| band.get_mut(r * width + o))
-                {
-                    *slot = v;
+            let basis = knots.basis_eval(deg, t, Side::Left)?;
+            for (jj, &b) in basis.values.iter().take(deg + 1).enumerate() {
+                let col = (basis.span + jj)
+                    .checked_sub(deg)
+                    .ok_or_else(|| invalid("basis span"))?;
+                let slot = made
+                    .slot(i, col)
+                    .ok_or_else(|| invalid("collocation outside its band"))?;
+                *made.band.get_mut(slot).ok_or_else(|| invalid("band"))? = b;
+            }
+        }
+        for c in 0..n {
+            let pivot = made.at(c, c);
+            if !positive(pivot.abs()) {
+                return Err(invalid("singular collocation"));
+            }
+            for r in c + 1..n.min(c + deg + 1) {
+                let f = made.at(r, c) / pivot;
+                if f == 0.0 {
+                    continue;
+                }
+                if let Some(taken) = made.taken.get_mut(c * deg + r - c - 1) {
+                    *taken = f;
+                }
+                for cc in c..n.min(c + deg + 1) {
+                    let v = made.at(r, cc) - f * made.at(c, cc);
+                    if let Some(slot) = made.slot(r, cc).and_then(|o| made.band.get_mut(o)) {
+                        *slot = v;
+                    }
                 }
             }
-            if let Some(slot) = rhs.get_mut(r) {
-                *slot -= pivot_row * f;
+        }
+        Ok(made)
+    }
+
+    /// Where `band` has row `r`'s column `c`; `None` outside it.
+    fn slot(&self, r: usize, c: usize) -> Option<usize> {
+        let width = 2 * self.deg + 1;
+        (c + self.deg)
+            .checked_sub(r)
+            .filter(|&o| o < width)
+            .map(|o| r * width + o)
+    }
+
+    fn at(&self, r: usize, c: usize) -> f64 {
+        let slot = self.slot(r, c);
+        slot.and_then(|o| self.band.get(o)).copied().unwrap_or(0.0)
+    }
+
+    /// The control points of the curve taking `values` at the abscissae.
+    fn solve(&self, values: &[Vec3]) -> Result<Vec<Vec3>> {
+        let (deg, n) = (self.deg, self.n);
+        if values.len() != n {
+            return Err(invalid("interpolation sizes"));
+        }
+        let mut x: Vec<Vec3> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| self.held.get(i).copied().flatten().unwrap_or(v))
+            .collect();
+        for c in 0..n {
+            let pivot_row = x.get(c).copied().ok_or_else(|| invalid("rhs"))?;
+            let taken = self.taken.iter().skip(c * deg).take(deg);
+            for (slot, &f) in x.iter_mut().skip(c + 1).zip(taken) {
+                if f != 0.0 {
+                    *slot -= pivot_row * f;
+                }
             }
         }
-    }
-    let mut x = vec![Vec3::ZERO; n];
-    for r in (0..n).rev() {
-        let mut v = rhs.get(r).copied().ok_or_else(|| invalid("rhs"))?;
-        for c in r + 1..n.min(r + deg + 1) {
-            v -= x.get(c).copied().unwrap_or(Vec3::ZERO) * at(&band, r, c);
+        for r in (0..n).rev() {
+            let mut v = x.get(r).copied().ok_or_else(|| invalid("rhs"))?;
+            for c in r + 1..n.min(r + deg + 1) {
+                v -= x.get(c).copied().unwrap_or(Vec3::ZERO) * self.at(r, c);
+            }
+            if let Some(slot) = x.get_mut(r) {
+                *slot = v * (1.0 / self.at(r, r));
+            }
         }
-        if let Some(slot) = x.get_mut(r) {
-            *slot = v * (1.0 / at(&band, r, r));
-        }
+        Ok(x)
     }
-    Ok(x)
 }
 
 /// Closes the degree-[`DEGREE`] curve with control points `line` on the clamped knots `k`
@@ -2424,13 +2613,17 @@ fn interpolate(
     seams: [bool; 2],
 ) -> Result<Nurb> {
     let m = gv.len();
+    let (along_u, along_v) = (
+        Collocation::of(DEGREE, ku, gu, &[])?,
+        Collocation::of(DEGREE, kv, gv, &[])?,
+    );
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
     for j in 0..m {
         let column: Vec<Vec3> = grid
             .iter()
             .map(|row| row.get(j).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        let mut column = interpolate_1d(ku, gu, &column)?;
+        let mut column = along_u.solve(&column)?;
         if seams[0] {
             close_seam(&mut column, ku)?;
         }
@@ -2442,7 +2635,7 @@ fn interpolate(
             .iter()
             .map(|c| c.get(i).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        let mut row = interpolate_1d(kv, gv, &row)?;
+        let mut row = along_v.solve(&row)?;
         if seams[1] {
             close_seam(&mut row, kv)?;
         }
@@ -3911,7 +4104,8 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+            wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
                 .ok_or_else(|| invalid("offset u Greville point"))?;
@@ -3939,14 +4133,28 @@ fn offset_net(
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
-        let gp = offset_patches(&g)?;
+        // a sampled fit needs each patch only while it judges it (the records of a proved one are
+        // made from them all), so its patches are made a row at a time, by the row's own item
+        let rows = match judge {
+            Judge::Sampled => PatchRows::of(&g, &gub, &gvb)?,
+            Judge::Proved => None,
+        };
+        let gp = match rows {
+            Some(_) => Vec::new(),
+            None => offset_patches(&g)?,
+        };
         // each patch judged, a row of them per item: its bound, the splits it asks for and
         // (proved) its certificates. The cancel token is polled before each patch (#28777
         // review, docs/offset-and-shell.md §8.7), so a cancel stops the judging at the next
         // patch, not after the row.
-        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
-            let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
-            else {
+        let spans = gub.len().saturating_sub(1);
+        let judged = each_beside(k, spans, |wk, iu| -> Result<Vec<Judged>> {
+            let made = rows.as_ref().map(|rows| rows.row(iu)).transpose()?;
+            let (Some(row), Some(&a), Some(&bb)) = (
+                made.as_ref().or_else(|| gp.get(iu)),
+                gub.get(iu),
+                gub.get(iu + 1),
+            ) else {
                 return Err(invalid("offset u breakpoint"));
             };
             let mut out = Vec::new();
@@ -4094,6 +4302,15 @@ impl Geometry {
             w: s.w.clone().map(Bounded::exact),
             frob,
         })
+    }
+
+    /// The geometry on `within` of its square, as [`RegularityForms::restricted`].
+    fn restricted(&self, within: [f64; 4]) -> Self {
+        Self {
+            p: self.p.each_ref().map(|c| restricted(c, within)),
+            w: self.w.as_ref().map(|w| restricted(w, within)),
+            frob: restricted(&self.frob, within),
+        }
     }
 
     /// The four quarters, in [`RegularityForms::quarters`]' order.
@@ -4869,6 +5086,17 @@ impl RegularityForms {
         [r(false), r(true)]
     }
 
+    /// The forms on `[s0, s1] x [t0, t1]` of their square ([`Bounded::restrict`]).
+    fn restricted(&self, [s0, s1, t0, t1]: [f64; 4]) -> Self {
+        Self {
+            q0: self.q0.restrict(s0, s1, t0, t1),
+            q1: self.q1.restrict(s0, s1, t0, t1),
+            x2: self.x2.restrict(s0, s1, t0, t1),
+            pole_factored: self.pole_factored,
+            trace: self.trace.as_ref().map(|l| l.restrict(s0, s1, t0, t1)),
+        }
+    }
+
     /// Whether the carried rounding bounds of `x2`, `q0` or `q1` are large compared to this
     /// sub-patch's own coefficients (as happens near a small-radius tip when forms were built
     /// on a much wider parent patch).
@@ -4964,9 +5192,89 @@ pub enum Regularity {
     NotCertified,
 }
 
-/// The patches of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the
-/// domain), each restricted to the box.
-fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
+/// One Bezier span of a surface over the part of a parameter box it holds: the span whole,
+/// and where the box cuts it.
+///
+/// The span is kept whole, not restricted to the box: a box that reaches a hair past a
+/// knot (a face's box padded by the reader) holds a sliver of the next span, and a net
+/// restricted to it is as wide as a few ulps of its coordinates allow, so its second
+/// derivatives are rounding, and the radius and the regularity read from them are noise.
+/// The wall search samples the span on the box's part of it exactly (`sampled`), and the proof
+/// restricts the span's forms to that part widened by a few ulps (`within`), with the
+/// restriction's rounding counted ([`Bounded::restrict`]).
+#[derive(Debug, Clone)]
+struct Piece {
+    /// The Bezier span whole.
+    span: Patch,
+    /// The part of the box in the span, `[u0, u1, v0, v1]` in the surface's domain.
+    range: [f64; 4],
+    /// `range` in the span's own parameters `[s0, s1, t0, t1]`, widened by a few ulps so
+    /// that the rounding of the map and of the restriction's split points stays inside it:
+    /// the proof's forms are restricted to it. `None` where the box holds the span whole.
+    within: Option<[f64; 4]>,
+    /// `range` in the span's own parameters as [`local`] maps it, not widened: where the wall
+    /// search samples, which proves nothing and must not read a radius off the box. `None`
+    /// where the box holds the span whole.
+    sampled: Option<[f64; 4]>,
+}
+
+impl Piece {
+    /// The span restricted to the box's part of it, as a net of its own ([`restrict3`]): for a
+    /// reader of the control points over the box itself, the pole tests' strip ([`strip_of`]),
+    /// which is half a span deep across its side. Not for a radius or a proof of regularity,
+    /// which read the span whole (see [`Piece`]).
+    fn restricted(&self) -> Patch {
+        let [s0, s1, t0, t1] = self.sampled.unwrap_or([0.0, 1.0, 0.0, 1.0]);
+        Patch {
+            range: self.range,
+            exact_bilinear_triangle: self.span.exact_bilinear_triangle,
+            p: restrict3(&self.span.p, s0, s1, t0, t1),
+            w: self.span.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+        }
+    }
+
+    /// How far past `range` (in the surface's parameters, u then v) the proof's forms may
+    /// reach: their domain, `within`, and every part split off it end within `WITHIN_SLACK`
+    /// plus the map's few ulps of the box's, in the span's parameters, so twice
+    /// `WITHIN_SLACK` of the span's sides. Nothing where the forms are the span's own.
+    fn slack(&self) -> [f64; 2] {
+        let [a, b, c, e] = self.span.range;
+        match self.within {
+            Some(_) => [2.0 * WITHIN_SLACK * (b - a), 2.0 * WITHIN_SLACK * (e - c)],
+            None => [0.0, 0.0],
+        }
+    }
+}
+
+/// `range` widened by `slack` (u then v), rounded outwards: the parameter box an entry of
+/// [`certify_regular_counted`] is placed against the face with, so that it holds its forms'
+/// domain ([`Piece::slack`]).
+fn placed(range: [f64; 4], [su, sv]: [f64; 2]) -> [f64; 4] {
+    if su == 0.0 && sv == 0.0 {
+        return range;
+    }
+    let [u0, u1, v0, v1] = range;
+    [
+        next_down(u0 - su),
+        next_up(u1 + su),
+        next_down(v0 - sv),
+        next_up(v1 + sv),
+    ]
+}
+
+/// `c` on `[s0, s1] x [t0, t1]` of its square ([`Bounded::restrict`]).
+fn restricted(c: &Bounded, [s0, s1, t0, t1]: [f64; 4]) -> Bounded {
+    c.restrict(s0, s1, t0, t1)
+}
+
+/// How far [`Piece::within`] reaches past the box, in the span's parameters (`[0, 1]`): the
+/// map's two roundings and the split points' of [`Bernstein2::restrict`] are each a few ulps
+/// of one.
+const WITHIN_SLACK: f64 = 16.0 * f64::EPSILON;
+
+/// The spans of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the domain),
+/// each with where the box cuts it ([`Piece`]).
+fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
     let (_, _, ps) = patches(s)?;
     let mut out = Vec::new();
     for patch in ps.into_iter().flatten() {
@@ -4976,13 +5284,25 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         if !positive(hi_u - lo_u) || !positive(hi_v - lo_v) {
             continue;
         }
-        let (s0, t0) = local(patch.range, lo_u, lo_v);
-        let (s1, t1) = local(patch.range, hi_u, hi_v);
-        out.push(Patch {
+        let whole = lo_u <= a && hi_u >= b && lo_v <= c && hi_v >= e;
+        let sampled = (!whole).then(|| {
+            let (s0, t0) = local(patch.range, lo_u, lo_v);
+            let (s1, t1) = local(patch.range, hi_u, hi_v);
+            [s0, s1, t0, t1]
+        });
+        let within = sampled.map(|[s0, s1, t0, t1]| {
+            [
+                (s0 - WITHIN_SLACK).max(0.0),
+                (s1 + WITHIN_SLACK).min(1.0),
+                (t0 - WITHIN_SLACK).max(0.0),
+                (t1 + WITHIN_SLACK).min(1.0),
+            ]
+        });
+        out.push(Piece {
+            span: patch,
             range: [lo_u, hi_u, lo_v, hi_v],
-            exact_bilinear_triangle: patch.exact_bilinear_triangle,
-            p: restrict3(&patch.p, s0, s1, t0, t1),
-            w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+            within,
+            sampled,
         });
     }
     Ok(out)
@@ -5066,8 +5386,9 @@ impl FaceRegion for WholeBox {
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms, local net (for
 /// rebuilding forms when carried rounding drowns a sub-patch), geometry, parameter box,
-/// whether it lies on the face whole, its forms' larger parameter side, and the narrow patch
-/// it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+/// whether it lies on the face whole, its forms' larger parameter side, the narrow patch it is
+/// a half of (its count of splits in [`certify_regular_counted`]), if any, and how far its
+/// forms may reach past its box ([`Piece::slack`]).
 type RegularityEntry = (
     f64,
     RegularityForms,
@@ -5077,6 +5398,7 @@ type RegularityEntry = (
     bool,
     f64,
     Option<usize>,
+    [f64; 2],
 );
 
 /// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
@@ -5085,7 +5407,7 @@ type RegularityEntry = (
 /// # Errors
 ///
 /// `InvalidInput` where a run is not a part of `patches` (never).
-fn runs_of(patches: &[Patch]) -> Result<Vec<&[Patch]>> {
+fn runs_of<T>(patches: &[T]) -> Result<Vec<&[T]>> {
     let mut runs = Vec::new();
     let mut first = 0;
     while first < patches.len() {
@@ -5166,6 +5488,26 @@ pub fn certify_regular_on(
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
 
+/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget
+/// spent before it gives up: it goes on past a point where the normal vanishes (#3767), so it
+/// names a fold elsewhere on the face that [`certify_regular_on`] leaves unnamed there. Seconds,
+/// not milliseconds, on such a face: for a caller whose answer turns on whether the face folds
+/// (solidcraft#36479).
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_in_full(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: Option<&dyn FaceRegion>,
+) -> Result<Regularity> {
+    let face = face.unwrap_or(&WholeBox);
+    certify_regular_giving_up(k, s, d, uv_box, face, None, &mut 0, usize::MAX)
+}
+
 /// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
 /// the work spent next to a point the parameters cannot split.
 fn certify_regular_counted(
@@ -5176,6 +5518,25 @@ fn certify_regular_counted(
     face: &dyn FaceRegion,
     least: Option<LeastWall>,
     examined: &mut usize,
+) -> Result<Regularity> {
+    certify_regular_giving_up(k, s, d, uv_box, face, least, examined, MAX_FEW_STEP_BOXES)
+}
+
+/// [`certify_regular_counted`], giving up after `few_step_boxes` boxes a few steps of the
+/// parameters across once a box is left uncertified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "certify_regular_on's six, the count and the cap"
+)]
+fn certify_regular_giving_up(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<LeastWall>,
+    examined: &mut usize,
+    few_step_boxes: usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -5193,37 +5554,58 @@ fn certify_regular_counted(
     // each entry with, for a patch of the surface's own, whether its forms certify it, worked
     // out with the forms (`None` for a part split off one, judged when it is taken)
     let mut stack: Vec<(RegularityEntry, Option<Result<bool>>)> = Vec::new();
-    let patches = patches_in(s, uv_box)?;
-    // each patch's forms, its local net, its geometry and whether its forms certify it, a run
-    // of patches per item (on threads beside each other: a big net has hundreds of thousands)
-    let runs = runs_of(&patches)?;
+    let pieces = patches_in(s, uv_box)?;
+    // each piece's forms, its local net, its geometry and whether its forms certify it, a run
+    // of pieces per item (on threads beside each other: a big net has hundreds of thousands)
+    let runs = runs_of(&pieces)?;
     let prepared = each_beside(k, runs.len(), |wk, run| -> Result<Vec<PreparedPatch>> {
         let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         mine.iter()
-            .map(|patch| {
+            .map(|piece| {
                 wk.check_cancelled(OP)?;
-                let forms = RegularityForms::new(patch, d, &b)?;
-                let local_net = if forms.pole_factored {
+                let span = &piece.span;
+                let mut forms = RegularityForms::new(span, d, &b)?;
+                let mut local_net = if forms.pole_factored {
                     None
                 } else {
-                    Some(own_frame(patch)?)
+                    Some(own_frame(span)?)
                 };
-                let geometry = if keep {
-                    Some(Geometry::of(patch, &b)?)
+                let mut geometry = if keep {
+                    Some(Geometry::of(span, &b)?)
                 } else {
                     None
                 };
+                // the span's forms restricted to the box: their derivatives stay in the span's
+                // parameters, so the reach is scaled by the span's side
+                if let Some(within) = piece.within {
+                    forms = forms.restricted(within);
+                    local_net = local_net.map(|(p, w)| {
+                        (
+                            p.each_ref().map(|c| restricted(c, within)),
+                            w.map(|w| restricted(&w, within)),
+                        )
+                    });
+                    geometry = geometry.map(|g| g.restricted(within));
+                }
                 let certified = forms.certified(&b);
                 Ok((forms, local_net, geometry, certified))
             })
             .collect()
     })?;
-    for (patch, (forms, local_net, geometry, certified)) in
-        patches.into_iter().zip(prepared.into_iter().flatten())
+    for (piece, (forms, local_net, geometry, certified)) in
+        pieces.into_iter().zip(prepared.into_iter().flatten())
     {
-        let [u0, u1, v0, v1] = patch.range;
+        let [u0, u1, v0, v1] = piece.span.range;
         let scale = (u1 - u0).max(v1 - v0);
-        let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
+        // Placed with the box widened to hold the forms' domain: the forms are restricted to
+        // `within`, a few ulps wider than the box, and each split halves the forms' domain and
+        // the box apart, so a part's box and its forms' domain differ at an end by up to that
+        // margin ([`Piece::slack`]). A part is dropped only where its widened box, and so its
+        // forms' domain, holds no point of the face; the forms' domains tile `within`, so every
+        // point of the face in the box lies in the domain of forms that are kept and proved.
+        let slack = piece.slack();
+        let inside = match face.place(placed(piece.range, slack), &reach(&forms, &geometry, scale))
+        {
             Place::Outside => continue,
             Place::Inside => true,
             Place::Unknown => false,
@@ -5234,14 +5616,15 @@ fn certify_regular_counted(
                 forms,
                 local_net,
                 geometry,
-                patch.range,
+                piece.range,
                 inside,
                 scale,
                 None,
+                slack,
             ),
             Some(certified),
         ));
-        region.push((patch, inside));
+        region.push((piece, inside));
     }
     // the search's budget: each of the surface's patches whole, and the splits past them
     let budget = (*examined)
@@ -5258,8 +5641,10 @@ fn certify_regular_counted(
     let mut narrow_splits: Vec<usize> = Vec::new();
     // the boxes a few steps of the parameters across searched since a box was left uncertified
     let mut few_steps_searched = 0usize;
-    while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
-        stack.pop()
+    while let Some((
+        (middle, forms, local_net, geometry, range, inside, scale, patch, slack),
+        certified,
+    )) = stack.pop()
     {
         k.check_cancelled(OP)?;
         *examined += 1;
@@ -5289,12 +5674,12 @@ fn certify_regular_counted(
         // the normal vanishes, every box for thousands of steps of the parameters about it is too
         // small for its forms to part the normal's length from zero, and none proves a fold: split
         // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
-        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // worth of boxes a few steps across (`few_step_boxes`) has been searched with
         // nothing found, the search is making no progress, and its answer is the one a spent
         // budget gives.
         if unsplittable && within_few_steps(range) {
             few_steps_searched += 1;
-            if few_steps_searched > MAX_FEW_STEP_BOXES {
+            if few_steps_searched > few_step_boxes {
                 return Ok(Regularity::NotCertified);
             }
         }
@@ -5403,7 +5788,7 @@ fn certify_regular_counted(
             let place = if inside {
                 Place::Inside
             } else {
-                face.place(r, &reach(&q, &g, child_scale))
+                face.place(placed(r, slack), &reach(&q, &g, child_scale))
             };
             if place != Place::Outside {
                 quarters.push((
@@ -5415,6 +5800,7 @@ fn certify_regular_counted(
                     place == Place::Inside,
                     child_scale,
                     patch,
+                    slack,
                 ));
             }
         }
@@ -5746,6 +6132,8 @@ pub fn singular_at(radius: f64, d: f64, resolution: f64) -> Option<Singular> {
 /// A patch's derivative nets up to second order, built once and evaluated at many
 /// `(s, t)`: the wall search samples each patch at 81 points, and one at up to 240 more.
 struct Derivatives {
+    /// Where the piece lies in the span, not widened ([`Piece::sampled`]).
+    sampled: Option<[f64; 4]>,
     p: Bernstein3,
     pu: Bernstein3,
     pv: Bernstein3,
@@ -5757,7 +6145,8 @@ struct Derivatives {
 }
 
 impl Derivatives {
-    fn of(patch: &Patch) -> Self {
+    fn of(piece: &Piece) -> Self {
+        let patch = &piece.span;
         let p = match detect_pole(patch)
             .and_then(|(side, pole)| shift_and_zero_pole(patch, side, pole).ok())
         {
@@ -5767,6 +6156,7 @@ impl Derivatives {
         let pu = deriv_u3(&p);
         let pv = deriv_v3(&p);
         Self {
+            sampled: piece.sampled,
             p,
             puu: deriv_u3(&pu),
             puv: deriv_v3(&pu),
@@ -5828,8 +6218,13 @@ impl Derivatives {
     }
 
     /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
-    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
+    /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
+    /// away or the normal vanishes.
+    fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
+        let (s, t) = match self.sampled {
+            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
+            None => (a, b),
+        };
         match self.principal_curvatures(s, t) {
             Some((k1, k2)) => {
                 let k = (k1 * side).max(k2 * side);
@@ -5847,7 +6242,7 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
+fn largest_wall(k: &Kernel, region: &[Piece], side: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
@@ -5898,27 +6293,27 @@ fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -
 /// none of them is on the face (a sliver between the samples), the search starts from
 /// `fold`, the point of the face where a fold was proved.
 fn largest_wall_on(
-    region: &[(Patch, bool)],
+    region: &[(Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
 ) -> Result<LeastWall> {
-    let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
+    let patches: Vec<(&Piece, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
     largest_wall_among(&patches, side, face, Some(fold))
 }
 
 fn largest_wall_among(
-    region: &[(&Patch, bool)],
+    region: &[(&Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     seed: Option<[f64; 2]>,
 ) -> Result<LeastWall> {
     // whether the point (s, t) of a patch is on the face
-    let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
+    let on = |patch: &Piece, inside: bool, s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
     };
-    let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
+    let mut best: Option<(f64, Derivatives, &Piece, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
         let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
@@ -5953,7 +6348,7 @@ fn largest_wall_among(
 /// radius it reaches, and the parameter point where it reaches it.
 fn descend(
     nets: &Derivatives,
-    patch: &Patch,
+    patch: &Piece,
     inside: bool,
     face: &dyn FaceRegion,
     side: f64,
@@ -5989,7 +6384,7 @@ fn descend(
 /// offset is proved to fold), over the points on `face`, and where it reaches it; infinite at
 /// `fold` where no patch holds it.
 fn wall_from(
-    region: &[(Patch, bool)],
+    region: &[(Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
@@ -6015,6 +6410,63 @@ fn wall_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The patches made straight from a polynomial net's points are [`decompose_srf`]'s bit for bit,
+    /// with the knots inside repeated up to the degree in either direction.
+    #[test]
+    fn a_polynomial_nets_patches_are_its_decompositions() {
+        let mut seed = 7_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            f64::from(u32::try_from(seed >> 40).unwrap()) / 1.7e7
+        };
+        // the knots' multiplicities inside, in each direction
+        for (p, q, us, vs) in [
+            (3, 3, vec![1, 1, 1, 1], vec![1, 2, 1]),
+            (3, 3, vec![3, 1, 2], vec![2, 2, 3, 1]),
+            (1, 2, vec![1, 1], vec![2, 1, 1]),
+            (5, 4, vec![1, 4, 2], vec![3, 1]),
+            (2, 3, vec![], vec![1]),
+        ] {
+            let mut knots = |deg: usize, times: &[usize]| {
+                let (mut at, mut k) = (0.3, vec![0.3; deg + 1]);
+                for &m in times {
+                    at += 0.1 + next();
+                    k.extend(core::iter::repeat_n(at, m));
+                }
+                k.extend(core::iter::repeat_n(at + 0.4, deg + 1));
+                k
+            };
+            let (ku, kv) = (knots(p, &us), knots(q, &vs));
+            let net = (0..ku.len() - p - 1)
+                .map(|_| {
+                    (0..kv.len() - q - 1)
+                        .map(|_| CPoint::new(next() * 90.0, next() - 0.5, next() * 1e-3, NOW))
+                        .collect()
+                })
+                .collect();
+            let s = Nurb::new(net, p, q, ku, kv).unwrap();
+            let (ub, vb, got) = patches(&s).unwrap();
+            let want = decompose_srf(&s).unwrap();
+            assert!(PatchRows::of(&s, &ub, &vb).unwrap().is_some());
+            assert_eq!((got.len(), want.len()), (us.len() + 1, us.len() + 1));
+            for (row, wrow) in got.iter().zip(&want) {
+                assert_eq!((row.len(), wrow.len()), (vs.len() + 1, vs.len() + 1));
+                for (patch, bez) in row.iter().zip(wrow) {
+                    let [x, y, z] = &patch.p;
+                    let mut at = 0;
+                    for i in 0..=p {
+                        for j in 0..=q {
+                            let c = bez.cpt(i, j).unwrap();
+                            let g = [x, y, z].map(|b| b.coefficients()[at]);
+                            assert_eq!(g, [c.x, c.y, c.z], "{p} {q}: {i} {j}");
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// The grid evaluation of a base patch is the point-by-point one to a stated rounding
     /// bound: on the rational quarter cylinder (r 10, 20 high) and the parabola, every point
@@ -6678,6 +7130,176 @@ mod tests {
                 panic!("an inset past the radius folds ({far})");
             };
             assert!((largest - 10.0).abs() < 1e-3, "{largest} {far}");
+        }
+    }
+
+    /// The ellipse with semi-axes 0.2 and 0.12 about `(ox, oy)`, rational quadratic in four
+    /// quarter spans (`u` in `[0, 4]`, knots at 1, 2, 3, counter-clockwise from `(0.2, 0)`),
+    /// extruded 20 along z (`v` in `[0, 1]`); normal outward. Its least radius of curvature is
+    /// `0.12^2 / 0.2 = 0.072`, at the ends of the long axis (`u` = 0, 2, 4).
+    fn extruded_ellipse_at(ox: f64, oy: f64) -> Nurb {
+        extruded_halves_at(ox, oy, 0.2)
+    }
+
+    /// [`extruded_ellipse_at`] with the half on the positive x side (the first and last
+    /// quarters) a quarter ellipse of semi-axes `right` and 0.12: its radius at `u` = 0 and 4
+    /// is `0.12^2 / right`, and the left half's quarters keep theirs.
+    fn extruded_halves_at(ox: f64, oy: f64, right: f64) -> Nurb {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let (a, b) = (0.2, 0.12);
+        let net = [
+            (right, 0.0, 1.0),
+            (right, b, c),
+            (0.0, b, 1.0),
+            (-a, b, c),
+            (-a, 0.0, 1.0),
+            (-a, -b, c),
+            (0.0, -b, 1.0),
+            (right, -b, c),
+            (right, 0.0, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| {
+            let (x, y) = (x + ox, y + oy);
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 20.0 * w, w),
+            ]
+        })
+        .collect();
+        let u = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
+        Nurb::new(net, 2, 1, u, vec![0., 0., 1., 1.]).unwrap()
+    }
+
+    /// #34654: a face on the second quarter of [`extruded_ellipse_at`] has its parameter box
+    /// padded past both knots, as the STEP reader pads a face's box (`1e-6 (1 + width)`), so
+    /// the box holds a sliver 2e-6 wide of each neighbouring span. The wall search and the
+    /// regularity proof read the slivers from their whole spans, so the face's least radius
+    /// is the ellipse's 0.072 and an inset short of it is proved regular, far from the origin
+    /// as at it; past it, the inset folds and names that radius. A neighbouring span's part
+    /// outside the box does not count: with the first quarter's radius down to 0.048, the
+    /// box's least stays 0.072. (A sliver's net restricted to it is as wide as the rounding
+    /// of its coordinates: it read 0.0719983 at the origin and 0.0584 at 10,000 from it, where
+    /// the insets by 0.06 and 0.0719 were not proved.)
+    #[test]
+    fn an_ellipse_boxed_past_its_knots_keeps_its_least_radius_far_from_the_origin() {
+        let k = Kernel::default();
+        let pad = 1e-6 * (1.0 + 1.0) + 1e-9 * 2.0;
+        let uv_box = Some([1.0 - pad, 2.0 + pad, 0.0, 1.0]);
+        let small_box = Some([1.9 - 0.5e-5, 1.9 + 0.5e-5, 0.25, 0.75]);
+        let origin_small_least = least_wall(&k, &extruded_ellipse_at(0.0, 0.0), -0.04, small_box)
+            .unwrap()
+            .unwrap();
+        for (ox, oy) in [(0.0, 0.0), (3000.0, -3000.0), (1e4, -1e4)] {
+            let s = extruded_ellipse_at(ox, oy);
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                let least = least_wall(&k, &s, d, uv_box).unwrap().unwrap();
+                assert!((least - 0.072).abs() < 1e-9, "{least} {d} at {ox}");
+                assert_eq!(
+                    certify_regular(&k, &s, d, uv_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} at {ox}"
+                );
+            }
+            for d in [-0.0721, -0.0725] {
+                let Regularity::Folds { largest, .. } = certify_regular(&k, &s, d, uv_box).unwrap()
+                else {
+                    panic!("an inset past the least radius folds ({d} at {ox})");
+                };
+                assert!((largest - 0.072).abs() < 1e-9, "{largest} {d} at {ox}");
+            }
+            // a box 1e-5 of the span wide, well inside it, reads the same least radius here as
+            // at the origin, and the same verdicts; built from a net restricted to the box first
+            // it read 0.0776 here for 0.0761
+            let small_least = least_wall(&k, &s, -0.04, small_box).unwrap().unwrap();
+            assert!(
+                (small_least - origin_small_least).abs() < 1e-9,
+                "{small_least} at {ox}"
+            );
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, small_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} in the small box at {ox}"
+                );
+            }
+            // the box's own part of a neighbouring span counts, not the whole span: with the
+            // first quarter's radius at u = 0 down to 0.048, the box still holds 0.072 at its
+            // least, and an inset of 0.06 is proved regular
+            let s = extruded_halves_at(ox, oy, 0.3);
+            assert!((least_wall(&k, &s, -0.06, None).unwrap().unwrap() - 0.048).abs() < 1e-9);
+            let least = least_wall_at(&k, &s, -0.06, uv_box).unwrap().unwrap();
+            assert!((least.radius - 0.072).abs() < 1e-9, "{least:?} at {ox}");
+            assert!((least.at[0] - 2.0).abs() <= pad, "{least:?} at {ox}");
+            assert_eq!(
+                certify_regular(&k, &s, -0.06, uv_box).unwrap(),
+                Regularity::Regular,
+                "at {ox}"
+            );
+        }
+    }
+
+    /// The wall search reads the box, not the few ulps past it that the proof's forms reach. On
+    /// `S(u, v) = (u / h, u^2 / (2 h^2), v)` with `h = 2^-52` the radius of curvature is
+    /// `(1 + (u / h)^2)^(3/2)`: 1 at u = 0 and `2^(3/2)` at u = h, the least over the box
+    /// `[h, 2h]`. The proof's forms reach 16 ulps of the span past the box, down to u = 0,
+    /// where a search over them read the radius 1 and named it at u = h.
+    #[test]
+    fn a_narrow_box_reads_its_least_radius_on_itself_not_past_it() {
+        let h = f64::EPSILON;
+        let net = [(0.0, 0.0), (0.5 / h, 0.0), (1.0 / h, 0.5 / (h * h))]
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 1.0, NOW)])
+            .collect();
+        let s = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        let want = det::powf(2.0f64, 1.5);
+        let least = least_wall_at(&k, &s, -0.5, Some([h, 2.0 * h, 0.0, 1.0]))
+            .unwrap()
+            .unwrap();
+        assert!((least.radius - want).abs() < 1e-9, "{least:?}");
+        assert!(least.at[0] >= h && least.at[0] <= 2.0 * h, "{least:?}");
+    }
+
+    /// The proof's forms are restricted a few ulps past the box, and each split halves the
+    /// forms' domain and the box apart: every part's box, placed with [`Piece::slack`], holds
+    /// its forms' whole domain, so a part dropped off the face drops no forms that hold a point
+    /// of it. Boxes inside the span and at its end (where `within` is clipped to it), every
+    /// part down to eight splits.
+    #[test]
+    fn every_part_of_a_boxed_span_is_placed_with_its_forms_domain() {
+        let s = parabola(false);
+        for uv_box in [
+            [0.25, 0.75, 0.0, 1.0],
+            [0.0, 0.3, 0.0, 1.0],
+            [0.1, 0.1 + 1e-6, 0.0, 1.0],
+        ] {
+            let pieces = patches_in(&s, Some(uv_box)).unwrap();
+            let [piece] = pieces.as_slice() else {
+                panic!("one span");
+            };
+            let within = piece.within.unwrap();
+            let slack = piece.slack();
+            // (the part's box, its forms' domain), the span being [0, 1] in both
+            let mut parts = vec![([piece.range[0], piece.range[1]], [within[0], within[1]])];
+            for _ in 0..8 {
+                let mut next = Vec::new();
+                for ([u0, u1], [s0, s1]) in parts {
+                    let p = placed([u0, u1, 0.0, 1.0], slack);
+                    assert!(p[0] <= s0 && s1 <= p[1], "{u0} {u1} {s0} {s1} {p:?}");
+                    let (um, sm) = (0.5 * (u0 + u1), 0.5 * (s0 + s1));
+                    next.push(([u0, um], [s0, sm]));
+                    next.push(([um, u1], [sm, s1]));
+                }
+                parts = next;
+            }
         }
     }
 
@@ -7823,6 +8445,63 @@ mod tests {
                 "d {d}: {examined} boxes examined"
             );
         }
+    }
+
+    /// solidcraft#36479: the plane patch above with a strip bent up along its far side, whose
+    /// offset past its bend folds. The patch is searched first, and the short search gives up at
+    /// its corner, where the normal vanishes; the search in full goes on and names the strip's
+    /// fold, where the parameters are coarse enough beside the corner for its budget. It never
+    /// answers less than the short one.
+    #[test]
+    fn a_fold_past_a_vanishing_normal_is_named_by_the_search_in_full() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let at = |i: usize, j: usize| [square[i] - square[j], 2.0 * linear[i] * linear[j]];
+        let k = Kernel::default();
+        let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+        let mut only_in_full = Vec::new();
+        // of 0 to 44 halvings the two differ at the last only, towards the bend
+        for halvings in [0, 44] {
+            let w = det::powi(0.5, halvings);
+            // the strip's two rows, then the patch's from its far side to the corner's
+            let net: Vec<Vec<CPoint>> = (0..5)
+                .map(|row| {
+                    (0..3)
+                        .map(|j| {
+                            let [x, y] = at(4_usize.saturating_sub(row).min(2), j);
+                            let (out, up) = match row {
+                                0 => (0.3, 0.5),
+                                1 => (0.3, 0.0),
+                                _ => (0.0, 0.0),
+                            };
+                            CPoint::new(x + out, y + 0.5 * out, up, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let (m, e) = (1.0 + w, 1.0 + 2.0 * w);
+            let us = vec![1.0, 1.0, 1.0, m, m, e, e, e];
+            let vs = vec![1.0, 1.0, 1.0, m, m, m];
+            let surface = Nurb::new(net, 2, 2, us, vs).unwrap();
+            for d in [3.0, -3.0] {
+                let started = std::time::Instant::now();
+                let short = certify_regular(&k, &surface, d, None).unwrap();
+                let full = certify_regular_in_full(&k, &surface, d, None, None).unwrap();
+                println!(
+                    "2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}",
+                    started.elapsed()
+                );
+                match short {
+                    Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
+                    Regularity::NotCertified => {}
+                    Regularity::Folds { .. } => {
+                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}");
+                    }
+                    Regularity::Regular => assert_eq!(full, Regularity::Regular),
+                }
+            }
+        }
+        assert_eq!(only_in_full, [(44, -3.0)]);
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
@@ -9396,5 +10075,51 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn offset_net_polls_cancel_per_v_patch_and_grid_row() {
+        use crate::kernel::CancelToken;
+        // 1 u-span x 6 v-spans cubic-linear curved surface: only 1 outer u row (`gp.len() == 1`),
+        // so polling only once per u row would miss all 6 inner v patches and the Greville grid.
+        let ku = vec![0.0, 0.0, 1.0, 1.0];
+        let kv = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+        ];
+        let v_pts: [(f64, f64); 9] = [
+            (0.0, 0.0),
+            (1.0, 0.6),
+            (2.0, 1.4),
+            (3.0, 1.8),
+            (4.0, 1.5),
+            (5.0, 0.9),
+            (6.0, 0.3),
+            (7.0, 0.1),
+            (8.0, 0.0),
+        ];
+        let row = |x: f64| -> Vec<CPoint> {
+            v_pts
+                .iter()
+                .map(|&(y, z)| CPoint::new(x, y, z, 1.0))
+                .collect()
+        };
+        let s = Nurb::new(vec![row(0.0), row(10.0)], 1, 3, ku, kv).unwrap();
+
+        let probe = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::default();
+        k.set_cancel_token(probe.clone());
+        let built = certified_offset(&k, &s, 0.25, 1e-3).unwrap();
+        assert!(built.bound <= 1e-3);
+        let total_polls = probe.polls().unwrap();
+        // Round 0 alone has 1 round poll + >=4 Greville u-rows + >=6 v-patches = >=11 polls.
+        assert!(
+            total_polls >= 11,
+            "expected per-row and per-v-patch cancel polling, saw only {total_polls} polls"
+        );
+
+        let cut = CancelToken::after_polls(4);
+        k.set_cancel_token(cut);
+        let err = certified_offset(&k, &s, 0.25, 1e-3).unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
     }
 }

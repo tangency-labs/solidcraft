@@ -961,6 +961,16 @@ impl JsonSchema for ArcSlotCenterParams {
     }
 }
 
+/// Why a minor radius is refused: 0 or less is not positive; a positive one is refused only for
+/// lying outside 1e-9 to 1e8 mm.
+pub(crate) fn minor_radius_problem(r: f64) -> &'static str {
+    if r.is_finite() && r > 0.0 {
+        "the minor radius must be between 1e-9 and 1e8 (more than 1e-9, less than 1e8)"
+    } else {
+        "the minor radius must be positive"
+    }
+}
+
 /// The minor radius of an ellipse, as `sketch.ellipse` reads it: a number of mm above 0, or
 /// text that is an expression over the design's parameters. Whether an expression evaluates to
 /// a positive size is the handler's to check. Kept as given.
@@ -978,7 +988,8 @@ impl<'de> Deserialize<'de> for MinorRadius {
         }
         match v.as_f64().and_then(params::finite) {
             Some(r) if r > 1e-9 && r < 1e8 => Ok(MinorRadius(v)),
-            _ => Err(D::Error::custom(whole("the minor radius must be positive"))),
+            Some(r) => Err(D::Error::custom(whole(minor_radius_problem(r)))),
+            None => Err(D::Error::custom(whole("the minor radius must be positive"))),
         }
     }
 }
