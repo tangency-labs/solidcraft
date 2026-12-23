@@ -55,7 +55,8 @@ mod smlib {
     /// #36480, #38065), and where a body with a spherical face still fails, once more with the
     /// latitudes on it found the other way ([`settled`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let contacts = || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref), &[a, b]));
+        let contacts =
+            || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref), &[a, b]));
         settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]))
     }
 
