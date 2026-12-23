@@ -1371,6 +1371,61 @@ fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
     );
 }
 
+/// PROBE 38168
+#[test]
+fn probe_38168() {
+    all_fixes();
+    let part = |r: f64, h: f64, x0: f64, slope: f64, seam: f64| {
+        let stock = seam_at(make_cylinder([0.0; 3], r, h).unwrap(), seam);
+        let tool = make_box([0.0, -50.0, -150.0], [150.0, 100.0, 300.0]).unwrap();
+        let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], -slope.atan()).unwrap();
+        let along = x0 / (1.0 + slope * slope);
+        let onto = translation([along, 0.0, along * slope]).unwrap();
+        tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+        boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let mut jobs = Vec::new();
+    for (name, r, h, x0, slope, z, sizes) in [
+        ("P1", 15.83_f64, 23.3, -4.33, 0.9129, 4.7322, vec![0.474, 0.142]),
+        ("P2", 14.54, 22.36, -2.532, -0.7636, 8.3986, vec![0.432, 0.13]),
+    ] {
+        for size in sizes {
+            for i in 0..24 {
+                jobs.push((name, r, h, x0, slope, z, size, -0.37 - 15.0 * f64::from(i)));
+            }
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(name, r, h, x0, slope, z, size, seam)) = jobs.get(i) else {
+                    break;
+                };
+                let what = format!("{name} d {size} seam {seam}");
+                std::thread::Builder::new()
+                    .name(what.clone())
+                    .stack_size(64 << 20)
+                    .spawn(move || {
+                        let b = part(r, h, x0, slope, seam);
+                        let whole = volume(&b);
+                        let x = x0 - slope * z;
+                        let picks = [edge_within(&b, [x, -(r * r - x * x).sqrt(), z], 1e-2)];
+                        let counts = b.counts().unwrap().to_vec();
+                        let got = blended_counts(&b, Blend::Chamfer, size, &picks);
+                        let taken = got.as_ref().map(|g| (whole - g.0, g.1.clone()));
+                        eprintln!("PROBE {what} body {counts:?} taken {taken:?}");
+                    })
+                    .unwrap()
+                    .join()
+                    .ok();
+            });
+        }
+    });
+    panic!("PROBE 38168: the readings are above");
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
