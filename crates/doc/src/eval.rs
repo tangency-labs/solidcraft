@@ -33815,7 +33815,7 @@ fn extrude_to_next(
     }
     let bodies: Vec<&ModelBody> = picked.iter().filter_map(|&i| st.bodies.get(i)).collect();
     let kernel_bodies: Vec<&kernel::Body> = bodies.iter().map(|b| &b.body).collect();
-    let operands: Vec<Traced> = bodies.iter().map(|b| operand(b)).collect();
+    let operands: Vec<Traced> = bodies.iter().map(|b| b.traced_in_frame(operand)).collect();
     // Past every body, so a part that meets none still runs out to the far end.
     let far = start + toward * through_all_distance(st, &ss.plane, start, &[])?;
     extrude_within_reach([start, far])?;

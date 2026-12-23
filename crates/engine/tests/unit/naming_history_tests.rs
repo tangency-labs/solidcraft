@@ -1741,6 +1741,51 @@ fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
     }
 }
 
+/// An extrude To Next keeps the history of every face of its result while another component stands
+/// moved (#37227): each face is named exactly, and a flat one takes an attached sketch. A boss
+/// joined down onto the base beside a moved rod it never meets: 40 x 20 x 10 (8000) and 20 x 10
+/// from z = 30 to z = 10 (4000). A post from z = 30 up to a moved lid's underside at z = 50: 4000.
+#[test]
+fn an_extrude_to_next_keeps_its_face_history_beside_a_moved_component() {
+    let scene = |other: (&str, Value)| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+        run(&mut s, other.0, other.1);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 50, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [30, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let check = |s: &mut Session, body: &str, faces: usize, volume: f64, at: [f64; 3]| {
+        let measured = volume_of(s, body);
+        assert!((measured - volume).abs() < 1e-6, "{body}: {measured}");
+        let named = names(s, body);
+        assert_eq!(named.len(), faces, "{named:?}");
+        assert!(named.iter().all(|(_, exact)| *exact), "{body}: {named:?}");
+        let made = run(s, "sketch.create", json!({"plane": {"face": at}, "name": "On"}));
+        assert_eq!(made["attachment"], "exact_face", "{body}: {made}");
+    };
+    let mut s = scene(("solid.cylinder", json!({"base": [100, 0, 0], "height": 60, "diameter": 6, "body_name": "Rod"})));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "direction": "negative", "operation": "join", "to_next": true}));
+    check(&mut s, "Base", 11, 12_000.0, [2.0, 2.0, 10.0]);
+    let mut s = scene(("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [5, -50, 50], "body_name": "Lid"})));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post", "name": "Up"}));
+    check(&mut s, "Post", 6, 4000.0, [10.0, 10.0, 40.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    // The post's end is named after the lid's face it lies on. A design saved while such an extrude
+    // had no exact history calls it the extrude's own cap, and still finds it.
+    run(&mut s, "solid.offset_face", json!({"faces": [[20, 10, 50]], "distance": 2, "body": "Post", "name": "Push"}));
+    let (push, cap) = (id(&s, "Push"), format!("F{}:top", id(&s, "Up")));
+    assert_ne!(s.doc.feature(push).unwrap().face_names, vec![cap.clone()]);
+    s.doc_mut().feature_mut(push).unwrap().face_names = vec![cap];
+    s.refresh();
+    assert_eq!((error(&s, "Push"), warning(&s, "Push")), (None, None));
+    assert!((volume_of(&s, "Post") - 4400.0).abs() < 1e-6, "{}", volume_of(&s, "Post"));
+}
+
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
 /// two no longer touch. A reference saved while the edge was still there names one of them by the
 /// other (`F2:side:l1#[F2:top]`), and the blend is what tells them apart now, so the reference

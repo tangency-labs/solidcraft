@@ -160,7 +160,9 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let ends = to_next_ends(&named, o, h, &operands).map(|then| qualify_at(then, &adjacent, by_place(&o.feature, &centres)));
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
+    let names = also_named(names, ends);
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     Some(match lineage.pieces.as_deref() {
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
@@ -191,7 +193,9 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let ends = to_next_ends(&named, o, h, &operands).map(|then| qualify_at(then, &adjacent, by_place(&o.feature, &centres)));
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
+    let names = also_named(names, ends);
     if needed_centres.get() {
         return None;
     }
@@ -201,6 +205,42 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         None => names,
     };
     (!needed_centres.get()).then_some(names)
+}
+
+/// The faces of a new body extruded To Next, with those it ends on named as the extrude's own cap
+/// (`F8:top`). They are named after the face of the other body they lie on, but were named so
+/// while that body's component stood moved, when the extrude had no exact history (#37227): a
+/// design saved then finds them by it. `None` for any other body.
+fn to_next_ends(named: &[Named], o: &NamingOrigin, history: &History, operands: &[OperandNames<'_>]) -> Option<Vec<Named>> {
+    let crate::FeatureKind::Extrude { extent, operation: crate::Operation::NewBody, .. } = &o.feature.kind else { return None };
+    if !extent.to_next {
+        return None;
+    }
+    // The prism's far cap: the one no face of the result is a piece of.
+    let kept = |k: usize, cap: usize| history.faces.iter().any(|f| f.origins.contains(&FaceOrigin::Face { operand: k, face: cap }));
+    let role = operands.iter().enumerate().find_map(|(k, operand)| {
+        let Operand::Made(roles) = operand.operand else { return None };
+        let is_cap = |names: &[String]| names.iter().any(|name| name == "cap:low" || name == "cap:high");
+        roles.iter().enumerate().find(|(face, names)| is_cap(names) && !kept(k, *face)).and_then(|(_, names)| names.first())
+    })?;
+    let on_a_body = |f: &FaceProv| {
+        matches!(f.origins.as_slice(), [FaceOrigin::Face { operand, .. }]
+            if operands.get(*operand).is_some_and(|op| matches!(op.operand, Operand::Body(_))))
+    };
+    let name = format!("F{}:{role}", o.feature.id);
+    let then = |(n, f): (&Named, &FaceProv)| if on_a_body(f) { Named { name: name.clone(), ..n.clone() } } else { n.clone() };
+    Some(named.iter().zip(&history.faces).map(then).collect())
+}
+
+/// `names`, each face answering to its name in `then` too, where that is another.
+fn also_named(mut names: Names, then: Option<Names>) -> Names {
+    let Some(then) = then else { return names };
+    for ((now, info), old) in names.faces.iter().zip(&mut names.info).zip(then.faces.iter()) {
+        if old != now && !info.synonyms.contains(old) {
+            info.synonyms.push(old.clone());
+        }
+    }
+    names
 }
 
 /// Rebuild retired skin names only while upgrading a saved design.
@@ -220,7 +260,7 @@ pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Line
 /// face indices for the reopen migration. These temporary synonyms never enter
 /// the ordinary naming cache.
 fn symmetric_thicken_former_names(
-    mut names: Names,
+    names: Names,
     o: &NamingOrigin,
     history: &History,
     operands: &[OperandNames<'_>],
@@ -244,12 +284,7 @@ fn symmetric_thicken_former_names(
         .collect();
     let Some(former) = former else { return names };
     let former = qualify_at(former, &adjacency(history), by_place(&o.feature, centres));
-    for ((current, info), old) in names.faces.iter().zip(&mut names.info).zip(former.faces.iter()) {
-        if old != current && !info.synonyms.contains(old) {
-            info.synonyms.push(old.clone());
-        }
-    }
-    names
+    also_named(names, Some(former))
 }
 
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
