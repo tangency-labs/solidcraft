@@ -8,6 +8,7 @@ use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+use crate::seam_room::PickedBlend;
 use crate::splitface::{SplitTool, ToolSide, tool_runs_on};
 use crate::surface_extend::{Asked, Builds, ExtendLimit, ExtendMode, ExtendOptions, Facing, MeetingTurn, Turn};
 use crate::{KernelError, Result, SeamsToBlend, ShortSides};
@@ -594,11 +595,12 @@ pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep,
 
 /// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend` (Surface Fillet and
 /// Chamfer). A surface is grown at a side besides the one nearest the other only where the blend
-/// has room along every seam that makes and, with `ends`, can be ended where a seam stops partway
-/// along an edge: measured on the two as trimmed, before anything is blended. A side without is
-/// left short, and the note says so. (`ends` false: the caller asks for whole edges, and takes
-/// more of the other's faces where the seam runs on past these.) With [`ShortSides::Nearest`]
-/// it is grown at the nearest side alone, and the note does not say what is left short.
+/// has room along every seam that makes, leaves the points of `keep_a` and `keep_b` clear and, with
+/// `ends`, can be ended where a seam stops partway along an edge: measured on the two as trimmed,
+/// before anything is blended. A side without is left short, and the note says so. (`ends` false:
+/// the caller asks for whole edges, and takes more of the other's faces where the seam runs on past
+/// these.) With [`ShortSides::Nearest`] it is grown at the nearest side alone, and the note does not
+/// say what is left short.
 pub fn mutual_trim_to_blend(
     a: &Body,
     b: &Body,
@@ -630,6 +632,8 @@ fn mutual_trim_for(
     if std::ptr::eq(a, b) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
+    let picks: Vec<Vec3> = keep_a.points().iter().chain(keep_b.points()).copied().collect();
+    let blend = blend.map(|by| PickedBlend { by, picks: &picks });
     if a.face_count() == 1 && b.face_count() == 1 {
         return mutual_trim_faces(a, b, keep_a, keep_b, extend, blend);
     }
@@ -904,7 +908,7 @@ fn mutual_trim_faces(
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: Option<SeamsToBlend>,
+    blend: Option<PickedBlend<'_>>,
 ) -> Result<(Body, Body, Option<String>)> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
@@ -964,7 +968,7 @@ fn other_cut_by(
     other: &Body,
     keep: TrimKeep,
     extend: bool,
-    blend: Option<SeamsToBlend>,
+    blend: Option<PickedBlend<'_>>,
     [name, other_name]: [&str; 2],
 ) -> Result<(Body, Body, Option<String>)> {
     let to_other = SplitTool::Face { body: other, face: 0 };
@@ -979,7 +983,7 @@ fn other_cut_by(
 /// stopped short (`both` false) a note there already is (`noted`) names such a side, and seams
 /// to be blended aren't asked: the faces of a solid end beside a surface that meets others of it,
 /// which leaves nothing open.
-fn asks_left_short([a_runs, b_runs]: [bool; 2], both: bool, noted: bool, blend: Option<SeamsToBlend>) -> bool {
+fn asks_left_short([a_runs, b_runs]: [bool; 2], both: bool, noted: bool, blend: Option<PickedBlend<'_>>) -> bool {
     !a_runs && !b_runs && (both || !noted && blend.is_none())
 }
 
@@ -1543,8 +1547,9 @@ const STEP: f64 = 1e-3;
 /// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
 /// silent: the note returned with it names the side not grown, where one was found, and why
 /// ([`one_side_only`]). Nor is a side taken where the seams are to be blended (`blend`) and the
-/// blend has no room along them, or no end it could be given ([`crate::seam_room::no_room`]), nor
-/// any with [`ShortSides::Nearest`]. Only a stop or a kernel failure inside ([`halted`]) is passed on.
+/// blend has no room along them, no end it could be given, or would cover a point picked on the
+/// surfaces ([`crate::seam_room::no_room`]), nor any with [`ShortSides::Nearest`]. Only a stop or a
+/// kernel failure inside ([`halted`]) is passed on.
 fn every_short_side(
     x: &Body,
     grown: &Grown,
@@ -1552,10 +1557,10 @@ fn every_short_side(
     other: &Body,
     cut: Body,
     recut: Option<&dyn Fn(&Body) -> Result<Body>>,
-    blend: Option<SeamsToBlend>,
+    blend: Option<PickedBlend<'_>>,
     name: &str,
 ) -> Result<(Body, Body, Option<String>)> {
-    if blend.is_some_and(|b| b.sides == ShortSides::Nearest) {
+    if blend.is_some_and(|b| b.by.sides == ShortSides::Nearest) {
         return Ok((grown.body.clone(), cut, None));
     }
     let main = |cut: Body, note: String| Ok((grown.body.clone(), cut, Some(note)));
@@ -1679,7 +1684,7 @@ fn halted(e: &KernelError) -> bool {
 }
 
 /// A point as a refusal names it: to a thousandth of a millimetre.
-fn point_words(p: Vec3) -> String {
+pub(crate) fn point_words(p: Vec3) -> String {
     format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
 }
 

@@ -9319,6 +9319,80 @@ mod tests {
         }
     }
 
+    /// A shelf z = −1 from x = −1 to 8 in a V (−3, 3), (0, −5), (20, 3), short of it at both ends
+    /// (#36215), kept with the V below it. It meets the legs at x = −3/2, at an angle a = atan2(8, 3),
+    /// and at x = 10, at b = atan2(8, 20). The blends are told apart from the surfaces by the points
+    /// picked, so neither may cover one: the round of r at x = 10 takes r/tan(b/2) = 5.193r of the
+    /// shelf, which reaches the pick at x = 4 from r = 1.1555 (and leaves the left round room up to
+    /// 1.733), and a bevel of 3 there reaches one at x = 7. Past that the shelf is grown and blended
+    /// at the left alone, as 0.70.0 did, with a warning saying which pick is in the way. Each round
+    /// changes the area by r (π − φ) − 2r/tan(φ/2) for each of its 6 along the seam, each bevel by
+    /// 2d sin(φ/2) − 2d.
+    #[test]
+    fn surface_fillet_and_chamfer_leave_a_side_short_whose_blend_would_cover_the_pick() {
+        let (a, b) = (8.0_f64.det_atan2(3.0), 8.0_f64.det_atan2(20.0));
+        let vee = 73.0_f64.sqrt() / 2.0 + 2.0 * 29.0_f64.sqrt();
+        let round = |r: f64, angle: f64| r * (std::f64::consts::PI - angle) - 2.0 * r / (0.5 * angle).det_tan();
+        let bevel = |d: f64, angle: f64| 2.0 * d * (0.5 * angle).det_sin() - 2.0 * d;
+        let cases = [
+            ("surface.fillet", "radius", 1.15, 4.0, round(1.15, a) + round(1.15, b), true),
+            ("surface.fillet", "radius", 1.16, 4.0, round(1.16, a), false),
+            ("surface.fillet", "radius", 1.7, 4.0, round(1.7, a), false),
+            ("surface.fillet", "radius", 1.7, 1.05, round(1.7, a) + round(1.7, b), true),
+            ("surface.chamfer", "distance", 2.9, 7.0, bevel(2.9, a) + bevel(2.9, b), true),
+            ("surface.chamfer", "distance", 3.1, 7.0, bevel(3.1, a), false),
+        ];
+        for (command, size_name, size, pick, blends, both) in cases {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"name": "SV", "plane": plane}));
+            run(&mut s, "sketch.line", json!({"points": [[-3, 3], [0, -5], [20, 3]], "ids": ["v1", "v2"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SV", "curves": ["v1", "v2"], "distance": 6, "body_name": "Vee"}));
+            run(&mut s, "sketch.create", json!({"name": "SS", "plane": plane}));
+            run(&mut s, "sketch.line", json!({"points": [[-1, -1], [8, -1]], "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SS", "curves": ["s1"], "distance": 6, "body_name": "Shelf"}));
+            let mut blend = json!({"a": {"body": "Shelf", "point": [pick, 5, -1]}, "b": {"body": "Vee", "point": [0.2, 5, -4.92]}, "extend": true});
+            blend[size_name] = json!(size);
+            let out = run(&mut s, command, blend);
+            let case = format!("{command} {size} picked at x = {pick}");
+            let shelf = if both { 11.5 } else { 9.5 };
+            one_surface(&s, "Shelf", if both { 5 } else { 4 }, 6.0 * (shelf + vee + blends), &case);
+            let warning = out["warning"].as_str().unwrap_or_default();
+            let named = format!("would cover the point picked at ({pick:.3}, 5.000, -1.000)");
+            let left_short = warning.contains("at one side only: its side at (8.000, 5.000, -1.000)") && warning.contains(&named);
+            assert_eq!(left_short, !both, "{case}: {out}");
+        }
+    }
+
+    /// The arch of [`arch_over_a_box`] with the box's top picked beside its far foot (#36215): a
+    /// round of 0.5 inside the arch touches the top at x = ±√20 ≈ ±4.472, the foot is at ±√24, so
+    /// the far round would cover a pick at x = 4.6 and leaves one at 4.3 clear. Covered, the arch is
+    /// rounded at its near foot alone, as 0.70.0 did, with a warning, on one top face and on a top
+    /// split so that the seams cross several.
+    #[test]
+    fn surface_fillet_of_an_arch_leaves_the_foot_beside_the_pick_short() {
+        let pi = std::f64::consts::PI;
+        let beta = (1.0_f64 / 9.0).det_asin();
+        for split in [false, true] {
+            for (x, feet) in [(4.3, 2.0), (4.6, 1.0)] {
+                let mut s = Session::default();
+                arch_over_a_box(&mut s);
+                if split {
+                    let across = json!({"body": "Box", "faces": [[0, 3, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}});
+                    run(&mut s, "solid.split_face", across);
+                }
+                let out = round_the_arch(&mut s, [x, 3.0, 0.0]);
+                let case = format!("picked at x = {x}, split {split}");
+                let faces = if feet > 1.5 { 3 } else { 2 };
+                one_surface(&s, "Wall", faces, 30.0 * (pi + feet * beta) + 3.0 * feet * (pi / 2.0 - beta), &case);
+                let warned = out["warning"].as_str().unwrap_or_default().contains("would cover the point picked at (4.600, 3.000, 0.000)");
+                assert_eq!(warned, feet < 1.5, "{case}: {out}");
+            }
+        }
+    }
+
     /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
     /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
     /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
