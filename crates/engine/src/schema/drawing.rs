@@ -1,10 +1,13 @@
 //! Contracts and result types for the commands in `cmd/drawing.rs` (#3875): making a drawing,
 //! its own settings, and the templates a drawing starts from.
 
+use std::borrow::Cow;
+
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_doc::drawing::view::LabelSide;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::revision::Numbering;
@@ -171,6 +174,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub view_letters_reuse: Option<bool>,
+    /// Which side of their views its labels sit when not moved by hand: above or below.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LabelSideParam")]
+    pub label_side: Option<LabelSideParam>,
     /// How a dimension writes its length: `decimal`, or `fractional_inch` (where the unit is the inch).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -179,6 +186,20 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+}
+
+/// Which side of their views a drawing's labels sit (#13044).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct LabelSideParam(pub LabelSide);
+
+impl JsonSchema for LabelSideParam {
+    fn schema_name() -> Cow<'static, str> {
+        "LabelSide".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "Where a view's label sits when not moved by hand: above its view (the default) or below it.", "type": "string", "enum": ["above", "below"]})
+    }
 }
 
 /// A checked full profile, including when the caller supplied a library id.

@@ -1013,7 +1013,7 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     let resolved = d.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?;
     let at = d.view_index(id).ok_or_else(|| bad(EDIT, format!("the drawing has no view {}", ids::encode(id))))?;
     // A letter names one view: the drawing's own rule lets a hand edit double one, an edit never does.
-    if let Some(letter) = set.label.as_ref().and_then(|parts| parts.letter.as_ref())
+    if let Some(letter) = set.label.as_ref().and_then(|parts| parts.as_ref()?.letter.as_ref()).filter(|letter| !letter.is_empty())
         && let Some(holder) = d.views.iter().find(|v| v.id != id && v.label.as_ref().is_some_and(|label| label.letter == *letter))
     {
         return Err(bad(EDIT, format!("view {} has the letter {letter}", ids::encode(holder.id))));
@@ -1124,11 +1124,17 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         turn_placed_on(d, id, by);
         turned_apart(d, id)?;
     }
-    // Placed apart, it needs a letter; then its label is typed over.
+    // Placed apart, it needs a letter; then its label is typed over. A view that needs none takes a
+    // title: a label it had while placed apart gives its letter up.
     d.give_letter(id).map_err(|e| bad(EDIT, e.to_string()))?;
-    if let Some(parts) = &set.label {
-        let label = d.views.get_mut(at).map(Arc::make_mut).and_then(|view| view.label.as_mut());
-        type_over(label.ok_or_else(|| bad(EDIT, "it has no label: a view placed apart from its projection place has one"))?, parts);
+    if let Some(label) = &set.label
+        && let Some(view) = d.views.get_mut(at).map(Arc::make_mut)
+    {
+        match label {
+            Some(parts) => type_over(titled(view), parts),
+            None if view.needs_letter() => return Err(bad(EDIT, KEEPS_LABEL)),
+            None => view.label = None,
+        }
     }
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
@@ -1194,6 +1200,22 @@ fn turned_apart(d: &mut Drawing, id: u64) -> Result<()> {
 }
 
 /// `parts` typed over `label`, each part only when given.
+/// Why a label can't be taken off its view: the view needs its letter.
+const KEEPS_LABEL: &str =
+    "its label names it (a view placed apart from its projection place, a section, a detail or a turned view): hide it with `shown: false` instead";
+
+/// `view`'s label, made a title ([`ViewLabel::title`]) when the view needs no letter: a new one when
+/// it has none, else the one it kept from when it was placed apart, its letter given up.
+fn titled(view: &mut View) -> &mut ViewLabel {
+    let needs = view.needs_letter();
+    let label = view.label.get_or_insert_with(ViewLabel::title);
+    if !needs && !label.is_title() {
+        label.letter.clear();
+        label.show_letter = false;
+    }
+    label
+}
+
 fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
     let texts = [
         (&mut label.letter, &parts.letter),
@@ -1690,8 +1712,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
             }
             // A copy never shares its original's letter: one that needs a letter is given its own below.
+            // A title has none, so it is copied.
             if !view.needs_letter() {
-                view.label = None;
+                view.label = view.label.take().filter(ViewLabel::is_title);
             }
             made.push(Arc::new(view));
         }

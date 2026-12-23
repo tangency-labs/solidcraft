@@ -4366,8 +4366,8 @@ fn a_view_placed_apart_is_given_a_letter() {
 
 /// A label's parts are typed over, hidden and moved by `drawing.view.edit`, one undo step each, and
 /// inspect answers them with what the label reads and its box on the sheet: above the view until it
-/// is moved, then at its offset from the view's centre. A letter another view holds, a view with no
-/// label and hostile parts are refused, changing nothing.
+/// is moved, then at its offset from the view's centre. A letter another view holds, taking off a
+/// label its view needs and hostile parts are refused, changing nothing.
 #[test]
 fn a_labels_parts_are_typed_over_hidden_and_moved() {
     let mut s = block_drawing();
@@ -4393,7 +4393,7 @@ fn a_labels_parts_are_typed_over_hidden_and_moved() {
     let before = s.drawing("test").unwrap().clone();
     let held = edit_refused(&mut s, other, json!({"label": {"letter": "A"}}));
     assert!(held.contains(&format!("view {} has the letter A", ids::encode(top))), "{held}");
-    assert!(edit_refused(&mut s, front, json!({"label": {"name": "X"}})).contains("it has no label"));
+    assert!(edit_refused(&mut s, top, json!({"label": null})).contains("its label names it"));
     for (bad, why) in [
         (json!({"letter": "a"}), "its letter is one to three capital letters A to Z"),
         (json!({"letter": "ABCD"}), "its letter is one to three capital letters A to Z"),
@@ -4407,6 +4407,32 @@ fn a_labels_parts_are_typed_over_hidden_and_moved() {
         assert!(message.contains(why), "{bad}: {message}");
     }
     assert_eq!(*s.drawing("test").unwrap(), before);
+}
+
+/// A base view takes a title when its label is given (#13044): no letter, its name, centred above it,
+/// or below it once the drawing puts labels below, under what is drawn for it. `label: null` takes
+/// the title off again; each is one undo step.
+#[test]
+fn a_base_view_takes_a_title_above_or_below_it() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150.0, 150.0]}));
+    let steps = s.undo.len();
+    edit_view(&mut s, front, json!({"name": "FRONT VIEW", "label": {"shown": true}}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let view = inspect_view(&mut s, front);
+    let label = &view["label"];
+    assert_eq!((label["letter"].clone(), label["needed"].clone(), label["text"].clone()), (json!(""), json!(false), json!("FRONT VIEW")), "{label}");
+    let (top, bottom) = (point(&view["boundary_mm"]["max"]).y, point(&view["boundary_mm"]["min"]).y);
+    let middle = |label: &Value| (point(&label["box_mm"]["min"]) + point(&label["box_mm"]["max"])) * 0.5;
+    assert!(point(&label["box_mm"]["min"]).y > top && (middle(label).x - 150.0).abs() < 1.0, "above: {label}");
+    let set = run(&mut s, "drawing.set", json!({"label_side": "below"}));
+    assert_eq!(set["label_side"], "below");
+    let label = inspect_view(&mut s, front)["label"].clone();
+    assert!(point(&label["box_mm"]["max"]).y < bottom && (middle(&label).x - 150.0).abs() < 1.0, "below: {label}");
+    edit_view(&mut s, front, json!({"label": null}));
+    assert!(inspect_view(&mut s, front).get("label").is_none(), "taken off");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, front)["label"]["text"], "FRONT VIEW", "undone");
 }
 
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:

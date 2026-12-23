@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.drawing_panel.view_title": "Title",
+    "ui.drawing_settings.view_labels": "View labels",
+    "ui.drawing_settings.labels_above": "Above",
+    "ui.drawing_settings.labels_below": "Below"
+  }
+}

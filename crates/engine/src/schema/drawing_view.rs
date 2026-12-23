@@ -697,10 +697,11 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub linked: Option<bool>,
-    /// Its label's parts (a view placed apart from its projection place has one).
+    /// Its label's parts. A view placed apart from its projection place has one; a view that needs no
+    /// letter (a base view, or one in its projection place) given parts takes a title, a label with no
+    /// letter printing its name and scale, and null takes its title off.
     #[serde(deserialize_with = "super::present")]
-    #[schemars(with = "LabelSet")]
-    pub label: Option<LabelSet>,
+    pub label: Option<Option<LabelSet>>,
     /// A pictorial view's axonometry.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "AxonometryParam")]
@@ -775,7 +776,8 @@ pub struct LabelResult {
     /// From the view's centre; none: above the view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f64; 2]>,
-    /// Whether the view needs its label: it is placed apart from its projection place.
+    /// Whether the view needs its label: it is placed apart from its projection place. A label on a view
+    /// that doesn't is its title, with no letter.
     pub needed: bool,
     /// What it reads on the sheet, a line for each part shown; null when it isn't drawn.
     pub text: Option<String>,

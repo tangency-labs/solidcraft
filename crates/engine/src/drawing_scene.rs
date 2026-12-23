@@ -89,7 +89,7 @@ use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef, FlatShape};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
-use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{Cut, FlatOf, LabelSide, ResolvedView, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
@@ -2626,7 +2626,7 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     (texts, pending)
 }
 
-/// How far a view's label sits above its view's boundary, on paper.
+/// How far a view's label sits above (or below) its view's boundary, on paper.
 const LABEL_GAP_MM: f64 = 2.0;
 
 /// A view's label set on paper round its own middle ([`crate::drawing_note_paper::label_group`]), for
@@ -2637,8 +2637,11 @@ struct SetLabel {
     group: Group,
     fonts: Vec<Font>,
     half: Vec2,
-    /// Where its middle sits from its view's centre: none above the view ([`label_place`]).
+    /// Where its middle sits from its view's centre: none on its drawing's side of the view
+    /// ([`label_place`]).
     offset: Option<Vec2>,
+    /// Whether one not moved by hand sits below its view ([`LabelSide::Below`]), not above.
+    below: bool,
     why: Option<String>,
     /// A detail view's mark on its parent: its boundary and its letter.
     mark: Option<DetailMark>,
@@ -2741,6 +2744,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
     }
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let cap_mm = crate::drawing_note_paper::label_cap_mm(d.gdt_standard_in_use());
+    let below = d.label_side == LabelSide::Below;
     let mut pending = false;
     let mut set = |(view, text, offset): (u64, String, Option<Vec2>)| {
         let (paper, half) = crate::drawing_note_paper::label_group(view, &text, cap_mm, &fonts);
@@ -2755,6 +2759,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
             fonts: paper.fonts,
             half,
             offset,
+            below,
             why: paper.why,
             mark: mark.map(|(mark, _)| mark),
             cut: cut.map(|(cut, _)| cut),
@@ -2802,11 +2807,22 @@ fn section_cut(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Optio
 /// whatever of `beside` (the boxes of what is drawn for the view) it would otherwise cross (#17853).
 /// Both are centred on the view, as its lines are. Lowest first, it steps over each box it would
 /// cross, so it takes the lowest free place: one label rising on one line needs no search wider.
-fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside: &[Aabb2]) -> Vec2 {
+/// `below`, it is the mirror of that: centred under the view, stepping down past what it would cross.
+fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside: &[Aabb2], below: bool) -> Vec2 {
     offset.unwrap_or_else(|| {
         let boundary = boundary.unwrap_or(Aabb2 { min: Vec2::ZERO, max: Vec2::ZERO });
         let x = boundary.center().x;
         let mut under: Vec<&Aabb2> = beside.iter().filter(|b| b.min.x < x + half.x && b.max.x > x - half.x).collect();
+        if below {
+            under.sort_by(|a, b| b.max.y.total_cmp(&a.max.y));
+            let mut top = boundary.min.y - LABEL_GAP_MM;
+            for b in under {
+                if b.max.y > top - 2.0 * half.y && b.min.y < top {
+                    top = b.min.y - LABEL_GAP_MM;
+                }
+            }
+            return Vec2::new(x, top - half.y);
+        }
         under.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
         let mut bottom = boundary.max.y + LABEL_GAP_MM;
         for b in under {
@@ -2842,7 +2858,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
         _ => Vec::new(),
     };
     let boundary = Aabb2 { min: placed.boundary.min - centre, max: placed.boundary.max - centre };
-    let at = centre + label_place(label.offset, label.half, Some(boundary), &beside);
+    let at = centre + label_place(label.offset, label.half, Some(boundary), &beside, label.below);
     Some(group_bounds(&moved(&label.group, at), &label.fonts))
 }
 
@@ -3077,7 +3093,7 @@ impl Assembly {
         if label.group.items.is_empty() {
             return LabelState { drawn: false, why: label.why.clone() };
         }
-        let at = centre + label_place(label.offset, label.half, boundary, beside);
+        let at = centre + label_place(label.offset, label.half, boundary, beside, label.below);
         match self.add(&label.group, &label.fonts, at, DrawnFor::View) {
             Ok(bounds_mm) => {
                 self.objects.extend(SheetObject::on_paper(label.view, ObjectKind::ViewLabel, bounds_mm, None).map(banded(DrawnFor::View)));

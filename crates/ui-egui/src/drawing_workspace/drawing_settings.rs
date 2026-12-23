@@ -5,6 +5,7 @@
 //! `engine.execute` of `drawing.set` never does.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::drawing::view::LabelSide;
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
 use solidcraft_engine::geom::{cell::Projection, paper::line::LineGroup};
 
@@ -146,6 +147,10 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     let projections = [(Projection::First, "ui.first_angle", "first"), (Projection::Third, "ui.third_angle", "third")];
     if let Some(projection) = segments(ui, tr!("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
         change = Some(("projection", json!(projection)));
+    }
+    let sides = [(LabelSide::Above, "ui.drawing_settings.labels_above", "above"), (LabelSide::Below, "ui.drawing_settings.labels_below", "below")];
+    if let Some(side) = segments(ui, tr!("ui.drawing_settings.view_labels"), "label_side", drawing.label_side, &sides) {
+        change = Some(("label_side", json!(side)));
     }
 
     let label = tr!("ui.drawing_settings.line_group");
