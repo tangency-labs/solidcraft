@@ -48,7 +48,9 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, UpstreamFixes,
+};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -239,14 +241,27 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The first answer that stands is returned, and the first of all where none does, with
-/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
+/// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
+/// the operation runs again as if that had not been given, and what it answers then is settled as
+/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
+/// where none does, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let readings = ContactReadings::default();
-    let first = reading_contacts(readings.clone(), &mut attempt);
+    let mut readings = ContactReadings::by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut attempt);
+    if readings.gave_exact() {
+        if stands(&first) {
+            return first;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        readings = ContactReadings::default();
+        first = reading_contacts(readings.clone(), &mut attempt);
+    }
     let mut others = readings.others().peekable();
     if others.peek().is_none() || stands(&first) {
         return first;

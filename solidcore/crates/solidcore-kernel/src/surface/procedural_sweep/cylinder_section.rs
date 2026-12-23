@@ -294,7 +294,8 @@ pub(crate) fn intersect(
         return Ok(None);
     };
     // (A wall that only touches the cylinder is taken at any length: the general intersection
-    // makes hundreds of short curves of it, #36481.)
+    // makes hundreds of short curves of it, #36481. Only by `ContactReading::Exact`: a boolean may
+    // build from the general intersection's curves and not from the exact one.)
     let piece = !normal && !(last - first > PIECE_TURN);
     let natural = net.natural_uv_domain();
     if !(natural.contains_point(domain.min(), 0.0) && natural.contains_point(domain.max(), 0.0)) {
@@ -354,9 +355,12 @@ pub(crate) fn intersect(
     };
     let (ws, touches) = match ws {
         Some(ws) => (ws, false),
-        None if normal => return Ok(None),
+        None if normal || !k.contact_readings().takes_exact() => return Ok(None),
         None => match touch(profile, o, k_axis, radius, w_lo, w_hi, tolerance)? {
-            Some(w) => (vec![w], true),
+            Some(w) => {
+                k.contact_readings().note_exact();
+                (vec![w], true)
+            }
             None => return Ok(None),
         },
     };
