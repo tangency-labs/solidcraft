@@ -825,7 +825,7 @@ fn extrude_target_bodies_follow_operation_in_the_form() {
             *op = operation;
             *auto_op = false;
         }
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, true);
         for _ in 0..2 {
             scenario::clear_handles();
             let mut out = h.ctx.run_ui(
@@ -905,7 +905,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             *operation = 1;
         }
         d.op_auto.manual = true;
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1, true);
     };
     let cases: [(&str, &str, &str, Set); 16] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
@@ -1140,7 +1140,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
         "Flip alternate cells" if command == "solid.cell_grid" => Role::CheckBox,
-        "Offset" if command == "frame.end_cap" => Role::CheckBox,
+        "Edge Offset" if command == "frame.end_cap" => Role::CheckBox,
         "Through all" if command == "solid.cell_grid" => Role::CheckBox,
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
         "Animate" => Role::Button,
@@ -1221,7 +1221,7 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
     assert!(args(&h.app, &d).get("anchor").is_none(), "{:?}", d.extra);
 }
 form_case!(mirror, "solid.mirror", ["Operation"]);
-form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Offset", "Corner Chamfer"]);
+form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
@@ -3734,8 +3734,8 @@ fn path_pattern_dialog_edit_keeps_an_older_designs_orientation() {
 }
 
 /// The Rectangular Pattern dialog shows each direction as its own group, with its pick, Quantity,
-/// Spacing and (for features) Alignment in the same order for both directions, under a heading
-/// that separates the two (#9634).
+/// Spacing and Alignment in the same order for both directions, for bodies and features alike
+/// (#36068), under a heading that separates the two (#9634).
 #[test]
 fn rectangular_pattern_groups_each_direction_in_the_same_order() {
     let mut h = Harness::new();
@@ -3751,9 +3751,7 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
         let group = |n: &str, rows: [&str; 3]| {
             let mut keys = vec![format!("dialog:section:Direction {n}")];
             keys.extend(rows.iter().map(|row| format!("dialog:row:{row}")));
-            if features {
-                keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
-            }
+            keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
@@ -6261,6 +6259,59 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &both), "with a moved component active they are placed once");
     let first_only = [Sel::Occurrence { path: vec![first] }];
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
+}
+
+/// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
+/// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
+/// still is.
+#[test]
+fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nested = [Sel::Occurrence { path: vec![outer, inner] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &nested), "a pattern of it is kept");
+    let again = h.app.run("occurrence.copy", json!({"component": "Outer", "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let in_second = [Sel::Occurrence { path: vec![again, inner] }];
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &in_second), "in the second placement it is placed once");
+}
+
+/// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
+/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// Before, the window showed it by its own id alone, which names no placement from the root: OK
+/// sent `components: []`.
+#[test]
+fn editing_the_quantity_of_a_pattern_of_a_placement_in_a_subassembly_keeps_its_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let listed = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let (components, copies) = listed(&h);
+    assert_eq!((components.len(), copies), (1, 2), "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![outer, inner] }]);
+    let Kind::PatternRect { count, .. } = &mut d.kind else { panic!("a rectangular pattern") };
+    *count = "4".into();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_ne!(params.get("components"), Some(&json!([])), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(listed(&h), (components, 3), "the pattern keeps its component and places one more copy");
 }
 
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
