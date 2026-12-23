@@ -234,7 +234,8 @@
 //!   enclosed the piece is undecided.
 //!
 //! Deviations: no upstream counterpart. `bernstein_roots` (used by `sweep::stations`)
-//! recurses at most `MAX_DEPTH` (48) deep and `MAX_SUBDIVISIONS` (4096) times per call; a piece
+//! recurses at most `MAX_DEPTH` (48) deep and `MAX_SUBDIVISIONS` (4096) times per call, and
+//! `bernstein_roots_and_contacts` once per degree; a piece
 //! is cut at most `MAX_CELL_DEPTH` (48) times to find its cells (halved, or a sixteenth cut
 //! off an end a knot line runs through) and `MAX_SPLITS` (12) times to bound it, on an explicit stack; each piece
 //! between the pcurves' knots evaluates at most `MAX_POINTS` (one million) points of a cross product of degree at most `MAX_DEGREE` (4096).
@@ -1630,8 +1631,8 @@ fn bernstein_value(c: &[f64], s: f64) -> Option<f64> {
     b.first().copied()
 }
 
-/// The Bernstein coefficients of the polynomial `c` on `[0, 1/2]` and `[1/2, 1]`.
-fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+/// The Bernstein coefficients of the polynomial `c` on `[0, s]` and `[s, 1]` (de Casteljau).
+fn bernstein_split(c: &[f64], s: f64) -> (Vec<f64>, Vec<f64>) {
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut b = c.to_vec();
@@ -1640,11 +1641,22 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
         right.push(l);
         b = b
             .windows(2)
-            .map(|w| if let [x, y] = w { 0.5 * (x + y) } else { 0.0 })
+            .map(|w| {
+                if let [x, y] = w {
+                    x * (1.0 - s) + y * s
+                } else {
+                    0.0
+                }
+            })
             .collect();
     }
     right.reverse();
     (left, right)
+}
+
+/// The Bernstein coefficients of the polynomial `c` on `[0, 1/2]` and `[1/2, 1]`.
+fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    bernstein_split(c, 0.5)
 }
 
 /// The roots in `[lo, hi]` of the polynomial with Bernstein coefficients `c` there, as places
@@ -1730,6 +1742,97 @@ fn bernstein_roots_between(
     }
     let right = bernstein_roots_between(&r, mid, hi, depth - 1, work, out);
     left && right
+}
+
+/// The most rounding a run of `j` coefficients next to a contact can carry, over the bound on the
+/// value there: `3^j` (derived at [`bernstein_roots_and_contacts`]).
+const CONTACT_GROWTH: f64 = 3.0;
+
+/// `c` with the coefficients at its start (at its end: `at_end`) that a contact there explains
+/// taken as 0: the `j`-th from that end while it is at most `3^j bound`. An end farther than
+/// `bound` from 0 is no contact, and nothing changes.
+fn zero_contact(c: &mut [f64], bound: f64, at_end: bool) {
+    let mut limit = bound;
+    let mut zero = |x: &mut f64| {
+        let explained = x.abs() <= limit;
+        if explained {
+            *x = 0.0;
+            limit *= CONTACT_GROWTH;
+        }
+        explained
+    };
+    if at_end {
+        let _ = c.iter_mut().rev().all(&mut zero);
+    } else {
+        let _ = c.iter_mut().all(&mut zero);
+    }
+}
+
+/// The roots in `[0, 1]` of the polynomial with Bernstein coefficients `c`, each known to within
+/// `error`, in rising order and each once, those of any multiplicity included: where it touches 0
+/// without crossing, no sign change isolates the root ([`bernstein_roots`]), wherever halving does
+/// not happen to land on it. `None` where the roots were not all isolated.
+///
+/// **A root of multiplicity 2 or more** is a root of the derivative too. The derivative's roots
+/// are found first (this function, one degree down: its coefficients are the differences, known to
+/// `2 error` and their rounding). Where the polynomial's value at one of them is 0 to rounding, it
+/// is a contact there: the polynomial is split at that point, and each side isolated on its own
+/// with the contact its exact end. A polynomial with no such point goes to [`bernstein_roots`]
+/// whole, as it is.
+///
+/// **0 to rounding.** De Casteljau's value at degree `n` is a convex combination of the
+/// coefficients, so it carries their `error` and at most `gamma_{3n} max |c|` of its own. That is
+/// the bound `F`. At a root of multiplicity `m` the first `m` coefficients of a side are 0. The
+/// `i`-th difference of coefficients known to `F` is known to `2^i F`, so where the first `j`
+/// differences are 0, coefficient `j`, their sum with binomial weights, is within
+/// `sum_i C(j, i) 2^i F = 3^j F`. Coefficients within that are taken as 0; the next one's sign is
+/// the polynomial's own. A contact nearer to a crossing pair, or to a miss, than `F` cannot be told
+/// from one, and is taken as the contact.
+pub fn bernstein_roots_and_contacts(c: &[f64], error: f64) -> Option<Vec<f64>> {
+    let degree = c.len().saturating_sub(1);
+    let largest = c.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let bound = error + gamma(3 * degree) * largest;
+    let mut whole = c.to_vec();
+    zero_contact(&mut whole, bound, false);
+    zero_contact(&mut whole, bound, true);
+    let turns = whole.iter().any(|x| *x > 0.0) && whole.iter().any(|x| *x < 0.0);
+    let mut contacts = Vec::new();
+    if turns && degree >= 2 {
+        let slope: Vec<f64> = c
+            .windows(2)
+            .map(|w| if let [x, y] = w { y - x } else { 0.0 })
+            .collect();
+        let slope_error = 2.0 * error + 2.0 * UNIT * largest;
+        // where the derivative's own roots are not isolated there is no point to prove a contact
+        // at, and the halving below decides, as for any other polynomial
+        contacts = bernstein_roots_and_contacts(&slope, slope_error).unwrap_or_default();
+        contacts.retain(|&s| {
+            let inside = s > 0.0 && s < 1.0;
+            inside && bernstein_value(c, s).is_some_and(|v| v.abs() <= bound)
+        });
+    }
+    let mut out = Vec::new();
+    let mut work = MAX_SUBDIVISIONS;
+    let mut rest = whole;
+    let mut from = 0.0;
+    for s in contacts {
+        let (mut before, mut after) = bernstein_split(&rest, (s - from) / (1.0 - from));
+        zero_contact(&mut before, bound, true);
+        zero_contact(&mut after, bound, false);
+        // 0 to rounding all the way between two contacts: they are not told apart
+        let flat = before.iter().all(|x| *x == 0.0);
+        if flat || !bernstein_roots(&before, from, s, MAX_DEPTH, &mut work, &mut out) {
+            return None;
+        }
+        rest = after;
+        from = s;
+    }
+    if !bernstein_roots(&rest, from, 1.0, MAX_DEPTH, &mut work, &mut out) {
+        return None;
+    }
+    // a contact ends the part before it and starts the part after it
+    out.dedup();
+    Some(out)
 }
 
 /// The two uses' values at one point: `P` and `Q` (module docs), enclosed, and a lower end of
@@ -5243,6 +5346,90 @@ mod tests {
         );
         // the double root at 1/2: once
         assert_eq!(find(&[0.25, -0.25, 0.25]).1, vec![0.5]);
+    }
+
+    /// The Bernstein coefficients on `[0, 1]` of `scale` times the product of `(s - r)` over
+    /// `roots`: `s - r` is `[-r, 1 - r]`, and a product's coefficients are
+    /// `sum_i C(m, i) C(1, k - i) a_i b_(k - i) / C(m + 1, k)`.
+    fn with_roots(scale: f64, roots: &[f64]) -> Vec<f64> {
+        let mut c = vec![scale];
+        for r in roots {
+            let m = c.len();
+            c = (0..=m)
+                .map(|k| {
+                    let up = if k > 0 { c[k - 1] * (1.0 - r) } else { 0.0 };
+                    let stay = if k < m { c[k] * -r } else { 0.0 };
+                    (stay * (m - k) as f64 + up * k as f64) / m as f64
+                })
+                .collect();
+        }
+        c
+    }
+
+    /// #36086: a contact is found wherever it lies, not only where halving lands on it, and next
+    /// to crossings; a crossing of multiplicity 3 and a contact of multiplicity 4 are too.
+    #[test]
+    fn a_contact_is_found_wherever_it_lies() {
+        // y = [1, -2, 4]: (3 s - 1)^2
+        let (mut halved, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+        let c = [1.0, -2.0, 4.0];
+        assert!(!bernstein_roots(
+            &c,
+            0.0,
+            1.0,
+            MAX_DEPTH,
+            &mut work,
+            &mut halved
+        ));
+        let cases: [(&[f64], &[f64]); 8] = [
+            (&[1.0 / 3.0; 2], &[1.0 / 3.0]),
+            (&[0.5; 2], &[0.5]),
+            (&[0.1; 2], &[0.1]),
+            (&[0.9371; 2], &[0.9371]),
+            (&[0.3, 0.3, 0.8], &[0.3, 0.8]),
+            (&[0.2, 0.2, 0.7, 0.7], &[0.2, 0.7]),
+            (&[0.37; 3], &[0.37]),
+            (&[0.61; 4], &[0.61]),
+        ];
+        for (roots, want) in cases {
+            for scale in [9.0, -1e-3, 1e6] {
+                let c = with_roots(scale, roots);
+                let error = 8.0 * f64::EPSILON * scale.abs();
+                let found = bernstein_roots_and_contacts(&c, error).unwrap();
+                assert_eq!(found.len(), want.len(), "{roots:?} x {scale}: {found:?}");
+                // a root of multiplicity m is the simple root of the (m - 1)-th derivative,
+                // which is found to rounding
+                for (f, w) in found.iter().zip(want) {
+                    assert!((f - w).abs() < 1e-12, "{roots:?} x {scale}: {found:?}");
+                }
+            }
+        }
+    }
+
+    /// A polynomial that passes 0 by more than its rounding has no contact, and one that crosses
+    /// by more has its two crossings: (3 s - 1)^2 moved by 1e-12 either way, roots
+    /// (1 +- 1e-6) / 3. Without a contact the roots are [`bernstein_roots`]' own.
+    #[test]
+    fn a_near_miss_is_no_contact() {
+        let moved = |d: f64| [1.0 + d, -2.0 + d, 4.0 + d];
+        let error = 8.0 * f64::EPSILON;
+        assert_eq!(
+            bernstein_roots_and_contacts(&moved(1e-12), error),
+            Some(vec![])
+        );
+        let crossed = bernstein_roots_and_contacts(&moved(-1e-12), error).unwrap();
+        let [a, b] = crossed[..] else {
+            panic!("{crossed:?}");
+        };
+        // the value's rounding, about 1e-15 at slope 6e-6, moves a root by under 1e-9
+        assert!((a - (1.0 - 1e-6) / 3.0).abs() < 1e-9, "{a}");
+        assert!((b - (1.0 + 1e-6) / 3.0).abs() < 1e-9, "{b}");
+        let c = [0.1875, 0.1875 - 0.5, 0.1875];
+        let (mut plain, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+        assert!(bernstein_roots(
+            &c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut plain
+        ));
+        assert_eq!(bernstein_roots_and_contacts(&c, error), Some(plain));
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of
