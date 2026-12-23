@@ -1313,8 +1313,7 @@ pub(crate) fn start_export(app: &mut SolveApp, id: &str) -> bool {
 /// file while Preferences › General › Export STEP and IGES with cadmpeg is on; else left out, so
 /// SolidCraft's own writer writes it. The command never reads the preference itself.
 pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value) {
-    let step_or_iges =
-        matches!(solidcraft_engine::io::Format::from_name(name), Ok(solidcraft_engine::io::Format::Step | solidcraft_engine::io::Format::Iges));
+    let step_or_iges = solidcraft_engine::io::Format::from_name(name).is_ok_and(|f| f.takes("writer"));
     if app.preferences.cadmpeg_export && step_or_iges {
         params["writer"] = json!("cadmpeg");
     }
@@ -1377,7 +1376,7 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// whole design and refuse `visible_only`.
 fn takes_visible_only(name: &str) -> bool {
     use solidcraft_engine::io::Format;
-    Format::from_name(name).is_ok_and(|format| !matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf))
+    Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
@@ -3430,6 +3429,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || crate::occurrence_drag::active(app)
         || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
+        || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
 }
 
 /// Cancels what one Esc cancels before it reaches the dialog, the selection or the sketch:
@@ -3441,6 +3441,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
+        || crate::browser_canvas::cancel_drag(app)
     {
         return true;
     }

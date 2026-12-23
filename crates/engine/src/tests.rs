@@ -2272,6 +2272,7 @@ mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
+mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
@@ -2282,11 +2283,12 @@ mod gltf_import;
 mod graze_side_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
+mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
-mod large_step_import;
+pub(crate) mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2298,6 +2300,7 @@ mod narrow_bevelled_end_chamfer_saved;
 mod native_cad_import;
 mod nudge_slivers;
 mod offset_blunt_rounds_saved;
+mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2315,6 +2318,7 @@ mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
@@ -2328,6 +2332,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod window_round_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -5000,6 +5005,26 @@ fn section_analysis() {
     assert!(Arc::ptr_eq(&doc, &s.doc) && !s.is_dirty());
 }
 
+/// A section plane given as `{origin, normal}` whose numbers the engine cannot read says which of
+/// the two it is and the limit, and calls a normal "non-zero" only when it is all zeros.
+#[test]
+fn section_analysis_names_the_origin_or_normal_it_cannot_read() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let refused = |s: &mut Session, plane: Value| s.execute("inspect.section", &json!({ "plane": plane })).unwrap_err().to_string();
+    for origin in [json!([1e12, 0, 0]), json!([0, 0]), json!("x")] {
+        let why = refused(&mut s, json!({"origin": origin, "normal": [0, 0, 1]}));
+        assert!(why.contains("`origin`") && why.contains("1e9"), "origin {origin}: {why}");
+    }
+    for normal in [json!([1e12, 0, 0]), json!([0, 1]), json!("z")] {
+        let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": normal}));
+        assert!(why.contains("`normal`") && why.contains("1e9") && !why.contains("non-zero"), "normal {normal}: {why}");
+    }
+    let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": [0, 0, 0]}));
+    assert!(why.contains("non-zero"), "{why}");
+    assert!(s.section.is_empty(), "a refused plane leaves no section: {:?}", s.section);
+}
+
 /// A true-or-false parameter of a Section Analysis that is not true or false is refused with its
 /// name, not read as left out: `"flip": "yes"` hid the wrong side and `"clear": 1` made a plane
 /// instead of clearing, each without a word. Left out and null still mean "not given".
@@ -5015,6 +5040,17 @@ fn section_analysis_refuses_a_flag_it_cannot_read() {
         }
     }
     assert!(s.section.is_empty(), "a refused section leaves none on show: {:?}", s.section);
+    // A flag that cannot be read is refused beside `clear: true` too, and the section is not cleared.
+    run(&mut s, "inspect.section", json!({"plane": "XY"}));
+    let shown = s.section.clone();
+    for key in ["flip", "hatch", "add"] {
+        let why = refused(&mut s, json!({"plane": "XY", "clear": true, key: "yes"}));
+        assert!(why.contains(&format!("`{key}` must be true or false")), "clear with {key}: {why}");
+        assert_eq!(s.section, shown, "a refused clear with {key} leaves the whole plane as it was");
+    }
+    assert_eq!(s.section.len(), 1, "a refused clear leaves the section as it was: {:?}", s.section);
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert!(s.section.is_empty());
     // Not given: left out or null.
     let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": null, "hatch": null}));
     assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, 1.0]), json!(true)), "{made}");
@@ -6239,6 +6275,48 @@ fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
+}
+
+/// A size past what SMLib builds was refused with its own "invalid argument for SMLib" (Thicken, Shell) or a bare "status 1001"
+/// (a pipe wall a hair under the radius). The refusal names the option and the limit, and the design is left as it was.
+#[test]
+fn a_size_past_the_kernels_limit_is_refused_naming_the_limit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [30, 50]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.features.len();
+    let thick = "the thickness must be at most 1000000 mm either way";
+    let shelled = "shell: the thickness must be at most 1000000 mm";
+    let bore = "the wall must be thinner than the radius by more than 0.000001 mm";
+    let mut wrong = Vec::new();
+    for (command, params, want) in [
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": 1000001}), thick),
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": -2e6, "symmetric": true}), thick),
+        ("solid.shell", json!({"faces": [], "body": "B", "thickness": 1000001}), shelled),
+        ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2e6}), shelled),
+        // The diameter 8 makes the radius 4.
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.9999995 mm"}), bore),
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.99999999 mm"}), bore),
+    ] {
+        match s.execute(command, &params) {
+            Ok(_) => wrong.push(format!("{command} {params}: was accepted")),
+            Err(e) if e.to_string().contains(want) => {}
+            Err(e) => wrong.push(format!("{command} {params}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(s.doc.features.len(), before);
+    // A spline path builds a bore this small, and still does.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 90], [54, 101], [108, 90]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Curve", "path": ["s1"], "diameter": 8, "wall": "3.9999995 mm"}));
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box
@@ -9413,6 +9491,47 @@ fn a_chamfers_corner_is_mitred_or_chamfered() {
     // Across x = 15: A's corner at (10, 10, 10) to B's at (20, 10, 10), B's at (30, 0, 0) to A's at the origin.
     run(&mut s, "solid.mirror", json!({"features": ["Corners"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
     assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
+}
+
+/// #36390: a 5 mm chamfer along the 60 mm top edge of a 1 mm step on a wider block. Cut past the
+/// step's foot, as every chamfer was before `overflow` and as one without it is, it takes the
+/// whole triangle, 5 x 5 / 2 x 60 = 750, partly from the floor beside the step; keeping the foot
+/// it runs from 5 in on the step's top to the foot, 5 x 1 / 2 x 60 = 150, and the floor stays. A
+/// mirror's copy of it is cut the same. Only `keep_edges` is saved.
+#[test]
+fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
+    let block = 60.0 * 60.0 * 19.0 + 60.0 * 20.0;
+    for (overflow, taken) in [(None, 750.0), (Some("roll_past"), 750.0), (Some("keep_edges"), 150.0), (Some("Keep_Edges"), 150.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 19}));
+        run(&mut s, "solid.box", json!({"corner": [0, 20, 19], "length": 60, "width": 20, "height": 1, "operation": "join"}));
+        let mut p = json!({"edges": [[25, 40, 20]], "distance": 5, "name": "Bevel"});
+        if let Some(o) = overflow {
+            p["overflow"] = json!(o);
+        }
+        run(&mut s, "solid.chamfer", p);
+        assert!(rel(volume(&mut s), block - taken) < 1e-9, "{overflow:?}: {}", volume(&mut s));
+        let bevel = s.doc.features.last().unwrap();
+        assert!(s.model.result(bevel.id).is_some_and(|r| r.warning.is_none()), "{overflow:?}");
+        let mut saved = serde_json::to_value(bevel).unwrap();
+        let kept = taken < 200.0;
+        assert_eq!(saved.get("overflow"), kept.then(|| json!("keep_edges")).as_ref(), "{overflow:?}: {saved}");
+        for (word, read_as) in [
+            (kept, saved.clone()),
+            (false, {
+                saved.as_object_mut().unwrap().remove("overflow");
+                saved
+            }),
+        ] {
+            let read: solidcraft_doc::Feature = serde_json::from_value(read_as).unwrap();
+            let want = if word { solidcraft_doc::FilletOverflow::KeepEdges } else { solidcraft_doc::FilletOverflow::RollPast };
+            assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { overflow, .. } if overflow == want), "{overflow:?}: {:?}", read.kind);
+        }
+        run(&mut s, "solid.mirror", json!({"features": ["Bevel"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}, "name": "Twin"}));
+        assert!(rel(volume(&mut s), block - 2.0 * taken) < 1e-9, "{overflow:?} mirrored: {}", volume(&mut s));
+        let e = s.execute("solid.chamfer", &json!({"edges": [[0, 0, 5]], "distance": 1, "overflow": "keep"})).expect_err("built").to_string();
+        assert!(e.contains("unknown overflow `keep`"), "{e}");
+    }
 }
 
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
