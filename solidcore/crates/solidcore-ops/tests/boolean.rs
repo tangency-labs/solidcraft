@@ -18123,6 +18123,66 @@ fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
     }
 }
 
+/// #34746: a tube (radius 16, bore 12, height 10, both rims of the bore rounded 0.3) less a box
+/// that begins 0.593 beside the bore's nearest point and whose side stops 4.5e-10 short of it. The
+/// intersection's points lie far closer together there than their steps, so each span is drawn with
+/// a shorter derivative (`span_speed`), and `span_within_tolerance` has to judge the span that is
+/// drawn. Judging it with the whole step refused this cut (`Bad CurveCusp`).
+///
+/// The volume, with R(z) the bore's radius at the height z (12, and 12.3 - sqrt(0.09 - (0.3 - t)^2)
+/// at t from 0 to 0.3 into a rim): the tube, 3515.655000490, less the integral over the height of
+/// the part of the box's rectangle between the circles R(z) and 16, 247.916083709.
+#[test]
+fn a_box_beginning_beside_a_rounded_bore_s_nearest_point_is_cut_out() {
+    all_fixes();
+    let seamed = |z0: f64, radius: f64, height: f64| {
+        let circle = Curve::Arc {
+            center: [0.0, 0.0, z0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let tube = boolean(
+        seamed(0.0, 16.0, 10.0),
+        seamed(-5.0, 12.0, 20.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rims = [10.0, 0.0].map(|z| common::edge_at(&tube, [-12.0, 0.0, z]));
+    blend(
+        &tube,
+        Blend::Round,
+        &rims,
+        &[0.3, 0.3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let bx = make_box(
+        [-0.593_127_674_610_219_6, 8.0, -1.0],
+        [20.0, 3.999_999_999_548_101_5, 12.0],
+    )
+    .unwrap();
+    let cut = boolean(tube, bx, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (got, want) = (volume(&cut), 3_267.738_916_780);
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
 /// The area of the convex polygon `poly` (counter-clockwise, in a plane) inside the disc of
 /// radius `r` about the origin: the sum over the polygon's sides of the signed area between the
 /// origin and the side, within the disc. A side is cut where it crosses the circle (the roots of

@@ -37,3 +37,23 @@ fn a_cut_beside_a_rounded_bore_saved_by_0_69_0_takes_out_both_pieces() {
     let now = measured(&mut opened);
     assert!(rel(now.0, right) < 1e-9 && now.1 == 12, "{now:?} against {right}: {said}");
 }
+
+/// #34746: a tube (radius 16, bore 12, height 10, both rims of the bore rounded 0.3) less a box
+/// that begins 0.593 beside the bore's nearest point and whose side stops 4.5e-10 short of it. It
+/// was refused with `Bad CurveCusp` while the check of a span judged another curve than the one drawn.
+///
+/// The volume, with R(z) the bore's radius at the height z (12, and 12.3 - sqrt(0.09 - (0.3 - t)^2)
+/// at t from 0 to 0.3 into a rim): the tube, 3515.655000490, less the integral over the height of
+/// the part of the box's rectangle between the circles R(z) and 16, 247.916083709.
+#[test]
+fn a_box_beginning_beside_a_rounded_bore_s_nearest_point_is_cut_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 16, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -5], "axis": [0, 0, 1], "radius": 12, "height": 20, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-12, 0, 10], [-12, 0, 0]], "radius": 0.3}));
+    let size = json!({"corner": [-0.5931276746102196, 8, -1.0], "length": 20, "width": 3.9999999995481015, "height": 12.0, "body_name": "B"});
+    run(&mut s, "solid.box", size);
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+    let (got, want) = (measured(&mut s).0, 3267.738916780);
+    assert!(rel(got, want) < 1e-6, "{got} against {want}");
+}

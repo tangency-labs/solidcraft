@@ -1657,18 +1657,20 @@ impl<'s> SurfaceIntersector<'s> {
         if !step_size.is_finite() || step_size <= 0.0 {
             return Ok(None);
         }
+        // the span as it is drawn (`flush_crv`)
+        let speed = span_speed(a, b);
         let uv_crv0 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::First),
-            a.uv_deriv(SrfIndex::First) * step_size,
+            a.uv_deriv(SrfIndex::First) * speed,
             b.uv_pos(SrfIndex::First),
-            b.uv_deriv(SrfIndex::First) * step_size,
+            b.uv_deriv(SrfIndex::First) * speed,
             2,
         );
         let uv_crv1 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::Second),
-            a.uv_deriv(SrfIndex::Second) * step_size,
+            a.uv_deriv(SrfIndex::Second) * speed,
             b.uv_pos(SrfIndex::Second),
-            b.uv_deriv(SrfIndex::Second) * step_size,
+            b.uv_deriv(SrfIndex::Second) * speed,
             2,
         );
         // Check that neither UV Hermite span excursions outside its domain before sampling.
@@ -1687,9 +1689,9 @@ impl<'s> SurfaceIntersector<'s> {
         }
         let crv_3d = HermiteCurve::new(
             a.crv_pos(),
-            a.crv_deriv() * step_size,
+            a.crv_deriv() * speed,
             b.crv_pos(),
-            b.crv_deriv() * step_size,
+            b.crv_deriv() * speed,
             3,
         );
         let tol_sq = self.this_approx_tol_3d * self.this_approx_tol_3d;
@@ -1716,7 +1718,7 @@ impl<'s> SurfaceIntersector<'s> {
                 max_dist_sq = dist_sq;
             }
         }
-        if !self.span_images_certified(k, a, b, step_size) {
+        if !self.span_images_certified(k, a, b, speed) {
             return Ok(None);
         }
         Ok(Some(sqrt(max_dist_sq)))
