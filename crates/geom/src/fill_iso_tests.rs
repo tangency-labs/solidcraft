@@ -415,6 +415,63 @@ fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
     }
 }
 
+/// The circle x² + y² = 20² lifted onto the cylinder x² + (z − R)² = R², as one closed cubic of
+/// Hermite spans (ends and end derivatives the curve's own), its knots tripled: forty even spans,
+/// four of them cut again 0.005 of a span from their start, as a fitted intersection curve's
+/// knots are uneven.
+fn hole_on_a_cylinder(radius: f64) -> IsoEdge {
+    let at = |a: f64| {
+        let (x, y) = (20.0 * a.det_cos(), 20.0 * a.det_sin());
+        let root = (radius * radius - x * x).sqrt();
+        (Vec3::new(x, y, radius - root), Vec3::new(-y, x, -x * y / root))
+    };
+    let h = std::f64::consts::TAU / 40.0;
+    let mut breaks: Vec<f64> = (0..=40).map(|i| f64::from(i) * h).chain((0..4).map(|q| (f64::from(q) * 10.0 + 5.005) * h)).collect();
+    breaks.sort_by(f64::total_cmp);
+    let mut points = vec![at(0.0).0];
+    let mut knots = vec![0.0; 4];
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ((p, dp), (q, dq)) = (at(a), at(b));
+        points.extend([p + dp * ((b - a) / 3.0), q - dq * ((b - a) / 3.0), q]);
+        knots.extend([b; 3]);
+    }
+    // The end knot once more, on the last break to the bit.
+    knots.extend(breaks.last().copied());
+    IsoEdge { degree: 3, knots, points, weights: None }
+}
+
+/// A round hole in a cylindrical sheet, filled G1 to the sheet, on an edge of many uneven knots:
+/// the control points only the fairing holds made the equations singular to rounding, and the
+/// patch was refused (#37152). R = (50² + 8²) / 16 = 160.25, a 100 wide arc rising 8. The hole's
+/// sag is R − √(R² − 20²) = 1.253: a flat cap would leave the cylinder by all of it, and the fill,
+/// tangent to the wall all round, stays within a tenth of it.
+#[test]
+fn a_g1_cap_of_a_hole_in_a_cylinder_on_many_knots_follows_the_wall() {
+    let radius = 160.25;
+    let edges = [hole_on_a_cylinder(radius)];
+    let wall = |p: Vec3| {
+        let normal = Vec3::new(p.x, 0.0, p.z - radius).normalized().unwrap();
+        let inward = Vec3::new(-p.x, -p.y, 0.0);
+        (normal, (inward - normal * inward.dot(normal)).normalized().unwrap())
+    };
+    let s = spec();
+    let fill = iso_fill(&edges, &mut beside_by(&edges, wall), &s).unwrap();
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
+    let sag = radius - (radius * radius - 400.0).sqrt();
+    for (k, p) in fill.patches.iter().enumerate() {
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let q = p.surface.eval(f64::from(i) / 20.0, f64::from(j) / 20.0).unwrap();
+                let off = (q.x.det_powi(2) + (q.z - radius).det_powi(2)).sqrt() - radius;
+                assert!(off.abs() < sag / 10.0, "patch {k} at ({i}, {j}): {off} off the cylinder");
+            }
+        }
+    }
+}
+
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {

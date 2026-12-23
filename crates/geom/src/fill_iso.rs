@@ -139,6 +139,10 @@ const STATIONS_PER_POINT: usize = 3;
 const MIN_STATIONS: usize = 12;
 /// Weight of the weak Hermite rows (in the tangent plane) against the G1 rows.
 const HERMITE_WEIGHT: f64 = 0.05;
+/// How much heavier the fairing is asked again, in turn, when the normal equations are singular
+/// to rounding: along an edge of many knots, the control points only the fairing holds are held so
+/// weakly that the factorisation finds no positive pivot.
+const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
 /// above one (each order's right-hand side reads the lower derivatives of the last solution).
 const ROUNDS_PER_ORDER: usize = 2;
@@ -1921,7 +1925,12 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let solved = least_squares(&quilt, &rows, &energy, regularization, origin)?;
+        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, regularization * k, origin);
+        // Only a solve that fails is weighted again: every other fill keeps its points.
+        let solved = match weighted(1.0) {
+            Ok(solved) => solved,
+            Err(first) => HEAVIER_FAIRING.iter().find_map(|k| weighted(*k).ok()).ok_or(first)?,
+        };
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
