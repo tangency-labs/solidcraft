@@ -13,8 +13,9 @@
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
 
-use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
+use solidcore::blend::round_into_wall::{end_points, plan, run_no_further, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::edge;
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -90,7 +91,9 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// edges are not found again without the walls, or the blend there is refused.
 ///
 /// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
-/// refused for no room.
+/// refused for no room. `square_runs`: the last answer to the refusal, with the open runs of
+/// walls all square to the face planned too; `None` where none is planned (the build without
+/// them was tried first).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -104,6 +107,7 @@ pub(super) fn blend_into_walls(
     options: BlendOptions,
     leaning_only: bool,
     split: SplitEnds,
+    square_runs: bool,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -135,9 +139,26 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let columns = plan(k, b, &picked, size)?;
+        let columns = plan(k, b, &picked, size, square_runs)?;
         if columns.is_empty() {
             return Ok(Ok(None));
+        }
+        // the last answer only where it plans an open run of square walls, which the first
+        // did not
+        if square_runs
+            && !columns
+                .iter()
+                .any(|c| !c.half_spaces.is_empty() && !c.leans())
+        {
+            return Ok(Ok(None));
+        }
+        // material given back in one face's column must not undo the blend of another's edge
+        if square_runs {
+            for column in &columns {
+                if column.holds_another(k, b, &picked, size)? {
+                    return Ok(Ok(None));
+                }
+            }
         }
         // (T-7242) a blend refused for no room on its face is built here only where a wall
         // leans over that face: a refusal beside walls square to it stands
@@ -151,19 +172,35 @@ pub(super) fn blend_into_walls(
                 None => return Ok(Ok(None)),
             }
         }
+        let ends = if square_runs {
+            Some(end_points(b, &picked)?)
+        } else {
+            None
+        };
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((columns, mids, expect))))
+        Ok(Ok::<_, Error>(Some((columns, mids, ends, expect))))
     })??;
-    let Some((columns, mids, expect)) = planned else {
+    let Some((columns, mids, ends, expect)) = planned else {
         return Ok(None);
     };
-    let built = match build(
-        &snapshot, &columns, &mids, expect, kind, size, options, split,
+    let ends = ends.as_deref();
+    let attempt = |columns: &[WallColumn]| match build(
+        &snapshot, columns, &mids, ends, expect, kind, size, options, split,
     ) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Ok(Some(built)) => Some(built),
-        Ok(None) | Err(_) => None,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(Some(built)) => Ok(Some(built)),
+        Ok(None) | Err(_) => Ok(None),
     };
+    let mut built = attempt(&columns)?;
+    // another opening within the columns' outlines (the next window, a thin wall away): once
+    // more with the outlines close beside the walls
+    if built.is_none() && square_runs && columns.iter().any(|c| c.beside.is_some()) {
+        let near: Vec<WallColumn> = columns
+            .iter()
+            .map(|c| c.drawn_in().unwrap_or_else(|| c.clone()))
+            .collect();
+        built = attempt(&near)?;
+    }
     // (T-7242) the open runs' columns are new: where they fail (a boolean or the blend on the
     // part without them), the closed loops' columns alone, as before them; the refusal stands
     // only where those refuse too
@@ -179,7 +216,7 @@ pub(super) fn blend_into_walls(
                 None
             } else {
                 build(
-                    &snapshot, &closed, &mids, expect, kind, size, options, split,
+                    &snapshot, &closed, &mids, ends, expect, kind, size, options, split,
                 )?
             }
         }
@@ -194,6 +231,64 @@ pub(super) fn blend_into_walls(
     Ok(Some(made))
 }
 
+/// Which run of joined edges each of `edges` of `body` (through `order`) is in, as the place in
+/// `edges` of the run's first, where a blend of `size` on them runs into an open run of walls
+/// square to its face and they are more than one run: a window's top and bottom edges. `None`
+/// where no such walls are planned, an edge is concave or not found, or all are one run.
+///
+/// Such edges are built a run at a time ([`super::square_walls`]): [`build`] gives a
+/// column's material back as it was before the blend, and the column of one run's walls holds
+/// the edges of another (the box below a window's ceiling holds its sill), whose blend the
+/// material given back would undo.
+///
+/// # Errors
+/// The kernel's errors reading the edges and planning the walls.
+pub(super) fn separate_square_runs(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+) -> Result<Option<Vec<usize>>> {
+    with_body("separate_square_runs", body, |k, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Ok(None)),
+            }
+        }
+        let mut ends = Vec::with_capacity(picked.len());
+        for &e in &picked {
+            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                return Ok(Ok(None));
+            }
+            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+        }
+        let mut run: Vec<usize> = (0..picked.len()).collect();
+        for (i, at) in ends.iter().enumerate() {
+            for (j, other) in ends.iter().enumerate().skip(i + 1) {
+                if !at.iter().flatten().any(|v| other.contains(&Some(*v))) {
+                    continue;
+                }
+                if let (Some(&a), Some(&c)) = (run.get(i), run.get(j)) {
+                    let (first, second) = (a.min(c), a.max(c));
+                    for r in run.iter_mut().filter(|r| **r == second) {
+                        *r = first;
+                    }
+                }
+            }
+        }
+        if run.iter().all(|&r| r == 0) {
+            return Ok(Ok(None));
+        }
+        let square = plan(k, b, &picked, size, true)?
+            .iter()
+            .any(|c| !c.half_spaces.is_empty() && !c.leans());
+        Ok(Ok::<_, Error>(square.then_some(run)))
+    })?
+}
+
 // whether the tests force the build with open runs' columns to fail, to check the fallback to
 // the closed loops' columns
 #[cfg(test)]
@@ -206,12 +301,15 @@ thread_local! {
 /// [`blend_into_walls`]'s steps for the planned `columns` on a copy of `snapshot`: the part
 /// without the walls, the blend there through the edges at `mids`, the walls given back. The
 /// body built and the faces the blend made, by index in its face list; `None` where a sweep
-/// or a boolean gives nothing, the edges are not found again or the blend there is refused.
+/// or a boolean gives nothing, the edges are not found again or the blend there is refused, or
+/// where an edge there runs on past `ends`, the picked edges' end points ([`run_no_further`];
+/// not asked where `None`).
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
     columns: &[WallColumn],
     mids: &[[f64; 3]],
+    ends: Option<&[Vec3]>,
     expect: crate::body::Expect,
     kind: Blend,
     size: f64,
@@ -351,6 +449,7 @@ fn build(
     let found = with_body("blend_into_walls", &without, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
+        let mut found = Vec::new();
         for m in mids {
             let through = solidcore::blend::past_opening::edges_through(
                 k,
@@ -365,8 +464,14 @@ fn build(
                 if let Some(i) = native.iter().position(|&n| n == e) {
                     if !at.contains(&i) {
                         at.push(i);
+                        found.push(e);
                     }
                 }
+            }
+        }
+        if let Some(ends) = ends {
+            if !run_no_further(b, &found, columns, ends)? {
+                return Ok(Ok(None));
             }
         }
         Ok(Ok(Some(at)))

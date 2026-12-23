@@ -1,0 +1,1 @@
+blend: a fillet that runs out onto a face inside a bend moves that face past where the sharp inside corner reaches the round on the outside of the bend, where the move was refused before
