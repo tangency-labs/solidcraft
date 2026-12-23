@@ -67,6 +67,28 @@ enum Section {
 }
 
 impl Section {
+    /// Whether both are the same line or circle within `tol`, the material on the same side: a
+    /// line's direction within the sine `slack`.
+    fn same(self, other: Self, tol: f64, slack: f64) -> bool {
+        match (self, other) {
+            (Self::Line { n: a, c: p }, Self::Line { n: b, c: q }) => {
+                dot(a, b) > 0.0 && cross(a, b).abs() <= slack && (p - q).abs() <= tol
+            }
+            (
+                Self::Circle { at, r, out },
+                Self::Circle {
+                    at: at2,
+                    r: r2,
+                    out: out2,
+                },
+            ) => {
+                let apart = sub(at, at2);
+                out * out2 > 0.0 && (r - r2).abs() <= tol && dot(apart, apart).sqrt() <= tol
+            }
+            _ => false,
+        }
+    }
+
     /// The section moved `d` into the material; `None` where a boss has shrunk to its axis.
     fn inset(self, d: f64, tol: f64) -> Option<Self> {
         match self {
@@ -387,21 +409,15 @@ pub(super) fn closes(
         if !matches!(hole, Section::Circle { .. }) {
             continue;
         }
-        for near in face_edges(b, f)? {
+        for (near, q, w) in round_wall(b, f, hole, &of, v, slack)? {
             if near == e {
                 continue;
             }
-            let Some((q, w)) = beyond(b, f, near, v, slack)? else {
-                continue;
-            };
             let Some(short) = of(w)? else { continue };
-            for next in face_edges(b, w)? {
+            for (next, r, n) in round_wall(b, w, short, &of, v, slack)? {
                 if next == near {
                     continue;
                 }
-                let Some((r, n)) = beyond(b, w, next, v, slack)? else {
-                    continue;
-                };
                 let Some(side) = of(n)? else { continue };
                 if Wall::new(short, [hole, side], [flat(q), flat(r)], parallel)
                     .is_some_and(|w| w.comes_back_out(d, tol))
@@ -412,6 +428,40 @@ pub(super) fn closes(
         }
     }
     Ok(true)
+}
+
+/// The edges along `v` round the whole wall that face `f`, of section `wall`, is part of, each
+/// with a point of it and the face beyond. One wall can be several faces: a round hole is cut in
+/// two along its seam where the seam is on the part of it that is left.
+fn round_wall(
+    b: &Brep,
+    f: FaceId,
+    wall: Section,
+    of: &impl Fn(FaceId) -> Result<Option<Section>>,
+    v: Vec3,
+    slack: f64,
+) -> Result<Vec<(EdgeId, Point3, FaceId)>> {
+    let tol = b.tolerance();
+    let mut faces = vec![f];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(&face) = faces.get(at) {
+        at += 1;
+        for e in face_edges(b, face)? {
+            let Some((q, other)) = beyond(b, face, e, v, slack)? else {
+                continue;
+            };
+            if faces.contains(&other) {
+                continue;
+            }
+            if of(other)?.is_some_and(|s| s.same(wall, tol, slack)) {
+                faces.push(other);
+            } else {
+                out.push((e, q, other));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A point of edge `e` of face `f` and the face across it, where the edge runs along `v`
