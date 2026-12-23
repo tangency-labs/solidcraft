@@ -2927,14 +2927,19 @@ fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Res
     let tol = far_tolerance(body.size(), reach);
     let mut on_the_body = false;
     for _ in 0..=PROBE_HALVINGS {
-        if let Ok(probe) = law_strip(body, at, angle, reach, face) {
-            on_the_body = false;
-            for f in 0..probe.face_count() {
-                on_the_body |= body.face_at(probe.point_inside_face(f)?, tol).is_some();
+        match law_strip(body, at, angle, reach, face) {
+            Ok(probe) => {
+                on_the_body = false;
+                for f in 0..probe.face_count() {
+                    on_the_body |= body.face_at(probe.point_inside_face(f)?, tol).is_some();
+                }
+                if !on_the_body {
+                    return Ok(());
+                }
             }
-            if !on_the_body {
-                return Ok(());
-            }
+            // Stopped, or a defect: no answer about the body.
+            Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+            Err(_) => {}
         }
         if reach / 2.0 < PROBE_CLEARANCE * tol {
             break;
