@@ -55,6 +55,19 @@
 //! An end on a surviving face can leave an edge on a rail neighbour's inset. The ordinary
 //! offset merge clips that end run along the intersection of the two surviving planes.
 //!
+//! **Strips between a reflex edge and a convex one** (solidcraft#37406). A side face one of
+//! whose rails is reflex and the other convex, such as the short flat between a taper and an
+//! end face, keeps its width under an inset only while the two corners' turns cancel. In the
+//! section across it, with `L` its width, `u` the unit direction across it from N1's rail to
+//! N2's and `n`, `n1`, `n2` the unit normals, the width of P' is
+//! `l(d) = L - d (u · n2 / (1 + n · n2) - u · n1 / (1 + n · n1))` (each term is the tangent of
+//! half the signed turn at that corner). Where the convex turn is the larger, l falls with d,
+//! and past `l = 0` the edge event is the same as a chamfer's: N1' and N2' are adjacent, and
+//! meet in a convex corner. Kept instead, P' runs backwards between them and the cavity passes
+//! the end face's inset in a pocket, leaving the wall thinner than asked, with no loop crossing
+//! to show it. A face beside such a strip that closes too is not handled here: the strip is
+//! then offset as any other.
+//!
 //! **Bands of revolution** (solidcraft#29963, solidcraft#32442). A plane square to an axis,
 //! a cylinder and a cone about it are the revolutions of lines of the half-plane `(r, z)`
 //! through the axis, `r` the distance from it and `z` the height along it, and inset by `d`
@@ -120,18 +133,23 @@ use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
 
 const OP: &str = "offset::eliminated_strip";
 
-/// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
-/// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
-/// are parallel or the value is not finite.
-fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
+/// A point of the line P ∩ `near`: P's origin moved within P onto `near`. `None` where the two
+/// planes are parallel.
+fn rail_point(p: Plane, near: Plane) -> Option<Point3> {
     let c = p.normal.dot(near.normal);
     let along = near.normal - p.normal * c;
     let across = 1.0 - c * c;
     if across.is_nan() || across <= 0.0 {
         return None;
     }
-    // a point of P ∩ `near`: P's origin moved within P onto `near`
-    let x = p.origin + along * (near.normal.dot(near.origin - p.origin) / across);
+    Some(p.origin + along * (near.normal.dot(near.origin - p.origin) / across))
+}
+
+/// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
+/// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
+/// are parallel or the value is not finite.
+fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
+    let x = rail_point(p, near)?;
     let value = far.normal.dot(x - far.origin);
     value.is_finite().then_some(value)
 }
@@ -168,6 +186,85 @@ fn plane_pair_closes(strip: Plane, n1: Plane, n2: Plane, d: f64, tol: f64, paral
         && rail_from(strip, n1, n2).is_some_and(|r| r < -tol)
         && rail_from(strip, n2, n1).is_some_and(|r| r < -tol)
         && ridge_outside(strip, n1, n2, d).is_some_and(|r| r <= tol)
+}
+
+/// Whether the inset by `d` leaves nothing between the rails of `strip` on `n1` and `n2`, one
+/// rail reflex and the other convex (the module notes, solidcraft#37406).
+fn mixed_strip_closes(strip: Plane, n1: Plane, n2: Plane, d: f64, tol: f64, parallel: f64) -> bool {
+    let n = strip.normal;
+    let cross = n1.normal.cross(n2.normal);
+    if n.dot(cross).abs() > gamma(64) || cross.length() <= parallel {
+        return false;
+    }
+    // exactly one rail lies outside the other neighbour: the corner at that neighbour is reflex
+    let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
+        return false;
+    };
+    if !((r1 < -tol && r2 > tol) || (r1 > tol && r2 < -tol)) {
+        return false;
+    }
+    let (Some(x1), Some(x2)) = (rail_point(strip, n1), rail_point(strip, n2)) else {
+        return false;
+    };
+    let (c1, c2) = (n.dot(n1.normal), n.dot(n2.normal));
+    if 1.0 + c1 <= parallel || 1.0 + c2 <= parallel {
+        return false;
+    }
+    let across = cross.cross(n);
+    let length = across.length();
+    if !(length.is_finite() && length > 0.0) {
+        return false;
+    }
+    let mut u = across * (1.0 / length);
+    let mut width = u.dot(x2 - x1);
+    if width < 0.0 {
+        u = u * -1.0;
+        width = -width;
+    }
+    let taken = d * (u.dot(n2.normal) / (1.0 + c2) - u.dot(n1.normal) / (1.0 + c1));
+    width > tol && width - taken <= tol
+}
+
+/// Whether face `f`, a neighbour of a strip, is itself a plane strip of four edges that the
+/// inset by `d` closes.
+fn closes_too(
+    b: &Brep,
+    f: FaceId,
+    d: f64,
+    tol: f64,
+    parallel: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(false);
+    };
+    let Some(strip) = plane(b, f)? else {
+        return Ok(false);
+    };
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3)] {
+        let (Some((_, f1)), Some((_, f2))) = (neighbour(b, f, ua)?, neighbour(b, f, ub)?) else {
+            continue;
+        };
+        if f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+            continue;
+        };
+        if plane_pair_closes(strip, n1, n2, d, tol, parallel)
+            || mixed_strip_closes(strip, n1, n2, d, tol, parallel)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn coords(p: Point3) -> [f64; 3] {
@@ -712,7 +809,11 @@ pub(super) fn rails(
             }
             continue;
         };
-        if plane_pair_closes(strip, n1, n2, d, tolerance, parallel)
+        let closes = plane_pair_closes(strip, n1, n2, d, tolerance, parallel)
+            || (mixed_strip_closes(strip, n1, n2, d, tolerance, parallel)
+                && !closes_too(b, f1, d, tolerance, parallel, unmoved)?
+                && !closes_too(b, f2, d, tolerance, parallel, unmoved)?);
+        if closes
             && !eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
             && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
         {
@@ -1859,8 +1960,8 @@ pub(super) fn band(
 #[cfg(test)]
 mod tests {
     use super::{
-        crossing_radius, linear_spline_ends, plane_value, position_box, rail_from, ridge_outside,
-        wedge_closes_in_box, within_plane, Plane,
+        crossing_radius, linear_spline_ends, mixed_strip_closes, plane_value, position_box,
+        rail_from, ridge_outside, wedge_closes_in_box, within_plane, Plane,
     };
     use crate::geom::extent1d::Extent1d;
     use crate::geom::extent3d::Extent3d;
@@ -1985,6 +2086,26 @@ mod tests {
         // and it reaches the inset at d = c / (1 - s)
         let closed = ridge_outside(strip, left, right, c / (1.0 - s)).unwrap();
         assert!(closed.abs() < 1e-12, "{closed}");
+    }
+
+    /// solidcraft#37406: a flat 1 wide, y = -4, between a 45 degree taper (a reflex corner at
+    /// x = 66) and a square end x = 67 (convex). Its inset narrows by t (tan 45° - tan 22.5°)
+    /// = t (2 - √2), so it closes at t = 1 / (2 - √2) = 1.707.
+    #[test]
+    fn a_flat_between_a_taper_and_an_end_closes_where_its_width_runs_out() {
+        let p = |origin: [f64; 3], normal: [f64; 3]| Plane {
+            origin: Point3::new(origin[0], origin[1], origin[2]),
+            normal: Vec3::new(normal[0], normal[1], normal[2]),
+        };
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let strip = p([66.0, -4.0, 0.0], [0.0, -1.0, 0.0]);
+        let taper = p([60.0, -10.0, 0.0], [s, -s, 0.0]);
+        let end = p([67.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        for (a, b) in [(taper, end), (end, taper)] {
+            assert!(!mixed_strip_closes(strip, a, b, 1.7, 1e-6, 1e-3));
+            assert!(mixed_strip_closes(strip, a, b, 1.71, 1e-6, 1e-3));
+            assert!(mixed_strip_closes(strip, a, b, 3.0, 1e-6, 1e-3));
+        }
     }
 
     /// A base between two flanks that lean towards each other is no chamfer of their wedge:

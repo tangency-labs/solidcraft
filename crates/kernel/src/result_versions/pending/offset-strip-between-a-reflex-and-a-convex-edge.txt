@@ -1,0 +1,1 @@
+offset: a side face whose offset closes to nothing between a reflex and a convex edge is left out, not turned back into a pocket in the wall (#37406)
