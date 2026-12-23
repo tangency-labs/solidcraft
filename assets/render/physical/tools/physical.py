@@ -187,7 +187,7 @@ def validate_data(data, source_data, binding, registry, root=ROOT):
         for r in seen.values():
             if r['qualifier']=='derived':check_derivation(r,seen)
         profiles[p['id']]=p
-    expected={'catalog':('docs/render-materials/materials.json',600),'surfaces':('assets/render/starter/materials/manifest.json',48)}
+    expected={'catalog':('docs/render-materials/materials.json',600),'surfaces':('assets/render/starter/materials/manifest.json',70)}
     authorities={}
     for key,(path,count) in expected.items():
         spec=binding.get('inputs',{}).get(key,{})
@@ -195,7 +195,7 @@ def validate_data(data, source_data, binding, registry, root=ROOT):
         require(spec.get('sha256')==sha(root/path),'catalog changed: explicit binding review required')
         authorities[key]=read(root/path)['items'];require(len(authorities[key])==count,'authority count mismatch')
     concepts={c['id']:c for c in authorities['catalog']}
-    require(len(binding.get('catalog',[]))==600 and len(binding.get('surfaces',[]))==48,'all concepts/surfaces need physical specifications')
+    require(len(binding.get('catalog',[]))==600 and len(binding.get('surfaces',[]))==70,'all concepts/surfaces need physical specifications')
     checked={}
     for b in binding['catalog']:
         id=b.get('catalog_id');require(id in concepts and id not in checked and b.get('name')==concepts[id]['name'],'invalid/duplicate concept binding')

@@ -231,7 +231,9 @@ fn projection_schema(_: &mut SchemaGenerator) -> Schema {
             },
             "variants": {"description": "The forms it can be used in.", "type": "array", "items": {"type": "string"}},
             "reason": {"description": "Why it is blocked or only a specification.", "type": "string"},
-            "omitted": {"description": "What the app leaves out of it.", "type": "array", "items": {"type": "string"}}
+            "omitted": {"description": "What the app leaves out of it.", "type": "array", "items": {"type": "string"}},
+            "surfaces": {"description": "For a material: the built-in surfaces (`SURF-*`) that realize it, which `render.library.surface.prepare` and `render.library.surface.bind` take.", "type": "array", "items": {"type": "string"}},
+            "starter_appearances": {"description": "For a surface: the starter appearances (`starter.*`) whose maps it is.", "type": "array", "items": {"type": "string"}}
         },
         "required": ["status"]
     })

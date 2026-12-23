@@ -11,8 +11,8 @@
   "collections": {
     "materials": {
       "manifest": "materials/manifest.json",
-      "count": 48,
-      "export_count": 240,
+      "count": 70,
+      "export_count": 350,
       "status": "authored_unbound"
     },
     "environments": {

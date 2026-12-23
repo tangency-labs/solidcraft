@@ -429,7 +429,7 @@ fn validate(root: &Path) -> Result<Report> {
         "unknown surface manifest",
     )?;
     require(
-        surfaces.items.len() == 48 && surfaces.source_path == format!("{PACK}/materials/source/recipes.json"),
+        surfaces.items.len() == 70 && surfaces.source_path == format!("{PACK}/materials/source/recipes.json"),
         "surface inventory/source mismatch",
     )?;
     pinned_source(root, &surfaces.source_path, &surfaces.source_sha256)?;
@@ -457,7 +457,7 @@ fn validate(root: &Path) -> Result<Report> {
         report.height_sources_verified_not_bound += 1;
         report.surfaces += 1;
         if (index + 1) % 12 == 0 {
-            eprintln!("Native material admission: {}/48", index + 1);
+            eprintln!("Native material admission: {}/70", index + 1);
         }
     }
     let environments: Environments = serde_json::from_slice(&read_bounded(root, &format!("{PACK}/environments/manifest.json"), 4 * 1024 * 1024)?)?;

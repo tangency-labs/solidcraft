@@ -102,7 +102,28 @@ pub(super) fn item(kind: &str, id: &str, command: &str) -> Result<&'static Value
         .ok_or_else(|| bad(command, format!("unknown {kind} resource {id}")))
 }
 
-fn projection(kind: &str, value: &Value) -> Value {
+/// What the app can do with a catalog's resource. `surfaces` is the surface catalog: a material
+/// concept that built-in surfaces realize names them, and a surface names the starter appearances
+/// whose maps it is.
+fn projection(kind: &str, value: &Value, surfaces: &[Value]) -> Value {
+    let mut projection = base_projection(kind, value);
+    let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
+    let linked: Vec<&str> = match kind {
+        "materials" => surfaces
+            .iter()
+            .filter(|s| s["catalog_ids"].as_array().is_some_and(|ids| ids.iter().any(|c| c.as_str() == Some(id))))
+            .filter_map(|s| s["id"].as_str())
+            .collect(),
+        "surfaces" => super::starter_surfaces::appearances_of(id).collect(),
+        _ => Vec::new(),
+    };
+    if !linked.is_empty() {
+        projection[if kind == "materials" { "surfaces" } else { "starter_appearances" }] = json!(linked);
+    }
+    projection
+}
+
+fn base_projection(kind: &str, value: &Value) -> Value {
     match kind {
         "native_scenes" => json!({"status":"native_composition","executor":"gpu-path","variants":["review_then_apply"],
             "preserves":["camera","materials","geometry","engineering_properties"],"requires_subject_and_explicit_replacement_consent":true}),
@@ -159,8 +180,9 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(command, "unknown availability filter"));
     }
     let query = input.query.to_lowercase();
+    let surfaces = catalog("surfaces", command)?;
     let matches = |v: &&Value| {
-        let state = projection(&input.kind, v);
+        let state = base_projection(&input.kind, v);
         let available = state["status"].as_str().unwrap_or("specification_only");
         let admitted = match input.availability.as_str() {
             "usable" => matches!(available, "implemented_pending_batch_validation" | "native_composition"),
@@ -198,7 +220,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
                 domains: listed.domains,
                 family: listed.family,
                 source_status: listed.status.or(listed.state),
-                projection: projection(&input.kind, v),
+                projection: projection(&input.kind, v, surfaces),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -285,7 +307,7 @@ pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
     let value = item(&input.kind, &input.id, command)?;
     let physical_references =
         if matches!(input.kind.as_str(), "materials" | "surfaces") { Some(super::physical_library::associations(&input.id)?) } else { None };
-    let projection = projection(&input.kind, value);
+    let projection = projection(&input.kind, value, catalog("surfaces", command)?);
     reply(
         command,
         LibraryResource {

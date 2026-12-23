@@ -2,8 +2,8 @@
   "schema": "solidcraft-authored-surface-manifest/1",
   "generator_version": "1.0.0",
   "source_path": "assets/render/starter/materials/source/recipes.json",
-  "source_sha256": "9cf322cf59852d5928194b76202de70456898dcb16b4120ff5f331cd0655bc8a",
-  "generator_sha256": "dd722fe3f2c6427da41fd1db5cf151097dcd7f12ff18de161fb295c8da6a27de",
+  "source_sha256": "fbf0b26d3ded4a162b1cf9fe368d380b139bedf65a7ccf076a22133b0934c828",
+  "generator_sha256": "eea5c0142030a5ebe2a921594a1bae65841f82a910b9065d4fbdc81f8d9b09fa",
   "license": "MIT OR Apache-2.0",
   "author": "Original SolidCraft contributor work",
   "source_inputs": "Original numerical fields; no external imagery, material library, or commercial-product output.",
@@ -1929,7 +1929,7 @@
         "repeat"
       ],
       "sample_locations": "pixel_centers",
-      "source_boundary_max_error": 2.6423307986078726e-14,
+      "source_boundary_max_error": 2.631228568361621e-14,
       "maps": {
         "base_color": {
           "path": "assets/render/starter/materials/exports/SURF-018/base_color.png",
@@ -5318,6 +5318,2496 @@
           "encoding": "linear_data",
           "minimum": 12256,
           "maximum": 50639,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-049",
+      "name": "Smooth-formwork concrete",
+      "catalog_ids": [
+        "MAT-091"
+      ],
+      "domains": [
+        "architecture",
+        "construction"
+      ],
+      "tile_mm": [
+        200,
+        200
+      ],
+      "height_span_mm": 2.0,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: surface voids 2 to 6.4 mm across, inside the 15 mm upper size ACI 347 gives for bug holes; faint aggregate cells 10 mm.",
+        "No cracks, form-tie holes, board marks, efflorescence or wet darkening."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 49170311,
+      "pattern": "concrete",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 8.881784197001252e-16,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-049/base_color.png",
+          "sha256": "7b5eb1d81cad82b52f9912ee4885f9e0242f72a1078065a9420a4fd6b88a19f6",
+          "decoded_sha256": "25ae49ba798cf3344d440a239b6e781a33b976f664be8d484e3ec7d3a1a309df",
+          "size_bytes": 106165,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 94,
+          "maximum": 124,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-049/normal_open_gl.png",
+          "sha256": "eba4cad66b2547ca95260d1a504ae90818415f316cca6ab3b4ed9fbdf8702730",
+          "decoded_sha256": "838abfd41f7d15b27aa7ff9f6eac5fa3500ac98be4444e5c89b03628d2f638b7",
+          "size_bytes": 188647,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 31,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-049/roughness.png",
+          "sha256": "960f783bc7ff7f286157834cad87ead4bb7f2d30c5ec292d62c711d64c0e58e5",
+          "decoded_sha256": "62207f56962b231a25f68e8314dc2de4d82ecef6bb2889c8fbffaab2142b1110",
+          "size_bytes": 37507,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 202,
+          "maximum": 230,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-049/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-049/height.png",
+          "sha256": "31a032c6177de614ce9b766a7ae7076f5f563ce548af34e867c27cbcf1559e33",
+          "decoded_sha256": "c31b87902e2c21ca782a53987cd48ff7891c395f8b21fc9a687f84906a6eadbb",
+          "size_bytes": 412279,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 5529,
+          "maximum": 49253,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-050",
+      "name": "Diamond knurl, 1.0 mm pitch, steel",
+      "catalog_ids": [
+        "MAT-268"
+      ],
+      "domains": [
+        "industrial",
+        "tooling",
+        "consumer"
+      ],
+      "tile_mm": [
+        36.95041722813605,
+        32
+      ],
+      "height_span_mm": 0.5,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: DIN 82 RGE form (points raised, 30 degree helix each way), pitch 1.0 mm from the DIN 403 series 0.5/0.6/0.8/1.0/1.2/1.6 mm; sharp 90 degree teeth, so depth is half the pitch.",
+        "Flat projection of a knurl that is normally rolled on a cylinder; no tracking error, double tracking or truncated crests."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 50283117,
+      "pattern": "knurl",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 7.105427357601002e-15,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-050/base_color.png",
+          "sha256": "84a1e4703df75bb62770be7cdbb69e20de77570264c472efd50112008c66140e",
+          "decoded_sha256": "b03ce586e70d83b7227eb36f78b981ad123dc7e76350da2884db452cab9c4e2c",
+          "size_bytes": 23639,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 177,
+          "maximum": 193,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-050/normal_open_gl.png",
+          "sha256": "c82852ef7d2ec7f4ef3aedf79c462f275589732505dbff523a8565ea925d3e3b",
+          "decoded_sha256": "c6855397e35028b25f1f565c72055044d9e36883434db401b99ee104b510090c",
+          "size_bytes": 4233,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 45,
+          "maximum": 249,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-050/roughness.png",
+          "sha256": "9b12ad469c255d5a7f9d22d1c10fa5bdcc4fd90459a4b899a414537075545f54",
+          "decoded_sha256": "c158dabfe588d41fed1dffd5c273d98350af329596452bec9e196c69345f0240",
+          "size_bytes": 1571,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 53,
+          "maximum": 97,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-050/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-050/height.png",
+          "sha256": "2f93bfdeb74f66eede0f2fdeceacfc51c63098694c7d6adcb2e2999d289b26e4",
+          "decoded_sha256": "53e04c6954a15086b176ecdeb8e9b57b1d6614b70db60c9683858ce4366ce9af",
+          "size_bytes": 3324,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 2048,
+          "maximum": 59391,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-051",
+      "name": "Steel chequer plate, mill scale",
+      "catalog_ids": [
+        "MAT-005",
+        "MAT-017"
+      ],
+      "domains": [
+        "industrial",
+        "construction",
+        "automotive"
+      ],
+      "tile_mm": [
+        216,
+        216
+      ],
+      "height_span_mm": 1.7857,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: lozenges 27 mm long and 9 mm wide on 27 mm centres, alternately at +45 and -45 degrees (a UK supplier's chequer plate data); raised 1.5 mm, inside the 1 to 2 mm SSAB and Ruukki give for patterned plate.",
+        "Hot-rolled oxide is a flat tint; no rust, wear polish on the lozenge tops, or paint."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 51399017,
+      "pattern": "chequer",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 6.661338147750939e-16,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-051/base_color.png",
+          "sha256": "f148726f24d9c2518147f31f7feb8984895aea7408e3f886156906450f4da410",
+          "decoded_sha256": "da93a5e2dc96878bdabd20e454b7ec4eb3fec429783e287f9f7ad4d4b9c8bdb5",
+          "size_bytes": 82266,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 81,
+          "maximum": 99,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-051/normal_open_gl.png",
+          "sha256": "2f6c62039e10efa3a1a58610f176fd13b23dc8a801209247e09f9c821f9ab7b5",
+          "decoded_sha256": "e4a01624d09b507b380d5695a9662056af122d1c3f3a81f3b3db55dde505fce4",
+          "size_bytes": 54848,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 21,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-051/roughness.png",
+          "sha256": "367f6779f9a423f64eac9e79b29d07b7a0463db618d95622a4945411ff48d624",
+          "decoded_sha256": "b1340b16bb8cbfece72e6b9d0ef9fcf7f1d6d078eefaff28bc3a8886695ff57e",
+          "size_bytes": 9426,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 118,
+          "maximum": 163,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-051/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-051/height.png",
+          "sha256": "fce522f0c6e1c470d8c357e4a6352645da254db1d44bd2e2699cdaf3ff2996cc",
+          "decoded_sha256": "b32945da568d2eb9787503685d6365597c45537df9307235cbae5877328f723a",
+          "size_bytes": 71515,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 4093,
+          "maximum": 61692,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-052",
+      "name": "Aluminium chequer plate",
+      "catalog_ids": [
+        "MAT-017"
+      ],
+      "domains": [
+        "industrial",
+        "automotive",
+        "transport"
+      ],
+      "tile_mm": [
+        216,
+        216
+      ],
+      "height_span_mm": 1.4286,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate, raised 1.2 mm; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
+        "No rolling streaks or scuffs on the raised lozenges."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 52413907,
+      "pattern": "chequer",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 7.771561172376096e-16,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-052/base_color.png",
+          "sha256": "380e02aedad8b525b4cd2744d930810043f85f22523dc2e91fd94a7f3a0a2da9",
+          "decoded_sha256": "d1ad9298a31eeb4a48976eec5ea76cc9cb6f3b7f56747973471e433180bf219d",
+          "size_bytes": 80315,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 200,
+          "maximum": 214,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-052/normal_open_gl.png",
+          "sha256": "f915411415c6c4f6d7056e855dfab416d56904cf3b72a01af02fec917bb76fca",
+          "decoded_sha256": "202a924e7e5b2e38d023d37c592f4f4ff7bb6b17ec4d6b5a028ccc7786b744df",
+          "size_bytes": 51754,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 28,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-052/roughness.png",
+          "sha256": "28dfd6e8344c1512ce89ced64fe25075289895ba42350a099a5b880173759bfe",
+          "decoded_sha256": "ae780359447b4c407f7f0c05d8c8fa53b857d6241196c7099431079acc3c7368",
+          "size_bytes": 9420,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 70,
+          "maximum": 124,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-052/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-052/height.png",
+          "sha256": "b411552ae7bbece5cf207eb1652418b553d664c4991e37674530b9cf12679fdb",
+          "decoded_sha256": "ca0cba7036f56dab2c2d06a9fe8c730bbe8584bf0829beece8857b844bd840a8",
+          "size_bytes": 40067,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 4005,
+          "maximum": 61671,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-053",
+      "name": "Pebble-grain leather, dark brown",
+      "catalog_ids": [
+        "MAT-138",
+        "MAT-140"
+      ],
+      "domains": [
+        "consumer",
+        "automotive",
+        "furniture"
+      ],
+      "tile_mm": [
+        60,
+        60
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: grain cells about 1.9 mm across (plain measurement of pebble-grain hide, 1 to 3 mm).",
+        "No hair pores at hide scale, stitching, edge paint or sheen from wear; no subsurface scattering."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 53557301,
+      "pattern": "leather",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 4.590772206825022e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-053/base_color.png",
+          "sha256": "2f286638829e9cf161ab905d5893339b3f8bdbc01a114384a8daf108e08badc8",
+          "decoded_sha256": "fe4653e5e1ec478c62d490dcd4590b83ea4750b903c9548e0636ac543a933ea9",
+          "size_bytes": 145219,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 28,
+          "maximum": 69,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-053/normal_open_gl.png",
+          "sha256": "30c358740b1c5728801a24bca6772a874f0341bc874fc29471ee99b77a56a227",
+          "decoded_sha256": "f6580c6b1623e54696e61cf7a4f3db6853a673be45496f4a67ef852078a9c442",
+          "size_bytes": 489999,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 55,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-053/roughness.png",
+          "sha256": "60b9c4c6ddcff8bff45c2df9b3bd8c73892d50b17e7dafd81d9030c475f1bca6",
+          "decoded_sha256": "847b0f4a45143d518d8d3068e2ababd5f44e8984a29ef5f315c0eb8b6254b373",
+          "size_bytes": 131659,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 133,
+          "maximum": 182,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-053/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-053/height.png",
+          "sha256": "22da4e23db205bbf6a28064c22dc53ecf6999e23d8b425deb21ae13933a94975",
+          "decoded_sha256": "51ab1c07445c36fd3d56574ae4864e5da733209e0fb4a7c2624a5512f2ec8016",
+          "size_bytes": 480573,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 6115,
+          "maximum": 58517,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-054",
+      "name": "Natural cotton canvas",
+      "catalog_ids": [
+        "MAT-133",
+        "MAT-131"
+      ],
+      "domains": [
+        "consumer",
+        "industrial",
+        "furniture"
+      ],
+      "tile_mm": [
+        40,
+        40
+      ],
+      "height_span_mm": 0.35,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: 15 yarns per centimetre each way, an assumed medium-weight plain-weave duck; not taken from a standard.",
+        "Closed relief only: no openings between yarns, loose fibres or fold creases."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 54611903,
+      "pattern": "canvas",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 5.595524044110789e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-054/base_color.png",
+          "sha256": "03f37a72bc33294f32231ce6c5785d071141302d522921e140e22f8d03963dfc",
+          "decoded_sha256": "6537ac58357212c4ec302a3288219f4a5ad84c60934954eae9bb046e1d7d443a",
+          "size_bytes": 152134,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 146,
+          "maximum": 199,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-054/normal_open_gl.png",
+          "sha256": "18813088f094b73facb696cfa94012af9ee0f6239838af3d97ad52abd1832612",
+          "decoded_sha256": "cb026ed5fd07ba3b6200bc0156bac4d0476c409f2242e4ecf1b535efb5baba36",
+          "size_bytes": 258514,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 24,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-054/roughness.png",
+          "sha256": "4cabbfb7900c6fa894e58bd0df465b4a489cb25bab0ec2d64ac9595713c0b2d1",
+          "decoded_sha256": "beab548f55e983e9e6d27268552faa1eea6ba2a7c6b647c0f7c043a5a90a7545",
+          "size_bytes": 38976,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 197,
+          "maximum": 218,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-054/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-054/height.png",
+          "sha256": "3b487bbd84cfe8a07eb4a6d013a4d8cb2ba3af413fc0016d8dad3eab829bf9ac",
+          "decoded_sha256": "c7da5c0e2c6baa37347bf77a972fdd2884d9a67a2b09d2d289a6ed8ed64bf89c",
+          "size_bytes": 231937,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 5828,
+          "maximum": 51814,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-055",
+      "name": "Oriented strand board face",
+      "catalog_ids": [
+        "MAT-122"
+      ],
+      "domains": [
+        "construction",
+        "furniture"
+      ],
+      "tile_mm": [
+        300,
+        300
+      ],
+      "height_span_mm": 0.4,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: strands 100 mm long and 20 mm wide, within the 75 to 150 mm by 15 to 25 mm reported for OSB (Natural Resources Canada; Mirski, BioResources), face strands within 20 degrees of the panel's long axis.",
+        "Rectangular strands with no torn ends or wax spots; no edge or cut-face appearance."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 55728113,
+      "pattern": "osb",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 2.708944180085382e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-055/base_color.png",
+          "sha256": "e08dff2b0d3b97814b4980c1b64f29b60859c518d3099db6e96f7fa596ada23e",
+          "decoded_sha256": "cff19b1122633a965d1dabb92130574a94dea828b980e04b4b2f8365132decfe",
+          "size_bytes": 281845,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 82,
+          "maximum": 206,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-055/normal_open_gl.png",
+          "sha256": "d3f22c6ea0d6f0218a82941a40adb56fc364a4c03ee4039c37cc9b0cc8d708ee",
+          "decoded_sha256": "ced0fac97609ec9f7fb0bca2ed7dd526ee07714f38b247ce68612ee9a0ab3f9c",
+          "size_bytes": 247689,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 97,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-055/roughness.png",
+          "sha256": "583077aa35abed4bfb28a4db60e2c32e7d990fb76967d0eb3310178dec42a1dc",
+          "decoded_sha256": "0869c649204038a2ced9da3b47be845e7575ebe42a3f76d086ed5e52437b6cbb",
+          "size_bytes": 80179,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 173,
+          "maximum": 205,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-055/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-055/height.png",
+          "sha256": "ceb121c185340fe825645e3593884dcfa9fb977a0d149e517ca1d32a3fbbb2ff",
+          "decoded_sha256": "f0118858afa4b21901708e091ce398a7dc101e000b9554acca1b508f0258a688",
+          "size_bytes": 469764,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 8286,
+          "maximum": 59276,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-056",
+      "name": "Particleboard (chipboard) face, raw",
+      "catalog_ids": [
+        "MAT-124"
+      ],
+      "domains": [
+        "construction",
+        "furniture"
+      ],
+      "tile_mm": [
+        80,
+        80
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: surface particles 10 x 2.5 mm, an assumed fine face-layer size; not taken from a standard.",
+        "Rectangular particles only; no fines, sanding marks or edge structure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 56810227,
+      "pattern": "particles",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 6.694644838489694e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-056/base_color.png",
+          "sha256": "5b4dab590c3a1f0c79a29c931ef034a5586209cfcf77fe8faa49be0ff8b49e3b",
+          "decoded_sha256": "a1331d8738748fb29cf50f7fcc66ee22f40be2c5cf47c26f1325cc68d2b178ff",
+          "size_bytes": 244536,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 100,
+          "maximum": 203,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-056/normal_open_gl.png",
+          "sha256": "af26744b543a2700ee55a2dc114f7ede050831968f69fb68162e064a775577b2",
+          "decoded_sha256": "e21dc2dad88062cb0adca451644aa36342edf66c882d0b1ee4ce7e1888633187",
+          "size_bytes": 350751,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 64,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-056/roughness.png",
+          "sha256": "9318d45157abb9aedcb499fd31336edea99df4447fb0f3740da0c18559d25fc0",
+          "decoded_sha256": "f3b59aef73e1e14780b34f2569f95bdcb1a1909ea4d6d9d444669a9a63c5fc2d",
+          "size_bytes": 78332,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 193,
+          "maximum": 216,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-056/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-056/height.png",
+          "sha256": "fbf29f559fb104ca70ce95a21730ccef52a45081edad53acb16cb12f02314734",
+          "decoded_sha256": "e89a493993a4c0294c0dcc81f7cddcc56a9779abda12c881bd92d0c0c2ab68c3",
+          "size_bytes": 467167,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 8140,
+          "maximum": 58925,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-057",
+      "name": "White melamine-faced board",
+      "catalog_ids": [
+        "MAT-125"
+      ],
+      "domains": [
+        "furniture",
+        "consumer"
+      ],
+      "tile_mm": [
+        100,
+        100
+      ],
+      "height_span_mm": 0.02,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Smooth decor-paper finish; no woodgrain decor, edge banding or chipped edge."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 57923351,
+      "pattern": "polymer",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 3.1086244689504383e-15,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-057/base_color.png",
+          "sha256": "1c0ebce1c292ecef90907f5b0279bdd1c66c503056e60b67eb0337b82f683e1c",
+          "decoded_sha256": "12d49d9e96f7cd26fe3725d52f5e2c6c773b1a5f3aa842685c42613a0198c673",
+          "size_bytes": 32110,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 223,
+          "maximum": 227,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-057/normal_open_gl.png",
+          "sha256": "1b864f3822c5dbbee604c1cadc5f7416d085601fcd57cd984d4b289d9b2d0864",
+          "decoded_sha256": "7a37e21a2b473f80fe04c53ed01b8f162222ac8ad8f7f4c63efba4859933e4bb",
+          "size_bytes": 37951,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 127,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-057/roughness.png",
+          "sha256": "6495b69cc0d5bf7b1f735b502ae5bb79f05b5fce4e8b7302dfe8d3fdaaa03ecd",
+          "decoded_sha256": "5425f31f197b90318d7dd44a6af20947ef050bc3aec52b04c9ebfe0114e8f4ff",
+          "size_bytes": 53009,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 77,
+          "maximum": 95,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-057/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-057/height.png",
+          "sha256": "12774ca2835cc85ec4d439cd2026642f79570112fd7e4cd6f2df9d903f6c4a4e",
+          "decoded_sha256": "db9de5585921ed69f3f34c454b6f723bc61a0ba93bbc68cb1125b167788c106b",
+          "size_bytes": 453256,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 12378,
+          "maximum": 49536,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-058",
+      "name": "Glass-fibre chopped strand mat laminate",
+      "catalog_ids": [
+        "MAT-156"
+      ],
+      "domains": [
+        "marine",
+        "automotive",
+        "industrial"
+      ],
+      "tile_mm": [
+        200,
+        200
+      ],
+      "height_span_mm": 0.2,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: strands chopped to 50 mm, the length commercial chopped strand mats state; bundles 3.1 mm wide.",
+        "Opaque surrogate: no translucency, light transport through the resin or air bubbles."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 58104721,
+      "pattern": "particles",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 3.3861802251067274e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-058/base_color.png",
+          "sha256": "fdbdfb05184582efefa221d6c9bf18465bcf8ac4a2a04f2ab2eb3bd401903fb0",
+          "decoded_sha256": "9d9ed5d1582bc2d588a0152fe012afe0c4631c325a6326e10fd5051861ecad70",
+          "size_bytes": 364902,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 164,
+          "maximum": 226,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-058/normal_open_gl.png",
+          "sha256": "9012bdee80af409cd68ab21bb954e53fbfaa6e4cb34c461c646b0852851f004c",
+          "decoded_sha256": "3e9264fbe283e92bed9ef665ffa1d215bb979129e5ec72c7ff8d72cfe0f8a5be",
+          "size_bytes": 311863,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 104,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-058/roughness.png",
+          "sha256": "ab0d2710ba9660a113281fbbc357cf0f1ad8b1cd9d084df072f830af2c1aaa1f",
+          "decoded_sha256": "7bf31cb1bca1ffb9efe00ae46445b316edb1c79186578fcb670dfdf12901f4ff",
+          "size_bytes": 119130,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 92,
+          "maximum": 123,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-058/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-058/height.png",
+          "sha256": "43a40fed60e85cb07d246777638b26d493cd7cc92dda4aff6a878951839a34f2",
+          "decoded_sha256": "8e15506f246260b15e7131a545ca4b8324f0c7bf58a9676ee211318520653e20",
+          "size_bytes": 495501,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 8015,
+          "maximum": 58958,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-059",
+      "name": "Red anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics",
+        "automotive"
+      ],
+      "tile_mm": [
+        100,
+        100
+      ],
+      "height_span_mm": 0.02,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour.",
+        "Surface direction is encoded in height/normal data; true anisotropic BRDF parameters remain an explicit renderer integration task."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 59200303,
+      "pattern": "brushed",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 2.6645352591003757e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-059/base_color.png",
+          "sha256": "92b5b53043afe6108ee1d3cf641d162040a29dc5057a005d434d52879c5d3167",
+          "decoded_sha256": "881ae330edeb48abca85fc35d8b464f42c8243fe33bd42d8b028e8fc2b621a9a",
+          "size_bytes": 42739,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 47,
+          "maximum": 167,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-059/normal_open_gl.png",
+          "sha256": "1c31623868a6baf4223cf394271577c2079744392137e99699de1ca8b62ecd64",
+          "decoded_sha256": "8ddf176517d27563fc00b3841b98e407b39725ec5482263953fa52e06f1d4d38",
+          "size_bytes": 27847,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 124,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-059/roughness.png",
+          "sha256": "9926775a57018cd432fbbee8ff96022aa0f5735ea6d571752023f8722fd2468f",
+          "decoded_sha256": "58cda7d286ad9cb9ad3eb2721d33962446e98e7e1faec8c7227821116ae38728",
+          "size_bytes": 35952,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 72,
+          "maximum": 102,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-059/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-059/height.png",
+          "sha256": "01328d14cf1424556c2b0d278de84e121684f3c13c2c7ae4e3654dcff4121101",
+          "decoded_sha256": "88c35f25103164c583a24edda57dd8c546a9b2f3276ce16b0be4f06f18a87200",
+          "size_bytes": 409726,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 9214,
+          "maximum": 57100,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-060",
+      "name": "Blue anodised aluminium, bead-blasted",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics",
+        "aerospace"
+      ],
+      "tile_mm": [
+        80,
+        80
+      ],
+      "height_span_mm": 0.08,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 60311401,
+      "pattern": "grain",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 3.774758283725532e-15,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-060/base_color.png",
+          "sha256": "19a1d775fc0b7011416211f71dfdb1bd07c69e68d4dc36be7bc5d2c8f990e0a9",
+          "decoded_sha256": "64e663d94dd855de0181c1b42163e6cc83e1fac074fb35904fb4ce03336fe2ac",
+          "size_bytes": 54815,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 45,
+          "maximum": 162,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-060/normal_open_gl.png",
+          "sha256": "36a88c43a6be8950827d0c839ebea74b48fb7515cef10d14b90314d160627817",
+          "decoded_sha256": "b57f7a01a47b62586f658bc45596d114fffe3b0642b1a6db617ce342681cfe32",
+          "size_bytes": 95640,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 123,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-060/roughness.png",
+          "sha256": "f89034590c404507ffe3fc535c1c4ec8ff55ae2b9de55716d47f0981d725ac9d",
+          "decoded_sha256": "f1ea0f6543c8463d31b9ce828b0e937b4395ab2e7b1499880fbd9ab60b934607",
+          "size_bytes": 67384,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 108,
+          "maximum": 136,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-060/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-060/height.png",
+          "sha256": "6c8281ed5eb2b3b58e14ea86eaf862022d59c94601f9f8e71466b21b0a7ec164",
+          "decoded_sha256": "760e06be3737d99e7a7e50757fdca67cf7b6c56854204697e602f629561de00f",
+          "size_bytes": 455726,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 14395,
+          "maximum": 50605,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-061",
+      "name": "Gold anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics"
+      ],
+      "tile_mm": [
+        100,
+        100
+      ],
+      "height_span_mm": 0.02,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour.",
+        "Surface direction is encoded in height/normal data; true anisotropic BRDF parameters remain an explicit renderer integration task."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 61422509,
+      "pattern": "brushed",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 2.631228568361621e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-061/base_color.png",
+          "sha256": "b418d3de137083517277d9297acadd6478b2957ebc06b7595afe697a8a704cfd",
+          "decoded_sha256": "55e5121ceda3587f0ffc73044509523d50c0ff504f69a6860140aa5da35fbf49",
+          "size_bytes": 53753,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 99,
+          "maximum": 200,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-061/normal_open_gl.png",
+          "sha256": "e25e7a275cb66e3d18ce2f009349ff51911022c8ef2337886b67677349d34bfd",
+          "decoded_sha256": "3281f1d4f30f32b9be880e4ac8b1ee231170cf964b61230c4184a84e2a8d241c",
+          "size_bytes": 54550,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 124,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-061/roughness.png",
+          "sha256": "833529e91cbb28a6f819aad40182cc8c06d7a21e484e85f32a71c3b671d048a3",
+          "decoded_sha256": "3c31a9b05cb14d3cd177103e5aa19f19a1c72fdfecf649fc9c27be4bfd531d0d",
+          "size_bytes": 36088,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 67,
+          "maximum": 96,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-061/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-061/height.png",
+          "sha256": "142762e5007a6c8077467029c9516c4e3d5b5cbf665458a82426f7d02b780069",
+          "decoded_sha256": "3ff05202d40a251fdd3cb913b7ae2ddd36c1b70a8938ccf3f0f4e50740c7516b",
+          "size_bytes": 411851,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 9090,
+          "maximum": 56214,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-062",
+      "name": "Sand-cast grey iron, as cast",
+      "catalog_ids": [
+        "MAT-009",
+        "MAT-018"
+      ],
+      "domains": [
+        "industrial",
+        "automotive"
+      ],
+      "tile_mm": [
+        25.6,
+        25.6
+      ],
+      "height_span_mm": 0.5,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: dimples left by sand grains about 0.4 mm across (a coarse foundry sand, AFS grain fineness near 40); relief depth 0.15 mm.",
+        "No parting line, gate stubs, fins, rust or machined lands."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 62533617,
+      "pattern": "sand_cast",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 6.106226635438361e-16,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-062/base_color.png",
+          "sha256": "da2f2b1f79588c6db2011571fa6500e81c21419e51877f0287885c7a64520fc3",
+          "decoded_sha256": "9baa36c9be8a079a99609b39715a2e75ea84a254336c60b9d5a49b501153cc79",
+          "size_bytes": 149568,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 95,
+          "maximum": 112,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-062/normal_open_gl.png",
+          "sha256": "2628477d09e18fa3d98ac006fc4d6ac7b19bfcf64e5fc1e16f63089c4f7bde36",
+          "decoded_sha256": "03b1a7d0cd26b878d291d26b67d8321f4342b00b05afea324ed7e1a28c2f1b0a",
+          "size_bytes": 558442,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 24,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-062/roughness.png",
+          "sha256": "4d6b62dad06300d202b389403e3b28442b16f72deea5ebf2b4186584c0f33775",
+          "decoded_sha256": "36468e31b6da68040bbf947e92910027984e2b5355a76d7e4b199614095b7d7c",
+          "size_bytes": 88808,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 197,
+          "maximum": 218,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-062/metallic.png",
+          "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
+          "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
+          "size_bytes": 919,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 255,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-062/height.png",
+          "sha256": "903f2195dfd0f6918f429b6724fc25526c0d1858a79ee0516af3c296c01cf960",
+          "decoded_sha256": "0dee870cc683ee5403559e7ad9447b14462083a8713e37db0d1ed8421e12b22d",
+          "size_bytes": 466383,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 13157,
+          "maximum": 47263,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-063",
+      "name": "Honey oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        120,
+        240
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.oak-honey: its repeat 120 x 240 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63000101,
+      "pattern": "flat_sawn_ring_porous",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 2.481348460037225e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-063/base_color.png",
+          "sha256": "d4354c8c078f2499d9471df09016e06b607910bb402a974be2cd293d47a5792e",
+          "decoded_sha256": "2cb782bb243f5defd450ce2963fb096c4a5e93359928d801873a62166f05e687",
+          "size_bytes": 161629,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 71,
+          "maximum": 201,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-063/normal_open_gl.png",
+          "sha256": "a437d0d06a9fbf7146958bca0a5f6fb30a60b665e5b05bd1e77df0d576839099",
+          "decoded_sha256": "adf111fe1d5ab26350f4e3be5560a8f358ae3e3e64965661505d0184d53ecc7c",
+          "size_bytes": 117564,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 113,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-063/roughness.png",
+          "sha256": "a071777bd5a5275e23c8a67dd906c3a073f52a8d8351f32bb9dd6f04aa2f3d72",
+          "decoded_sha256": "905e36a61d67d970c74d4b6e56fc3706dfedaf9241876772f38c029aea6dfc74",
+          "size_bytes": 36211,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 159,
+          "maximum": 169,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-063/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-063/height.png",
+          "sha256": "e0700791e29feab7012bdffbcacdf43e2d964cd81df570b71b529eeb8fcee7fe",
+          "decoded_sha256": "0056bb4e590451f4e860dfb8b94103435a518826bde8f30ca6446c98ac066b27",
+          "size_bytes": 282358,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 26588,
+          "maximum": 42255,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-064",
+      "name": "Smoked oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        120,
+        240
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.oak-smoked: its repeat 120 x 240 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63001114,
+      "pattern": "flat_sawn_ring_porous",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 1.0663692151524629e-13,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-064/base_color.png",
+          "sha256": "a7eec7dcd3e1209ff300b28e4a40e779c1e0e4588c9d9f16a36b9d4d2b30699c",
+          "decoded_sha256": "53fd9765f1a37f467ddccf702b40637e1ebd8de648b46ee739c2c11af00f5069",
+          "size_bytes": 128283,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 43,
+          "maximum": 96,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-064/normal_open_gl.png",
+          "sha256": "4c35c4c88199ab4c3ad3c0170856128a41980e22ca588411507cb217cd9cb387",
+          "decoded_sha256": "769aa4b5ec1e8d584e6f1e3b0512bba79288ca212b809245ca1a3fc53f295fe5",
+          "size_bytes": 112911,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 113,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-064/roughness.png",
+          "sha256": "99616fc1ff724e2a562e41507e56cb04e8666e746306ca92ab5159d402af51fe",
+          "decoded_sha256": "8467bff22a5384135287b185d443da37f450f5a8b4bb495993c458af23e3eb95",
+          "size_bytes": 37442,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 169,
+          "maximum": 179,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-064/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-064/height.png",
+          "sha256": "8d9c30c2ffe04affd68847ebf43435e49eea8cd6a7e8907106730abbc1156c2e",
+          "decoded_sha256": "80c0e0badefc794c016124cb887586b90e6fd395f2f3cf27b544e0734fd2298f",
+          "size_bytes": 274302,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 26416,
+          "maximum": 41723,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-065",
+      "name": "Dark walnut grain",
+      "catalog_ids": [
+        "MAT-113"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        100,
+        220
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.walnut-dark: its repeat 100 x 220 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63002127,
+      "pattern": "flat_sawn",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 2.0816681711721685e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-065/base_color.png",
+          "sha256": "df7a204528a2056b41b49a81f4231e8fc10778274e8c62528ba61fa4bb55169e",
+          "decoded_sha256": "f4d1ff2012f6e50fec1c303585ce9eae3c21841e53f09ac0c543bf9cf7f5a215",
+          "size_bytes": 106863,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 33,
+          "maximum": 105,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-065/normal_open_gl.png",
+          "sha256": "0b631fa10a11b1c21e67e8a02b1247b17cbf4b1451851620081b6a86c6043e7f",
+          "decoded_sha256": "e9ffecf61a50f4926ec98d94cbc9d5753a60b0ed293fcc759519ac7f86cd06bd",
+          "size_bytes": 71427,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 122,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-065/roughness.png",
+          "sha256": "9c3f3de0285614c1f380c57f4b0b6a89b2c25c6f1f777a23d5ecf5525a9c9b7e",
+          "decoded_sha256": "e002100f0e504e029534d9eaaeda5d8f3a5ec26426c0a971757e5f5fd4b8ebb6",
+          "size_bytes": 22877,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 155,
+          "maximum": 159,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-065/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-065/height.png",
+          "sha256": "60c57a85fa1d609c55f8ec5c3531e48ed9b369aa7230077c512113147e87a0b6",
+          "decoded_sha256": "f808fd72041ff9cd62add734141c6ba5eb0cae4e811ae409fdf17cdb2cdbe3fa",
+          "size_bytes": 222627,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 35787,
+          "maximum": 42185,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-066",
+      "name": "Light maple grain",
+      "catalog_ids": [
+        "MAT-115"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        100,
+        200
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.maple-light: its repeat 100 x 200 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 2.5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63003140,
+      "pattern": "flat_sawn",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 1.6608936448392342e-13,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-066/base_color.png",
+          "sha256": "b434a82ecf5d30ce309b177748e9877dc2a93542f86d3cb7ab49db7b84da7313",
+          "decoded_sha256": "5f71215bdb3cd1824c97c07482e77aeac563842d696ebc5332e3aa02425565b4",
+          "size_bytes": 154966,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 115,
+          "maximum": 232,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-066/normal_open_gl.png",
+          "sha256": "71a3b94e66d1ad275095951b477caf05e88e0ba76364e1d4fd3d8e92837a4e6a",
+          "decoded_sha256": "edcfdb22df38f0d76098cdd4a2719c2f4274c6edb4968f9a4e0e53f13984b22b",
+          "size_bytes": 74923,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 122,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-066/roughness.png",
+          "sha256": "38ef1ff2cc7c8afcbfd9ec7c7ba7ae9fd652fc30008e0a46461865e7d443a1ff",
+          "decoded_sha256": "49c526c1a5ce31303ffc2046b73fd10bce18a24a604576c82645aaec93aa0478",
+          "size_bytes": 21260,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 147,
+          "maximum": 151,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-066/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-066/height.png",
+          "sha256": "15977475412272b95d10f97080582be490093c723cbf64319af6c90ecd562bd4",
+          "decoded_sha256": "dc1c73ea4d92972dbd7eaea4f21f77ff49aa96b1defc7ba8640a611fe249a1d7",
+          "size_bytes": 254006,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 35857,
+          "maximum": 41793,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-067",
+      "name": "Warm cherry grain",
+      "catalog_ids": [
+        "MAT-403"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        110,
+        220
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.cherry-warm: its repeat 110 x 220 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 3.9 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63004153,
+      "pattern": "flat_sawn",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 1.609823385706477e-13,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-067/base_color.png",
+          "sha256": "ba12bdc4af92db888ca7fee5ee1c654276b850633b674aa8f5a15edee3333e3b",
+          "decoded_sha256": "142afa6f35a08fe9c484ef76a8e394a7bc7e5b18cb3e26ed9453881712f2de3b",
+          "size_bytes": 129782,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 51,
+          "maximum": 173,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-067/normal_open_gl.png",
+          "sha256": "e1627ca5285a3f4d597752e908002dea3bd578ec0a2c1a6d28599cf5531abbcb",
+          "decoded_sha256": "8061afe249180839eaf024afa5145673936428fb66adb834875b949403bcd04c",
+          "size_bytes": 78323,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 122,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-067/roughness.png",
+          "sha256": "4b48ad14a3b2229d685baf90d63b83ced218e0d536f981385ac7cc3f542ffa4b",
+          "decoded_sha256": "4e81d777d79c196eade6fc821ce02ceabe9fa6c5778f2ea1932ea1ec4fcf8f87",
+          "size_bytes": 23807,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 150,
+          "maximum": 154,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-067/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-067/height.png",
+          "sha256": "343339547cab73ef3b041255e8650f3fbb0cfe6864a5d0ba5ad39c7145267be1",
+          "decoded_sha256": "dac193499b0ca08ca4514126e9984ddb037f35d35d481ad37557e82afd8e080a",
+          "size_bytes": 241324,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 35772,
+          "maximum": 42045,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-068",
+      "name": "Pale ash grain",
+      "catalog_ids": [
+        "MAT-401"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        120,
+        260
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.ash-pale: its repeat 120 x 260 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 6 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63005166,
+      "pattern": "flat_sawn_ring_porous",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 5.595524044110789e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-068/base_color.png",
+          "sha256": "5210ef9f4458d1ab9160ff71a0f2f75970b483e10259af6288fadbf126da3e12",
+          "decoded_sha256": "33b42f3ae87c1c211148e1e65ee227767b636a674f1f633024e0ffb1cd406865",
+          "size_bytes": 168896,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 120,
+          "maximum": 219,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-068/normal_open_gl.png",
+          "sha256": "38d6ee7c9ed673f83fed3f0f445cba7ed2fee127f431d586000dea915ca0ed32",
+          "decoded_sha256": "41e01f8683aa40e841d6bd51aa739e1c5d2f768fefaef2a600d5ba1b1092a204",
+          "size_bytes": 127964,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 113,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-068/roughness.png",
+          "sha256": "646e9ec7f51bd598c2b9035d8d0ea9b68fdd4bb5fad4b4dd3e07b926491a454e",
+          "decoded_sha256": "f38a3a04f1ff320ccb3399efed1001741109fc56fe7c01d5685ecd10c3d44133",
+          "size_bytes": 39325,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 175,
+          "maximum": 184,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-068/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-068/height.png",
+          "sha256": "aa2fc88b74d6b9bc3afa7c89f528646bb4f04bb4c3a5c10353493d99959e03af",
+          "decoded_sha256": "201a4ec4861fb23b7e64f466062a571ee91e4ff23afd69aa2e644a005ecc4aa9",
+          "size_bytes": 253284,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 26703,
+          "maximum": 41679,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-069",
+      "name": "Cream birch grain",
+      "catalog_ids": [
+        "MAT-117"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        100,
+        200
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.birch-cream: its repeat 100 x 200 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 3.1 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63006179,
+      "pattern": "flat_sawn",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 7.505107646466058e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-069/base_color.png",
+          "sha256": "ee2f614e20899040a4aab4c492e8a3f8f5a81b34c55ff08622b2fccf8ff1da8f",
+          "decoded_sha256": "31be0c524ee7faabf23d9d0f53e98cc62c19e57c91064d87e428bce69cad7823",
+          "size_bytes": 156321,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 134,
+          "maximum": 241,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-069/normal_open_gl.png",
+          "sha256": "83591221fadf041c18df573ab2418ddac111b01b1decd4f1a8a1334f5af69a25",
+          "decoded_sha256": "9ed955ab7ca1c53a955a9565342b40eed545f2598f411b7736a575759e61f423",
+          "size_bytes": 76994,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 122,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-069/roughness.png",
+          "sha256": "42480cdde494c24515cba7881ccd6a9065389a91844be36fae7e25326c16480f",
+          "decoded_sha256": "00dc4da04842b1ba70b7c6077e8094298cc0dbd4232bae82f9dd3aa825870817",
+          "size_bytes": 24640,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 163,
+          "maximum": 166,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-069/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-069/height.png",
+          "sha256": "bc045f5f577dea66ba9ae731659bcd4f9fc40abde544ca29be810a9e14c7b408",
+          "decoded_sha256": "47892eb4175485e16ef113ca84dcb37f81fa0210efd9ede98ef2b84bdbce2a8b",
+          "size_bytes": 236794,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 36161,
+          "maximum": 42038,
+          "consumer": "authoring_only_requires_explicit_height_adapter"
+        }
+      }
+    },
+    {
+      "id": "SURF-070",
+      "name": "Golden teak grain",
+      "catalog_ids": [
+        "MAT-118"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "tile_mm": [
+        110,
+        250
+      ],
+      "height_span_mm": 0.25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.teak-golden: its repeat 110 x 250 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ],
+      "resource_version": "1.0.0",
+      "authoring_status": "authored",
+      "runtime_status": "unbound",
+      "appearance_fidelity": "illustrative_approximation",
+      "seed": 63007192,
+      "pattern": "flat_sawn",
+      "ambient_occlusion": {
+        "constant": 1.0,
+        "reason": "No invented cavity occlusion or baked lighting."
+      },
+      "height_zero": 0.5,
+      "normal_convention": "OpenGL +Y, +U right, +V image-up; renormalize after sampling",
+      "repeat": [
+        "repeat",
+        "repeat"
+      ],
+      "sample_locations": "pixel_centers",
+      "source_boundary_max_error": 6.750155989720952e-14,
+      "maps": {
+        "base_color": {
+          "path": "assets/render/starter/materials/exports/SURF-070/base_color.png",
+          "sha256": "3841a26a0d7fcfc42be055f42d0eb001abf278869df5e8b809de46db41439fe2",
+          "decoded_sha256": "43abca24b357fad7338b03fa159adad5152ead2bb5f2f316f654ac0f062482db",
+          "size_bytes": 128742,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "srgb",
+          "minimum": 52,
+          "maximum": 175,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "normal_open_gl": {
+          "path": "assets/render/starter/materials/exports/SURF-070/normal_open_gl.png",
+          "sha256": "d3a4c584defd2d87869be17990e99072c3946782400055f8ba391b618befc863",
+          "decoded_sha256": "c6f910a26efc152076a4e07723df5d1f9b96cf29df44e361885d0efb3edf255b",
+          "size_bytes": 69742,
+          "width": 512,
+          "height": 512,
+          "channels": 3,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 123,
+          "maximum": 255,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "roughness": {
+          "path": "assets/render/starter/materials/exports/SURF-070/roughness.png",
+          "sha256": "daed738a40ca3c370c1271071dc43fec68b36f2bf6c47ba8749260a160b0a150",
+          "decoded_sha256": "634c9738cc651305f651effd3ed412bdec4776cec2582ca0e5a3e75255e72a00",
+          "size_bytes": 26006,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 158,
+          "maximum": 161,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "metallic": {
+          "path": "assets/render/starter/materials/exports/SURF-070/metallic.png",
+          "sha256": "f5df0628643ba99754cee39c30291c6fca5a9fe242838fbbb57dc7926aec76de",
+          "decoded_sha256": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
+          "size_bytes": 334,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 8,
+          "encoding": "linear_data",
+          "minimum": 0,
+          "maximum": 0,
+          "consumer": "bounded_texture_input_compatible_not_runtime_bound"
+        },
+        "height": {
+          "path": "assets/render/starter/materials/exports/SURF-070/height.png",
+          "sha256": "a5461163363d8e298731ded113a3b71ae75bb3d37f07a26635c1298a3c98a0a0",
+          "decoded_sha256": "f3bba8e22ada52c941dea4dfecd3cb323b8786c5d4c793902f9c35e1f27cecf0",
+          "size_bytes": 223722,
+          "width": 512,
+          "height": 512,
+          "channels": 1,
+          "bit_depth": 16,
+          "encoding": "linear_data",
+          "minimum": 36119,
+          "maximum": 41731,
           "consumer": "authoring_only_requires_explicit_height_adapter"
         }
       }

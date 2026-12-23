@@ -12,11 +12,11 @@ import check_all
 
 def complete_report():
     return {"schema": "solidcraft-native-starter-check/1", "runtime_ready": False,
-            "surfaces": 48, "texture_inputs": 192, "height_sources_verified_not_bound": 48,
-            "hdr_inputs": 24, "mip_levels": 1920,
+            "surfaces": 70, "texture_inputs": 280, "height_sources_verified_not_bound": 70,
+            "hdr_inputs": 24, "mip_levels": 2800,
             "textures": [{"surface": f"SURF-{i:03}", "role": role, "source_sha256": "a" * 64,
                           "normalized_sha256": "b" * 64, "mip_levels": 10}
-                         for i in range(1, 49) for role in check_all.ROLES],
+                         for i in range(1, 71) for role in check_all.ROLES],
             "environments": [{"environment": f"HDR-{i:03}", "source_sha256": "c" * 64,
                               "decoded_f32_le_sha256": "d" * 64, "pixels": 1024 * 512}
                              for i in range(1, 25)]}
@@ -28,7 +28,7 @@ class GateChecks(unittest.TestCase):
 
     def test_partial_false_availability_or_wrong_counts_refuse(self):
         for field, value in (("runtime_ready", True), ("runtime_ready", 0),
-                             ("texture_inputs", 191), ("texture_inputs", 192.0),
+                             ("texture_inputs", 279), ("texture_inputs", 280.0),
                              ("mip_levels", True), ("schema", "another/1")):
             report = complete_report()
             report[field] = value

@@ -13,7 +13,7 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
         ("materials", 600),
         ("lighting", 280),
         ("environments", 280),
-        ("surfaces", 48),
+        ("surfaces", 70),
         ("selene_appearances", 48),
         ("hdr", 24),
         ("rigs", 24),
@@ -39,6 +39,72 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
         assert!(s.execute("render.library.list", &params).is_err());
     }
     assert_eq!(s.execute("render.library.list", &json!({"kind":"surfaces","query":"SURF-001"})).unwrap()["total"], 1);
+}
+
+/// Each linked starter appearance is drawn by a surface made for it: a wood's surface has the
+/// repeat and grain axis its texture recipe states, and every linked surface's colour range holds
+/// the appearance's colour and has its metallic value. A material concept names the surfaces
+/// that realize it, so the stainless specifications point at the usable stainless maps.
+#[test]
+fn starter_appearances_and_material_concepts_name_their_surfaces() {
+    use solidcraft_doc::appearance_pack::{Recipe, STARTER_PACK, TextureAxis};
+    let surfaces = catalog("surfaces", "test").unwrap();
+    let links = super::super::starter_surfaces::STARTER_SURFACES;
+    for preset in STARTER_PACK.iter().filter(|p| p.future_texture_recipe.is_some_and(|t| t.grain_axis == Some(TextureAxis::V))) {
+        assert!(links.iter().any(|(id, _)| *id == preset.id), "{} has grain but no surface", preset.id);
+    }
+    for (appearance, surface) in links {
+        let preset = STARTER_PACK.iter().find(|p| p.id == *appearance).unwrap();
+        let recipe = surfaces.iter().find(|r| r["id"] == *surface).unwrap();
+        let Recipe::Opaque(look) = preset.recipe else { panic!("{appearance} is not opaque") };
+        assert_eq!(recipe["metallic"].as_f64().unwrap(), look.metallic, "{appearance}");
+        for channel in 0..3 {
+            let linear = solidcraft_color::srgb::decode8(look.color[channel]);
+            let (low, high) = (recipe["base_linear_low"][channel].as_f64().unwrap(), recipe["base_linear_high"][channel].as_f64().unwrap());
+            assert!(low <= linear && linear <= high, "{appearance} channel {channel}: {linear} outside {low}..{high}");
+        }
+        if let Some(texture) = preset.future_texture_recipe {
+            // The flat-sawn fields' growth rings repeat in U, so the grain runs along V.
+            assert!(recipe["pattern"].as_str().unwrap().starts_with("flat_sawn"), "{surface}");
+            let tile: [f64; 2] = serde_json::from_value(recipe["tile_mm"].clone()).unwrap();
+            assert_eq!(tile, texture.repeat_mm, "{surface}");
+        }
+    }
+    let mut s = Session::default();
+    let oak = s.execute("render.library.describe", &json!({"kind":"surfaces","id":"SURF-063"})).unwrap();
+    assert_eq!(oak["projection"]["starter_appearances"], json!(["starter.wood.oak-honey"]));
+    let steel = s.execute("render.library.describe", &json!({"kind":"surfaces","id":"SURF-002"})).unwrap();
+    assert_eq!(steel["projection"]["starter_appearances"], json!(["starter.metal.stainless-soft-satin"]));
+    let page = s.execute("render.library.list", &json!({"kind":"materials","query":"stainless","limit":16})).unwrap();
+    let linked: Vec<(&str, &Value)> =
+        page["items"].as_array().unwrap().iter().map(|i| (i["id"].as_str().unwrap(), &i["projection"]["surfaces"])).collect();
+    assert!(linked.contains(&("MAT-002", &json!(["SURF-001"]))), "{linked:?}");
+    assert!(linked.contains(&("MAT-003", &json!(["SURF-002"]))), "{linked:?}");
+    // A concept no surface realizes keeps its plain specification projection.
+    let mirror = s.execute("render.library.describe", &json!({"kind":"materials","id":"MAT-001"})).unwrap();
+    assert!(mirror["projection"].get("surfaces").is_none());
+    assert_eq!(mirror["projection"]["status"], "specification_only");
+}
+
+/// A starter wood's surface is made so that its tile's mean linear base colour is the
+/// appearance's colour. Each decoded 8-bit sRGB code is within half a step of the generator's
+/// value, and the sRGB decode's slope is at most 2.4 / 1.055 (at 1.0), so the mean of the decoded
+/// pixels is within 0.5 / 255 * 2.4 / 1.055 < 0.0045 of the mean the recipe was solved for.
+#[cfg(all(feature = "bundled-render-library", not(target_arch = "wasm32")))]
+#[test]
+fn starter_wood_surfaces_average_to_their_appearance_colour() {
+    use solidcraft_doc::appearance_pack::{Recipe, STARTER_PACK};
+    for (appearance, surface) in super::super::starter_surfaces::STARTER_SURFACES.iter().filter(|(id, _)| id.starts_with("starter.wood.")) {
+        let Some(Recipe::Opaque(look)) = STARTER_PACK.iter().find(|p| p.id == *appearance).map(|p| p.recipe) else { panic!("{appearance}") };
+        let bytes = texture_bytes(&format!("{surface}/base_color"), MapRole::BaseColor, 16 * 1024 * 1024, "test").unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let pixels = f64::from(image.width() * image.height());
+        for channel in 0..3 {
+            let mean = image.pixels().map(|p| solidcraft_color::srgb::decode8(p[channel])).sum::<f64>() / pixels;
+            let target = solidcraft_color::srgb::decode8(look.color[channel]);
+            assert!((mean - target).abs() < 0.0045, "{surface} channel {channel}: mean {mean}, appearance {target}");
+        }
+    }
 }
 
 /// A target search may be a whole body name a rename gives: a hundred CJK characters are 300
@@ -205,7 +271,7 @@ fn built_in_maps_keep_exact_published_bytes_and_explicit_channel_roles() {
             count += 1;
         }
     }
-    assert_eq!(count, 192);
+    assert_eq!(count, 280);
     for key in ["../SURF-001/base_color", "SURF-001/../base_color", "SURF-001/height", "SURF-999/base_color"] {
         assert!(texture_bytes(key, MapRole::BaseColor, 16 * 1024 * 1024, "test").is_err());
     }
