@@ -1622,6 +1622,26 @@ pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
 }
 
+/// The salt a `SheetUnfold` (unfold or refold) on a sheet with flat cuts adds to its fingerprint
+/// (see `sheet_unfold_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and
+/// a test of a saved design reads it).
+#[doc(hidden)]
+pub fn refold_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("refold-cut-near-bend-tangent-35449", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is a `SheetUnfold` (unfold or refold) and a sheet of the model as it stands before
+/// it, `st`, holds a flat cut ([`crate::develop::Cut`]). A refold on a cut sheet can now keep a
+/// bend zone whose edge a cut corner nudged within planar-boolean vertex tolerance of its tangent
+/// line (#35449), so its fingerprint is salted ([`refold_cut_salt`]) and a saved design rebuilds
+/// once to recover the bend. Every `SheetUnfold` on a model whose sheet holds cuts is salted
+/// (over-salting only costs one rebuild); one on a model without cuts keeps the key it had.
+pub(super) fn sheet_unfold_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetUnfold { .. }) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
 /// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
 /// [`surface_sheet_at`] finds, else the one [`cut_edge_sheet_at`] finds.
 fn flange_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, pick: Option<Vec3>) -> Option<usize> {
@@ -3492,6 +3512,7 @@ pub(super) fn surface_prism_cut(
                 }
             }
         }
+        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
     let letters = cut_letters(st, f);
