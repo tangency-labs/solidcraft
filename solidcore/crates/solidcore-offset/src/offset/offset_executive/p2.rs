@@ -3227,7 +3227,8 @@ impl OffsetExecutive {
             let Some(source) = original.faceuse(faceuse)?.face else {
                 continue;
             };
-            let Some(SurfaceKind::Cone(cone)) = face::surface(original, source)?.map(|s| s.kind())
+            let Some(SurfaceKind::Cone(cone)) =
+                face::surface(original, source)?.map(crate::surface::surface::Surface::kind)
             else {
                 continue;
             };
@@ -3263,7 +3264,8 @@ impl OffsetExecutive {
             let mut arcs = Vec::new();
             for made in self.faceuse_to_faces.seconds(faceuse) {
                 let offset = self.required_offset_brep()?;
-                let Some(SurfaceKind::Cone(moved)) = face::surface(offset, made)?.map(|s| s.kind())
+                let Some(SurfaceKind::Cone(moved)) =
+                    face::surface(offset, made)?.map(crate::surface::surface::Surface::kind)
                 else {
                     continue;
                 };
