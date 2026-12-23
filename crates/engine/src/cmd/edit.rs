@@ -5306,21 +5306,29 @@ fn keep_union_knots_for_the_same_sections(s: &Session, before: &FeatureKind, aft
 }
 
 /// Whether two sections of a surface loft are the same curves: the same pick, or profiles of one
-/// sketch that name the same regions in different words. A command given curve loops keeps them as
-/// given, while the dialog sends a picked profile by its index, which is kept by its whole
-/// boundary ([`super::features::stable_profiles`]), so OK alone can reword a section.
+/// sketch that come to the same outline in different words. A command given curve loops keeps
+/// them as given, while the dialog sends a picked profile by its index, which is kept by its whole
+/// boundary ([`super::features::stable_profiles`]), so OK alone can reword a section; and a section
+/// that names neither profiles nor curves is the whole sketch, the same as its only profile.
 fn same_section(s: &Session, now: &solidcraft_doc::SheetSection, was: &solidcraft_doc::SheetSection) -> bool {
     if now == was {
         return true;
     }
-    let (Some(now_sel), Some(was_sel)) = (&now.profiles, &was.profiles) else { return false };
-    let reworded = solidcraft_doc::SheetSection { profiles: Some(was_sel.clone()), ..now.clone() };
-    // As evaluation finds them. A sketch that isn't built shows no difference, so nothing drops.
-    reworded == *was
-        && s.model.state().sketch(now.sketch.0).is_none_or(|ss| {
-            let regions = |sel| solidcraft_doc::profile_selection_indices_lenient(ss, sel).ok().map(|(found, _)| found);
-            regions(now_sel) == regions(was_sel)
-        })
+    let reworded = solidcraft_doc::SheetSection { profiles: was.profiles.clone(), ..now.clone() };
+    if reworded != *was {
+        return false;
+    }
+    // The outline evaluation lofts. A sketch that isn't built shows no difference, so nothing drops.
+    let st = s.model.state();
+    let Some(ss) = st.sketch(now.sketch.0) else { return true };
+    let outline = |sec: &solidcraft_doc::SheetSection| {
+        let picked = match (&sec.profiles, sec.curves.is_empty()) {
+            (None, true) => Some(&solidcraft_doc::ProfileSel::All),
+            (sel, _) => sel.as_ref(),
+        };
+        picked.map(|sel| solidcraft_doc::select_profiles(ss, sel).ok().map(|regions| solidcraft_sketch::merge_regions(&regions)))
+    };
+    outline(now) == outline(was)
 }
 
 /// What an edit that `dropped` the leaning mark says of the loft `id`: its walls follow the rails now.

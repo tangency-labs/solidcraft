@@ -417,8 +417,8 @@ fn a_saved_loft_keeps_its_net_until_its_sections_change() {
 
 /// The mark goes by what a section picks, not by how the pick is written. Closed splines given as
 /// curve loops are kept as given; the dialog's OK sends the same profile by its index, which is
-/// kept by its whole boundary. The loft keeps its mark, and drops it when the index is another
-/// profile of the same sketch.
+/// kept by its whole boundary; and a section without profiles is the whole sketch. The loft keeps
+/// its mark, and drops it when the index is another profile of the same sketch.
 #[test]
 fn a_saved_loft_keeps_its_mark_when_a_section_is_only_reworded() {
     let mut s = Session::default();
@@ -442,6 +442,16 @@ fn a_saved_loft_keeps_its_mark_when_a_section_is_only_reworded() {
     let (reworded, marked) = sections_and_union(&s);
     assert_ne!(given, reworded, "the same profiles, written another way");
     assert!(marked, "the same sections");
+    // `High` has one profile: the whole sketch, named by no profiles, is that one, there and back.
+    let mut whole = loft(json!([0]), json!([0]));
+    whole["sections"][1] = json!({"sketch": "High"});
+    for params in [whole, loft(json!([0]), json!([0]))] {
+        let (before, _) = sections_and_union(&s);
+        run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+        let (after, marked) = sections_and_union(&s);
+        assert_ne!(before, after, "the only profile, written another way");
+        assert!(marked, "the only profile of its sketch");
+    }
     run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": loft(json!([1]), json!([0]))}));
     assert!(!sections_and_union(&s).1, "another profile");
 }
