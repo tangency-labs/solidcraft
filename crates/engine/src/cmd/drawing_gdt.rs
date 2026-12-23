@@ -50,7 +50,7 @@ const CHOICES_CONTRACT: TypedContract<ChoicesParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(FRAME_ADD, "Add Feature Control Frame", crate::checked!("drawing.gdt.frame.add", frame_add))
         .icon("new").in_drawing().doc_only().contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<FrameResult>)
-        .params("view: id; controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → the frame, its text and status. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → the frame, its text and status. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size. One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Feature Control Frame", crate::checked!("drawing.gdt.frame.edit", frame_edit))
         .icon("edit").in_drawing().doc_only().contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
@@ -62,7 +62,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("frame: id → removed. One undo step."),
     CommandSpec::new(DATUM_ADD, "Add Datum Feature", crate::checked!("drawing.gdt.datum.add", datum_add))
         .icon("new").in_drawing().doc_only().contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<DatumResult>)
-        .params("view: id; controls; at: [x, y] the middle of the box's lower side, paper mm from the view's centre; letters?: one or two capitals without I, O and Q, not already used (default: the next free letter); dry_run? → the datum feature. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the middle of the box's lower side, paper mm from the view's centre; letters?: one or two capitals without I, O and Q, not already used (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Datum Feature", crate::checked!("drawing.gdt.datum.edit", datum_edit))
         .icon("edit").in_drawing().doc_only().contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum feature has now. Frames are never changed by it. One undo step if changed."),
@@ -74,7 +74,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("datum: id → removed, and needs_attention: the frames that name its letters, which stay and need attention. One undo step."),
     CommandSpec::new(STANDARD, "Set GD&T Standard", crate::checked!("drawing.gdt.standard", standard))
         .icon("edit").in_drawing().doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
-        .params("standard: iso|asme → the drawing's GD&T standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME. One undo step if changed."),
+        .params("standard: iso|asme → the drawing's GD&T standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME; once it has a dimension, a frame or a datum it keeps the one it reads in when its paper changes. One undo step if changed."),
     CommandSpec::new(CHOICES, "GD&T Choices", crate::checked!("drawing.gdt.choices", choices_of))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("pick: surface (an edge or a face) | size (a size dimension); characteristic → the drawing's standard, each characteristic with why_not when the pick or standard refuses it, the options (diameter, material, projected, datums) with why_not, needs_datum, the datum letters on the drawing and the next free one. Read-only."),
@@ -137,7 +137,7 @@ fn check_frame(record: &Drawing, frame: &FeatureFrame, cmd: &str) -> Result<()> 
 fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
     let record = s.drawing(FRAME_ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, FRAME_ADD)?;
     record.view(view).ok_or_else(|| bad(FRAME_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let controls = read_controls(s, &record, view, &request.controls, FRAME_ADD)?;
     let zone = Zone {
@@ -284,7 +284,7 @@ fn frame_reply(s: &Session, d: &Drawing, id: u64) -> Result<FrameResult> {
 fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
     let record = s.drawing(DATUM_ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, DATUM_ADD)?;
     record.view(view).ok_or_else(|| bad(DATUM_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let controls = read_controls(s, &record, view, &request.controls, DATUM_ADD)?;
     let letters = match request.letters {
@@ -400,7 +400,7 @@ fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let wanted = crate::schema::read::<StandardParams>(STANDARD, p)?.standard.0;
     let record = s.drawing(STANDARD)?;
-    let changed = record.gdt_standard != Some(wanted);
+    let changed = record.gdt_standard != Some(wanted) || record.keeps_saved_zones();
     let refused = |d: &Drawing| -> Vec<u64> {
         d.gdt_findings().into_iter().filter_map(|f| if let Attention::InvalidFrame { frame, .. } = f { Some(frame) } else { None }).collect()
     };
@@ -408,6 +408,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.edit_drawing(STANDARD, |d| {
             d.gdt_standard = Some(wanted);
+            d.use_profile_zones();
             Ok(())
         })?;
     }

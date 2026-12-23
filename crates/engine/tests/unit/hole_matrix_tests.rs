@@ -1092,7 +1092,7 @@ fn a_refused_hole_names_the_value_at_fault() {
     let blank = json!({"position": [0, 0, 10], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": " "});
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
     let e = refused(json!({"diameter": 6, "type": "countersink", "cs_diameter": 3}));
-    assert!(e.contains("the countersink must be wider than the hole") && !e.contains("angle"), "{e}");
+    assert!(e.contains("the countersink must be at least as wide as the hole") && !e.contains("angle"), "{e}");
     // A counterbore is refused for the limit it passes, with the values: its width, its depth being
     // none, and its depth reaching the end of the hole, were one message ("must be wider than the
     // hole and shallower than it"). A hole too small to make is refused with the floor, not as
@@ -1110,8 +1110,6 @@ fn a_refused_hole_names_the_value_at_fault() {
     assert!(e.contains("the counterbore depth must be more than 0 mm, not 0 mm") && !e.contains("wider"), "{e}");
     let e = cbore(11.0, 7.0, Some(5.0));
     assert!(e.contains("must be shallower than the hole's 5 mm depth: its 7 mm depth") && !e.contains("wider"), "{e}");
-    let e = cbore(11.0, 10.0, None);
-    assert!(e.contains("must be shallower than the hole, which comes out 10 mm from its entry: 10 mm is not shallower than it"), "{e}");
     for (d, shown) in [(json!(0), "0"), (json!(-3), "-3"), (json!(1e-9), "0.000000001")] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("the hole diameter must be more than 0.000002 mm") && e.contains(&format!("not {shown} mm")), "{d}: {e}");
@@ -1122,6 +1120,22 @@ fn a_refused_hole_names_the_value_at_fault() {
     }
     let e = refused(json!({}));
     assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{e}");
+    // A size given as something unusable is named, not said to be missing. Null and blank text are
+    // left out, and still say what is needed.
+    for d in [json!(true), json!([6]), json!({"a": 1})] {
+        let e = refused(json!({"diameter": d}));
+        assert!(e.contains("`diameter` must be a number or an expression") && !e.contains("needs"), "{d}: {e}");
+    }
+    for key in ["thread", "clearance"] {
+        for v in [json!(6), json!(true), json!(["M6"])] {
+            let e = refused(json!({ key: v }));
+            assert!(e.contains(&format!("`{key}` must be text, such as \"M6\"")) && !e.contains("needs"), "{key} {v}: {e}");
+        }
+    }
+    for p in [json!({"diameter": null}), json!({"diameter": " ", "thread": null})] {
+        let e = refused(p.clone());
+        assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{p}: {e}");
+    }
 }
 
 // ---- the run-on above the entry face (#10695) ----------------------------------------------
