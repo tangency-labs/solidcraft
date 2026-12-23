@@ -189,6 +189,104 @@ fn grid(dom: [[f64; 2]; 2], n: usize) -> Vec<[f64; 2]> {
     out
 }
 
+/// A net put on a plane ([`form::on_plane`]) has each control point dropped square onto it, by hand
+/// on the plane through (0, 0, 1) along x and (0, 4, 3), whose unit normal is n = (0, -3, 4)/5:
+/// (2, 5, 0) is (5·(-3) + (0 - 1)·4)/5 = -3.8 from it and lands on (2, 5 - 0.6·3.8, 0.8·3.8) =
+/// (2, 2.72, 3.04); (1, 0, 1) and (3, 4, 4) are on it and stay; (0, 0, 6) is 4 above it and lands on
+/// (0, 2.4, 2.8). With weights w the homogeneous points are w times these. Knots, weights and places
+/// stay, whichever way the plane is given. A net on z = 7 put on that plane is itself, bit for bit;
+/// a surface that is no spline, a plane that is none and axes with no normal have no answer.
+#[test]
+fn a_net_put_on_a_plane_has_each_point_dropped_square_onto_it() {
+    let planes = [
+        Surface::Plane {
+            origin: [0.0, 0.0, 1.0],
+            u_axis: [2.0, 0.0, 0.0],
+            v_axis: [0.0, 4.0, 3.0],
+        },
+        Surface::PlaneThrough {
+            origin: [0.0, 0.0, 1.0],
+            u_point: [1.0, 0.0, 1.0],
+            v_point: [0.0, 4.0, 4.0],
+        },
+    ];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let off = [
+        [[2.0, 5.0, 0.0], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 0.0, 6.0]],
+    ];
+    let on = [
+        [[2.0, 2.72, 3.04], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 2.4, 2.8]],
+    ];
+    let weights = [[1.0, 0.5], [2.0, 0.25]];
+    let spline = |points: [[[f64; 3]; 2]; 2]| Surface::Spline {
+        u_knots: knots(),
+        v_knots: knots(),
+        points: points.iter().map(|row| row.to_vec()).collect(),
+    };
+    let rational = Surface::RationalSpline {
+        u_knots: knots(),
+        v_knots: knots(),
+        homogeneous: (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let ([x, y, z], w) = (off[i][j], weights[i][j]);
+                        [x * w, y * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    for plane in &planes {
+        let Some(Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        }) = form::on_plane(&spline(off), plane)
+        else {
+            panic!("a polynomial net stays one");
+        };
+        assert_eq!((u_knots, v_knots), (knots(), knots()));
+        let Some(Surface::RationalSpline { homogeneous, .. }) = form::on_plane(&rational, plane)
+        else {
+            panic!("a rational net stays one");
+        };
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (want, w) = (on[i][j], weights[i][j]);
+            let (p, h) = (points[i][j], homogeneous[i][j]);
+            assert_eq!(h[3], w, "the weight of {i}, {j}");
+            for c in 0..3 {
+                assert!((p[c] - want[c]).abs() <= 1e-14, "{i}, {j}: {p:?}");
+                assert!((h[c] - want[c] * w).abs() <= 1e-14, "{i}, {j}: {h:?}");
+            }
+        }
+    }
+    let level = Surface::Plane {
+        origin: [0.3, -0.7, 7.0],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let flat = spline([
+        [[0.1, 0.2, 7.0], [0.1, 9.7, 7.0]],
+        [[5.3, 0.2, 7.0], [4.9, 9.7, 7.0]],
+    ]);
+    assert_eq!(form::on_plane(&flat, &level), Some(flat.clone()));
+    let folded = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [2.0, 0.0, 0.0],
+    };
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert_eq!(form::on_plane(&flat, &folded), None);
+    assert_eq!(form::on_plane(&flat, &cylinder), None);
+    assert_eq!(form::on_plane(&level, &level), None);
+}
+
 /// A plane's NURBS form ([`form::plane`]) is the plane on the plane's own parameters: the
 /// bilinear interpolation of an affine map is that map, so at every (u, v) of the box the form's
 /// point is the plane's and its partials are the plane's axes, to the rounding of the four corner

@@ -487,3 +487,132 @@ fn convert_refuses_no_faces_and_a_face_past_the_list() {
     let (_, report) = convert_faces(&record, &[faces[0], faces[0]]).unwrap();
     assert_eq!(report.len(), 1);
 }
+
+/// A plane whose edges lie off it converts to that plane, not to the net of its edges, and still on
+/// the net Edit Face moves: each face of a 10 mm cube with its plane moved along its normal by a
+/// quarter of the tolerance, and by 0.6 of it (past the half the kernel holds a trim to), its edges
+/// left where they are, as an importer may write it. The net Edit Face reads is the edges' own, its
+/// four points at the cube's corners; the converted face has the same points at the same indices,
+/// each moved by just that much along the normal, and is all of its net.
+#[test]
+fn a_plane_whose_edges_lie_off_it_stays_where_it_was() {
+    let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let (exact, faces) = faces_of(&body, "plane");
+    assert_eq!(faces.len(), 6);
+    for part in [0.25, 0.6] {
+        for &f in &faces {
+            let off = part * exact.tolerance;
+            let before = face_edit_net(&exact, f, 1 << 16).unwrap().net.points;
+            // the plane's normal: the one coordinate its four corners share
+            let axis = (0..3)
+                .find(|&c| before.iter().all(|p| (p[c] - before[0][c]).abs() < 1e-9))
+                .unwrap();
+            let mut record = exact.clone();
+            match &mut record.faces[f].surface {
+                Surface::Plane { origin, .. } => origin[axis] += off,
+                Surface::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                } => {
+                    for p in [origin, u_point, v_point] {
+                        p[axis] += off;
+                    }
+                }
+                s => panic!("a cube's face is a plane, not {}", surface_kind(s)),
+            }
+            let (after, _) = convert_faces(&record, &[f]).unwrap();
+            let now = face_surface_net(&after, f, 1 << 16).unwrap();
+            assert!(!now.trimmed, "face {f}, {part}: {now:?}");
+            assert_eq!(now.net.points.len(), 4);
+            for (p, mut want) in now.net.points.iter().zip(before) {
+                want[axis] += off;
+                for c in 0..3 {
+                    assert!(
+                        (p[c] - want[c]).abs() <= 1e-12,
+                        "face {f}, {part}: {p:?}, not {want:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The bilinear patch with these corners over [0, 1]²: u from the first pair to the second, v along
+/// each pair.
+fn patch(points: [[[f64; 3]; 2]; 2]) -> GapFace {
+    let surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: points.iter().map(|row| row.to_vec()).collect(),
+    };
+    GapFace::new(&surface, [[0.0, 1.0]; 2]).unwrap().unwrap()
+}
+
+/// An edge that runs along a side of a patch takes the line between the side's corners, bit for
+/// bit, whichever way it runs: on the trapezoid (0, 0), (20, 0), (15, 10), (5, 10) over [0, 1]²
+/// (u along the 20 side), the side v = 1 is the edge from (5, 10) to (15, 10). `None` where the
+/// line is not the edge: the side v = 0's corners (its ends 11.18 mm from the edge's), the side's
+/// own turned over, and an edge on the side at another pace (a quadratic whose middle control
+/// point is 2 mm off the middle, so 1 mm off the line at half way: 2·½·½·2). A malformed ask is an
+/// error.
+#[test]
+fn a_corner_line_is_taken_only_for_the_side_at_its_own_pace() {
+    let on = patch([
+        [[0.0, 0.0, 0.0], [5.0, 10.0, 0.0]],
+        [[20.0, 0.0, 0.0], [15.0, 10.0, 0.0]],
+    ]);
+    let top = Curve::Line {
+        start: [5.0, 10.0, 0.0],
+        end: [15.0, 10.0, 0.0],
+    };
+    let back = Curve::Line {
+        start: [15.0, 10.0, 0.0],
+        end: [5.0, 10.0, 0.0],
+    };
+    let uneven = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![[5.0, 10.0, 0.0], [12.0, 10.0, 0.0], [15.0, 10.0, 0.0]],
+    };
+    let (a, b) = ([0.0, 1.0], [1.0, 1.0]);
+    let ask = |c: &Curve, ends: [[f64; 2]; 2]| on.corner_line(c, [0.0, 1.0], ends, 1e-6);
+    let line = |from, to| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![from, to],
+    };
+    assert_eq!(ask(&top, [a, b]).unwrap(), Some(line(a, b)));
+    assert_eq!(ask(&back, [b, a]).unwrap(), Some(line(b, a)));
+    assert_eq!(ask(&top, [b, a]).unwrap(), None);
+    assert_eq!(ask(&top, [[0.0, 0.0], [1.0, 0.0]]).unwrap(), None);
+    assert_eq!(ask(&uneven, [a, b]).unwrap(), None);
+    assert!(on.corner_line(&top, [1.0, 0.0], [a, b], 1e-6).is_err());
+    let lost = [a, [f64::NAN, 1.0]];
+    assert!(on.corner_line(&top, [0.0, 1.0], lost, 1e-6).is_err());
+    assert!(on.corner_line(&top, [0.0, 1.0], [a, b], 0.0).is_err());
+}
+
+/// The line is held to its edge at every parameter, the edge's knots included. On the unit square's
+/// side y = 0 an edge of degree 1 with knots 1/32 and 1/16 is (t, 0) but at t = 1/32, where it is
+/// 1e-3 mm ahead: off the side's line by 1e-3 there and by nothing from 1/16 on, so evaluating at
+/// every sixteenth sees no gap. A tolerance of 1e-6 (held within half of it) refuses the line; one
+/// of 3e-3 takes it.
+#[test]
+fn a_corner_line_is_held_to_its_edge_between_samples() {
+    let on = patch([
+        [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+    ]);
+    let kinked = Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0 / 32.0, 1.0 / 16.0, 1.0, 1.0],
+        points: [0.0, 1.0 / 32.0 + 1e-3, 1.0 / 16.0, 1.0]
+            .map(|x| [x, 0.0, 0.0])
+            .to_vec(),
+    };
+    let side = [[0.0, 0.0], [1.0, 0.0]];
+    let ask = |tolerance| {
+        on.corner_line(&kinked, [0.0, 1.0], side, tolerance)
+            .unwrap()
+    };
+    assert_eq!(ask(1e-6), None);
+    assert!(ask(3e-3).is_some());
+}

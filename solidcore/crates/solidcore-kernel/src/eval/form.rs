@@ -283,6 +283,71 @@ pub fn plane(s: &Surface, reach: [[f64; 2]; 2]) -> Option<Surface> {
     })
 }
 
+/// The B-spline `net` put on the plane `s`: each control point moved square onto the plane, its
+/// weight, the knots and the point's place in the net kept. The move is an affine map, and a
+/// B-spline of points an affine map moved is the B-spline moved by it, so every point of the result
+/// is the plane's, at the parameters it had: exact up to the rounding of the coordinates; a
+/// point whose computed distance from the plane is 0 stays as it is. For a net made of curves that lie on
+/// the plane only within a tolerance (a face's edges, `topology::brep::sheet::face_spline_sheet`),
+/// whose own surface is off the plane by as much. `None` for a surface that is not a B-spline, one
+/// that is not a plane, a plane whose axes give no normal, or a coordinate not finite.
+pub fn on_plane(net: &Surface, s: &Surface) -> Option<Surface> {
+    let (origin, du, dv) = match s {
+        Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let o = v3(*origin);
+            (o, v3(*u_point) - o, v3(*v_point) - o)
+        }
+        _ => return None,
+    };
+    let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
+    // homogeneous, as the net holds it: `X W` moved by the distance of `X` from the plane times `W`
+    let put = |[x, y, z, w]: [f64; 4]| {
+        let p = Vec3::new(x, y, z);
+        let p = p - normal * (p - origin * w).dot(normal);
+        (p.is_finite() && w.is_finite()).then_some([p.x, p.y, p.z, w])
+    };
+    match net {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => Some(Surface::Spline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            points: points
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&[x, y, z]| put([x, y, z, 1.0]).map(|[x, y, z, _]| [x, y, z]))
+                        .collect()
+                })
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => Some(Surface::RationalSpline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            homogeneous: homogeneous
+                .iter()
+                .map(|row| row.iter().copied().map(put).collect())
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        _ => None,
+    }
+}
+
 /// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
 /// aside); `None` for another surface.
 fn round(s: &Surface) -> Option<forms::Round> {

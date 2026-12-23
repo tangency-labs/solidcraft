@@ -14,13 +14,16 @@
 //!
 //! A plane has many exact nets, and Edit Face already moves one of them: the Coons spline of the
 //! face's edges, for a planar face with no hole and three or four edges ([`super::face_sheet`]).
-//! Such a face is put on that very net ([`on_edit_net`]), made by the same code, so the control
-//! points a client reads before a conversion (`face_edit_net`) are the ones the converted face has,
-//! at the same indices, and an edit kept on them stays on them. Its parameters are then that
-//! net's: the face is its whole box, each edge a side of it. Every other plane keeps its own affine
+//! Such a face is put on that net ([`on_edit_net`]), made by the same code, so the control points a
+//! client reads before a conversion (`face_edit_net`) are the ones the converted face has, at the
+//! same indices, and an edit kept on them stays on them. Its parameters are then that net's: the
+//! face is its whole box, each edge a side of it. The net is made of the edges, which lie on the
+//! plane only within the body's tolerance, so its points are put square on the plane first
+//! ([`solidcore::eval::form::on_plane`]): the face stays on the surface it had, and its edges as far
+//! off it as they were. Every other plane keeps its own affine
 //! parameters: a hole, five edges, a circle or an outline whose Coons patch folds has no such net,
-//! and an edge that does not run along its side at an even pace (an arc cut from a longer one) would
-//! leave the face trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
+//! and an edge not proved within its tolerance of its side at the side's even pace (an arc cut from
+//! a longer one) would leave the face trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
 //! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
 //! ([`reach`]: its own box, and every pcurve that runs a hair past it), the face trimmed on it.
 //!
@@ -31,11 +34,11 @@
 //! A face already on a B-spline surface is left as it is. A blend or sweep face is its
 //! definition, and its net only that definition's certified stand-in: it is refused.
 
-use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve2, Face, Loop, OrientedEdge, Surface};
 
 use super::{face_sheet_of, surface_kind, untrimmed_face};
 use crate::body::Body;
-use crate::pcurve::{corner_line, EdgeUse};
+use crate::curve_gap::GapFace;
 use crate::Error;
 
 /// What [`convert_faces`] did to one face.
@@ -101,7 +104,7 @@ enum Plan {
     Already,
     /// Its NURBS form, as the record holds it.
     Form(Surface),
-    /// A plane: the net the net edits move on the face where it has one ([`on_edit_net`]), else
+    /// A plane: the net the net edits move on the face where it can be on it ([`on_edit_net`]), else
     /// the kernel's form on the face's box.
     Plane,
 }
@@ -115,50 +118,86 @@ fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
     }
 }
 
+/// The B-spline `net` of a planar face, each of its points put square on the face's own plane
+/// ([`solidcore::eval::form::on_plane`]): the net's surface is made of the face's edges, so it is as
+/// far off the plane as they are. `None` where the kernel puts it on none.
+fn on_own_plane(net: &Surface, plane: &Surface) -> crate::Result<Option<Surface>> {
+    let read =
+        |s: &Surface| solidcore_convert::surface(s).map_err(|e| Error::Record(e.to_string()));
+    solidcore::eval::form::on_plane(&read(net)?, &read(plane)?)
+        .map(|s| solidcore_convert::record_surface(s).map_err(|e| Error::Record(e.to_string())))
+        .transpose()
+}
+
+/// The pcurve of edge use `used` of `body` along its side of a net's box: `on` is the net the
+/// edges make, `side` the use that has this one's place in the net's own sheet. The straight line from corner to
+/// corner of that side ([`GapFace::corner_line`]), or `None` where it is not proved to be the edge
+/// within its tolerance.
+fn side_line(
+    body: &Brep,
+    on: &GapFace,
+    used: &OrientedEdge,
+    side: &OrientedEdge,
+) -> crate::Result<Option<Curve2>> {
+    let edge = usize::try_from(used.edge)
+        .ok()
+        .and_then(|e| body.edges.get(e));
+    let (Some(e), Some([a, b])) = (edge, pcurve_ends(&side.pcurve)) else {
+        return Ok(None);
+    };
+    // both run round the loop the same way, each along or against its own edge
+    let ends = if side.forward == used.forward {
+        [a, b]
+    } else {
+        [b, a]
+    };
+    let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
+    on.corner_line(curve, e.interval, ends, body.tolerance.max(e.tolerance))
+}
+
 /// Planar face `face` of `body` on the net of `sheet`, its one-face sheet as the net edits make it
-/// ([`super::face_sheet`]): the sheet's surface and box, and each edge along the side of that box
-/// its place in the loop has, from corner to corner ([`corner_line`]). The sheet lists its edges in
-/// the face's order and its surface faces the way the plane does (the kernel's
-/// `face_spline_sheet`), so the loop and the shells' uses of the face stay as they are. `None`
-/// where an edge does not run along its side at its own pace within the tolerance: the face would
-/// not be the net's whole box, which the net edits ask for.
-fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> Option<Face> {
-    let mut f = body.faces.get(face)?.clone();
-    let [net] = sheet.faces.as_slice() else {
-        return None;
+/// ([`super::face_sheet`]): the sheet's surface, put on the face's own plane ([`on_own_plane`]), and
+/// its box, and each edge along the side of that box its place in the loop has, from corner to corner
+/// ([`side_line`]). The sheet lists its edges in the face's order and its surface faces the way the
+/// plane does (the kernel's `face_spline_sheet`), so the loop and the shells' uses of the face stay
+/// as they are. `None` where an edge is not proved to run along its side at its own pace within the
+/// tolerance: the face would not be the net's whole box, which the net edits ask for.
+///
+/// The pace is proved on the sheet's surface, as the edges make it, not on the plane: how far an
+/// edge lies off its face's plane is the record's own and no reason to leave the net, and putting
+/// the net square on the plane leaves each edge as far off the face as it was.
+fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> crate::Result<Option<Face>> {
+    let (Some(held), [net]) = (body.faces.get(face), sheet.faces.as_slice()) else {
+        return Ok(None);
     };
     let ([Loop::Edges { edges: sides }], [Loop::Edges { edges }]) =
-        (net.loops.as_slice(), f.loops.as_mut_slice())
+        (net.loops.as_slice(), held.loops.as_slice())
     else {
-        return None;
+        return Ok(None);
     };
     if sides.len() != edges.len() {
-        return None;
+        return Ok(None);
     }
-    for (used, side) in edges.iter_mut().zip(sides) {
-        let e = body.edges.get(usize::try_from(used.edge).ok()?)?;
-        let [a, b] = pcurve_ends(&side.pcurve)?;
-        // both run round the loop the same way, each along or against its own edge
-        let ends = if side.forward == used.forward {
-            [a, b]
-        } else {
-            [b, a]
+    let Some(surface) = on_own_plane(&net.surface, &held.surface)? else {
+        return Ok(None);
+    };
+    let Some(on) = GapFace::new(&net.surface, net.domain)? else {
+        return Ok(None);
+    };
+    let mut laid = edges.clone();
+    for (used, side) in laid.iter_mut().zip(sides) {
+        let Some(line) = side_line(body, &on, used, side)? else {
+            return Ok(None);
         };
-        let of = EdgeUse {
-            edge: used.edge,
-            curve: e.nurbs.as_ref().unwrap_or(&e.curve),
-            interval: e.interval,
-            forward: used.forward,
-            tolerance: e.tolerance,
-            given: None,
-        };
-        // a refused record is no line either: the plane's own form then says what is wrong
-        used.pcurve = corner_line(&net.surface, of, ends, body.tolerance).ok()??;
+        used.pcurve = line;
     }
-    f.surface = net.surface.clone();
-    f.nurbs.clone_from(&net.nurbs);
-    f.domain = net.domain;
-    untrimmed_face(&f).is_ok().then_some(f)
+    let f = Face {
+        surface,
+        nurbs: net.nurbs.clone(),
+        domain: net.domain,
+        loops: vec![Loop::Edges { edges: laid }],
+    };
+    Ok(untrimmed_face(&f).is_ok().then_some(f))
 }
 
 /// The box face `f`'s trims reach in its surface's parameters ([`solidcore::eval::form::reach`]:
@@ -211,7 +250,8 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
 /// exact NURBS form (module docs), with what was done to each, in the order asked. The record's
 /// faces, edges, vertices and loops keep their indices; every face not asked for stays as it is. A
 /// converted face keeps its box and pcurves, but a planar one that [`super::face_edit_net`] reads
-/// a net of, which is put on that net, untrimmed. A face already on a B-spline surface is left as
+/// a net of and whose edges run along that net's sides at an even pace, which is put on that net,
+/// untrimmed ([`on_edit_net`]). A face already on a B-spline surface is left as
 /// it is and reported so ([`FaceConverted::already`]).
 ///
 /// The result is read by the kernel once before it is given, so a record the kernel would not
@@ -273,18 +313,21 @@ pub fn convert_faces_unchecked(
                 face.nurbs = None;
             }
             Plan::Plane => {
-                let sheet = match &held {
-                    Some((kb, order)) => match face_sheet_of(body, kb, order, f) {
-                        Ok(sheet) => Some(sheet),
+                let on_net = match &held {
+                    Some((kb, order)) => match face_sheet_of(body, kb, order, f)
+                        .and_then(|sheet| on_edit_net(body, f, &sheet))
+                    {
+                        Ok(on_net) => on_net,
                         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => {
                             return Err(e.into())
                         }
-                        // no net the net edits take (a hole, five edges, a fold)
+                        // no net the net edits take (a hole, five edges, a fold); a record that is
+                        // refused is no net either: the plane's own form then says what is wrong
                         Err(_) => None,
                     },
                     None => None,
                 };
-                if let Some(on_net) = sheet.and_then(|s| on_edit_net(body, f, &s)) {
+                if let Some(on_net) = on_net {
                     *face = on_net;
                 } else {
                     let plane = solidcore_convert::surface(&face.surface)
