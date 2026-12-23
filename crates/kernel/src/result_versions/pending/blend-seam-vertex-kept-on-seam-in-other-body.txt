@@ -1,0 +1,1 @@
+blend: a vertex definition held by a seam of one body keeps its vertex on the seam in the other body too, so a seam crossing an existing spline edge on a shared sphere joins
