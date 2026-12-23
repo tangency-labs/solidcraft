@@ -1844,9 +1844,9 @@ fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
 /// 20 + 2t and the parts of the disc of radius 6 + t past its left and top: the centre stays
 /// 5 + t from both, and the two parts do not overlap, the corner being further than 6 + t from
 /// the centre. Before the shell the same two parts, 5 from the centre of radius 6, are off the
-/// plate's section. So the volume is 15 (2600 - 2 s(6, 5)) - (15 - t) ((60 - 2t)(50 - 2t)
-/// - (20 + 2t)^2 - 2 s(6 + t, 5 + t)), with s(r, h) the part of a disc past a line h from its
-/// centre: 3_476.105, 6_801.609, 13_000.990 and 18_598.432 for walls of 0.5, 1, 2 and 3.
+/// plate's section. So the volume is 15 (2600 - 2 s(6, 5)) - (15 - t) ((60 - 2t)(50 - 2t) -
+/// (20 + 2t)^2 - 2 s(6 + t, 5 + t)), with s(r, h) the part of a disc past a line h from its
+/// centre: 3476.105, 6801.609, 13000.990 and 18598.432 for walls of 0.5, 1, 2 and 3.
 ///
 /// With the round hole of radius 4.1 about (18.5, 31) instead, it crosses the side x = 20 and
 /// reaches y = 35.1, but left of x = 19.4, off the side y = 35: no edge leads to the piece of its
