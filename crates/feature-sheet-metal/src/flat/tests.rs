@@ -1136,7 +1136,9 @@ fn a_curve_through_points_keeps_to_them_as_well_at_its_ends() {
     let points: Vec<(f64, Vec2)> = (0..10).map(f64::from).map(|at| (at, Vec2::new((at / 6.0).det_cos(), (at / 6.0).det_sin()) * 6.0)).collect();
     let falling: Vec<(f64, Vec2)> = points.iter().map(|(at, p)| (-at, *p)).collect();
     for points in [points, falling] {
-        for seg in super::curve_through(&points) {
+        let curve = super::curve_through(&points);
+        assert_eq!(curve.len(), 9);
+        for seg in curve {
             for k in 0..=40 {
                 let off = seg.point_at(f64::from(k) / 40.0).length() - 6.0;
                 assert!(off.abs() < 1.5e-5, "{off}");
