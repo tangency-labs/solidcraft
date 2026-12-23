@@ -6039,3 +6039,110 @@ fn a_face_that_is_no_end_of_a_prism_is_not_moved_as_one() {
         }
     }
 }
+
+/// A stop is the error, not an answer that the body is no prism.
+#[test]
+fn a_stopped_end_move_says_it_was_stopped() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+    use crate::{CancelToken, SolidError};
+
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let mut b = extrude_region(&mut k, &xy(), &blunt_arcs(0.0), 0.0, 12.0).unwrap();
+    let cap = only_face(&k, &mut b, Vec3::new(0.0, 0.0, 12.0), 1e-6)
+        .unwrap()
+        .unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    k.set_cancel_token(token);
+    let stopped = prism_end_move(&mut k, &mut b, &[cap], 1.0);
+    assert!(matches!(stopped, Err(SolidError::Cancelled { .. })));
+}
+
+/// A block 10 by 10, 1 high along y, whose far face is 4e-9 off along x. The proof takes it for a
+/// prism: its size is about 14.2, so the two walls may be out by 8e-10 of it, 1.1e-8, over the
+/// height. Moved by 1, the straight extrusion is 4e-9 off the walls continued; moved by 10000 it
+/// would be 4e-5 off, past the body's 1e-5.
+#[test]
+fn a_leaning_wall_is_not_extruded_far_past_its_proof() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::primitive::api_primitives::create_wedge;
+
+    let mut k = Kernel::default();
+    let mut b = create_wedge(
+        &mut k,
+        Vec3::new(0.0, 0.0, 0.0),
+        [10.0, 1.0, 10.0],
+        [4e-9, 10.0 + 4e-9],
+        [0.0, 10.0],
+    )
+    .unwrap();
+    let cap = only_face(&k, &mut b, Vec3::new(5.0, 1.0, 5.0), 1e-6)
+        .unwrap()
+        .unwrap();
+    let mut made = prism_end_move(&mut k, &mut b, &[cap], 1.0)
+        .unwrap()
+        .unwrap();
+    let volume = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+    assert!((volume - 200.0).abs() < 1e-4, "{volume}");
+    let far = prism_end_move(&mut k, &mut b, &[cap], 10_000.0).unwrap();
+    assert!(far.is_none());
+}
+
+/// Two faces that share a reference attribute still share one after the move; a copy attribute on
+/// both stays one each.
+#[test]
+fn a_shared_attribute_stays_shared_when_an_end_moves() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::attribute::{Attribute, AttributeValue, Behavior};
+    use crate::geom::vector3d::Vec3;
+    use solidcore_kernel::EntityRef;
+
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let mut b = extrude_region(&mut k, &xy(), &blunt_arcs(0.0), 0.0, 12.0).unwrap();
+    let cap = |b: &mut Brep, level: f64| {
+        only_face(&k, b, Vec3::new(0.0, 0.0, level), 1e-6)
+            .unwrap()
+            .unwrap()
+    };
+    let (bottom, top) = (cap(&mut b, 0.0), cap(&mut b, 12.0));
+    let held = b
+        .add_attribute(
+            EntityRef::Face(bottom),
+            Attribute::long(10_007, 5, Behavior::Reference),
+        )
+        .unwrap();
+    b.attach_attribute(EntityRef::Face(top), held).unwrap();
+    for f in [bottom, top] {
+        b.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(10_008, 6, Behavior::Copy),
+        )
+        .unwrap();
+    }
+    let made = prism_end_move(&mut k, &mut b, &[top], 1.0)
+        .unwrap()
+        .unwrap();
+    let carrying = |id: u64, value: i64| {
+        made.face_list()
+            .iter()
+            .flat_map(|&f| made.entity_attributes(EntityRef::Face(f)))
+            .filter(|(_, a)| a.attribute_id() == id)
+            .inspect(|(_, a)| assert_eq!(a.value(), &AttributeValue::Long(value)))
+            .map(|(h, _)| h)
+            .collect::<Vec<_>>()
+    };
+    let shared = carrying(10_007, 5);
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared.first(), shared.last());
+    let copied = carrying(10_008, 6);
+    assert_eq!(copied.len(), 2);
+    assert_ne!(copied.first(), copied.last());
+}

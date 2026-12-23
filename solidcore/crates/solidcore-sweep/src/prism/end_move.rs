@@ -9,7 +9,9 @@
 //!
 //! **What it makes.** The same section extruded between the new levels. No two surfaces are
 //! intersected, so the angle at which neighbouring walls meet does not matter. The whole body is
-//! the prism, so nothing lies in the way of a moved cap.
+//! the prism, so nothing lies in the way of a moved cap. The extrusion is straight, where a wall
+//! may lean within what the proof admits over the old height: `None` where that lean, carried
+//! over the new levels, is past the body's tolerance.
 //!
 //! **History.** Each face, edge and vertex of the result carries the attributes of the one it
 //! stands for, matched one for one; where they do not match so, the answer is `None`.
@@ -35,7 +37,8 @@ const MAX_SEGMENTS: usize = 256;
 
 /// `b` with the faces `moved` moved `distance` along their outward normals, when `b` is a prism
 /// and they are its ends (see the module): `None` otherwise, `b`'s shape untouched. A step that
-/// fails on the way is `None` too, so the caller's refusal stands.
+/// fails on the way is `None` too, so the caller's refusal stands; a query that answers nothing
+/// because it was stopped is the stop.
 ///
 /// # Errors
 /// Only a stop: the kernel's [`SolidError::Cancelled`] or [`SolidError::OutOfFuel`].
@@ -47,8 +50,12 @@ pub fn prism_end_move(
 ) -> crate::Result<Option<Brep>> {
     match route(k, b, moved, distance) {
         Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        Ok(made) => Ok(made),
-        Err(_) => Ok(None),
+        Ok(Some(made)) => Ok(Some(made)),
+        // the section's proof answers a stop as it answers no proof
+        Ok(None) | Err(_) => {
+            k.check_cancelled("prism::end_move::prism_end_move")?;
+            Ok(None)
+        }
     }
 }
 
@@ -97,6 +104,11 @@ fn route(
     }
     // a wall of no height, or less, is no wall
     if (hi - lo).partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    // the walls go on along their own direction; the section is the one at `s.hi`
+    let reach = (lo - s.hi).abs().max((hi - s.hi).abs());
+    if (s.lean * reach).partial_cmp(&tol) == Some(std::cmp::Ordering::Greater) {
         return Ok(None);
     }
     let mut made = extrude_region(k, &frame, &s.region, lo, hi)?;
@@ -172,6 +184,7 @@ fn faces_in_order(
 /// Puts on `made` the attributes of `b`'s faces, edges and vertices, `old[i]` standing for
 /// `new[i]`: an edge or a vertex is matched by the faces it lies between, and where several lie
 /// between the same faces, by its place in the section. `false` where that is not one for one.
+/// A reference attribute that several of them share is one attribute on `made` too.
 fn carry_attributes(
     b: &Brep,
     made: &mut Brep,
@@ -264,15 +277,21 @@ fn carry_attributes(
         pairs.push((EntityRef::Vertex(v), EntityRef::Vertex(found)));
     }
 
+    // each shared attribute of `b` to the one that stands for it on `made`
+    let mut shared = BTreeMap::new();
     for (from, to) in pairs {
-        let carried: Vec<_> = b
-            .entity_attributes(from)
-            .into_iter()
-            .filter(|(_, a)| a.behavior() != Behavior::Temp)
-            .map(|(_, a)| clone_propagated(a))
-            .collect();
-        for a in carried {
-            made.add_attribute(to, a)?;
+        for (h, a) in b.entity_attributes(from) {
+            if a.behavior() == Behavior::Temp {
+                continue;
+            }
+            if let Some(&held) = shared.get(&h) {
+                made.attach_attribute(to, held)?;
+                continue;
+            }
+            let held = made.add_attribute(to, clone_propagated(a))?;
+            if a.behavior().is_reference() {
+                shared.insert(h, held);
+            }
         }
     }
     Ok(true)

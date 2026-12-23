@@ -601,6 +601,7 @@ struct Certificate {
     volume: Interval,
     lo: f64,
     hi: f64,
+    lean: f64,
 }
 
 struct FaceInfo {
@@ -710,6 +711,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     let mut controls = 262_144usize;
     // the cap reading, the support reading and their <= 8 tol comparison, beside the walls'
     let mut corridor = tol * 16.0;
+    let mut lean: f64 = 0.0;
     let top_edges: BTreeSet<EdgeId> = face_edges(&faces.get(top.0)?.walk).collect();
     let bottom_edges: BTreeSet<EdgeId> = face_edges(&faces.get(bottom.0)?.walk).collect();
     for &wall in &walls {
@@ -719,6 +721,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
         if variation > tol * 8.0 {
             return None;
         }
+        lean = lean.max(variation / height_);
         corridor = corridor.max(tol * 16.0 + variation);
         if corridor > tol * 24.0 {
             return None;
@@ -768,6 +771,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
             if delta.cross(d).length() > corridor || delta.dot(d).abs() < height_ - tol * 8.0 {
                 return None;
             }
+            lean = lean.max(delta.cross(d).length() / delta.dot(d).abs());
         }
         if upper == 0 || upper != lower_count {
             return None;
@@ -810,6 +814,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
         volume,
         lo: bottom.1,
         hi: top.1,
+        lean,
     })
 }
 
@@ -978,6 +983,11 @@ pub struct PrismSection {
     pub tolerance: f64,
     /// An enclosure of its volume.
     pub volume: Interval,
+    /// The most its walls are measured to run sideways for each unit of height: 0 for walls that
+    /// run exactly along the normal. [`Self::region`] is the top cap's, so a wall continued to
+    /// another level along its own direction is off the region there by this times the distance
+    /// from [`Self::hi`].
+    pub lean: f64,
 }
 
 /// A whole bound on how far face `f` of `b` strays across the direction `d`: the face lies
@@ -1771,6 +1781,7 @@ pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
         },
         tolerance,
         volume: c.volume,
+        lean: c.lean,
     })
 }
 
