@@ -420,13 +420,14 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
             [7.98, 8.0],
         ),
         // the chamfers take the whole top of a 10 cube at its depth 5, less the margin, as
-        // their distance (a can's rim chamfered across its top builds a cone, #17198)
+        // their distance (a can's rim chamfered across its top builds a cone, #17198). At 5
+        // itself they build the pyramid the top shrinks to; past it, at 5.5, they are refused
         (
             "square_top",
             Shape::Box([0.0; 3], [10.0; 3]).core(),
             Blend::Chamfer,
             vec![[5.0, 0.0, 10.0], [10.0, 5.0, 10.0], [5.0, 10.0, 10.0], [0.0, 5.0, 10.0]],
-            5.0,
+            5.5,
             R::FaceConsumed,
             K::Distance,
             [0.0, 5.0],
@@ -1331,6 +1332,19 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(!text.contains("it builds at"), "{text}");
     // A curvature bound alone proves no successful trial radius.
     assert!(!text.contains("largest radius that fits"), "{text}");
+}
+
+/// #34272: a blend whose face building finds no radial sector of an edge for a new face's edge
+/// use reaches the caller with ops' words for it, not as SMLib's bare "SMLib failed (status
+/// 1001)", and its status is still 1001 for the readers of the number (`generic_status`).
+#[test]
+fn a_blend_whose_new_edge_use_finds_no_radial_sector_keeps_ops_words() {
+    let refused = super::blend::refused("fillet", solidcore_ops::Error::NoSectorForNewEdgeuse, None);
+    assert_eq!(refused, Error::Refused(solidcore_ops::Error::NoSectorForNewEdgeuse));
+    let text = refused.to_string();
+    assert!(text.starts_with("solidcore failed (status 1001): ") && text.contains("no radial sector"), "{text}");
+    let Error::Refused(ops) = &refused else { panic!("{refused:?}") };
+    assert_eq!(ops.generic_status(), Some(1001));
 }
 
 /// [`timed`] with the chamfers on its worker thread made by the ball

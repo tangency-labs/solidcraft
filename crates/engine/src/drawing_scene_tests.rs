@@ -5095,6 +5095,86 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
     ids::decode(made["view"].as_str().unwrap()).unwrap()
 }
 
+/// Making and first drawing a section takes just one pass over the cut bodies, whether the
+/// command chooses the place or the caller supplies one. The paper result matches a fresh build.
+#[test]
+fn a_new_sections_cut_reaches_its_first_drawing() {
+    use crate::drawing_view::SECTION_RUNS;
+    for (kind, points, explicit) in [
+        ("full", json!([[10, -10], [10, 30]]), false),
+        ("half", json!([[-10, 10], [50, 10], [50, 70]]), true),
+        ("offset", json!([[30, -10], [30, 10], [70, 10], [70, 30]]), false),
+    ] {
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let line = json!({"kind": kind, "points": points, "arrows": "right"});
+        let mut request = json!({"parent": ids::encode(front), "line": line});
+        if explicit {
+            request["place"] = json!({"at": [260.0, 100.0]});
+        }
+        SECTION_RUNS.set(0);
+        let made = run(&mut s, "drawing.view.section", request);
+        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: contact, placement and reply");
+        let d = s.drawing("test").unwrap().clone();
+        if explicit {
+            settled(&mut s, sheet);
+        }
+        let hot = as_shown(&mut s, &d, sheet).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: the first drawing");
+        let b = crate::drawing_view::on_sheet(&s, &d, section, "test").unwrap().boundary;
+        assert_eq!(made["boundary_mm"], json!({"min": [b.min.x, b.min.y], "max": [b.max.x, b.max.y]}));
+        assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+    }
+}
+
+#[test]
+fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
+    use crate::drawing_view::SECTION_RUNS;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    let line = json!({"kind": "full", "points": [[-10, 10], [110, 10]], "arrows": "right"});
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
+    let d = s.drawing("test").unwrap().clone();
+    SECTION_RUNS.set(0);
+    let hot = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
+    assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+}
+
+#[test]
+fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let before = s.drawing("test").unwrap().clone();
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
+}
+
+/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
+#[test]
+fn a_late_cancel_preserves_the_previous_section_cache() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let previous = add_full_section(&mut s, front, 30.0);
+    let before = s.drawing("test").unwrap().clone();
+    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(kept(&s), vec![previous]);
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    CANCEL_STAGED_SECTION.set(true);
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(!CANCEL_STAGED_SECTION.replace(false));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.staged_section.is_none());
+    assert_eq!(kept(&s), vec![previous]);
+}
+
 /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
 /// the section drawn longest ago first and of the design's own store last, of each kind in turn
 /// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.
