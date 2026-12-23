@@ -1149,10 +1149,8 @@ fn multipoint_alignment_review_images() {
                 assert!(
                     jobs.iter().any(|job| {
                         let egui::epaint::Primitive::Callback(callback) = &job.primitive else { return false };
-                        callback
-                            .callback
-                            .downcast_ref::<egui_wgpu::Callback>()
-                            .is_some_and(|c| c.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some())
+                        solidcraft_viewport_egui::picture(&callback.callback)
+                            .is_some_and(|picture| picture.kind == solidcraft_viewport_egui::PictureKind::Viewport)
                     }),
                     "the complete frame must include the actual viewport callback"
                 );
