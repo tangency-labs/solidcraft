@@ -2375,7 +2375,9 @@ fn held_angle_point<T: GnScalar>(
     }
     let root = inv_sqrt_scalar(across)?;
     let over = (zero + root * root) * d;
-    let (own, other) = (zero + own * over, over * cos);
+    // each offset times tau = 1, as the series
+    let own = zero + (zero + own * over) * one;
+    let other = zero + (over * cos) * one;
     Ok(if held.second {
         [other, own]
     } else {
