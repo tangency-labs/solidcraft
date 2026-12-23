@@ -1651,7 +1651,7 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
 /// (`sketch.toggle_driven`), then takes the value (`parameters.change`), in one undo step. When
 /// the value is refused the design goes back to the checkpoint taken first, so it stays driven.
 fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<serde_json::Value, String> {
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let result = app
         .run("sketch.toggle_driven", json!({"constraint": constraint, "driven": false}))
@@ -1667,7 +1667,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        start.fold(&mut app.session.undo);
     }
     result
 }
@@ -1705,7 +1705,7 @@ fn dimension_value_or_definition(
 /// alone, unless it is the expression the dimension already has. One undo step takes both back;
 /// when either is refused the design goes back to the checkpoint taken first.
 fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
     let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|_| {
@@ -1720,7 +1720,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        start.fold(&mut app.session.undo);
     }
     result
 }
@@ -1842,7 +1842,8 @@ pub(crate) enum Dragged {
 #[derive(Clone, Debug)]
 struct Drag {
     items: Vec<(Dragged, Vec2)>,
-    depth: usize,
+    /// The undo history before the drag, whose steps fold into one.
+    start: crate::undo_merge::GestureStart,
     press: Vec2,
     /// How far a drawing's objects have moved (`drawing.object.move` goes by steps); in a preview
     /// drag, the pointer's whole way.
@@ -2179,12 +2180,12 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
     if items.is_empty() {
         return;
     }
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let owned = undo_top(app);
     DRAG.with(|g| {
         *g.borrow_mut() = Some(Drag {
             items,
-            depth,
+            start,
             press,
             moved: Vec2::ZERO,
             preview,
@@ -2316,7 +2317,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         }
     });
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
-    app.session.undo.truncate(drag.depth + 1);
+    drag.start.fold(&mut app.session.undo);
 }
 
 /// Start dragging the text of the annotation plane dimension under `press` in the model view, or
@@ -2429,7 +2430,7 @@ pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde
     let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
     match fold {
         Some((design, keep)) => fold_above(app, design, keep),
-        None => app.session.undo.truncate(drag.depth + 1),
+        None => drag.start.fold(&mut app.session.undo),
     }
     done
 }
