@@ -1412,12 +1412,14 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
 /// over the box the domains share, raised to the certificate's degree and cut at the
 /// breakpoints of `S` (both exact), is a net of `target`, and [`sheet_bound`] bounds its
 /// distance from `S + d n` at every parameter. A plane with other parameters has a large bound
-/// and is not on it.
+/// and is not on it. The rounding of making and refining the net is added to the bound.
 ///
 /// # Errors
 ///
 /// Those of the evaluations, of the NURBS forms and their refinement, and of [`sheet_bound`].
 fn plane_lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> Result<bool> {
+    use crate::geom::certified::{gamma, next_up, product_bounds, sum_bounds};
+    use crate::nurbs::math::NOW;
     use crate::nurbs::srf_basic::Direction;
     use crate::nurbs::srf_tool::p1::insert_knots;
     use crate::nurbs::srf_tool::p2::elevate_degree;
@@ -1453,10 +1455,49 @@ fn plane_lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f6
     if apart.is_nan() || apart > tol {
         return Ok(false);
     }
+    // A plane's net has no weights, or weights of 1: its points are its coefficients.
+    if net
+        .cpts()
+        .iter()
+        .flatten()
+        .any(|c| c.w != NOW && c.w != 1.0)
+    {
+        return Ok(false);
+    }
+    // The largest term of a net point `o + u x + v y`: `u x` is at most the largest parameter
+    // times the net's side over its parameter length, and `o` at most the point and both. The
+    // refinements below take means of the points, so they stay within it.
+    let rows = net.cpts();
+    let points = rows.iter().flatten().fold(0.0_f64, |m, c| {
+        m.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())
+    });
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b), Some(c)) = (first.first(), first.last(), last.first()) else {
+        return Ok(false);
+    };
+    let from_a = |p: &crate::nurbs::math::CPoint| {
+        crate::math::Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).length()
+    };
+    let side = from_a(b).max(from_a(c));
+    let term = |knots: &[f64]| {
+        let (lo, hi) = (*knots.first()?, *knots.last()?);
+        Some(lo.abs().max(hi.abs()) * side / (hi - lo))
+    };
+    let (Some(along_u), Some(along_v)) = (term(net.u_knots()), term(net.v_knots())) else {
+        return Ok(false);
+    };
+    let size = points + along_u + along_v;
     let mut part = extract_patch(net, Rectangle { ul, ur, vb, vt })?;
     let (p, q) = part.degrees();
+    // the net made from the plane, and each side of the box cut twice, as `lies_on_extension`
+    // counts them
+    let mut steps = p.saturating_add(q).saturating_add(2).saturating_mul(2);
+    steps = steps.saturating_add(1);
     for (degree, along) in [(p, Direction::U), (q, Direction::V)] {
         if degree < DEGREE {
+            steps = steps.saturating_add(DEGREE.saturating_mul(DEGREE - degree));
             part = elevate_degree(&part, DEGREE - degree, along)?;
         }
     }
@@ -1474,11 +1515,19 @@ fn plane_lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f6
     let vs = missing(base.v_knots(), part.v_knots(), vb, vt);
     for (knots, along) in [(us, Direction::U), (vs, Direction::V)] {
         if !knots.is_empty() {
+            steps = steps.saturating_add(DEGREE.saturating_mul(knots.len()));
             part = insert_knots(&part, &knots, along)?;
         }
     }
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(part, false);
-    Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+    let ops = steps.saturating_mul(8);
+    if ops > 100_000 {
+        return Ok(false);
+    }
+    // each coordinate's rounding, twice for the distance (over √3) and twice for that of `size`
+    let rounding = next_up(product_bounds(4.0 * gamma(ops), size).1);
+    let bound = sheet_bound(k, target.base_surface(), &part, d)?;
+    Ok(sum_bounds(bound, rounding).1 <= tol)
 }
 
 /// For a planar face `f` whose boundary edges are all straight lines, proves whether every
