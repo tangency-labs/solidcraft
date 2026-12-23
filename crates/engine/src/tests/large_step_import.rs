@@ -305,7 +305,8 @@ fn a_step_file_too_large_for_the_memory_opens_with_a_warning() {
 /// STEP tests): 100 x 50 mm under the top z = 10 + 0.003 x², which one edge of 5,000 control points
 /// splits. 0.69.0 left out the two faces on that edge and saved the other five as an open sheet. The
 /// part is linked to its file, so the design now shows the solid and says it came out differently:
-/// 7 faces and 50 x (10 x 100 + 0.003 x 100³ / 3) = 100,000 mm³.
+/// 7 faces in the kernel, 6 as measured (the split top is one smooth face), and
+/// 50 x (10 x 100 + 0.003 x 100³ / 3) = 100,000 mm³.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_part_with_a_long_plain_edge_saved_open_by_0_69_0_opens_as_the_solid() {
@@ -318,7 +319,8 @@ fn a_part_with_a_long_plain_edge_saved_open_by_0_69_0_opens_as_the_solid() {
     assert!(said.contains("split top came out differently") && said.contains("shown as rebuilt"), "{said}");
     let now = super::run(&mut s, "inspect.measure", json!({}));
     let body = &now["bodies"][0];
-    assert_eq!((&now["body_count"], &body["closed"], &body["faces"]), (&json!(1), &json!(true), &json!(7)), "{now}");
+    assert_eq!((&now["body_count"], &body["closed"], &body["faces"]), (&json!(1), &json!(true), &json!(6)), "{now}");
+    assert_eq!(&body["kernel"]["faces"], &json!(7), "{now}");
     let volume = body["volume_mm3"].as_f64().unwrap();
     assert!((volume - 100_000.0).abs() < 1e-9 * 100_000.0, "volume {volume}");
 }
