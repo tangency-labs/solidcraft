@@ -1590,13 +1590,28 @@ pub(crate) fn local_operation_for_thread(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)))
         })
         .then(|| surfaces.clone());
+    // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
+    // faces that meet nearly tangentially first; refused so, the operation is tried as it was
+    // before, and its result or refusal is the one given.
+    let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
     let how = How {
-        attempt: Attempt::AsGiven,
+        attempt: Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
         closed_a_recess: &closed_a_recess,
     };
-    let refused = match attempted(k, b, faces, surfaces, notifications, how) {
+    let before = surfaces.clone();
+    let first = match attempted(k, b, faces, surfaces, notifications, how) {
+        Err(e) if blunt_end.get() && !e.is_cancelled() => {
+            let how = How {
+                attempt: Attempt::AsGiven,
+                ..how
+            };
+            attempted(k, b, faces, before, notifications, how)
+        }
+        r => r,
+    };
+    let refused = match first {
         Ok(Some(())) => return Ok(()),
         Ok(None) => {
             return Err(broken(
@@ -1642,7 +1657,11 @@ pub(crate) fn local_operation_for_thread(
 
 /// How [`local_operation`] tries to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
+enum Attempt<'a> {
+    /// As given, each moved edge ended on the kept edge of two faces that meet nearly
+    /// tangentially at its end ([`OffsetExecutive::set_exact_blunt_ends`]); the cell tells
+    /// whether one was.
+    BluntEndsExact(&'a Cell<bool>),
     /// The faces' surfaces and seams as they came in.
     AsGiven,
     /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
@@ -1660,7 +1679,7 @@ enum Attempt {
 /// An [`Attempt`] with what the caller of [`local_operation`] asked, and what it finds out.
 #[derive(Debug, Clone, Copy)]
 struct How<'a> {
-    attempt: Attempt,
+    attempt: Attempt<'a>,
     /// Of a thread's move ([`local_operation_for_thread`]): its rounded seam is joined.
     rounded_seam_joined: bool,
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
@@ -1997,7 +2016,11 @@ fn local_operation_on(
         executive.set_thread_reach(reach, how.rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    executive.find_carries_round(k, b)?;
     executive.set_eliminated_bands(&bands);
+    if matches!(how.attempt, Attempt::BluntEndsExact(_)) {
+        executive.set_exact_blunt_ends();
+    }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
@@ -2022,7 +2045,10 @@ fn local_operation_on(
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
     let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
-    if how.attempt == Attempt::AsGiven {
+    if let Attempt::BluntEndsExact(made) = how.attempt {
+        made.set(executive.blunt_end_made());
+    }
+    if matches!(how.attempt, Attempt::BluntEndsExact(_) | Attempt::AsGiven) {
         how.closed_a_recess.set(executive.closed_a_recess());
     }
     drop(executive);

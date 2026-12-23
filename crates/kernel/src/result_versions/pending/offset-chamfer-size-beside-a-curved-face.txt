@@ -1,0 +1,1 @@
+offset: the chamfer sections beside a round take the round's net (blend-chamfer-size-beside-a-curved-face); the offset put-back shares the crate
