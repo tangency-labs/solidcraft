@@ -1,10 +1,10 @@
 //! SolidCraft headless command line.
 //!
 //! ```text
-//! solidcraft-cli run <script.json|-|design.sc|part.step|mesh.3mf> [--in design|part.step|mesh.3mf] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings]
+//! solidcraft-cli run <script.json|-|design.sc|part.step|mesh.3mf> [--in design|part.step|mesh.3mf] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts]
 //!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]
 //!                    [--param NAME=EXPR]... [--params-file FILE.json]
-//! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] (alias: inspect) measurements as JSON
+//! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
 //! solidcraft-cli script <design.sc> [--out script.json]     the design's history as a command script
 //! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg|template.scdwgt> a design, drawing or template file as text, for git diff
@@ -82,11 +82,11 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
-const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (--fail-on-import-warnings as for run, before running a script or writing a report)\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed or a body could not be measured, and a --json-out file is still written)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: eval names it on stderr\n       and exits 1, as a failed feature does; --allow-errors exits 0 anyway)\n";
+const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 after the report, even with --allow-errors)\n      (--fail-on-import-warnings as for run, before running a script or writing a report)\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed or a body could not be measured, and a --json-out file is still written)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: eval names it on stderr\n       and exits 1, as a failed feature does; --allow-errors exits 0 anyway)\n";
 /// `check`'s lines in the usage.
 const USAGE_CHECK: &str = "  solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE]\n      (Check Drawing, drawing.check, on each drawing of the design, or the one --drawing names, by id or name: prints\n       {drawings: [{id, name, check: drawing.check's reply}], findings: the total}, or writes it to --json-out FILE;\n       --sheet checks that sheet only; exits with 1 when anything is found, after the report, and on an error, with none)\n";
 /// `script`'s lines in the usage.
@@ -1078,6 +1078,7 @@ fn positional_index(args: &[String]) -> Option<usize> {
                     | "--profile"
                     | "--allow-errors"
                     | "--fail-on-import-warnings"
+                    | "--fail-on-missing-fonts"
                     | "--no-grid"
                     | "--no-axes"
                     | "--schemas"
@@ -1251,7 +1252,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--param",
             "--params-file",
         ],
-        &["--quiet", "--results", "--timings", "--profile", "--allow-errors", "--fail-on-import-warnings", "--script-relative"],
+        &[
+            "--quiet",
+            "--results",
+            "--timings",
+            "--profile",
+            "--allow-errors",
+            "--fail-on-import-warnings",
+            "--fail-on-missing-fonts",
+            "--script-relative",
+        ],
         true,
     )?;
     let validation = validation_flag("run", args)?;
@@ -1340,6 +1350,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
     settle_import_checks(&mut s);
+    check_sketch_fonts(&s, args)?;
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -1916,6 +1927,31 @@ fn with_schemas(s: &mut Session, list: Value) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Only recheck fonts on sketches with a warning. The same lookup as the sketch distinguishes
+/// a missing face from a missing glyph or a lost projection without parsing the warning text.
+fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
+    use solidcraft_engine::sketch::{LinkSource, font_data_saved};
+
+    let state = s.model.state();
+    let mut warned = false;
+    for result in &s.model.results {
+        let Some(warning) = &result.warning else { continue };
+        let Some(sketch) = state.sketch(result.id) else { continue };
+        let missing = sketch.sketch.links.iter().filter(|link| !link.lost).any(|link| {
+            let LinkSource::Text { font, style, .. } = &link.source else { return false };
+            matches!(font_data_saved(font.as_deref(), style.bold, style.italic), Ok((_, Some(_))))
+        });
+        if missing {
+            solidcraft_engine::note!("{}: warning: {warning}", result.name);
+            warned = true;
+        }
+    }
+    if warned && args.iter().any(|a| a == "--fail-on-missing-fonts") {
+        return Err("stopping on missing sketch fonts (--fail-on-missing-fonts)".into());
+    }
+    Ok(())
+}
+
 /// Runs `solidcraft-cli eval` (and its `inspect` alias), opening the input design or script with the requested `--validation` mode and reporting both `inspect.measure` and `document.inspect`.
 fn cmd_eval(args: &[String]) -> Result<(), String> {
     let json_out = json_out(args)?;
@@ -1923,7 +1959,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         "eval",
         args,
         &["--in", "--json-out", "--profile-out", "--validation", "--param", "--params-file"],
-        &["--profile", "--allow-errors", "--fail-on-import-warnings", "--quiet"],
+        &["--profile", "--allow-errors", "--fail-on-import-warnings", "--fail-on-missing-fonts", "--quiet"],
         true,
     )?;
     let validation = validation_flag("eval", args)?;
@@ -1960,6 +1996,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
     }
+    check_sketch_fonts(&s, args)?;
     // The report shows a failing feature in `timeline[].error` and a body the kernel can't measure
     // in `bodies[].error`; the exit status says so too, as `run`'s does, so a script that checks
     // only the status doesn't take a broken rebuild for a good one. `--allow-errors` keeps status 0
