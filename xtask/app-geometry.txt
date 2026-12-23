@@ -368,7 +368,6 @@ crates/doc/src/sheet_surface_convert.rs:face_chart components=4
 crates/doc/src/sheet_surface_convert.rs:flat_anchors normalized=1
 crates/doc/src/sheet_surface_convert.rs:fold_onto components=2
 crates/doc/src/sheet_surface_convert.rs:in_space normalized=2
-crates/doc/src/sheet_surface_convert.rs:junction_slits dot=5,normalized=1
 crates/doc/src/sheet_surface_convert.rs:level_of cross=2,dot=6
 crates/doc/src/sheet_surface_convert.rs:on_material normalized=1
 crates/doc/src/sheet_surface_convert.rs:outline_ends dot=2
@@ -859,7 +858,6 @@ crates/feature-cell-grid/src/voronoi.rs:plan distance=1
 crates/feature-cell-grid/src/voronoi.rs:rounded cross=1,distance=1,dot=2,normalized=2
 crates/feature-cell-grid/src/voronoi.rs:tight_corners cross=1,dot=1
 crates/feature-cell-grid/src/voronoi.rs:without_slivers cross=1,distance=1,dot=1,normalized=2
-crates/feature-contact/src/lib.rs:outline_along dot=1
 crates/feature-contact/src/lib.rs:parallel cross=1
 crates/feature-contact/src/pair.rs:FlatPair::new cross=1,dot=1
 crates/feature-contact/src/pair.rs:enters normalized=1
@@ -1330,10 +1328,6 @@ crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
 crates/geom/src/drawing_view.rs:iso cross=1
 crates/geom/src/drawing_view.rs:projected_basis cross=1
-crates/geom/src/fill.rs:Grid::fit solve=1
-crates/geom/src/fill.rs:LoopFill::point_over dot=2
-crates/geom/src/fill.rs:fit_once dot=3
-crates/geom/src/fill.rs:loop_frame cross=2,dot=2,normalized=2
 crates/geom/src/fill_general.rs:Net::frame cross=1,normalized=1
 crates/geom/src/fill_general.rs:check_folds cross=1,dot=1
 crates/geom/src/fill_general.rs:crown dot=1
@@ -1506,7 +1500,6 @@ crates/kernel-solidcore/src/blend_variable.rs:edge_frame acos=1,dot=5
 crates/kernel-solidcore/src/blend_variable.rs:extension_fits cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/body.rs:Body::classify_point closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/body.rs:Body::crossed_faces dot=2
-crates/kernel-solidcore/src/body.rs:Body::faces cross=1,dot=1,normalized=1,triangles=1
 crates/kernel-solidcore/src/body.rs:Body::fire_rays dot=2,normalized=1
 crates/kernel-solidcore/src/body.rs:Body::projected_on_cylinder cross=1,dot=2
 crates/kernel-solidcore/src/body.rs:Body::retained_bytes triangles=1
@@ -1561,8 +1554,6 @@ crates/kernel-solidcore/src/fill.rs:normal_curvature dot=6
 crates/kernel-solidcore/src/fill.rs:planar cross=3,dot=5,normalized=3
 crates/kernel-solidcore/src/helix.rs:check_turns_clear cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
-crates/kernel-solidcore/src/helix.rs:rot components=1,cross=1,dot=1
-crates/kernel-solidcore/src/helix.rs:sweep_helix_mesh normalized=1,triangles=6
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
 crates/kernel-solidcore/src/loft_blend.rs:section_frames normalized=1
 crates/kernel-solidcore/src/loft_rails.rs:line_of dot=1,normalized=1
@@ -2537,7 +2528,7 @@ crates/ui-egui/src/viewport.rs:ViewTurn::rotation_at components=1
 crates/ui-egui/src/viewport.rs:agent_chip components=2
 crates/ui-egui/src/viewport.rs:axis_point_nearest_ray components=1,dot=4
 crates/ui-egui/src/viewport.rs:axis_span dot=1
-crates/ui-egui/src/viewport.rs:bead_tris triangles=1
+crates/ui-egui/src/viewport.rs:bead_images triangles=1
 crates/ui-egui/src/viewport.rs:bounds_of triangles=1
 crates/ui-egui/src/viewport.rs:box_select dot=1,triangles=1
 crates/ui-egui/src/viewport.rs:build_block triangles=1

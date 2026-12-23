@@ -480,6 +480,12 @@ fn blend_call(
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
         },
+        // How chamfers close a corner where every edge is chamfered (#14244); a round takes the
+        // mitre, which ops asks of every blend that is not a chamfer.
+        chamfer_corner: match crate::chamfer_corner() {
+            crate::ChamferCorner::Facet if kind == solidcore_ops::Blend::Chamfer => solidcore_ops::ChamferCorner::Facet,
+            _ => solidcore_ops::ChamferCorner::Mitre,
+        },
         ..solidcore_ops::BlendOptions::default()
     };
     let corners_made = match open {

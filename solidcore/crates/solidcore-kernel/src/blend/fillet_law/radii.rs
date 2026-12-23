@@ -9,7 +9,7 @@
 //! side of the law only.
 //! No recursion.
 
-use super::{FilletLaw, FilletLawKind, turns_at};
+use super::{turns_at, FilletLaw, FilletLawKind};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
