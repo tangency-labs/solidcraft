@@ -1226,6 +1226,15 @@ still succeeds. Combine numeric and visual checks after each stage:
   `screenshot {"source": "model", "view": "iso", "grid": false}`, and when matching a reference
   photo or concept view use `compare_picture` (`reference`, `view`, `fit`) to get quantitative
   edge-offset errors in millimetres plus an overlay PNG.
+- **Exported STL:** have the agent check the file against the original drawing. If two holes
+  each move 0.04 mm outwards, both centres stay within 0.05 mm of their targets, but the
+  spacing reaches 40.08 mm, outside the specified 40.00 ± 0.05 mm.
+  In the [two-hole plate example](https://github.com/alphadl/mesh-repair-mcp/blob/98395ac43271b328b9c6e0d631de56f51e634ff6/examples/solidcraft/README.md#run-both-mcp-servers-locally),
+  an external MCP client runs SolidCraft and the optional Mesh Repair MCP checker as separate
+  local servers. After export, it calls `mesh_check` with the STL's absolute path as `input_path`
+  and the drawing requirements as the `acceptance` object. The report's `status` is `failed`.
+  Set `pitch` to 40.00 mm in SolidCraft, export to a new file and repeat the check with the same
+  `acceptance` object. The result is now `ready`. Omitting `acceptance` skips the spacing check.
 
 ### Safe folder grants and permissions
 
