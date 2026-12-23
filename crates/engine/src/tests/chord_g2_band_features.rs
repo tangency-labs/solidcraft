@@ -414,6 +414,27 @@ fn a_pin_on_the_face_beside_a_pinned_counterbore_is_still_refused() {
     assert!((volume(&mut s) - before).abs() < 1e-9);
 }
 
+/// #38036: a low pin on the block that the round covers whole, beside a counterbore with a pin in
+/// it. The part is the one the round makes without the low pin. Only what the round adds over the
+/// block's own face is kept beside the counterbore, which would leave a hollow over the low pin: the
+/// round builds the part or is refused.
+#[test]
+fn a_low_pin_beside_a_pinned_counterbore_gets_no_hollow_over_it() {
+    for kind in ["constant", "chord"] {
+        let mut s = Session::default();
+        Counterbore::block(&mut s);
+        PINNED.cut(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [30, -11, 9], "radius": 0.4, "height": 1.2, "axis": "Z", "operation": "join"}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.fillet", &PINNED.fillet(kind));
+        let now = volume(&mut s);
+        match made {
+            Ok(_) => assert!((now - PINNED.want()).abs() < 1e-5, "{kind}: {now} against {}", PINNED.want()),
+            Err(e) => assert!((now - before).abs() < 1e-9, "{kind}: {now} against {before} after {e}"),
+        }
+    }
+}
+
 /// `fillet-pin-in-counterbore-lost-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save`): the part of #38036 with its pin 3 over the block. The round filled the counterbore and
 /// removed the pin with no error, `16800 + (1 - pi/4) 4^2 40`; 0.70.0 refused it. Opened, it is

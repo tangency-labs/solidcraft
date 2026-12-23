@@ -201,6 +201,9 @@ fn v(a: [f64; 3]) -> Vec3 {
 /// whose rim is an edge of theirs, is refused as before. So is one out of the plane: it stands
 /// on the edge's other face, where the slab closes nothing, and what is lost as a boss there
 /// can be a counterbore with its pin, which the round without them would fill.
+///
+/// A boss on the faces that the round covers and keeps refuses it too: nothing is kept over it, so the
+/// round would have a hollow there.
 fn blend_carried<O: CarryOnOps>(
     ops: &O,
     faces: &[usize],

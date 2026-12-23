@@ -60,7 +60,9 @@ thread_local! {
 }
 
 /// `f`, with each boss a round it makes on this thread would lose told by its rim, and refused
-/// or let go as `lost` says. A lost hole is refused either way.
+/// or let go as `lost` says. A lost hole is refused either way. Under [`LostBosses::LetGo`] a boss
+/// the round covers a part or the whole of is told too: what the round adds over a boss standing on
+/// the caller's face is not kept there, so it would leave a hollow over the boss.
 pub(super) fn with_lost_bosses<T>(lost: LostBosses, f: impl FnOnce() -> T) -> (T, Vec<LostRim>) {
     struct Restore(Option<(LostBosses, Vec<LostRim>)>);
     impl Drop for Restore {
@@ -86,6 +88,35 @@ fn let_go(island: &BandIsland) -> bool {
         l.replace(Some((lost, rims)));
         lost == LostBosses::LetGo
     })
+}
+
+/// Whether [`with_lost_bosses`] running on this thread lets bosses go.
+fn letting_go() -> bool {
+    LOST_BOSSES.with(|l| matches!(&*l.borrow(), Some((LostBosses::LetGo, _))))
+}
+
+/// Whether one of `points` outside `before` is in the material of `after`, or that cannot be read.
+fn covered(before: &Body, after: &Body, points: &[[f64; 3]]) -> Result<bool> {
+    let read = |body: &Body| match body.classify_points(points) {
+        Ok(read) => Ok(read),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(Vec::new()),
+    };
+    let (was, now) = (read(before)?, read(after)?);
+    if was.len() != points.len() || now.len() != points.len() {
+        return Ok(true);
+    }
+    for (was, now) in was.into_iter().zip(now) {
+        match (was, now) {
+            (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _)
+            | (_, Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
+            (Ok(PointClass::Outside), Ok(PointClass::Inside)) | (Err(_), _) | (_, Err(_)) => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
@@ -241,6 +272,20 @@ pub(super) fn round_over(
                 kind: *kind,
                 at: [island.at.x, island.at.y, island.at.z],
             });
+        }
+    }
+    if letting_go() {
+        let mut seen = None;
+        for (kind, index, island) in &watched {
+            // each boss once: its probes follow each other
+            if *kind != BandFeatureKind::Boss || seen == Some(*index) {
+                continue;
+            }
+            seen = Some(*index);
+            let over: Vec<[f64; 3]> = island.over().iter().map(|p| [p.x, p.y, p.z]).collect();
+            if covered(&copy, &plain, &over)? {
+                let_go(island);
+            }
         }
     }
     // the result installed in one step, and only on the body as it was copied
