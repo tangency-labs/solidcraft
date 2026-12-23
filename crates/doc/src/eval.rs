@@ -10461,7 +10461,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceLoft { sections, rails, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, centerline, .. } => {
             for sec in sections {
                 match &sec.body {
                     // A section's edges are taken where the body is shown from the loft's part,
@@ -10470,7 +10470,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
-            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+            for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
@@ -15890,12 +15890,18 @@ pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String
     if have <= had { Vec::new() } else { grown }
 }
 
-/// Selected profiles form one machining tool, including disconnected tool material: their
-/// union in one kernel call.
-fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+/// Bound the work before any cuts or union of a group of tools.
+fn check_tool_budget(tools: &[Traced]) -> Result<()> {
     if tools.len() > 1000 || tools.iter().fold(0usize, |n, t| n.saturating_add(t.body.face_count())) > 16_384 {
         return Err(DocError::Invalid("intersection tools exceed the bounded geometry budget".into()));
     }
+    Ok(())
+}
+
+/// Selected profiles form one machining tool, including disconnected tool material: their
+/// union in one kernel call.
+fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+    check_tool_budget(&tools)?;
     if tools.len() < 2 {
         return Ok(tools);
     }
@@ -24911,7 +24917,7 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?, !*measured_spacing)?
+                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start, false)?, !*measured_spacing)?
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
@@ -25208,7 +25214,19 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
 
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's
 /// curves, from the end nearest `start` (the first section's middle).
-fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail, consumer: u64, start: Vec3) -> Result<Vec<kernel::PathSeg>> {
+///
+/// With `exact_space`, curves of a 3D sketch are taken as the curves they are (a 3D line or arc
+/// exactly, a spline as its exact cubic spans), and a 3D curve known only as its points is
+/// refused by name. Without it (the solid Loft, as main builds it) a chain through 3D sketch
+/// curves is followed as the polyline through their points.
+pub(crate) fn centerline_segments(
+    doc: &Document,
+    st: &ModelState,
+    line: &crate::SweepRail,
+    consumer: u64,
+    start: Vec3,
+    exact_space: bool,
+) -> Result<Vec<kernel::PathSeg>> {
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
@@ -25223,7 +25241,11 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
             (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
         })
         .collect::<Result<Vec<String>>>()?;
-    let mut segs = path_segments(mapped.as_ref(), &ids, start)?;
+    let exact = if exact_space { exact_space_centerline(mapped.as_ref(), &ids, start)? } else { None };
+    let mut segs = match exact {
+        Some(segs) => segs,
+        None => path_segments(mapped.as_ref(), &ids, start)?,
+    };
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
     if let (Some(first), Some(last)) = (segs.first(), segs.last())
@@ -25232,6 +25254,25 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         segs = segs.into_iter().rev().map(|seg| seg.reversed()).collect();
     }
     Ok(segs)
+}
+
+/// A centerline chain through 3D sketch curves as the curves themselves: each piece's exact
+/// spans ([`kernel::path_segs`]), from the end nearest `start`. A 3D curve held only as its
+/// points (a projected or iso curve) is refused by name, rather than followed as the polyline
+/// through them. `None` when the chain is all planar curves.
+fn exact_space_centerline(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Option<Vec<kernel::PathSeg>>> {
+    for id in ids {
+        let Some(wire) = ps.sketch.wire_index(id).and_then(|wi| ps.sketch.wires.get(wi)) else { continue };
+        // A drawn 3D line (two fit points) is its two points exactly.
+        let drawn_line = wire.link.is_none() && wire.fit.len() == 2 && wire.arc.is_none() && wire.control.is_none();
+        if matches!(wire_piece(wire)?, kernel::PointPiece::Polyline(_)) && !drawn_line {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: a loft's centerline through the 3D curve `{id}`, which is known only as its points: use a drawn 3D line, arc or spline, or a sketch curve"
+            )));
+        }
+    }
+    let Some(path) = path_points(&curves_in(ps, ids), start)? else { return Ok(None) };
+    Ok(Some(kernel::path_segs(&path)?))
 }
 
 /// Where a path through 3D sketch curves starts and the direction it leaves in (of any length): the first curve's own
@@ -26178,7 +26219,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
             crate::plain(targets),
         ),
         FeatureKind::LivingHinge { targets, .. } => (Operation::Cut, crate::plain(targets)),
-        FeatureKind::Rib { .. } => (Operation::Join, Vec::new()),
+        FeatureKind::Rib { new_body, .. } => (if *new_body { Operation::NewBody } else { Operation::Join }, Vec::new()),
         _ => (Operation::NewBody, Vec::new()),
     }
 }
@@ -27468,9 +27509,7 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                // A rib is built against the bodies its sketch's frame shows, as its copies are.
-                let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_source_tools(vals, st, src)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -30579,8 +30618,9 @@ fn pattern_tool_positions(
             })
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
-            tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
+            let tools = more::rib_source_tools(vals, st, src)?;
+            let keys = pattern_members::tool_keys(st, src, &tools);
+            tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -31833,11 +31873,16 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // A separate rib or web makes one fitted tool, even for crossing walls.
+            // Reserve its slot even when all placements of this source are skipped.
+            if *new_body {
+                tools_per_placement = 1;
+            }
             // Which way its two-sided walls narrow is the rib's own, as it was built.
             let narrows = if more::rib_narrows_from_bodies(src) {
                 more::rib_narrows(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
@@ -31845,10 +31890,20 @@ fn replay_planned(
                 Vec::new()
             };
             for placement in placements {
+                if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
                 let m = transform(placement)?;
                 for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
+                    let source = if *new_body {
+                        output_slots.push(placement.index);
+                        output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());
+                        made_names.first().map(String::as_str)
+                    } else {
+                        None
+                    };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
+                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
                 }
             }
         } else {

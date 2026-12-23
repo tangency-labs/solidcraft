@@ -449,7 +449,8 @@ impl FilletLaw {
     /// Not upstream (T-5031): this law, read along the arc length of `curve` over the edge
     /// interval `interval` (the law running from its end when `reverse`), as a B-spline law
     /// of the edge's own parameter; `None` where the curve's parameter already runs with its
-    /// length ([`ArcLengthMap::for_edge`]), for the base law, and (for now) for a law with
+    /// length ([`ArcLengthMap::for_edge`]), for the base law, for a law that keeps its
+    /// parameter ([`FilletLaw::keeps_parameter`]), and (for now) for a law with
     /// corners ([`FilletLaw::corner_parameters`]), which keeps the edge's parameter: a
     /// law-cornered round's pieces carry each side's law on past its corner as that side's end
     /// span, and the end piece of this fitted law, a short quintic, does not continue as the
@@ -480,7 +481,7 @@ impl FilletLaw {
         reverse: bool,
         run_on: f64,
     ) -> Result<Option<Self>> {
-        if matches!(self.kind, FilletLawKind::Base) {
+        if self.keeps_parameter || matches!(self.kind, FilletLawKind::Base) {
             return Ok(None);
         }
         // a law with corners keeps the edge's parameter: a law-cornered round's pieces carry
@@ -633,6 +634,7 @@ impl FilletLaw {
             extended: self.extended.clone(),
             section: self.section,
             split_stations: self.split_stations,
+            keeps_parameter: false,
         }))
     }
 }
@@ -1003,9 +1005,9 @@ mod tests {
                 let angle = crate::math::det::atan2(p.y, p.x) / FRAC_PI_2;
                 let u = if reverse { 1.0 - angle } else { angle };
                 let expected = if u < peak {
-                    3.5 - 2.5 * (1.0 - u / peak).powi(2)
+                    3.5 - 2.5 * crate::math::det::powi(1.0 - u / peak, 2)
                 } else {
-                    3.5 - 2.0 * ((u - peak) / (1.0 - peak)).powi(2)
+                    3.5 - 2.0 * crate::math::det::powi((u - peak) / (1.0 - peak), 2)
                 };
                 let [r, _, _] = along.evaluate(t, &ivl, reverse).unwrap();
                 assert!(

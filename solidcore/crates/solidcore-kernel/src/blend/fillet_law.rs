@@ -101,6 +101,10 @@ pub struct FilletLaw {
     /// Split the arc-length fit at smooth stations. A rolling-ball chain
     /// that cannot close with these pieces can use the original fit.
     pub split_stations: bool,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -115,6 +119,7 @@ impl FilletLaw {
             extended: None,
             section: RoundSection::RollingBall,
             split_stations: true,
+            keeps_parameter: false,
         }
     }
 
@@ -122,6 +127,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 
