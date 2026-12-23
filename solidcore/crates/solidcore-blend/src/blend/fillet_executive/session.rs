@@ -4282,6 +4282,22 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_open_limit()
     }
 
+    /// Not the fork's: whether the blends were refused for taking polygon faces whole
+    /// exactly at their limit ([`FilletExecutive::polygons_at_their_limit`]): every such face
+    /// a point or a segment within the edges' tolerance, none taken past it.
+    #[must_use]
+    pub fn polygons_taken_at_their_limit(&self) -> bool {
+        self.executive.polygons_at_their_limit
+    }
+
+    /// Not the fork's: whether the blends take some polygon face nearly whole, a strip of it
+    /// narrower than the fit margin left, none past its limit
+    /// ([`FilletExecutive::polygons_near_their_limit`]).
+    #[must_use]
+    pub fn polygons_near_their_limit(&self) -> bool {
+        self.executive.polygons_near_their_limit
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;
@@ -4371,6 +4387,15 @@ impl<'target> FilletSession<'target> {
     /// it, so set it after preparing the edges.
     pub fn set_do_piecewise_merge(&mut self, do_piecewise_merge: bool) {
         self.executive.options.piecewise_merge = do_piecewise_merge;
+    }
+
+    /// Not upstream: whether `DoFilleting` also keeps the pins and holes standing in the band
+    /// of a concave round, which fills the corner over them: a pin's own walls cut the round,
+    /// and a hole's walls are continued up to it. Without it such a feature is left to the
+    /// merge, which may take it out with no error. `SetFilletParameters` resets it, so set it
+    /// after preparing the edges.
+    pub fn set_keep_features_in_fills(&mut self, keep: bool) {
+        self.executive.options.keep_in_fills = keep;
     }
 
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
@@ -10345,7 +10370,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
 ///
 /// # Errors
 /// Those of the topology walks and the seam and tangency tests.
-pub(crate) fn runs_on_across_seams(
+pub fn runs_on_across_seams(
     k: &Kernel,
     target: &mut Brep,
     edges: &[EdgeId],
