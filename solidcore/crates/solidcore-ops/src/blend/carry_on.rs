@@ -12,6 +12,7 @@
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
+use super::band_features::{with_lost_bosses, LostBosses, LostRim};
 use super::{CarriedFace, FillPastRim, RimBound};
 
 /// A boolean of [`CarryOnOps::boolean`].
@@ -79,6 +80,12 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn faces_sheet(&self, faces: &[usize]) -> Result<Self::Body, Self::Error>;
+    /// Whether any of `points` lies on one of the asked body's faces `faces`, its edges included
+    /// ([`crate::Body::any_on_faces`]).
+    ///
+    /// # Errors
+    /// The application's.
+    fn stands_on(&self, faces: &[usize], points: &[[f64; 3]]) -> Result<bool, Self::Error>;
     /// `sheet` thickened by `thickness` to both sides.
     ///
     /// # Errors
@@ -181,6 +188,49 @@ fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
 
+/// `blend` of `carried`, the asked body (of size `size`) with its flat faces `faces` (in the plane
+/// through `origin` along `x` and `y`) carried on, and whether it let a boss go. `None` where it
+/// does not build.
+///
+/// The slab closes the openings in the faces, so a pin standing in one (in a counterbore) stands on
+/// the slab as a boss there, and a round that covers it in part is refused as losing it
+/// (solidcraft#38036). Of what the blend adds, only what stands over the faces' own outline is
+/// kept, and it is joined to the asked body, which has the pin whole: so where every boss lost
+/// stands on the slab over an opening (its rim in the faces' plane, and no point of it on a
+/// face), the blend is made again without them. A boss on the faces themselves,
+/// whose rim is an edge of theirs, is refused as before. So is one out of the plane: it stands
+/// on the edge's other face, where the slab closes nothing, and what is lost as a boss there
+/// can be a counterbore with its pin, which the round without them would fill.
+///
+/// A boss on the faces that the round covers and keeps refuses it too: nothing is kept over it, so the
+/// round would have a hollow there.
+fn blend_carried<O: CarryOnOps>(
+    ops: &O,
+    faces: &[usize],
+    [origin, x, y]: [[f64; 3]; 3],
+    size: f64,
+    carried: &O::Body,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Option<(O::Body, bool)> {
+    let clear = |lost: &[LostRim]| {
+        lost.iter().all(|rim| {
+            solidcore::blend::carried_face::in_plane(origin, x, y, rim, size)
+                && ops.stands_on(faces, rim).is_ok_and(|on| !on)
+        })
+    };
+    let (made, lost) = with_lost_bosses(LostBosses::Refuse, || blend(carried));
+    if let Ok(rounded) = made {
+        return Some((rounded, false));
+    }
+    if lost.is_empty() || !clear(&lost) {
+        return None;
+    }
+    let (made, lost) = with_lost_bosses(LostBosses::LetGo, || blend(carried));
+    made.ok()
+        .filter(|_| clear(&lost))
+        .map(|rounded| (rounded, true))
+}
+
 /// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
 /// and `keep` within `block` (the added material's box, the room larger each way):
 /// `body` joined to the added material within `keep`, without taking that material on its own.
@@ -238,7 +288,8 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 /// `body` fails (the contact line runs only just past it, thinner than the boolean's tolerance,
 /// or the clipped wedge meets `body` along a grazing seam), the blended body less what lies
 /// outside the body, the slab and the kept region, with no composed history; where that fails
-/// too, the first route's failure.
+/// too, or the blend let go a boss standing in an opening of the face, which
+/// the blended body then lacks, the first route's failure.
 ///
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
@@ -279,7 +330,11 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let frame = [c.origin, c.along, c.across];
+        let Some((rounded, let_go)) = blend_carried(ops, &[c.face], frame, size, &carried, &blend)
+        else {
+            return Err(None);
+        };
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
@@ -348,6 +403,8 @@ pub fn carry_on<O: CarryOnOps>(
             });
         let (joined, added, history) = match joined_direct {
             Ok((joined, kept)) => (joined, Some(kept), true),
+            // the blended body has not the bosses let go, so nothing is built from it
+            Err(first) if let_go => return Err(Some(first)),
             Err(first) => {
                 let joined =
                     blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;
@@ -436,7 +493,9 @@ pub fn carry_on_loop<O: CarryOnOps>(
         .boolean(body, &slab, CarryOnBool::Union)
         .map_err(failed(what))?
         .ok_or_else(nothing(what))?;
-    let Ok(rounded) = blend(&carried) else {
+    // (what a boss let go leaves is not read: the added material alone is joined to the body)
+    let frame = [plan.origin, plan.x, plan.y];
+    let Some((rounded, _)) = blend_carried(ops, &plan.faces, frame, size, &carried, &blend) else {
         return Ok(None);
     };
     let what = "cutting the carried-on body from the blended one";

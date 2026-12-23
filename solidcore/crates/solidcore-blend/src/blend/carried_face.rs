@@ -217,6 +217,24 @@ pub struct KeepRoom {
     pub block: [[f64; 3]; 2],
 }
 
+/// Whether every one of `points` lies in the plane through `origin` along the unit directions `x`
+/// and `y`, square to each other, to within a millionth of `size`, the body's size (1e-6 at least).
+#[must_use]
+pub fn in_plane(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    points: &[[f64; 3]],
+    size: f64,
+) -> bool {
+    let tolerance = (size * 1e-6).max(1e-6);
+    let v = |[a, b, c]: [f64; 3]| Vec3::new(a, b, c);
+    let normal = v(x).cross(v(y));
+    points
+        .iter()
+        .all(|&p| (v(p) - v(origin)).dot(normal).abs() <= tolerance)
+}
+
 /// The [`KeepRoom`] of added material whose exact box runs from `fill_min` to `fill_max`, on a
 /// body of size `size`.
 #[must_use]

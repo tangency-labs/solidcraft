@@ -12,13 +12,21 @@
 //! on (a hole's or pocket's walls and floor, a boss's sides and top), its rim reaching into
 //! the round's band. Each is watched by a probe a little inside it by its far
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
-//! reaches. The round is made as before; a probe that changed side means the island was lost.
+//! reaches, and by more of them round that face's own rim, since a round can cover the middle
+//! of a short boss and not its far side (solidcraft#36825). The round is made as before; a probe
+//! that changed side means the island, or a piece of it, was lost.
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//!
+//! A caller that keeps only a part of what the round adds ([`super::carry_on`]) may do without a
+//! boss standing outside that part: it is told which were lost, and can let them go
+//! ([`with_lost_bosses`], solidcraft#38036).
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use std::cell::RefCell;
+
+use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 
@@ -34,17 +42,102 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+/// What a round does with a boss it would lose, under [`with_lost_bosses`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LostBosses {
+    /// It is refused ([`Error::BandFeatureLost`]), as without the scope.
+    Refuse,
+    /// The round stands without the boss.
+    LetGo,
+}
+
+/// Points along the rim of a boss a round lost ([`with_lost_bosses`]).
+pub(super) type LostRim = Vec<[f64; 3]>;
+
+thread_local! {
+    /// What [`with_lost_bosses`] running on this thread asks, and the bosses lost so far.
+    static LOST_BOSSES: RefCell<Option<(LostBosses, Vec<LostRim>)>> = const { RefCell::new(None) };
+}
+
+/// `f`, with each boss a round it makes on this thread would lose told by its rim, and refused
+/// or let go as `lost` says. A lost hole is refused either way. Under [`LostBosses::LetGo`] a boss
+/// the round covers a part or the whole of is told too: what the round adds over a boss standing on
+/// the caller's face is not kept there, so it would leave a hollow over the boss.
+pub(super) fn with_lost_bosses<T>(lost: LostBosses, f: impl FnOnce() -> T) -> (T, Vec<LostRim>) {
+    struct Restore(Option<(LostBosses, Vec<LostRim>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            LOST_BOSSES.with(|l| l.replace(before));
+        }
+    }
+    let _restore = Restore(LOST_BOSSES.with(|l| l.replace(Some((lost, Vec::new())))));
+    let made = f();
+    let told = LOST_BOSSES.with(|l| l.replace(None));
+    (made, told.map_or_else(Vec::new, |(_, rims)| rims))
+}
+
+/// Tells the [`with_lost_bosses`] running on this thread, if any, that the boss `island` was
+/// lost: whether it is let go.
+fn let_go(island: &BandIsland) -> bool {
+    LOST_BOSSES.with(|l| {
+        let Some((lost, mut rims)) = l.take() else {
+            return false;
+        };
+        rims.push(island.rim.iter().map(|p| [p.x, p.y, p.z]).collect());
+        l.replace(Some((lost, rims)));
+        lost == LostBosses::LetGo
+    })
+}
+
+/// Whether [`with_lost_bosses`] is running on this thread.
+fn told() -> bool {
+    LOST_BOSSES.with(|l| l.borrow().is_some())
+}
+
+/// Whether [`with_lost_bosses`] running on this thread lets bosses go.
+fn letting_go() -> bool {
+    LOST_BOSSES.with(|l| matches!(&*l.borrow(), Some((LostBosses::LetGo, _))))
+}
+
+/// Whether one of `points` outside `before` is in the material of `after`, or that cannot be read.
+fn covered(before: &Body, after: &Body, points: &[[f64; 3]]) -> Result<bool> {
+    let read = |body: &Body| match body.classify_points(points) {
+        Ok(read) => Ok(read),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(Vec::new()),
+    };
+    let (was, now) = (read(before)?, read(after)?);
+    if was.len() != points.len() || now.len() != points.len() {
+        return Ok(true);
+    }
+    for (was, now) in was.into_iter().zip(now) {
+        match (was, now) {
+            (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _)
+            | (_, Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
+            (Ok(PointClass::Outside), Ok(PointClass::Inside)) | (Err(_), _) | (_, Err(_)) => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
 ///
-/// Where one does, each island's probe is classified against the body (a hole's in its void,
-/// a boss's in its material; an island whose probe reads otherwise is not watched), the round
-/// is made as before on a copy (`normal`, given the copy and its order), and the probes are
-/// classified again. An island whose probe is read on the other side was lost: the round is
-/// refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On, or one
-/// that cannot be read, keeps the round as main makes it. Otherwise the round stands, its
-/// refusal included, and `body` holds it, installed only if nothing changed it meanwhile
+/// Where one does, each island's probes are classified against the body (a hole's in its void,
+/// a boss's in its material; an island whose first probe reads otherwise is not watched, nor is
+/// any other probe that reads otherwise than the first), the round is made as before on a copy
+/// (`normal`, given the copy and its order), and the probes are classified again. An island with
+/// a probe read on the other side was lost, or a piece of it (looked for only under
+/// [`with_lost_bosses`]): the round is refused
+/// ([`Error::BandFeatureLost`]) and the body left as it was, but for a boss the caller lets go
+/// ([`with_lost_bosses`]). A probe read On, or one that cannot
+/// be read, keeps the round as main makes it. Otherwise the round stands, its refusal included,
+/// and `body` holds it, installed only if nothing changed it meanwhile
 /// ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
@@ -109,15 +202,47 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each island watched by its probe: a hole's in its void, a boss's in its material
+    // each island watched by its probes: a hole's in its void, a boss's in its material. All are
+    // read in one call: the body is prepared for classifying once, not once a probe. Those round
+    // its far face are read for a caller that is told what is lost, not for a round on its own: a
+    // tube beside the wall would be refused that builds right
+    let closely = told();
+    let around = |i: &BandIsland| if closely { i.around.len() } else { 0 };
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| std::iter::once(&i.probe).chain(i.around.iter().take(around(i))))
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let mut read = match copy.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let mut watched = Vec::new();
-    for island in islands {
-        let kind = match copy.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(PointClass::Outside) => BandFeatureKind::Hole,
-            Ok(PointClass::Inside) => BandFeatureKind::Boss,
+    let mut probes: Vec<[f64; 3]> = Vec::new();
+    for (index, island) in islands.iter().enumerate() {
+        let first = read.next();
+        let sides: Vec<_> = read.by_ref().take(around(island)).collect();
+        let kind = match first {
+            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
+            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
+            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
-        watched.push((kind, island));
+        watched.push((kind, index, island));
+        probes.push([island.probe.x, island.probe.y, island.probe.z]);
+        for (probe, side) in island.around.iter().zip(sides) {
+            let same = match side {
+                Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
+                Ok(PointClass::Inside) => kind == BandFeatureKind::Boss,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(_) | Err(_) => false,
+            };
+            if same {
+                watched.push((kind, index, island));
+                probes.push([probe.x, probe.y, probe.z]);
+            }
+        }
     }
     if watched.is_empty() {
         return Ok(None);
@@ -126,10 +251,20 @@ pub(super) fn round_over(
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     let made = normal(&plain, &plain_order)?;
-    for (kind, island) in &watched {
-        // only a probe read on the other side is a loss: one read On, or not read at all
-        // (a classification that fails), keeps the round as main makes it
-        let now = match plain.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
+    // only a probe read on the other side is a loss: one read On, or not read at all (a
+    // classification that fails), keeps the round as main makes it
+    let read = match plain.classify_points(&probes) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let mut gone = None;
+    for ((kind, index, island), now) in watched.iter().zip(read) {
+        // one more probe of a boss let go
+        if gone == Some(*index) {
+            continue;
+        }
+        let now = match now {
             Ok(now) => now,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
@@ -139,10 +274,28 @@ pub(super) fn round_over(
             BandFeatureKind::Boss => now == PointClass::Outside,
         };
         if lost {
+            if *kind == BandFeatureKind::Boss && let_go(island) {
+                gone = Some(*index);
+                continue;
+            }
             return Err(Error::BandFeatureLost {
                 kind: *kind,
                 at: [island.at.x, island.at.y, island.at.z],
             });
+        }
+    }
+    if letting_go() {
+        let mut seen = None;
+        for (kind, index, island) in &watched {
+            // each boss once: its probes follow each other
+            if *kind != BandFeatureKind::Boss || seen == Some(*index) {
+                continue;
+            }
+            seen = Some(*index);
+            let over: Vec<[f64; 3]> = island.over().iter().map(|p| [p.x, p.y, p.z]).collect();
+            if covered(&copy, &plain, &over)? {
+                let_go(island);
+            }
         }
     }
     // the result installed in one step, and only on the body as it was copied

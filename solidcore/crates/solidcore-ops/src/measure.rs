@@ -3216,6 +3216,40 @@ impl Body {
         })?
     }
 
+    /// Whether any of `points` lies on one of the record faces `faces`, its edges included, within
+    /// the body's tolerance ([`Body::point_on_face`]): a point over an opening in a face, away from
+    /// the opening's edge, does not.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a coordinate that is not finite; the
+    /// kernel's error.
+    pub fn any_on_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        points: &[[f64; 3]],
+    ) -> Result<bool> {
+        let faces = faces
+            .iter()
+            .map(|&f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|&p| point(p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("any_on_faces", self, |k, b| {
+            let tolerance = b.tolerance();
+            for &f in &faces {
+                for &p in &points {
+                    if face_p1::point_on_face(k, b, f, p, tolerance)?.is_some() {
+                        return Ok(Ok(true));
+                    }
+                }
+            }
+            Ok(Ok(false))
+        })?
+    }
+
     /// The point of record face `face`'s surface nearest `p`, when `p` lies within `tolerance` of
     /// that surface inside the face's outer boundary or on it, else `None`: [`Body::point_on_face`]
     /// against the outer trim loop alone (`query::face::p1::point_within_face_outline`), so a point
