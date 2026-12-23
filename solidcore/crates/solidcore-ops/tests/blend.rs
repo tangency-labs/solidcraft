@@ -16405,7 +16405,7 @@ fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_roun
 /// the ledge past it and the block add 1600, 300 and 4096. Each of the block's four uprights,
 /// 16 long, takes (1 - pi/4) 25 a unit of length, and so does the ledge's edge over its 5. The
 /// fin's edge, 15 long above the ledge, is trimmed at its crease with x = -10: it takes
-/// 20 - int_1^5 sqrt(25 - t^2) dt a unit of length.
+/// 20 less the integral of sqrt(25 - t^2) from 1 to 5, a unit of length.
 #[test]
 fn rounds_in_turns_that_overflow_round_every_asked_edge() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
