@@ -1,1 +1,0 @@
-boolean: two pieces of one intersection curve between the same two vertices are two edges however near they run, so a small closed loop cut at two vertices keeps both arcs: a plane 1e-4 under a leaning cone's apex joins (#34987)

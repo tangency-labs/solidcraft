@@ -293,7 +293,13 @@ pub enum ProfileSel {
     /// to it nor cutting it (as for `All`). Worked out again from the sketch on
     /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
     /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
+    /// A gap is told apart from material by even-odd containment in each drawn loop, so what a
+    /// self-crossing loop covers twice stays out, as 0.69.0 built it.
     DrawnMaterial,
+    /// [`Self::DrawnMaterial`] that keeps what a self-crossing loop covers twice (nonzero
+    /// winding, #31336): what a feature made or picked now saves. Saved as
+    /// `{"type": "drawn_material_filled"}`.
+    DrawnMaterialFilled,
     /// Profiles by index in the solved sketch's profile list.
     Indices { indices: Vec<usize> },
     /// Profiles whose outer loop is made of exactly these curves, or pieces of them where other
@@ -336,6 +342,13 @@ pub enum ProfileSel {
     /// finds its region and a curve pick its curves after a parameter change. An entry is a
     /// selection of one profile and never a mixed list itself; the profiles come in entry order.
     Mixed { picks: Vec<ProfileSel> },
+}
+
+impl ProfileSel {
+    /// Whether this is the default pick, with or without its twice-covered regions.
+    pub fn is_drawn_material(&self) -> bool {
+        matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
+    }
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -618,6 +631,35 @@ pub enum FilletTrim {
 impl FilletTrim {
     pub fn is_default(&self) -> bool {
         *self == FilletTrim::Both
+    }
+}
+
+/// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceFilletType {
+    /// A circular arc of the radius.
+    #[default]
+    Constant,
+    /// A circular arc whose chord (the width across the round, between where it meets the two
+    /// surfaces) is the radius value.
+    Chord,
+    /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
+    /// radius would.
+    Curvature,
+}
+
+impl SurfaceFilletType {
+    pub fn is_default(&self) -> bool {
+        *self == SurfaceFilletType::Constant
+    }
+
+    /// What the feature's `radius` is in this type (the label of its parameter).
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature => "Radius",
+            SurfaceFilletType::Chord => "Chord length",
+        }
     }
 }
 
@@ -1505,12 +1547,15 @@ pub enum FeatureKind {
         to_ref: Option<ObjectRef>,
     },
     Fillet {
-        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        /// Full round takes a side, the end to round and the opposite side, in order.
+        /// Other styles round the faces' current boundary edges on every replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
-        #[walk(length = style.radius_label())]
+        /// A full round takes its radius from the current walls and has no size input.
+        #[serde(default, skip_serializing_if = "str::is_empty")]
+        #[walk(length = style.radius_label(), when = !matches!(style, FilletStyle::FullRound))]
         radius: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -1596,6 +1641,12 @@ pub enum FeatureKind {
         /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
         #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
         corner: ChamferCorner,
+        /// What a chamfer bigger than a face beside its edge does at that face's far edge: end
+        /// on it (`keep_edges`) or cut past it (`roll_past`), #36390. A lone chamfer of equal
+        /// distances only. A chamfer saved without it, as every chamfer before the option, reads
+        /// as `roll_past` and rebuilds as it was (`format/pending/chamfer-overflow.rs`).
+        #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
+        overflow: FilletOverflow,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -2709,6 +2760,11 @@ pub enum FeatureKind {
         /// when the profile's size changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locate: Option<[f64; 2]>,
+        /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn
+        /// (mirrored when the member is). Measured from the anchor at every rebuild, so the member
+        /// keeps its place when the profile's size changes. `locate` goes before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<[f64; 2]>,
         /// How two members ending at one point are cut (default none: ends square to their lines).
         #[serde(default, skip_serializing_if = "crate::frame::CornerType::is_none")]
         corner: crate::frame::CornerType,
@@ -2843,6 +2899,9 @@ pub enum FeatureKind {
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
     Rib {
+        /// Keep fitted walls separate from the solids that limit them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
         #[walk(length = "Thickness")]
@@ -4161,6 +4220,11 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// A centerline the walls follow between the sections, as a solid loft's does (#7754;
+        /// `format/pending/surface-loft-centerline.rs`): the walls of the solid loft along it,
+        /// without its two ends. None: the loft runs from section to section as it always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,
@@ -4391,8 +4455,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         orders: Vec<Continuity>,
         /// How full the middle is: 0 the plain construction, up to 3 fuller, down to -0.9 flatter.
-        /// On a loop of three or four curves it is Patch's crown: the middle raised along the
-        /// loop plane's normal by `crown` times the loop's size, the edges kept (#34060). That
+        /// On a loop of three or four curves it makes a smooth dome, its highest point `crown`
+        /// times the loop's size along the loop plane's normal, the edges kept (#34060). That
         /// normal is turned so its largest component is positive, as Patch's: on a sketch facing
         /// -z a positive crown still bulges towards +z.
         #[serde(default)]
@@ -4576,12 +4640,15 @@ pub enum FeatureKind {
         a: FaceAt,
         #[walk(picks_faces)]
         b: FaceAt,
-        #[walk(length = "Radius")]
+        #[walk(length = section.radius_label())]
         radius: Expr,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
+        #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
+        section: SurfaceFilletType,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4815,8 +4882,9 @@ pub enum FilletTurn {
     Auto,
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far edge
-/// (#30466): keep it, or roll past it on the face continued and swallow it.
+/// What a lone constant round, or a lone chamfer of equal distances (#36390), bigger than a face
+/// beside its edge does at that face's far edge (#30466): keep it, or roll past it on the face
+/// continued and swallow it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletOverflow {
@@ -4841,6 +4909,29 @@ impl FilletOverflow {
     /// [`Self::MISSING`], for serde.
     pub fn missing() -> Self {
         Self::MISSING
+    }
+
+    /// What a new chamfer gets: it cuts past the far edge, as every chamfer did before the option
+    /// (#36390).
+    pub const NEW_CHAMFER: FilletOverflow = FilletOverflow::RollPast;
+
+    /// What a chamfer saved without the field reads as, for serde: chamfers cut past the far edge
+    /// before the option, so those designs rebuild as they were.
+    pub fn chamfer_missing() -> Self {
+        FilletOverflow::RollPast
+    }
+
+    /// Whether it rolls past (a chamfer does not save it: what one without the field reads as).
+    pub fn is_roll_past(&self) -> bool {
+        *self == FilletOverflow::RollPast
+    }
+
+    /// The word `overflow` takes in `solid.fillet` and `solid.chamfer` and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            FilletOverflow::KeepEdges => "keep_edges",
+            FilletOverflow::RollPast => "roll_past",
+        }
     }
 
     /// The kernel's overflow.
@@ -5104,6 +5195,8 @@ pub enum ExtendTo {
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// Replace a flat end with a round tangent to the end and both parallel sides.
+    FullRound,
     /// `radius` is the chord: the width across the blend.
     Chord,
     /// The feature's `radius` stores Distance 1. Both distances are measured along
@@ -5173,7 +5266,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant => "Radius",
+            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
@@ -7154,6 +7247,12 @@ pub struct Feature {
     /// (`Session::pin_body_names`), so later count changes keep each name with its source.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_in_order: bool,
+    /// This Pattern with Join stores the names of its pieces by the places of the copies they are,
+    /// a skipped copy's name staying in its own place (#36370). The session sets it when it stores
+    /// them so. Without it (saved before then, or names given with the pattern) they can be stored
+    /// one after another too, see `eval::joined_name_places`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pattern_names_by_place: bool,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
     /// design: the top of the component tree it built. Deleting the feature removes that tree
     /// ([`Document::remove_component_tree`]) while the feature is still in it; once moved into
@@ -7289,16 +7388,20 @@ impl Feature {
     /// out, whose names it keeps after its bodies (#16857). The copies of the sources a body
     /// Pattern left out keep theirs too (`left_out`, see [`Self::pattern_pins`]).
     pub fn pin_body_names(&mut self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) {
-        let ordered_by_layout = layout.is_some_and(|layout| {
-            layout.made_slots.len() == made.len()
-                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
-        });
+        let ordered_by_layout = self.fits_layout(made.len(), layout).is_some();
         if let Some((names, _)) = self.pattern_pins(made, left_out, layout) {
+            self.pattern_names_by_place = self.stores_by_place(made.len(), layout);
             self.body_names = names;
             if ordered_by_layout {
                 self.pattern_names_in_order = false;
             }
             return;
+        }
+        if self.pin_touching_names(made, layout).is_some() {
+            return;
+        }
+        if self.stores_by_place(made.len(), layout) {
+            self.pattern_names_by_place = true;
         }
         let slots = self.body_name_slots_left_out(made.len(), left_out);
         let len = slots.last().map_or(0, |s| s + 1);
@@ -7339,6 +7442,58 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Pattern { bodies, .. } if bodies.len() > 1)
     }
 
+    /// `layout` when it has a place for each of the `made` copies.
+    fn fits_layout<'a>(&self, made: usize, layout: Option<&'a crate::PatternBodyLayout>) -> Option<&'a crate::PatternBodyLayout> {
+        layout.filter(|layout| {
+            layout.made_slots.len() == made
+                && layout.copies_per_source <= made.saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
+        })
+    }
+
+    /// Whether the names of the `made` pieces a Join leaves are stored by place
+    /// (`pattern_names_by_place`): by the places in `layout` ([`Self::pattern_pins`]), or, when no
+    /// copy of its one source is skipped, one for each copy in order, which is the same.
+    pub fn stores_by_place(&self, made: usize, layout: Option<&crate::PatternBodyLayout>) -> bool {
+        let FeatureKind::Pattern { join: true, bodies, pattern, .. } = &self.kind else { return false };
+        match layout {
+            Some(_) => self.fits_layout(made, layout).is_some(),
+            None => made > 0 && bodies.len() < 2 && pattern.skips().is_empty() && crate::eval::skipped_members(pattern).is_empty(),
+        }
+    }
+
+    /// Whether the pieces this pattern's Join left are fewer than the places in `layout`, while
+    /// the names of its one source's copies are stored by place.
+    pub fn pieces_touch(&self, made: usize, layout: Option<&crate::PatternBodyLayout>) -> bool {
+        self.pattern_names_by_place
+            && matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2)
+            && layout.is_some_and(|layout| made < layout.made_slots.len())
+    }
+
+    /// The places the names of the `made` pieces take while some of the copies touch
+    /// ([`Self::pieces_touch`]): piece k has that of the k-th copy made, and the names of the other
+    /// copies wait in theirs. `None` while none touch.
+    pub fn touching_places<'a>(&self, made: usize, layout: Option<&'a crate::PatternBodyLayout>) -> Option<&'a [usize]> {
+        if !self.pieces_touch(made, layout) {
+            return None;
+        }
+        layout?.made_slots.get(..made)
+    }
+
+    /// Store the names `made` of pieces some of whose copies touch in those of their places that
+    /// hold no name yet, and give their places. `None` while none touch.
+    pub fn pin_touching_names(&mut self, made: &[String], layout: Option<&crate::PatternBodyLayout>) -> Option<Vec<usize>> {
+        let places = self.touching_places(made.len(), layout)?.to_vec();
+        if let Some(end) = places.iter().max().map(|last| last.saturating_add(1)).filter(|end| self.body_names.len() < *end) {
+            self.body_names.resize(end, String::new());
+        }
+        for (place, name) in places.iter().zip(made) {
+            if let Some(stored) = self.body_names.get_mut(*place).filter(|stored| stored.trim().is_empty()) {
+                stored.clone_from(name);
+            }
+        }
+        Some(places)
+    }
+
     /// The names a Pattern stores when it made the copies `made` (in the
     /// order it made them) and could not copy the sources `left_out` (indices into its bodies),
     /// with the slot each of `made` takes among them. The names are stored source by source,
@@ -7348,12 +7503,9 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
+        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
         let sources = bodies.len();
-        if let Some(layout) = layout.filter(|layout| {
-            layout.made_slots.len() == made.len()
-                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
-        }) {
+        if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
             let copies = layout.copies_per_source;
@@ -7370,6 +7522,11 @@ impl Feature {
                     })
                 })
                 .collect();
+            // Fewer names than places were stored for a Join's pieces one after another, so none of
+            // them is a skipped copy's (#36370).
+            if *join && !self.pattern_names_by_place && self.body_names.len() < copies {
+                names.iter_mut().for_each(String::clear);
+            }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);
             }
@@ -7798,6 +7955,11 @@ pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
     pub load_warnings: Vec<String>,
+    /// Opening this design gave faces that a joint, a colour or the like is on their numbers of today. The model an
+    /// older build saved with it has them by their old numbers, so it can't stand in for the rebuild. Never saved;
+    /// ignored by equality.
+    #[serde(skip)]
+    pub faces_renumbered: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8020,6 +8182,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The design's weld symbol standard (#24180 W42), one of [`crate::weld::SYMBOL_STANDARDS`]:
+    /// what a new weld takes when it names none. None: the app's preference, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_design_standard")]
+    pub weld_standard: Option<String>,
     /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
     /// of its beads. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8425,6 +8591,48 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
     None
 }
 
+/// The innermost feature-history folder that holds every one of `features` and of the folders
+/// `inner`, directly or through its nested folders: where a new folder made of them goes. `None`
+/// when one of them is in no folder, when no folder holds them all, or when both lists are empty.
+pub fn common_timeline_group(groups: &[TimelineGroup], features: &[u64], inner: &[ObjectId]) -> Option<ObjectId> {
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect();
+    let parent = |id: ObjectId| parents.get(&id).copied().flatten().filter(|parent| parents.contains_key(parent));
+    let holders: std::collections::BTreeMap<u64, ObjectId> =
+        groups.iter().flat_map(|group| group.features.iter().map(|feature| (*feature, group.id))).collect();
+    let mut holding = features.iter().map(|feature| holders.get(feature).copied()).chain(inner.iter().map(|group| parent(*group)));
+
+    // The folders around the first item, innermost first, and where each folder met so far joins
+    // them: every folder is walked once, however many items it holds.
+    let mut around = Vec::new();
+    let mut joins = std::collections::BTreeMap::new();
+    let mut at = holding.next()?;
+    while let Some(id) = at {
+        if joins.insert(id, around.len()).is_some() {
+            return None;
+        }
+        around.push(id);
+        at = parent(id);
+    }
+    let mut innermost = 0usize;
+    for holder in holding {
+        let mut id = holder?;
+        let mut path = Vec::new();
+        let join = loop {
+            if let Some(join) = joins.get(&id) {
+                break *join;
+            }
+            if path.len() >= groups.len() {
+                return None;
+            }
+            path.push(id);
+            id = parent(id)?;
+        };
+        joins.extend(path.into_iter().map(|id| (id, join)));
+        innermost = innermost.max(join);
+    }
+    around.get(innermost).copied()
+}
+
 fn default_format() -> String {
     crate::format::format_string(crate::format::FORMAT)
 }
@@ -8564,6 +8772,7 @@ impl Document {
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
+            faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -8625,6 +8834,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_standard: None,
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
@@ -9047,6 +9257,7 @@ impl Document {
         }
         let Document {
             load_warnings,
+            faces_renumbered: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
@@ -9109,6 +9320,7 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_standard,
             weld_bodies,
             weld_execution_class,
             weld_symbol_look,
@@ -9140,6 +9352,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look
@@ -10216,6 +10429,7 @@ impl Document {
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
+            pattern_names_by_place: false,
             made_component: None,
             link_faces: Vec::new(),
             link_threads: Vec::new(),
