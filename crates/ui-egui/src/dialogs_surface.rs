@@ -132,6 +132,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             trim_params(p, *trim)
         };
         ; custom {
+            /// `start`: the Start offset from the sketch plane (empty: none), shown while
+            /// `offset_start` (Start is Offset).
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
@@ -145,6 +147,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                start: String,
+                offset_start: bool,
             },
             /// `axis`: a stored {origin, dir} axis, used while no axis is picked.
             Revolve {
@@ -680,6 +684,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            start: String::new(),
+            offset_start: false,
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
@@ -709,12 +715,14 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
+/// `opening_offset` is the offset Surface Extrude's Start takes when Offset is first chosen.
 pub(crate) fn rows(
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
+    opening_offset: String,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -836,7 +844,17 @@ pub(crate) fn rows(
             *round = corner == 1;
             render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, offset_start } => {
+            let old_start = usize::from(*offset_start);
+            let mut start_mode = old_start;
+            render(host, [Field::choice("se_start", "Start", &mut start_mode, &["Profile Plane", "Offset"])]);
+            if start_mode != old_start {
+                *offset_start = start_mode == 1;
+                drafts.start_changed(start, old_start, start_mode, opening_offset);
+            }
+            if *offset_start {
+                enter |= render(host, [Field::expr("start_offset", "Offset", start, "")]);
+            }
             let mut extent = if *to_object {
                 1
             } else if *to_next {
@@ -1456,9 +1474,10 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
+            crate::dialogs::put(&mut p, &[("start_offset", start)]);
             if *to_next {
                 p["to_next"] = json!(true);
                 p["direction"] = json!(if *direction == 2 { "negative" } else { "positive" });
@@ -2264,6 +2283,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
+                offset_start: extent.start_offset.is_some(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {

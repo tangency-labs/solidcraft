@@ -9605,6 +9605,19 @@ impl ModeDrafts {
         }
     }
 
+    /// Start changed from `old` to `new`, positions in its choice: 0 is Profile Plane, which
+    /// hides the Offset row, and 1 is Offset. Rows that show the offset keep the one typed
+    /// between them, Profile Plane gets it back on return, and Offset with none typed takes
+    /// `opening`.
+    pub(crate) fn start_changed(&mut self, start: &mut String, old: usize, new: usize, opening: String) {
+        if (old == 0) != (new == 0) {
+            std::mem::swap(start, &mut self.start_offset);
+        }
+        if new == 1 && start.is_empty() {
+            *start = opening;
+        }
+    }
+
     pub(crate) fn object(&mut self, inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
         self.pick(inputs, active, label, FACES | selection::VERTICES | selection::SNAP_POINTS, on);
     }
