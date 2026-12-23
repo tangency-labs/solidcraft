@@ -16035,17 +16035,23 @@ fn a_tab_lying_on_a_wall_is_joined_to_it() {
 /// A hem closed to a few millionths of a millimetre builds, though its leg lies on the plate and the
 /// two can't be joined there. The plate is 80 deep and 1.5 thick; the bend is half a ring from
 /// r = gap / 2 to r + 1.5; and the leg is what is left of the hem's 20: 15128.43 mm3 over its 100.
+/// The last one is 4 thick and 140 wide with a leg of 8, 50558.584 mm3: there the two are joined, but
+/// to a body whose volume can't be measured.
 #[test]
 fn a_hem_closed_almost_flat_builds() {
-    for gap in [1e-6, 5e-6] {
+    for (gap, t, bend, width, length, edge) in [
+        (1e-6, 1.5, 1.5, 100.0, 20.0, [50.0, 0.0, 1.5]),
+        (5e-6, 1.5, 1.5, 100.0, 20.0, [50.0, 0.0, 1.5]),
+        (1e-6, 4.0, 6.0, 140.0, 8.0, [70.0, 80.0, 0.0]),
+    ] {
         let mut s = Session::default();
-        run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
-        base(&mut s, 100.0, 80.0);
-        run(&mut s, "sheet.hem", json!({"edges": [[50, 0, 1.5]], "length": 20, "gap": gap}));
-        let (t, r) = (1.5, gap / 2.0);
-        let want = 100.0 * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (20.0 - r - t) * t);
+        run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": t, "bend_radius": bend, "k_factor": 0.44, "active": true}));
+        base(&mut s, width, 80.0);
+        run(&mut s, "sheet.hem", json!({"edges": [edge], "length": length, "gap": gap}));
+        let r = gap / 2.0;
+        let want = width * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (length - r - t) * t);
         let got = exact_volume(&s);
-        assert!((got - want).abs() < 1e-3, "gap {gap}: {got} vs {want}");
+        assert!((got - want).abs() < 1e-3, "gap {gap}, {t} thick: {got} vs {want}");
     }
 }
 
