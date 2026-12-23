@@ -2292,6 +2292,7 @@ mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod join_copies_saved;
+mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
