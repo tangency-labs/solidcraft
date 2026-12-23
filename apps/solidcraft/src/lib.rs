@@ -2682,8 +2682,8 @@ pub fn run() -> eframe::Result {
         // The agent chat's MCP bridge reaches the app through an endpoint of its own, started
         // on a free port the first time the chat connects (docs/agent-chat.md).
         let ctx = cc.egui_ctx.clone();
-        let wake = wake.clone();
-        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &wake)));
+        let agent_wake = wake.clone();
+        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &agent_wake)));
         // Later launches with a file hand it to this window instead of opening another app. Not
         // when driven over the control channel or by `--new-instance`.
         if !new_instance && !sample && control_port.is_none() {
@@ -2733,11 +2733,17 @@ pub fn run() -> eframe::Result {
         } else {
             files
         };
-        // A shutdown or restart closes the app cleanly instead of killing it (#7345).
+        // A shutdown or restart closes the app cleanly instead of killing it (#7345). The window
+        // runs its logic when woken, as for a control request: a repaint alone waits for a frame
+        // the compositor does not give a covered window on Wayland, and the app stayed open (#35638).
         #[cfg(unix)]
         {
             let ctx = cc.egui_ctx.clone();
-            if let Err(error) = system_quit::install(move || ctx.request_repaint()) {
+            let quit_wake = wake.clone();
+            if let Err(error) = system_quit::install(move || {
+                ctx.request_repaint();
+                quit_wake.run_logic_now();
+            }) {
                 log::warn!("shutdown signals: {error}");
             }
         }
@@ -3058,6 +3064,8 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
     native_crash::reinstall();
     // Reflect a confirmed probe fallback or an unsupported saved count in Graphics.
     solidcraft_ui_egui::prefs::check_msaa(app, u32::from(gpu.samples));
+    // A new device after a lost one is set up with the choice saved by then (`recovery_msaa`).
+    app.msaa_at_setup = Some(app.preferences.msaa);
     let info = gpu.rs.adapter.get_info();
     // As the adapter step names it (`startup_step`), so a report reads the API, adapter and driver
     // of the run that failed (`crash::graphics`).

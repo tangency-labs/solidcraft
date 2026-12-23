@@ -16,7 +16,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use native_cache::{CacheStanding, max_model_records, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -600,7 +600,10 @@ fn write_container(
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
+    let text = serde_json::to_vec(&metadata).map_err(invalid)?;
+    // The tree takes many times its text: not held while the model cache is made (#37011).
+    drop(metadata);
+    let metadata = text;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
     let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));

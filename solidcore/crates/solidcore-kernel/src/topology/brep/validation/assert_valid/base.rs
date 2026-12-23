@@ -26,7 +26,7 @@ use crate::topology::{Brep, BrepId, EdgeuseOwner};
 
 /// The owner of a topology object's list (`m_pListOwner`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Owner {
+pub(super) enum Owner {
     /// A topology object that owns the list.
     Entity(EntityRef),
     /// The B-rep's face list head (`m_pFaceListHead`).
@@ -38,11 +38,40 @@ enum Owner {
 }
 
 /// Every (owner, member) pair of the B-rep's lists.
-pub(super) struct Index {
-    members: BTreeSet<(Owner, EntityRef)>,
+pub(super) enum Index {
+    Direct,
+    Full(BTreeSet<(Owner, EntityRef)>),
 }
 
 impl Index {
+    /// One edge can reach a vertex with thousands of uses. Each use
+    /// checks membership in the same list, so charge the expanded lists
+    /// before choosing linear lookups. Leave invalid IDs to validation.
+    pub(super) fn for_local(
+        b: &Brep,
+        faces: &[crate::topology::FaceId],
+        edges: &[crate::topology::EdgeId],
+        vertices: &[crate::topology::VertexId],
+    ) -> Self {
+        const LIMIT: usize = 64;
+        let mut work = faces.len().saturating_add(edges.len());
+        let mut lengths = vertices
+            .iter()
+            .map(|&v| b.vertex(v).map(|v| v.vertexuses.len()))
+            .chain(edges.iter().map(|&e| b.edge(e).map(|e| e.edgeuses.len())))
+            .chain(faces.iter().map(|&f| b.face(f).map(|f| f.loops.len())));
+        if work > LIMIT
+            || lengths.any(|len| {
+                work = work.saturating_add(len.unwrap_or(usize::MAX));
+                work > LIMIT
+            })
+        {
+            Self::new(b)
+        } else {
+            Self::Direct
+        }
+    }
+
     /// Indexes the lists of `b`.
     pub(super) fn new(b: &Brep) -> Self {
         let mut members = BTreeSet::new();
@@ -97,11 +126,41 @@ impl Index {
                 ));
             }
         }
-        Self { members }
+        Self::Full(members)
     }
 
-    fn contains(&self, owner: Owner, member: EntityRef) -> bool {
-        self.members.contains(&(owner, member))
+    fn contains(&self, b: &Brep, owner: Owner, member: EntityRef) -> bool {
+        use EntityRef as E;
+        if let Self::Full(members) = self {
+            return members.contains(&(owner, member));
+        }
+        match (owner, member) {
+            (Owner::FaceList, E::Face(f)) => b.face_list().contains(&f),
+            (Owner::EdgeList, E::Edge(e)) => b.edge_list().contains(&e),
+            (Owner::VertexList, E::Vertex(v)) => b.vertex_list().contains(&v),
+            (Owner::Entity(E::Brep(id)), E::Region(r)) => {
+                id == BrepId::from_index(0) && b.region_links().into_iter().any(|v| v == r)
+            }
+            (Owner::Entity(E::Region(r)), E::Shell(s)) => {
+                b.region(r).is_ok_and(|v| v.shells.contains(&s))
+            }
+            (Owner::Entity(E::Shell(s)), E::Faceuse(f)) => b
+                .shell(s)
+                .is_ok_and(|v| matches!(&v.members, ShellMembers::Faceuses(fs) if fs.contains(&f))),
+            (Owner::Entity(E::Faceuse(f)), E::Loopuse(l)) => {
+                b.faceuse(f).is_ok_and(|v| v.loopuses.contains(&l))
+            }
+            (Owner::Entity(E::Face(f)), E::Loop(l)) => {
+                b.face(f).is_ok_and(|v| v.loops.contains(&l))
+            }
+            (Owner::Entity(E::Edge(e)), E::Edgeuse(u)) => {
+                b.edge(e).is_ok_and(|v| v.edgeuses.contains(&u))
+            }
+            (Owner::Entity(E::Vertex(v)), E::Vertexuse(u)) => {
+                b.vertex(v).is_ok_and(|v| v.vertexuses.contains(&u))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -152,7 +211,7 @@ pub(super) fn topology(b: &Brep, cx: &mut Cx<'_>, e: EntityRef) -> Result<bool> 
     // when this object is a member of an Owner's list
     if let Some(owner) = list_owner(b, e)? {
         // make sure this object is on owner's list
-        let ok = !cx.rep.need(0) || cx.index.contains(owner, e);
+        let ok = !cx.rep.need(0) || cx.index.contains(b, owner, e);
         rtn &= cx.rep.this_bool(b, C, e, 0, ok)?;
         // the owner and this object should have the same context; this object's marks
         // are at most the context's (intrinsic)
@@ -290,4 +349,68 @@ pub(super) fn sag_object(b: &Brep, cx: &mut Cx<'_>) -> Result<bool> {
         rtn &= owning(b, cx, EntityRef::Brep(BrepId::from_index(0)))?;
     }
     Ok(rtn)
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+
+    #[test]
+    fn one_edge_at_a_busy_vertex_uses_indexed_membership() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let e = b.edge_list()[0];
+        let v = crate::topology::edge::vertices(&b, e, None)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap();
+        assert!(matches!(
+            Index::for_local(&b, &[], &[e], &[v]),
+            Index::Direct
+        ));
+        // Only exercise the selection rule. No geometric traversal is
+        // needed to model the length of the apex's use list.
+        let uses = &mut b.vertex_mut(v).unwrap().vertexuses;
+        uses.resize(1024, uses[0]);
+        assert!(matches!(
+            Index::for_local(&b, &[], &[e], &[v]),
+            Index::Full(_)
+        ));
+    }
+
+    #[test]
+    fn direct_lookup_matches_the_full_index_for_members_and_nonmembers() {
+        let mut kernel = crate::kernel::Kernel::default();
+        let body = crate::primitive::api_primitives::create_box(
+            &mut kernel,
+            crate::math::Point3::ZERO,
+            1.0,
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let full = Index::new(&body);
+        let Index::Full(entries) = &full else {
+            panic!("expected a full index")
+        };
+        assert!(!entries.is_empty());
+        for &(owner, _) in entries {
+            for &(_, member) in entries {
+                assert_eq!(
+                    Index::Direct.contains(&body, owner, member),
+                    full.contains(&body, owner, member),
+                    "{owner:?} {member:?}"
+                );
+            }
+        }
+    }
 }

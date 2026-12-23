@@ -173,10 +173,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// a placement a few 1e-16 off those. Line by line that is three entities fewer (the placement's
 /// point and two directions) and one different (the surface); every other entity is the same text
 /// after the renumbering.
-/// #14423 merges the parts of one turn that a round wall is made of and proves the wall a cylinder
-/// again from where its form starts. Both `rod_doubled_edge.step` exports move by it in one number,
-/// line #8, the uncertainty: 0.21407085951831023 -> 0.2140708595187045, 4e-13. Every entity, the
-/// topology and the area (10056.637958205834, last bits) are unchanged.
+/// Both `rod_doubled_edge.step` exports move with #33582, which gives a spline a tangent at a point
+/// where its first derivative is zero, for the steps that ask for one. Measured as the exports' text
+/// just before and just after it: of the 1750 lines only line #8, the uncertainty, differs,
+/// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
+/// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
+/// point, curve, surface and face is the same text.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),

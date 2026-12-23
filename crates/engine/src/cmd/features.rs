@@ -4334,12 +4334,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
-    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
-        None => solidcraft_doc::FilletOverflow::NEW,
-        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
-        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
-        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
-    };
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -4378,6 +4373,16 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
+fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
+    match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => Ok(None),
+        Some("keep_edges") => Ok(Some(solidcraft_doc::FilletOverflow::KeepEdges)),
+        Some("roll_past") => Ok(Some(solidcraft_doc::FilletOverflow::RollPast)),
+        Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    }
+}
+
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let picks = edge_points(s, p, cmd)?;
@@ -4401,6 +4406,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
         Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
     };
+    // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
@@ -4417,6 +4424,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
             corner,
+            overflow,
         },
     )
 }
