@@ -88,24 +88,25 @@ fn a_variable_round_that_runs_on_past_its_edges_end_still_builds() {
     }
 }
 
-/// A variable round of a pocket's rim that a hole cuts open runs on over the hole, where no piece of
-/// its surface can be proved. It is refused once six levels of halving have proved none of it, not
-/// after the certificate's whole budget (1,641 halvings, minutes; #29650).
+/// A variable round of a pocket's rim that a hole cuts open, on both arcs, which meet at two
+/// corners. Before #29650 it was refused: its round ran on over the hole. It builds, 0.5 mm growing
+/// to 0.75 mm, and takes off more than the constant round of 0.5 and less than that of 0.75.
 #[test]
-fn a_variable_round_that_cannot_be_proved_is_given_up_early() {
-    let refused = built(&[
-        ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "Part"})),
-        ("solid.cylinder", json!({"radius": 5, "height": 6, "base": [15, 10, 6], "operation": "cut"})),
-        ("solid.cylinder", json!({"radius": 1, "height": 6, "base": [20, 10, 6], "operation": "cut"})),
-        (
-            "solid.fillet",
-            json!({"edges": [[10, 10, 10], [21, 10, 10]], "radius": 0.5, "radius2": 0.75, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}),
-        ),
-    ])
-    .expect_err("the round is refused");
-    let (before, _) = refused.split_once(" spans halved").unwrap_or_else(|| panic!("{refused}"));
-    let halved: usize = before.rsplit('(').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{refused}"));
-    assert!(halved < 400, "{refused}");
+fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds() {
+    let edges = json!([[10, 10, 10], [21, 10, 10]]);
+    let rounded = |fillet: serde_json::Value| {
+        built(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "Part"})),
+            ("solid.cylinder", json!({"radius": 5, "height": 6, "base": [15, 10, 6], "operation": "cut"})),
+            ("solid.cylinder", json!({"radius": 1, "height": 6, "base": [20, 10, 6], "operation": "cut"})),
+            ("solid.fillet", fillet),
+        ])
+        .unwrap()
+    };
+    let v = rounded(json!({"edges": edges, "radius": 0.5, "radius2": 0.75, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}));
+    assert!(rel(v, 5676.530268227065) < 1e-8, "{v}");
+    let (most, less) = (rounded(json!({"edges": edges, "radius": 0.5})), rounded(json!({"edges": edges, "radius": 0.75})));
+    assert!(less < v && v < most, "{v} not between {less} and {most}");
 }
 
 /// `fillet-variable-two-notches-0.69.0.sc`, saved by the 0.69.0 release CLI: a cylinder of radius 22,
