@@ -885,7 +885,9 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{
+    check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams, stitch_distance,
+};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;

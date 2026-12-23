@@ -335,6 +335,54 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// What a Stitch or a Trim says of a face left apart at an edge two others share, translated where
+/// it stands in `text`; `None` where it does not.
+fn shared_edge_note(locale: Locale, text: &str) -> Option<String> {
+    use solidcraft_engine::doc::stitch_text::{SharedEdgeText, shared_edge_parts};
+    let found = shared_edge_parts(text)?;
+    let message = match found.said {
+        SharedEdgeText::Stitch(1) => tr!(locale, "diagnostic.stitch_shared_edge_one", at = found.at),
+        SharedEdgeText::Stitch(count) => tr!(locale, "diagnostic.stitch_shared_edge", count = &count.to_string(), at = found.at),
+        SharedEdgeText::Trim => tr!(locale, "diagnostic.trim_shared_edge", at = found.at),
+    };
+    Some(format!("{}{message}{}", found.before, found.after))
+}
+
+/// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
+/// where it stands: a pattern of a Stitch says so of each of its results, joined as
+/// `append_warning` joins notes. `None` where there is none.
+fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
+    const JOIN: &str = "; ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    loop {
+        // One result's part of the text: up to the next one's.
+        let next = rest.find("; Stitch result `");
+        let (one, more) = next.and_then(|at| rest.split_at_checked(at)).unwrap_or((rest, ""));
+        let translated = stitch_result_open(locale, one);
+        changed |= translated.is_some();
+        out.push_str(translated.as_deref().unwrap_or(one));
+        let Some(after) = more.strip_prefix(JOIN) else { break };
+        out.push_str(JOIN);
+        rest = after;
+    }
+    changed.then_some(out)
+}
+
+/// The one Stitch result `text` says remains open ([`stitch_results_open`]).
+fn stitch_result_open(locale: Locale, text: &str) -> Option<String> {
+    let (before, detail) = text.split_once("Stitch result `")?;
+    let (body, detail) = detail.rsplit_once("` remains open (boundary edges: ")?;
+    let (count, after) = detail.split_once(").")?;
+    let counted = !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && count.parse::<usize>().is_ok_and(|count| count > 0);
+    if body.is_empty() || !counted {
+        return None;
+    }
+    let body = locale.given_name(body);
+    let message = tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = count);
+    let after = shared_edge_note(locale, after).unwrap_or_else(|| after.to_string());
+    Some(format!("{before}{message}{after}"))
+}
+
 /// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
 /// one profile. The engine has no catalog; translate them where they are shown. Generated
 /// sketch names follow the interface language, curve ids stay as the engine wrote them.
@@ -548,17 +596,8 @@ impl LocaleNames for Locale {
                 _ => self.format("diagnostic.lost_projections_more", &args),
             };
         }
-        if let Some((before, detail)) = text.split_once("Stitch result `")
-            && let Some((body, detail)) = detail.rsplit_once("` remains open (boundary edges: ")
-            && let Some((count, after)) = detail.split_once(").")
-            && !body.is_empty()
-            && !count.is_empty()
-            && count.bytes().all(|c| c.is_ascii_digit())
-            && count.parse::<usize>().is_ok_and(|count| count > 0)
-        {
-            let body = self.given_name(body);
-            let message = tr!(self, "diagnostic.stitch_open_edges", body = &body, count = count);
-            return format!("{before}{message}{after}");
+        if let Some(message) = stitch_results_open(self, text) {
+            return message;
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
@@ -615,6 +654,9 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
+            return message;
+        }
+        if let Some(message) = shared_edge_note(self, text) {
             return message;
         }
         for id in [
@@ -1466,6 +1508,50 @@ mod tests {
                     assert!(translated.starts_with(before) && translated.ends_with(after), "{language}: {translated}");
                 }
             }
+        }
+    }
+
+    /// The sentence that follows a Stitch's open edges, and a Trim's refusal (#24356), read in the
+    /// interface's language with their count and point, and the open-edges sentence as before.
+    #[test]
+    fn a_face_left_apart_at_a_shared_edge_is_said_in_the_interface_language() {
+        install();
+        let open = "Stitch result `A` remains open (boundary edges: 16).";
+        let at = "(0.000, 1.500, 10.000)";
+        let one = format!(
+            "1 edge lies along an edge that two other faces already share, near {at}: an edge joins only two faces, so the faces there are not all joined."
+        );
+        let several = format!(
+            "27 edges each lie along an edge that two other faces already share, the first near {at}: an edge joins only two faces, so the faces there are not all joined."
+        );
+        let trim = format!(
+            "the trimmed surfaces meet along an edge that already joins two faces, near {at}: an edge joins only two, so they can't be stitched here. Turn stitch off in this Trim, then use Stitch on all the surfaces at the end"
+        );
+        for (before, message, id, count) in [
+            (format!("{open} "), &one, "diagnostic.stitch_shared_edge_one", ""),
+            (format!("{open} "), &several, "diagnostic.stitch_shared_edge", "27"),
+            ("surface.trim: ".into(), &trim, "diagnostic.trim_shared_edge", ""),
+        ] {
+            let text = format!("{before}{message}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let expected = format!("{}{}; another warning", locale.diagnostic(&before), locale.format(id, &[("count", count), ("at", at)]));
+                assert_eq!(locale.diagnostic(&text), expected, "{language}");
+                assert!(!expected.contains("two") && expected.contains(at) && expected.contains(count), "{language}: {expected}");
+            }
+        }
+        // A pattern of a Stitch says it of each result left open: each is translated as it is alone,
+        // and what stands around them is kept.
+        let other = "Stitch result `B (1)` remains open (boundary edges: 9).";
+        let text = format!("a warning; {open} {one}; {other} {several}; another warning");
+        assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let alone = |said: String| locale.diagnostic(&said);
+            let expected = format!("a warning; {}; {}; another warning", alone(format!("{open} {one}")), alone(format!("{other} {several}")));
+            assert_eq!(locale.diagnostic(&text), expected, "{language}");
+            assert!(!expected.contains("remains open") && !expected.contains("two other faces"), "{language}: {expected}");
         }
     }
 

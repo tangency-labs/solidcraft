@@ -1,7 +1,8 @@
 //! Sewing and merging: a body's faces sewn along the vertices and edges that coincide within a
 //! tolerance, then oriented; several bodies gathered into one and sewn ([`gather`], [`sew`]);
-//! the edges one face uses ([`open_edges`]); and faces merged across the edges between them
-//! ([`merge_faces`], [`merge_faces_with`]).
+//! the edges one face uses ([`open_edges`]); the edges lying on one two other faces share, which
+//! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]); and faces merged across
+//! the edges between them ([`merge_faces`], [`merge_faces_with`]).
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
@@ -59,7 +60,7 @@ use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{run_on, run_taking, with_body};
+use crate::session::{read_body, run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -243,6 +244,26 @@ pub fn open_edges(body: &Body) -> Result<Vec<usize>> {
         }
         Ok(open)
     })
+}
+
+pub use solidcore::query::shared_edges::EdgeOnShared;
+
+/// The edges of `body` (`order` its record's) that lie whole along an edge two other faces share:
+/// where a third face, or a further pair, meets two that are already sewn. An edge joins at most
+/// two faces there, so a stitch leaves each such edge beside the shared one, open or joining a
+/// pair of its own. In record edge indices and record order; the body is only read. The kernel
+/// says which ([`solidcore::query::shared_edges::edges_on_shared_edges`], by proof and never by a
+/// sample), `reach` being the distance the stitch pairs edges at.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn edges_on_shared_edges(body: &Body, order: &Order, reach: f64) -> Result<Vec<EdgeOnShared>> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    read_body("stitch::edges_on_shared_edges", body, |k, b| {
+        solidcore::query::shared_edges::edges_on_shared_edges(k, b, &order.edges, reach).map(Ok)
+    })?
 }
 
 /// A body with no lamina edge that is a manifold solid but has no material region (a closed
