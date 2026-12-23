@@ -7600,3 +7600,70 @@ fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
         run(&mut s, "edit.redo", json!({}));
     }
 }
+
+/// Undo of the step that made the view just shown brings back the placements of the view shown
+/// before it: the list names that view, and Redo names the view it brings back.
+#[test]
+fn undo_names_the_view_it_brings_back_when_the_view_last_shown_is_gone() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "Extra is gone");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "Low's placements are back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra, "Extra's placements are back");
+}
+
+/// Undo can restore the id of a view that has been deleted since (the step before its deletion
+/// kept it as the view shown). The list then names the view that matches the placements, as it did
+/// before the id was restored, and not nothing.
+#[test]
+fn undo_to_a_step_that_kept_a_deleted_view_as_shown_still_names_the_view_that_matches() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let _a = view(&mut s, "A", 20);
+    let b = view(&mut s, "B", 20);
+    run(&mut s, "explode.show", json!({"view": "A"}));
+    run(&mut s, "explode.delete", json!({"view": "A"}));
+    view(&mut s, "C", 70);
+    run(&mut s, "explode.show", json!({"view": "B"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "C is gone, A was deleted");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b, "B still places the parts as shown");
+}
+
+/// Finishing the edit of a sketch that is not the last feature folds its steps into one that Undo
+/// takes back; the step keeps the view shown when the edit began, also when two views place
+/// alike, and does not fall back to the first of them.
+#[test]
+fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}))["view"].clone()
+    };
+    let first = view(&mut s, "First");
+    let second = view(&mut s, "Second");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 2, "operation": "new", "body_name": "Slab"}));
+    run(&mut s, "explode.show", json!({"view": "First"}));
+    run(&mut s, "explode.show", json!({"view": "Second"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [105, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let shown = run(&mut s, "explode.list", json!({}))["shown"].clone();
+    assert_eq!(shown, second, "the view shown when the edit began, not the first that places alike ({first})");
+}
