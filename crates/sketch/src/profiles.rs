@@ -264,6 +264,13 @@ fn overlapping(x: &Shape, y: &Shape, tol: f64) -> bool {
     }
 }
 
+/// Whether line `x` lies on line `y` (within `tol`) along its whole length. A line under `100 * tol`
+/// long says too little of its direction.
+fn lies_along(x: &Shape, y: &Shape, tol: f64) -> bool {
+    let (Shape::Line { a, b }, Shape::Line { .. }) = (*x, *y) else { return false };
+    a.dist(b) > tol * 100.0 && [a, b].iter().all(|p| y.param_on(*p, tol).is_some() || end_param(y, *p, tol).is_some())
+}
+
 /// Parameter of `p` at an end of the shape (lines: 0 or 1), for intersections at end points.
 fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
     match *sh {
@@ -2336,8 +2343,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         _ => false,
     };
     let grid = Grid::new(&boxes);
-    // Each cut's parameter, and how it merges with the cuts next to it ([`Cut`]).
-    let mut cuts: Vec<Vec<(f64, Cut)>> = vec![Vec::new(); shapes.len()];
+    // Each cut's parameter, how it merges with the cuts next to it ([`Cut`]), and for a crossing the
+    // curve it crosses there.
+    let mut cuts: Vec<Vec<(f64, Cut, Option<usize>)>> = vec![Vec::new(); shapes.len()];
     // End points of other curves lying on each shape.
     let mut end_cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     for (k, p) in ends.iter().enumerate() {
@@ -2364,7 +2372,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 && let Some(t) = sh.param_on(*p, tol)
                 && let Some(cu) = cuts.get_mut(i)
             {
-                cu.push((t, Cut::Firm));
+                cu.push((t, Cut::Firm, None));
             }
         }
     }
@@ -2416,6 +2424,32 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let mut anchors: Vec<Vec2> = Vec::new();
     if crossings {
         let mut whole: Vec<bool> = shapes.iter().map(|(_, s)| s.is_full()).collect();
+        // A line lying all along on a longer one, though not in line with its far ends, is carried
+        // by the longer one: run on past its own ends it leaves the longer one's tolerance.
+        let mut carries = vec![false; shapes.len()];
+        for (i, (ci, x)) in shapes.iter().enumerate() {
+            for &j in partners.get(i).map(Vec::as_slice).unwrap_or(&[]) {
+                let Some((cj, y)) = shapes.get(j) else { continue };
+                if !overlap(i, j) || !analytic(*ci) || !analytic(*cj) || overlapping(x, y, tol) {
+                    continue;
+                }
+                let (short, long) = if lies_along(x, y, tol) {
+                    (i, j)
+                } else if lies_along(y, x, tol) {
+                    (j, i)
+                } else {
+                    continue;
+                };
+                if carrier.get(short) == Some(&short) && carrier.get(long) == Some(&long) && carries.get(short) == Some(&false) {
+                    if let Some(c) = carrier.get_mut(short) {
+                        *c = long;
+                    }
+                    if let Some(c) = carries.get_mut(long) {
+                        *c = true;
+                    }
+                }
+            }
+        }
         for (i, (ci, x)) in shapes.iter().enumerate() {
             if carrier.get(i) != Some(&i) || !analytic(*ci) {
                 continue;
@@ -2423,7 +2457,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             for &j in partners.get(i).map(Vec::as_slice).unwrap_or(&[]) {
                 let Some((cj, y)) = shapes.get(j) else { continue };
                 let taken = y.is_full() && whole.get(i).copied().unwrap_or(true);
-                if carrier.get(j) == Some(&j) && !taken && overlap(i, j) && analytic(*cj) && overlapping(x, y, tol) {
+                if carrier.get(j) == Some(&j) && carries.get(j) == Some(&false) && !taken && overlap(i, j) && analytic(*cj) && overlapping(x, y, tol)
+                {
                     if let Some(c) = carrier.get_mut(j) {
                         *c = i;
                     }
@@ -2459,7 +2494,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         && let Some(t) = other.param_on(p, tol * 3.0)
                         && let Some(cu) = cuts.get_mut(i)
                     {
-                        cu.push((t, Cut::Firm));
+                        cu.push((t, Cut::Firm, None));
                         same_node.push((other.point(t), p));
                     }
                 }
@@ -2563,13 +2598,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                             && x.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(i)
                         {
-                            c.push((tx, kind));
+                            c.push((tx, kind, Some(*cj)));
                         }
                         if let Some(kind) = cut(y, x)
                             && y.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(j)
                         {
-                            c.push((ty, kind));
+                            c.push((ty, kind, Some(*ci)));
                         }
                         if !already && (gi, gj) != (i, j) {
                             anchors.push(p);
@@ -2638,9 +2673,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         // circle just inside a polygon's corner crosses both sides within a fraction of a
         // millimetre of the corner, and each crossing is a corner of its own sliver region
         // (#20661). Only cuts at one point are one cut.
-        let same = |a: (f64, Cut), b: (f64, Cut), gap: f64| {
+        // Nor are crossings with two curves a double root: a curve that crosses two lines a hair
+        // apart meets each at its own point, and with one cut for both it would miss the other
+        // line, and the regions there would be lost (#36009).
+        let same = |a: (f64, Cut, Option<usize>), b: (f64, Cut, Option<usize>), gap: f64| {
+            let two_curves = a.2.zip(b.2).is_some_and(|(a, b)| a != b);
             let both_weak = a.1 == Cut::Weak && b.1 == Cut::Weak;
-            if a.1 == Cut::Apart || b.1 == Cut::Apart || both_weak { gap <= at_point } else { gap < close }
+            if a.1 == Cut::Apart || b.1 == Cut::Apart || both_weak || two_curves { gap <= at_point } else { gap < close }
         };
         ts.dedup_by(|a, b| {
             let same = same(*a, *b, (a.0 - b.0).abs());
@@ -2660,7 +2699,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 ts.pop();
             }
         }
-        let ts: Vec<f64> = ts.into_iter().map(|(t, _)| t).collect();
+        let ts: Vec<f64> = ts.into_iter().map(|(t, ..)| t).collect();
         let id = sk.curves.get(*ci).map(|c| c.id.clone()).unwrap_or_default();
         let endpoints = sk.curves.get(*ci).filter(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. })).and_then(|c| c.kind.ends());
         let analytic = analytic(*ci);
