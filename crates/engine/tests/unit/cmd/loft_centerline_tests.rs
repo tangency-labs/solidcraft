@@ -246,14 +246,32 @@ fn circles_loft_along_a_spline_that_bends_both_ways() {
     assert!(check.ok(), "{check:?}");
 }
 
+/// The volume of the circle of radius `radius` lofted along the spline through `points`, valid, or
+/// why the loft is refused.
+fn along_a_spline(points: Value, radius: f64) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Snake", json!({"centerline": {"sketch": "Path", "curves": [curve]}}))?;
+    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body("Snake").unwrap().body);
+    assert!(check.ok(), "{check:?}");
+    Ok(volume(&s, "Snake"))
+}
+
 /// A spline through eight points that bends the other way five times, sharply: the tube's volume
 /// is still its circle times the spline's length. The length, 287.175277837, is Simpson's rule
 /// with 400 steps a piece over the natural cubic through the points (chord-length parameters),
 /// computed outside the kernel; the circle's radius is 0.3 of the sharpest bend's.
 #[test]
 fn circles_loft_along_a_spline_with_five_sharp_turns_back() {
-    let mut s = crate::session();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     let points = json!([
         [0, 0],
         [31.1728, -13.025],
@@ -264,22 +282,28 @@ fn circles_loft_along_a_spline_with_five_sharp_turns_back() {
         [142.7284, 14.8866],
         [170.8974, -17.6658]
     ]);
-    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"][0].clone();
-    run(&mut s, "sketch.finish", json!({}));
     let radius = 0.5922;
-    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
-        let plane = format!("{name}Plane");
-        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
-        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
-        run(&mut s, "sketch.finish", json!({}));
-    }
-    loft(&mut s, ["Start", "End"], "Snake", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
     let want = PI * radius * radius * 287.175_277_837;
-    let got = volume(&s, "Snake");
+    let got = along_a_spline(points, radius).unwrap();
     assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
-    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body("Snake").unwrap().body);
-    assert!(check.ok(), "{check:?}");
+}
+
+/// Hairpins of radius 0.0067 and 0.0079 mm in splines of 110 and 50 mm, far shorter than the
+/// loft's even steps: a tube that fits in them turns round with the spline, and its volume is the
+/// circle times the length (as above, with 20000 steps a piece). One too thick for them would cross
+/// itself there and is refused; it used to come out partly inside out (10.757 mm³ and 42 mm³).
+#[test]
+fn circles_lofted_round_a_hairpin_turn_with_it() {
+    for (points, thick, length) in [
+        (json!([[0, 0], [34.8661, 3.3404], [0, 2.2175], [37.7619, 5.4543]]), 0.3, 110.194_703_096),
+        (json!([[2.6716, 0], [26.481, 1.0182], [0.5225, 1.5043]]), 2.5, 49.836_707_163),
+    ] {
+        let want = PI * 0.005 * 0.005 * length;
+        let got = along_a_spline(points.clone(), 0.005).unwrap();
+        assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
+        let refused = along_a_spline(points, thick).unwrap_err();
+        assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+    }
 }
 
 /// Breaking the centerline's curve keeps the loft along the whole of it.
