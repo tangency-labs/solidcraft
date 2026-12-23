@@ -1083,9 +1083,11 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         };
         // Not upstream (solidcore#3781): the spans of a curve that leaves a shallow crossing by
-        // more than the tolerance get the length of the arc they stand for
+        // more than the tolerance get the length of the arc they stand for, where two bodies are
+        // joined, cut or intersected (`Caches::arc_spans`)
         let mut to_arcs = false;
-        for w in pnts.windows(2) {
+        let asked = k.caches.arc_spans.get();
+        for w in pnts.windows(2).take_while(|_| asked) {
             if let [a, b] = w {
                 let near = ignored(self.span_near_crossing(k, a, b))?.unwrap_or(true);
                 to_arcs = to_arcs || !(b.corner || near);
