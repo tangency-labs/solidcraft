@@ -946,6 +946,14 @@ offset, `delete_fillet_faces` removes adjoining sections together on a private c
 for the cavity. Every selected opening must survive. The ordinary offset collapse
 test still handles individual rounds at r ≤ t.
 
+**An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
+an edge of the notch can end where the side's seam meets the rim, and the inset can move the two
+apart. `periodic_boundary_end` decides whether the seam still ends the edge there. It cuts the
+candidate for the edge's offset curve with the offsets of the faces beyond the seam and at the
+edge's other end. Such a face can be a bottom round of radius r ≤ t. It collapsed, so it has no
+offset. The one face behind it has, and the side's inset is mated with that one across the
+round (`support_beyond`). Where no single face is found behind it, the shell is refused.
+
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating
 then finds no surviving face opposite the cap along that section's rails.
