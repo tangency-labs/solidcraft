@@ -2314,10 +2314,10 @@ fn net_is_revolved(
         return Ok(false);
     }
     // each control point: across the axis, along it, its weight
-    let mut net: Vec<Vec<(Vec3, f64, f64)>> = Vec::with_capacity(count);
+    let mut net: Vec<Vec<(Vec3, f64, f64)>> = Vec::new();
     let mut reach = 0.0_f64;
     for i in 0..count {
-        let mut row = Vec::with_capacity(generator + 1);
+        let mut row = Vec::new();
         for j in 0..=generator {
             let c = if sweep_u {
                 nurb.cpt(i, j)?
