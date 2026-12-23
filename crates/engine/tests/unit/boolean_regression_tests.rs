@@ -8049,7 +8049,7 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
         let mut points = vec![[0.0, 0.0]];
         points.extend((0..=2).map(|k| {
             let a = (from + wide * f64::from(k) / 2.0_f64).to_radians();
-            [1200.0 * a.cos(), 1200.0 * a.sin()]
+            [1200.0 * cad_geom::det::cos(a), 1200.0 * cad_geom::det::sin(a)]
         }));
         points.push([0.0, 0.0]);
         run("sketch.create", json!({"name": format!("W{name}"), "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
@@ -8061,7 +8061,7 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
-    let want = 4.0 / 3.0 * std::f64::consts::PI * r.powi(3) * (1.0 - lost / 360.0);
+    let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r) * (1.0 - lost / 360.0);
     let got = volume(&s, "A");
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
