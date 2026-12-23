@@ -35,3 +35,33 @@ fn a_chamfer_past_a_narrow_bevelled_end_saved_by_0_69_0_opens_as_saved() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("P", 23851.0, 14)]);
 }
+
+/// #15082: `chamfer-under-round-wall-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a plate 4 thick,
+/// x 0 to 30 and y 5 to 40, its corner at (0, 5) rounded 8, and on it a wall 8 high from y = 10, its
+/// corner rounded 5. The plate's top edge is chamfered 1 from x = 30 round the 8 to (0, 15), where
+/// the wall's round touches it, past the 2 mm straight edge that ends there. 0.69.0 refused that and
+/// saved the part without the chamfer: `4 (1050 - 64 (1 - pi/4)) + 8 (900 - 25 (1 - pi/4))`.
+///
+/// The chamfer takes `1 - s` off at the distance s in from the edge, over the floor only. The curve s
+/// in from the edge is 22 long along y = 5, then `r (pi/2 - f)` round the corner, `r = 8 - s`, then
+/// what the wall leaves of the straight, `2 - sqrt(10 s - s²)`. Up to `s = 5 - sqrt(21)` f is 0; past
+/// it no straight is left and the wall's round cuts the arc at f, `6 r cos f - 4 r sin f = r² - 12`.
+/// The integral of `1 - s` times that length over s from 0 to 1 is 17.1918757449.
+///
+/// The design opens as saved, the note says Body came out differently, and Undo shows the chamfer.
+#[test]
+fn a_chamfer_under_a_round_wall_refused_by_0_69_0_builds_when_opened() {
+    let corner = 1.0 - PI / 4.0;
+    let saved = 4.0 * (1050.0 - 64.0 * corner) + 8.0 * (900.0 - 25.0 * corner);
+    let rebuilt = saved - 17.191_875_744_9;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-under-round-wall-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-6, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}
