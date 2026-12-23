@@ -207,6 +207,7 @@ pub struct State {
 /// Provisional pixels are never an export source and never replace the retained final image.
 struct PreviewImage {
     info: PreviewInfo,
+    sensor_size: [u32; 2],
     image: Result<egui::TextureHandle, String>,
 }
 
@@ -225,6 +226,13 @@ struct DisplayImage<'a> {
     info: &'a solidcraft_engine::render::job::FrameInfo,
     image: &'a Result<egui::TextureHandle, String>,
     preview: Option<&'a PreviewInfo>,
+    sensor_size: [u32; 2],
+}
+
+impl<'a> DisplayImage<'a> {
+    fn final_image(info: &'a solidcraft_engine::render::job::FrameInfo, image: &'a Result<egui::TextureHandle, String>) -> Self {
+        Self { info, image, preview: None, sensor_size: [info.width, info.height] }
+    }
 }
 
 /// Application-wide setup, retained across document changes. The worker owns a
@@ -2249,14 +2257,19 @@ fn cache_denoise_mask(app: &mut SolveApp, ctx: &egui::Context) {
 fn displayed_image(app: &SolveApp) -> Option<DisplayImage<'_>> {
     let state = &app.render_workspace;
     if quality::mask_active(app) {
-        return Some(DisplayImage { info: state.denoise_mask_info.as_ref()?, image: &state.denoise_mask_image.as_ref()?.1, preview: None });
+        return Some(DisplayImage::final_image(state.denoise_mask_info.as_ref()?, &state.denoise_mask_image.as_ref()?.1));
     }
     if let Some(preview) = &state.preview_image
         && state.view.job == Some(preview.info.frame.job)
     {
-        return Some(DisplayImage { info: &preview.info.frame, image: &preview.image, preview: Some(&preview.info) });
+        return Some(DisplayImage {
+            info: &preview.info.frame,
+            image: &preview.image,
+            preview: Some(&preview.info),
+            sensor_size: preview.sensor_size,
+        });
     }
-    Some(DisplayImage { info: state.image_info.as_ref()?, image: &state.image.as_ref()?.1, preview: None })
+    Some(DisplayImage::final_image(state.image_info.as_ref()?, &state.image.as_ref()?.1))
 }
 
 fn captured_adaptive_preview(
@@ -2281,6 +2294,27 @@ fn captured_adaptive_preview(
     }
 }
 
+fn checkpoint_size_matches(executor: &str, mut sensor: [u32; 2], checkpoint: [u32; 2]) -> bool {
+    if sensor.contains(&0) || checkpoint.contains(&0) {
+        return false;
+    }
+    if checkpoint == sensor {
+        return true;
+    }
+    if executor != solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID {
+        return false;
+    }
+    // Penumbra's tiled checkpoint covers the whole sensor, reduced by a
+    // shared power of two with integer rounding (including 1-pixel axes).
+    while sensor != [1, 1] {
+        sensor = sensor.map(|dimension| (dimension / 2).max(1));
+        if checkpoint == sensor {
+            return true;
+        }
+    }
+    false
+}
+
 fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewInfo, png: &[u8]) {
     if app.render_workspace.view.job != Some(info.frame.job) {
         return;
@@ -2293,18 +2327,22 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
     {
         return;
     }
+    let checkpoint = [info.frame.width, info.frame.height];
+    let mut sensor_size = checkpoint;
     let result = (|| -> Result<egui::TextureHandle, String> {
         if info.frame_sequence == 0 || info.samples_per_pixel == 0 {
             return Err(tr!("render.error_provisional_identity").into());
         }
         let handle = app.session.render_job_handle(info.frame.job).map_err(|e| e.to_string())?;
         let captured = handle.status().map_err(|e| e.to_string())?;
-        if (info.frame.width, info.frame.height) != (captured.request.width, captured.request.height) {
-            return Err(tr!("render.error_checkpoint_dimensions").into());
-        }
         if info.frame.executor != captured.resolved.executor || info.frame.scene_generation != captured.scene_generation {
             return Err(tr!("render.error_provisional_identity").into());
         }
+        let captured_size = [captured.request.width, captured.request.height];
+        if !checkpoint_size_matches(captured.resolved.executor.as_str(), captured_size, checkpoint) {
+            return Err(tr!("render.error_checkpoint_dimensions").into());
+        }
+        sensor_size = captured_size;
         let limits = if is_gpu_image_executor(info.frame.executor.as_str()) {
             let target = captured.options.preview_target().map_err(|e| e.to_string())?;
             let adaptive =
@@ -2336,7 +2374,7 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
         Ok(ctx.load_texture("sc_render_preview", image, egui::TextureOptions::LINEAR))
     })();
     // Cache errors by identity too: a malformed publication cannot decode on every repaint.
-    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), image: result });
+    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), sensor_size, image: result });
 }
 
 fn cache_preview_image(app: &mut SolveApp, ctx: &egui::Context) {
@@ -2517,10 +2555,34 @@ fn decode_render_image_filtered(
     Ok(egui::ColorImage::from_rgba_unmultiplied([display_size.0 as usize, display_size.1 as usize], image.as_raw()))
 }
 
+/// The same display image as [`decode_render_image`], from the raw straight-alpha RGBA8 a live
+/// GPU preview publishes instead of a PNG.
+fn raw_render_image(rgba: &[u8], width: u32, height: u32, budget: RenderLimits, max_texture_side: usize) -> Result<egui::ColorImage, String> {
+    let size = (u64::from(width), u64::from(height));
+    if budget.fit(size.0, size.1, None) != Some(size) {
+        return Err(tr!("render.error_image_profile").into());
+    }
+    let display_size = display_dimensions(width, height, max_texture_side)?;
+    if size.0.checked_mul(size.1).and_then(|n| n.checked_mul(4)) != Some(rgba.len() as u64) {
+        return Err(tr!("render.error_image_dimensions").into());
+    }
+    if display_size == (width, height) {
+        let size = [width as usize, height as usize];
+        // An opaque image needs no premultiplication: the common case copies the bytes.
+        return Ok(if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255) {
+            egui::ColorImage::from_rgba_premultiplied(size, rgba)
+        } else {
+            egui::ColorImage::from_rgba_unmultiplied(size, rgba)
+        });
+    }
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(tr!("render.error_image_dimensions"))?;
+    let image = image::imageops::resize(&image, display_size.0, display_size.1, image::imageops::FilterType::Triangle);
+    Ok(egui::ColorImage::from_rgba_unmultiplied([display_size.0 as usize, display_size.1 as usize], image.as_raw()))
+}
+
 fn reduced_display(app: &SolveApp) -> bool {
-    displayed_image(app).is_some_and(|display| {
-        display.image.as_ref().is_ok_and(|texture| texture.size() != [display.info.width as usize, display.info.height as usize])
-    })
+    displayed_image(app)
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.resolution() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
@@ -2846,7 +2908,7 @@ fn update_host_result_camera(app: &mut SolveApp, ctx: &egui::Context, canvas: eg
     let size = if let Some(comparison) = &view.compare {
         view.retained.iter().find(|result| result.frame.job == comparison.reference).map(|result| [result.frame.width, result.frame.height])
     } else {
-        displayed_image(app).map(|display| [display.info.width, display.info.height])
+        displayed_image(app).map(|display| display.sensor_size)
     };
     let Some(size) = size else { return };
     let scale = view.result_scale;
@@ -2892,7 +2954,7 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(viewport).id_salt("render_result_content"));
     content.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let ui = &mut content;
-    let Some(info) = displayed_image(app).map(|display| display.info.clone()) else {
+    let Some(size) = displayed_image(app).map(|display| display.sensor_size) else {
         let cached = if quality::mask_active(app) { &app.render_workspace.denoise_mask_image } else { &app.render_workspace.image };
         let message = match cached {
             Some((_, Err(error))) => error.clone(),
@@ -2929,7 +2991,6 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.rect = Some(rect);
     crate::viewport::refresh_layout(app, ui.ctx());
     app.render_workspace.result_navigation = Some((rect, response, false));
-    let size = [info.width, info.height];
     let camera = app.render_workspace.view.result_camera;
     let mut image_rect = result_rect(camera, size, rect);
     if app.render_workspace.view.result_scale == ResultScale::Actual {
@@ -3973,13 +4034,14 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             images: screens,
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             // Product rendering has its own lighting; AO is a Design viewport setting.
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             occlusion: false,
+            coarse_lod_px: None,
             edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
             sky: [0.0; 4],
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, if camera.fov > 0.0 { 1.0 } else { 0.0 }],
@@ -3996,13 +4058,13 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         };
         match (feedback, app.viewport.scene_slot()) {
             (true, tile) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
             }
             (false, Some(slot)) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, solidcraft_viewport_egui::TileCallback(slot, frame)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::TileCallback(slot, frame)));
             }
             (false, None) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback(frame)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, ViewportCallback(frame)));
             }
         }
         Ok(())
@@ -4232,6 +4294,10 @@ pub(crate) fn environment_overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewpor
 
 pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> solidcraft_engine::CommandInfo {
     let mut info = ribbon::command_info(app, command);
+    // Drag on the Assemble Mode tab shows the choice it is set to, as the Navigation Bar's does.
+    if command.id == crate::drag_scope::COMMAND {
+        info.icon = crate::drag_scope::icon(app.ui.drag_scope);
+    }
     if let Some(action) = solidcraft_engine::panels::ContextualPanelAction::from_command_id(command.id) {
         info.disabled_reason = app.panel_contextual_disabled_reason(action);
         info.enabled = info.disabled_reason.is_none();

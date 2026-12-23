@@ -3,7 +3,8 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use std::f64::consts::{FRAC_PI_3, FRAC_PI_4};
+use cad_geom::det::DetMath;
+use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, PI};
 
 use crate::weld_symbol::*;
 use cad_values::{Seg2, Vec2};
@@ -27,7 +28,7 @@ fn arc(face: Point2, tangent: Vec2, outward: Vec2, contour: WeldContour) -> (Poi
 }
 
 fn point_at(center: Point2, radius: f64, angle: f64) -> Point2 {
-    center + Vec2::new(angle.cos(), angle.sin()) * radius
+    center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius
 }
 
 /// A butt face on the x axis facing up, and a fillet face tilted a quarter of a right angle.
@@ -93,7 +94,7 @@ fn convex_bulges_outward_and_concave_inward() {
             let bulge = (crown - chord_middle).dot(outward);
             assert!(side * bulge > 0.0, "{contour:?} bulge {bulge}");
             // The sagitta of a sixty-degree arc is r (1 - cos 30 degrees).
-            assert!((bulge.abs() - radius * (1.0 - (FRAC_PI_3 / 2.0).cos())).abs() < 1e-9);
+            assert!((bulge.abs() - radius * (1.0 - (FRAC_PI_3 / 2.0).det_cos())).abs() < 1e-9);
         }
     }
 }
@@ -143,7 +144,7 @@ fn v_groove_height_of_an_equilateral_groove() {
     for width in [1e-6, 1.0, 5.0, 123.4] {
         let height = v_groove_height(width).unwrap();
         // Two sides of length `w` and an opening `w` make an equilateral triangle.
-        let side = (height * height + (width / 2.0).powi(2)).sqrt();
+        let side = (height * height + (width / 2.0).det_powi(2)).sqrt();
         assert!((side - width).abs() < 1e-9 * width.max(1.0));
     }
 }
@@ -171,4 +172,26 @@ fn hostile_input_is_refused() {
             assert!(weld_contour_mark(face, tangent, outward, G, contour).is_err(), "{face:?} {tangent:?} {outward:?}");
         }
     }
+}
+
+#[test]
+fn toes_blended_mark_is_two_cups_facing_the_weld_and_a_stem_out() {
+    for (face, tangent, outward) in faces() {
+        let [left, right, stem] = toes_blended_mark(face, tangent, outward, G).unwrap();
+        let off = |p: Point2| (p - face).dot(outward);
+        let Seg2::Line { a: foot, b: top } = stem else { panic!("expected a line, got {stem:?}") };
+        let mut ends = Vec::new();
+        for cup in [left, right] {
+            let Seg2::Arc { center, radius, start, sweep } = cup else { panic!("expected an arc, got {cup:?}") };
+            assert!((radius - 0.25 * G).abs() < 1e-12 && (sweep.abs() - PI).abs() < 1e-12);
+            // lowest point towards the face, 0.2 g off it
+            assert!((off(point_at(center, radius, start + sweep / 2.0)) - 0.2 * G).abs() < 1e-9);
+            ends.push((point_at(center, radius, start), point_at(center, radius, start + sweep)));
+        }
+        // the cups meet where the stem starts, the left one behind the tangent
+        assert!((ends[0].1 - foot).len2() < 1e-18 && (ends[1].0 - foot).len2() < 1e-18);
+        assert!((ends[0].0 - foot).dot(tangent) < 0.0);
+        assert!((off(top) - 1.15 * G).abs() < 1e-9);
+    }
+    assert!(toes_blended_mark(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0), G).is_err());
 }

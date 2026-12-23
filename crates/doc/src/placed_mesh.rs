@@ -1,5 +1,6 @@
 //! Reference triangles belong to a definition, even while its occurrences move. Keep one lazy
 //! source mesh and map it into each pose; retain the exact placed B-rep separately in ModelBody.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -11,6 +12,42 @@ use solidcraft_kernel::{self as kernel, Body};
 use super::ModelBody;
 
 impl ModelBody {
+    /// The immutable definition the browser mesher receives. Its reference tolerance
+    /// is `display_tol`, independent of placement and of the viewport's display quality.
+    pub fn reference_body(&self) -> &Body {
+        self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
+    }
+
+    fn reference_cell(&self) -> &OnceLock<Arc<Mesh>> {
+        self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+    }
+
+    /// Has this placement's source already been meshed? Does not make a moved copy.
+    pub fn reference_ready(&self) -> bool {
+        self.reference_cell().get().is_some()
+    }
+
+    /// Publish the reference tessellation returned by the browser's worker. Never
+    /// replace a mesh another reader has already made. Approximate levels belong
+    /// only to the viewport, never to this cell.
+    pub fn accept_reference(&self, mesh: Mesh) -> bool {
+        let body = self.reference_body();
+        if mesh.triangle_count() == 0
+            || !mesh.buffers_within(solidcraft_geom::MeshBufferLimits {
+                positions: 1_000_000,
+                triangles: 1_000_000,
+                edges: body.edge_count(),
+                stations: 1_000_000,
+                faces: body.face_count(),
+                unowned_face: None,
+            })
+        {
+            return false;
+        }
+        let _ = self.reference_cell().set(Arc::new(mesh));
+        true
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> Arc<Mesh> {
@@ -116,13 +153,21 @@ impl PlacedMesh {
     }
 
     pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, self.tolerance)))
+        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
         Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
+    }
+
+    /// The definition's display plan at quality `q`, made once in its own cell
+    /// ([`ModelBody::warm_plan_in_place`]).
+    pub(super) fn warm_plan(&self, q: crate::display_quality::DisplayQuality, name: &str) {
+        if let Some(cell) = self.plans.get(q.index()) {
+            let _ = definition_plan(&self.body, cell, q, name);
+        }
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -133,7 +178,7 @@ impl PlacedMesh {
 
     /// The definition's reference mesh (shared by every placement of it) and this placement.
     pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
-        (reference_mesh(&self.body, &self.mesh, self.tolerance), self.transform)
+        (reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance), self.transform)
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
@@ -221,6 +266,170 @@ impl ModelBody {
     }
 }
 
+/// A set of display cells kept together, held apart from the body that fills them: a body's own
+/// cells (its reference mesh, its display plans and their meshes at each quality), its edge
+/// polylines, or the definition cells a placed or mirrored copy shares with the other copies of
+/// its definition. A result the evaluation cache keeps pays for the units of its bodies once they
+/// are filled and no state of the design holds them ([`super::EvalCache`]): they are filled
+/// after the result is kept, when a view or a check (Clearance, Interference) meshes the body,
+/// and every clone of the body shares them.
+#[derive(Clone, Debug)]
+pub(super) enum DisplayUnit {
+    Own {
+        mesh: Arc<OnceLock<Arc<Mesh>>>,
+        plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
+        plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+        /// The body's opposite hand, which may be made after the unit is held
+        /// ([`DisplayUnit::hand_units`]).
+        hand: Arc<OnceLock<OppositeHand>>,
+    },
+    /// A body's edge polylines: their own unit, since a body that keeps another's meshes
+    /// ([`ModelBody::keep_meshes_of`]) draws its edges again.
+    Lines(Arc<OnceLock<kernel::EdgeLines>>),
+    Placed(Arc<PlacedMesh>),
+}
+
+impl DisplayUnit {
+    /// What tells this unit apart while it lives: the address of its reference mesh cell, which
+    /// every holder of the unit shares, or of its edge polylines' cell.
+    pub(super) fn id(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, .. } => Arc::as_ptr(mesh) as usize,
+            DisplayUnit::Lines(lines) => Arc::as_ptr(lines) as usize,
+            DisplayUnit::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    /// The bytes its filled cells hold.
+    pub(super) fn filled_bytes(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, plan, plan_mesh, .. } => filled_bytes(mesh, plan, plan_mesh),
+            DisplayUnit::Lines(lines) => lines.get().map_or(0, kernel::EdgeLines::heap_bytes),
+            DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes),
+        }
+    }
+
+    /// Calls `f` with the units of the opposite hands made so far for the body or definition
+    /// whose cells these are ([`OppositeHand`]), each with the cell it lives in: they live as
+    /// long as that cell does. A hand is made when a copy is first mirrored from the body, which
+    /// may be after a holder took this unit, so a holder takes them when the unit is looked at
+    /// again.
+    pub(super) fn hand_units(&self, mut f: impl FnMut(DisplayUnit, &HandCell)) {
+        let cell = match self {
+            DisplayUnit::Own { hand, .. } => hand,
+            DisplayUnit::Placed(placed) => &placed.opposite_hand,
+            DisplayUnit::Lines(_) => return,
+        };
+        each_hand_unit(cell, &mut |unit| f(unit.held(), cell));
+    }
+}
+
+/// The cell a body's opposite hand is made in, shared by the body's clones and by the placements
+/// of a definition. Its address tells it apart while it lives ([`ModelBody::display_held_ids`]).
+pub(super) type HandCell = Arc<OnceLock<OppositeHand>>;
+
+/// Calls `f` with the units of the opposite hand in `cell` and of those made from it in turn: a
+/// definition's own opposite hand is that of the copies mirrored from its copies.
+fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitOf<'a>)) {
+    let mut hand = cell.get();
+    while let Some(h) = hand {
+        f(UnitOf::Own(&h.definition));
+        f(UnitOf::Lines(&h.definition.edge_lines));
+        hand = h.definition.opposite_hand.get();
+    }
+}
+
+/// A [`DisplayUnit`] borrowed from the body that holds it.
+enum UnitOf<'a> {
+    Own(&'a ModelBody),
+    Lines(&'a Arc<OnceLock<kernel::EdgeLines>>),
+    Placed(&'a Arc<PlacedMesh>),
+}
+
+impl UnitOf<'_> {
+    fn id(&self) -> usize {
+        match self {
+            UnitOf::Own(b) => b.mesh_cell_id(),
+            UnitOf::Lines(lines) => Arc::as_ptr(lines) as usize,
+            UnitOf::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    fn held(&self) -> DisplayUnit {
+        match self {
+            UnitOf::Own(b) => {
+                DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone(), hand: b.opposite_hand.clone() }
+            }
+            UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
+            UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
+        }
+    }
+}
+
+/// The bytes the filled cells of one unit hold: a plan mesh that is the reference mesh itself
+/// (Normal quality's) holds none of its own.
+fn filled_bytes(mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4]) -> usize {
+    let reference = mesh.get();
+    let mut bytes = reference.map_or(0, |m| m.heap_bytes());
+    for cell in plans {
+        if let Some(Some(plan)) = cell.get() {
+            bytes = bytes.saturating_add(plan.heap_bytes());
+        }
+    }
+    for cell in plan_meshes {
+        if let Some(Some(m)) = cell.get()
+            && !reference.is_some_and(|r| Arc::ptr_eq(r, m))
+        {
+            bytes = bytes.saturating_add(m.heap_bytes());
+        }
+    }
+    bytes
+}
+
+impl ModelBody {
+    /// Calls `f` with each of this body's display units: its own cells and edge polylines, its
+    /// definition's cells when it is a placed or mirrored copy, and those of the definitions its
+    /// opposite hands keep for its mirrored copies ([`OppositeHand`]), which stay alive with it
+    /// once those copies are gone. A cell not filled yet is only looked at, never filled.
+    fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
+        f(UnitOf::Own(self));
+        f(UnitOf::Lines(&self.edge_lines));
+        for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
+            f(UnitOf::Placed(p));
+        }
+        for cell in self.hand_cells() {
+            each_hand_unit(cell, f);
+        }
+    }
+
+    /// The cells this body's opposite hands are made in: its own, and its definition's when it is
+    /// a placed or mirrored copy.
+    fn hand_cells(&self) -> impl Iterator<Item = &HandCell> {
+        let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
+        std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand))
+    }
+
+    /// This body's display units ([`DisplayUnit`], [`ModelBody::each_display_unit`]).
+    pub(super) fn display_units(&self, out: &mut Vec<DisplayUnit>) {
+        self.each_display_unit(&mut |unit| out.push(unit.held()));
+    }
+
+    /// The [`DisplayUnit::id`] of each of this body's display units, without holding them.
+    pub(super) fn display_unit_ids(&self, mut out: impl FnMut(usize)) {
+        self.each_display_unit(&mut |unit| out(unit.id()));
+    }
+
+    /// What a state holding this body holds for display: its units ([`ModelBody::display_unit_ids`])
+    /// and the address of each cell its opposite hands are made in ([`HandCell`]), made or not.
+    /// A hand made after the state was counted is held through its cell.
+    pub(super) fn display_held_ids(&self, mut out: impl FnMut(usize)) {
+        self.display_unit_ids(&mut out);
+        for cell in self.hand_cells() {
+            out(Arc::as_ptr(cell) as usize);
+        }
+    }
+}
+
 /// The display plan of a definition `body` at quality `q`, made once in `cell`.
 pub(super) fn definition_plan(
     body: &Body,
@@ -240,9 +449,24 @@ pub(super) fn definition_plan(
     .clone()
 }
 
-pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance: f64) -> Arc<Mesh> {
+/// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
+/// already (in `plans`) at this very tolerance, as Normal quality's is, the mesh is that plan's,
+/// to the bit the one planning the body again gives.
+pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], tolerance: f64) -> Arc<Mesh> {
     mesh.get_or_init(|| {
-        let mut mesh = body.mesh(&solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) }).unwrap_or_default();
+        let t = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+        let q = crate::display_quality::DisplayQuality::Normal;
+        let planned_at = || solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
+        let plan = plans.get(q.index()).and_then(OnceLock::get).and_then(Option::as_ref).filter(|_| planned_at().key() == t.key());
+        let made = match plan {
+            Some(plan) => {
+                #[cfg(test)]
+                super::cost_tests::count_planned_mesh();
+                body.mesh_with_plan(&t, plan)
+            }
+            None => body.mesh(&t),
+        };
+        let mut mesh = made.unwrap_or_default();
         if let Some((positions, triangles)) = body.triangle_mesh() {
             mesh.edges = mesh_outlines(positions, triangles, body.fan_diagonals().unwrap_or_default());
             mesh.display_only_edges = true;
@@ -278,7 +502,7 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u
     }
     sides.sort_unstable();
     let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
-    let cos = 30f64.to_radians().cos();
+    let cos = 30f64.to_radians().det_cos();
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let Some(&(a, b, _)) = side.first() else { continue };
@@ -356,13 +580,28 @@ pub(super) struct PlacedMeasure {
 }
 
 impl PlacedMeasure {
-    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
-    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
-    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
-    /// no triangle uses, which its measure leaves out).
+    /// Share the original definition, never a chain of previously placed measures: when
+    /// `source` already measures from a still-valid origin (and carries no saved measure bits
+    /// of its own), compose onto that origin so a pattern-of-pattern or a component placement
+    /// of a pattern copy still shares the origin's single integration (#27247, #29828).
+    /// Returns `None` (the placement measures itself) for a motion that is not proper rigid, a
+    /// mesh body (an open mesh's centre is its box's, and its box keeps positions no triangle uses,
+    /// which its measure leaves out), or a composed motion that is not proper rigid. If
+    /// `source`'s own link is stale, `source` is shared directly as an unlinked definition.
     pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
-        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
+        if !proper_rigid(transform) || source.body.is_mesh() {
             return None;
+        }
+        if source.body.cached_measure_bits().0.is_none()
+            && let Some(link) = source.measure_placement.as_deref().filter(|link| link.placed.same(&source.body))
+        {
+            let composed = crate::mat_mul(transform, &link.transform);
+            return proper_rigid(&composed).then(|| Self {
+                source: link.source.clone(),
+                measured: link.measured.clone(),
+                placed: placed.clone(),
+                transform: composed,
+            });
         }
         Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
     }
@@ -418,10 +657,10 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     #[test]
     fn fan_diagonals_stay_out_of_the_drawn_edges() {
@@ -469,7 +708,7 @@ mod tests {
         // Flat (0 degrees), the sides from Y through the origin to -Y run straight on: one line.
         for (degrees, expected) in [(0.0f64, 3), (15.0, 4), (30.0, 5), (45.0, 5), (90.0, 5)] {
             let angle = degrees.to_radians();
-            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.cos(), angle.sin())];
+            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.det_cos(), angle.det_sin())];
             let triangles = [[0, 1, 2], [1, 0, 3]];
             let edges = mesh_outlines(&p, &triangles, &[]);
             assert_eq!(edges.len(), expected, "hinge angle {degrees}");
@@ -488,7 +727,7 @@ mod tests {
         for z in [0., 10.] {
             p.extend((0..n).map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / f64::from(n);
-                Vec3::new(a.cos(), a.sin(), z)
+                Vec3::new(a.det_cos(), a.det_sin(), z)
             }));
         }
         let triangles: Vec<_> = (0..n)
@@ -560,7 +799,7 @@ mod tests {
             ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
-        Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
+        Body::held(Arc::new(HeldBox { record: solid.try_record().unwrap().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
     }
 
     /// A body another kernel holds is drawn and picked as a window draws and picks a body: its
@@ -725,10 +964,10 @@ mod tests {
             let plans: Vec<_> = placed.iter().map(|p| p.display_plan_at(q).unwrap()).collect();
             assert!(source.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
             let own = source.display_plan_at(q).unwrap();
-            let local = own.evaluate_mesh();
+            let local = kernel::evaluate::plan_mesh(&own).unwrap();
             for (m, plan) in [a, b].iter().zip(&plans) {
                 assert!(!Arc::ptr_eq(plan, &own));
-                let moved = plan.evaluate_mesh();
+                let moved = kernel::evaluate::plan_mesh(plan).unwrap();
                 assert_eq!(moved.triangles, local.triangles);
                 for (p, q) in local.positions.iter().zip(&moved.positions) {
                     assert!(crate::apply_point(m, *p).dist(*q) < 1e-9, "{p:?} -> {q:?}");

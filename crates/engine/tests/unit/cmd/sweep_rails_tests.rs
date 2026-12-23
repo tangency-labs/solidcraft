@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -107,7 +108,7 @@ fn two_rails_carry_a_line_between_arcs() {
         json!({"sketch": "L", "curves": ["l"], "path_sketch": "P", "path": ["up"], "rails": [{"sketch": "R", "curves": ["left"]}, {"sketch": "R", "curves": ["right"]}], "body_name": "Between"}),
     );
     let m = measure(&s, "Between");
-    let area = 2.0 * (20.0 * 15.0 + 625.0 * 0.8f64.asin()) - 400.0;
+    let area = 2.0 * (20.0 * 15.0 + 625.0 * 0.8f64.det_asin()) - 400.0;
     assert!((m.area - area).abs() < 1e-3 * area, "area {} vs {area}", m.area);
     assert!((m.bbox.max.x - 20.0).abs() < 1e-2 && (m.bbox.min.x + 20.0).abs() < 1e-2, "{:?}", m.bbox);
 }
@@ -141,6 +142,32 @@ fn hostile_rails_are_refused() {
         assert!(s.execute("surface.sweep", &p).is_err(), "surface {bad}");
         assert_eq!(s.doc.features.len(), before, "{bad}");
     }
+}
+
+/// A rail that ends just short of the path's end (#33928): a square on YZ swept 100 along X
+/// with a cubic rail from its edge at y = 5 ending at x = `end`. The refusal names how far short
+/// the rail stops, along the path, and never rounds its share of the path up to 100%.
+#[test]
+fn a_rail_stopping_short_of_the_path_end_says_how_far() {
+    let refusal = |end: f64| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sq"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "ids": ["line"]}));
+        let r = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 5], [30, 8], [70, 8], [end, 5]]}));
+        let rail = r["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Sq", "path_sketch": "Path", "path": ["line"], "rails": [{"sketch": "Path", "curves": [rail]}], "operation": "new"});
+        s.execute("solid.sweep", &p).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let e = refusal(99.9).unwrap_err();
+    assert!(e.contains("stops 0.1 mm short of the path's end"), "{e}");
+    assert!(e.contains("99.9%") && !e.contains("100%"), "{e}");
+    let e = refusal(95.0).unwrap_err();
+    assert!(e.contains("stops 5 mm short of the path's end") && e.contains("95.0%"), "{e}");
+    refusal(100.0).unwrap();
 }
 
 /// A sweep's rail takes its pieces from two sketches too (#15267), as a loft's does: the rail

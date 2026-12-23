@@ -3,15 +3,19 @@
 //! bodies).
 //!
 //! - Holding the left button still (or a finger, on touch screens) for [`HOLD_SECS`], or the
-//!   viewport menu's "Select Other…", opens a list at the cursor of every pickable thing there,
-//!   including hidden geometry in a six-point radius without changing its visibility by default.
-//!   The `select_other_hidden` preference restores the visible-only list. It is
+//!   viewport menu's "Select Other…", opens a list at the cursor of every pickable thing there:
+//!   what the ray under the pointer passes through, and the points and curves a click there could
+//!   pick, never what only lies nearby. By default that includes hidden geometry, without changing
+//!   its visibility; the `select_other_hidden` preference restores the visible-only list. It is
 //!   in the selection filter's and the open dialog's terms, front to back like layers: sketch
 //!   points and curves first (drawn over the model), then what belongs to a body, one body at a
 //!   time and the nearest body first (its vertices, edges, face, then the body itself), then
 //!   profiles, planes and axes. On a dense mesh (a modelled thread, an imported mesh) thousands
 //!   of facets can share one cursor, so at most [`MAX_PER_KIND`] rows are kept per kind, nearest
 //!   first, and the list reports how many things there were in all.
+//! - When everything listed belongs to one component, the list is plain. Only when the things
+//!   under the pointer span components does it group them like the Browser, with category chips
+//!   when there is more than one kind.
 //! - Hovering a row lights its entity up in the viewport; clicking it selects it (Shift/Ctrl add,
 //!   as clicks do, held then or at the click or press that opened the list) or, with a dialog
 //!   open, gives it to the dialog's active selection input.
@@ -22,6 +26,8 @@
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
 //!   for the tool, since the list doesn't open over a tool.
+//!   A pen whose Hold has a job on the Pen & Touch page does that job instead of the box when it
+//!   moves on (`pen_buttons::hold_moved`).
 //!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
@@ -88,7 +94,9 @@ impl Category {
             Sel::Edge { .. } => Category::Edges,
             Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
             Sel::Body { .. } | Sel::Occurrence { .. } => Category::Bodies,
-            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } => Category::Construction,
+            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } | Sel::JointOrigin { .. } => {
+                Category::Construction
+            }
         }
     }
 
@@ -486,7 +494,12 @@ pub fn rows(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Row> {
 
 /// [`rows`], with how many things were under the cursor in all.
 fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
-    let hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    let mut hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    // a weld's bead is no body of the design: no face, edge or body of it can be selected
+    hits.retain(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => app.session.weld_of_body(body).is_none(),
+        _ => true,
+    });
     let mut found = crate::viewport::candidates(app, &hits);
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
     // A body behind each face (a whole-object selection mode already turns faces into objects).
@@ -627,7 +640,7 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
         Sel::SketchConstraint { .. } => 2,
-        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } => 3,
+        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
         Sel::Edge { .. } => 4,
         Sel::Face { .. } | Sel::Feature { .. } => 5,
         Sel::Body { .. } | Sel::Occurrence { .. } => 6,
@@ -732,15 +745,16 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
             format!("Point {index} · {name}")
         }
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
-        Sel::Face { body, index, .. } => format!("Face {} · {body}", index + 1),
+        Sel::Face { body, index, .. } => format!("Face {} · {body}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::Body { name } => format!("Body · {name}"),
+        Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
         Sel::Drawing { object, .. } => format!("Drawing object {object}"),
         Sel::Feature { id } => app.session.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}")),
         Sel::Profile { sketch, index } => format!("Profile {} · {}", index + 1, sketch_name(app, *sketch)),
-        Sel::Plane { name } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
-        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => {
+        Sel::Plane { name, .. } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => {
             crate::dialogs::component_origin_label(&app.session, app.preferences.origin_plane_names, name).unwrap_or_else(|| name.clone())
         }
     }
@@ -773,6 +787,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         Sel::Edge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::Body { .. } => "body",
+        Sel::JointOrigin { .. } => "joint_origin",
         Sel::Occurrence { .. } | Sel::Drawing { .. } => "component",
         Sel::Profile { .. } => "sketch",
         Sel::Plane { .. } => "plane",
@@ -788,7 +803,7 @@ fn short_label(app: &SolveApp, sel: &Sel) -> String {
     match sel {
         Sel::Vertex { .. } => "Vertex".to_string(),
         Sel::Edge { index, .. } => format!("Edge {}", index + 1),
-        Sel::Face { index, .. } => format!("Face {}", index + 1),
+        Sel::Face { index, .. } => format!("Face {}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::Body { name } => body_display_name(app, name),
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => in_sketch(*sketch, &|sk| point_label(sk, id)),
         Sel::ExternalSketchCurve { sketch, id } => in_sketch(*sketch, &|sk| curve_label(sk, id)),
@@ -922,7 +937,12 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
             let comp = app.session.doc.feature(*id).map(|f| f.component).unwrap_or(0);
             component_chain(app, comp)
         }
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::Drawing { .. } => Vec::new(),
+        Sel::Plane { .. }
+        | Sel::Axis { .. }
+        | Sel::ConstructionPoint { .. }
+        | Sel::PointCloudPoint { .. }
+        | Sel::Drawing { .. }
+        | Sel::JointOrigin { .. } => Vec::new(),
     }
 }
 
@@ -1014,6 +1034,13 @@ fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool
 /// Select a row's entity: into the dialog's active input, or as a click does.
 fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
     if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
+        // Use the same add-key behavior as a click in the view.
+        if add
+            && app.applying.is_none()
+            && let Some(d) = app.dialog.as_mut()
+        {
+            d.prepare_add_pick(&app.session, &row.sel);
+        }
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
@@ -1053,8 +1080,9 @@ pub fn describe(app: &SolveApp) -> Value {
                 "at": [p.at.x, p.at.y],
                 "hovered": p.hovered,
                 "total": p.total,
-                "filter": p.filter.map(Category::key),
+                "filter": p.filter.filter(|_| shows_filters(&p.rows)).map(Category::key),
                 "grouped": grouped,
+                "filters": shows_filters(&p.rows),
                 "categories": counts.iter().map(|(c, n)| json!({ "key": c.key(), "count": n })).collect::<Vec<_>>(),
                 "visible_rows": visible_rows,
                 "groups": groups,
@@ -1242,12 +1270,19 @@ pub fn track_hold(
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
             let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
-            if !area && moved {
-                app.viewport.select_other.area_chips = true;
+            if !area && moved && down && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
+                // The pen's Hold job takes the press from here; it stays consumed until it lifts.
+                app.viewport.select_other.armed = None;
+            } else {
+                if !area && moved {
+                    app.viewport.select_other.area_chips = true;
+                }
+                area |= moved;
+                app.viewport.select_other.area = area;
             }
-            area |= moved;
-            app.viewport.select_other.area = area;
-            if !down && !area && app.tool.is_some() {
+            if app.viewport.select_other.armed.is_none() {
+                // Handed over to the pen's Hold job.
+            } else if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
                 // tap there would be.
                 crate::tools::on_click(app, proj, p0, held.shift);
@@ -1520,10 +1555,36 @@ fn emit_node(node: &TreeNode, rows: &[Row], collapsed: &HashSet<String>, depth: 
     }
 }
 
+/// The component a row belongs to: its innermost component or occurrence in the Browser tree, or
+/// the design's root. `None` for things of no component (origin planes and axes), which never
+/// make a list span components.
+fn component_of(row: &Row) -> Option<&str> {
+    if row.hierarchy.is_empty() {
+        return None;
+    }
+    Some(row.hierarchy.iter().rev().find(|s| matches!(s.kind, GroupKind::Occurrence | GroupKind::Component)).map_or("root", |s| s.key.as_str()))
+}
+
+/// Whether the things under the pointer belong to more than one component. Only then does the
+/// list group its rows like the Browser and offer category chips; within one component it stays
+/// a plain list.
+fn spans_components(rows: &[Row]) -> bool {
+    let mut owners = rows.iter().filter_map(component_of);
+    owners.next().is_some_and(|first| owners.any(|other| other != first))
+}
+
+/// Whether the category chips show: the rows span components and hold more than one category.
+fn shows_filters(rows: &[Row]) -> bool {
+    spans_components(rows) && category_counts(rows).len() >= 2
+}
+
 /// Whether `filtered` rows benefit from tree grouping: any component/occurrence hierarchy is
 /// present, or there are at least two distinct top-level groups (bodies/sketches) with at least
-/// one group holding multiple items.
+/// one group holding multiple items. Never for rows of one component ([`spans_components`]).
 fn can_group_rows(rows: &[Row], filtered: &[usize]) -> bool {
+    if !spans_components(rows) {
+        return false;
+    }
     let mut top_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for &idx in filtered {
         let Some(row) = rows.get(idx) else { continue };
@@ -1540,6 +1601,8 @@ fn can_group_rows(rows: &[Row], filtered: &[usize]) -> bool {
 /// Build the visible display rows for `rows`, applying `filter` and `collapsed`.
 /// Returns `(display_rows, grouped)`.
 fn build_display_rows(rows: &[Row], filter: Option<Category>, collapsed: &HashSet<String>) -> (Vec<DisplayRow>, bool) {
+    // Without chips there is nothing to clear a filter with, so none applies.
+    let filter = filter.filter(|_| shows_filters(rows));
     let filtered: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| filter.is_none_or(|cat| r.category == cat)).map(|(i, _)| i).collect();
     let grouped = can_group_rows(rows, &filtered);
     if !grouped {
@@ -1655,7 +1718,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let t = Tokens::get();
     let counts = category_counts(&p.rows);
-    let show_filters = counts.len() >= 2;
+    let show_filters = shows_filters(&p.rows);
     let (display_rows, show_tree) = build_display_rows(&p.rows, p.filter, &p.collapsed);
 
     let chip_font = FontId::proportional(t.font_small);

@@ -29,9 +29,12 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
-/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
-/// with no kernel crate has them.
-pub use cad_mesh::{Mesh, MeshTolerance};
+/// The display mesh, the tolerance a mesher is asked for and the display mesh's facet angle
+/// (`cad-mesh`), named here so a build with no kernel crate has them.
+pub use cad_mesh::{DISPLAY_ANGLE, Mesh, MeshTolerance};
+/// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
+/// without solidcore has them.
+pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -39,87 +42,127 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
+/// A weld bead operation's plain values (`solidcore-weld-values`), named here so a build without
+/// solidcore has them.
+pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
 pub mod asked;
 pub mod assembly;
+pub mod axes;
 pub mod body_values;
 pub mod brep_values;
 pub mod continuity;
 pub mod curves;
+pub mod datum;
 pub mod developables;
 pub mod dxf;
 pub mod error;
 pub mod eval;
 pub mod exact;
 pub mod exchange;
+pub mod face_debug;
 pub mod face_sources;
 pub mod face_surface;
 pub mod faces;
 pub mod fit;
 pub mod foot_blend;
 pub mod forms;
+pub mod fuzz;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
+pub mod hlr;
+pub mod import;
+pub mod import_records;
+pub mod kernel_case;
 pub mod lines;
 pub mod look;
+pub mod measure;
+pub mod mesh_export;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
+pub mod picks;
+pub mod pipe;
 pub mod planar;
 pub mod points;
 pub mod probe;
+pub mod profile;
 pub mod profiles;
 pub mod projection;
+pub mod pull_side;
 pub mod query;
 pub mod refusals;
 pub mod regions;
+pub mod rigor;
 pub mod route;
 pub mod runtime;
 pub mod sections;
+pub mod step_export;
 pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod tspline;
 pub mod validation;
 pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
+pub use datum::{DatumRefused, Datums};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
-pub use exchange::{Exchange, StepRefused};
+pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_marks, set_step_crossing, step_crossing};
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
-    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
+    HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
+    Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
+pub use import::{
+    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
+    ImportedBody, IssueKind, LeftOut, StepImport, StepMetadata, StepNode,
+};
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use kernel_case::KernelCase;
 pub use lines::Lines;
+pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
-    Taper, TrimKeep,
+    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OffsetCorners,
+    OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
+pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
-pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
+pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
-pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
-pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use query::{
+    FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
+    WallRelation, WallSide,
+};
+pub use refusals::{
+    CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
+};
+pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
+pub use tspline::{TSplineError, TSplines};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -214,8 +257,17 @@ pub enum OpKind {
     ControlNets,
     /// A body built face by face from a record taken apart ([`assembly`]).
     Assemble,
+    /// Datum constructions: planes, axes and points from planes, lines, points, surfaces and
+    /// edges ([`Datums`]).
+    Datum,
+    /// Bodies measured: volume, area, centre, box, topology counts, inertia and reaches
+    /// ([`Measures`]).
+    Measure,
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
+    /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
+    #[serde(rename = "tsplines")]
+    TSplines,
 }
 
 impl OpKind {
@@ -256,7 +308,10 @@ impl OpKind {
         OpKind::Profiles,
         OpKind::ControlNets,
         OpKind::Assemble,
+        OpKind::Datum,
+        OpKind::Measure,
         OpKind::MeshFit,
+        OpKind::TSplines,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -297,7 +352,10 @@ impl OpKind {
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
             OpKind::Assemble => "assemble",
+            OpKind::Datum => "datum",
+            OpKind::Measure => "measure",
             OpKind::MeshFit => "mesh_fit",
+            OpKind::TSplines => "tsplines",
         }
     }
 
@@ -372,6 +430,9 @@ pub enum BackendError {
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet.
+    #[error("{0}")]
+    ContactUndecided(String),
     /// Stopped by the cancel token.
     #[error("{0} cancelled")]
     Cancelled(String),

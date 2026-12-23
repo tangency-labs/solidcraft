@@ -1,5 +1,6 @@
 use super::*;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use egui::Color32;
 use solidcraft_engine::Session;
 
@@ -380,7 +381,7 @@ fn environment_ring_drag_is_one_undo_snaps_and_never_navigates_the_camera() {
     environment::commit_environment(&mut h.app, json!({"rotation_deg":170})).unwrap();
     environment_ring_frame(&mut h, Modifiers::NONE, vec![]);
     let ring = h.app.render_workspace.view.environment_ring.geometry.unwrap();
-    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().cos(), degrees.to_radians().sin()) * ring.radius;
+    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * ring.radius;
     let press = at(0.0);
     let before = h.app.session.doc.clone();
     let camera = h.app.cam;
@@ -761,6 +762,26 @@ fn render_workspace_frame_aspect_fits_a_progressive_cpu_shot() {
     assert!(saved.job.is_none());
     assert_eq!((saved.width, saved.height), (1360, 765));
     super::cpu::validate_progressive_image(&h.app).unwrap();
+}
+
+/// A saved shot that is not the workspace's, with fixed CPU sampling (Compact, 16 primary
+/// samples, supersampling 2): 16:9 at 1360 × 765 traces 2720 × 1530 × 16 = 66,585,600 camera
+/// samples, over Compact's 16,777,216, so the button sets 672 × 378 (16,257,024; the next step
+/// up, 688 × 387, is 17,040,384), which Render takes once the shot is active.
+#[test]
+fn render_workspace_frame_aspect_fits_a_saved_fixed_sampling_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","primary_samples":16,"supersampling":2}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    assert_ne!(h.app.render_workspace.view.name, "Hero");
+    shot::choose_aspect(&mut h.app, "Hero", 0).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (672, 378));
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    assert_eq!(h.app.render_workspace.view.method, super::ImageMethod::CpuRaytrace);
+    assert_eq!(h.app.render_workspace.view.studio.supersampling, 2);
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+    assert!(super::cpu::validate_image_size(&h.app, 688, 387).is_err());
 }
 
 #[test]
@@ -1475,8 +1496,8 @@ fn opaque_pbr_product_gpu_and_cpu_share_color_and_material_semantics() {
 fn product_preview_lights_decode_simple_colours_as_the_cpu_image_does() {
     use solidcraft_viewport::StandardView;
     // The CPU image's transfer (`job::image` decode/encode, `studio::tone_map`).
-    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
-    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).det_powf(2.4) };
+    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.det_powf(1.0 / 2.4) - 0.055 };
     // One uniform light of radiance π: every lit pixel is the albedo itself, whatever its normal.
     let mut light = [0.0_f32; 16];
     light[3] = 4.0;
@@ -2402,10 +2423,10 @@ fn completed_image_is_painted_once_available_and_upload_is_cached() {
     let texture = texture.as_ref().unwrap();
     let id = texture.id();
     assert_eq!(*cached_job, job);
-    assert_eq!(texture.size(), [16, 16]);
+    assert_eq!(texture.resolution(), [16, 16]);
     let uploaded = &output.textures_delta.set.get(&id).unwrap().first().unwrap().image;
     let egui::ImageData::Color(pixels) = uploaded;
-    assert!(pixels.pixels.iter().all(|p| *p == Color32::from_rgb(20, 40, 60)));
+    assert!(pixels.pixels().iter().all(|p| *p == Color32::from_rgb(20, 40, 60)));
     // egui requires frame texture deltas to be applied or cleared.
     output.textures_delta.clear();
     assert!(
@@ -2476,12 +2497,82 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
     let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([80, 120, 160, 128]));
     pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
     let decoded = decode_image(png.get_ref(), 2, 1).unwrap();
-    assert_eq!(decoded.size, [2, 1]);
-    assert_eq!(decoded.pixels, vec![Color32::from_rgba_unmultiplied(80, 120, 160, 128); 2]);
+    assert_eq!(decoded.resolution(), [2, 1]);
+    assert_eq!(decoded.pixels(), vec![Color32::from_rgba_unmultiplied(80, 120, 160, 128); 2]);
     for (width, height) in [(0, 1), (u32::MAX, 1), (4096, 4096), (1, 1), (3, 1)] {
         assert!(decode_image(png.get_ref(), width, height).is_err(), "{width}x{height}");
     }
     assert!(decode_image(b"invalid PNG", 2, 1).is_err());
+}
+
+#[test]
+fn raw_live_preview_image_equals_the_decoded_png_of_the_same_pixels_and_checks_its_size() {
+    let limits = RenderLimits::default();
+    let mut pixels = Vec::new();
+    for index in 0..(5 * 3) {
+        let value = (index * 17) as u8;
+        pixels.extend_from_slice(&[value, 255 - value, value / 2, if index % 4 == 0 { 255 } else { value }]);
+    }
+    for opaque in [true, false] {
+        let mut rgba = pixels.clone();
+        if opaque {
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(5, 3, rgba.clone()).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let decoded = decode_render_image(png.get_ref(), 5, 3, limits, 4096).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 4096).unwrap().pixels(), decoded.pixels(), "opaque {opaque}");
+        // A display cache smaller than the image resizes exactly like the PNG route.
+        let reduced = decode_render_image(png.get_ref(), 5, 3, limits, 3).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 3).unwrap().pixels(), reduced.pixels(), "reduced, opaque {opaque}");
+    }
+    assert!(raw_render_image(&pixels[..pixels.len() - 4], 5, 3, limits, 4096).is_err());
+    assert!(raw_render_image(&pixels, 5, 3, limits, 0).is_err());
+}
+
+#[test]
+fn only_penumbra_accepts_proportional_tiled_checkpoint_dimensions() {
+    let penumbra = solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    for (sensor, checkpoint) in [([1920, 1080], [240, 135]), ([1921, 1081], [480, 270]), ([1, 8192], [1, 256])] {
+        assert!(checkpoint_size_matches(penumbra, sensor, checkpoint));
+        assert!(!checkpoint_size_matches("gpu-path", sensor, checkpoint));
+        assert!(!checkpoint_size_matches("cpu-raytrace", sensor, checkpoint));
+    }
+    assert!(checkpoint_size_matches("gpu-path", [1920, 1080], [1920, 1080]));
+    for bad in [[0, 135], [240, 136], [240, 1080], [3840, 2160]] {
+        assert!(!checkpoint_size_matches(penumbra, [1920, 1080], bad));
+    }
+}
+
+#[test]
+fn reduced_penumbra_checkpoint_disables_actual_size_until_exact_final() {
+    let mut h = Harness::new();
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    enter(&mut h.app, true).unwrap();
+    let final_frame = h.app.session.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+    let mut info = final_frame.info.clone();
+    info.executor = solidcraft_engine::render::ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+    (info.width, info.height) = (258, 131);
+    let load = |name, size| h.ctx.load_texture(name, egui::ColorImage::filled(size, Color32::BLACK), egui::TextureOptions::LINEAR);
+    h.app.render_workspace.view.job = Some(job);
+    h.app.render_workspace.preview_image = Some(PreviewImage {
+        info: PreviewInfo { frame_sequence: 1, samples_per_pixel: 3, adaptive: None, frame: info.clone() },
+        sensor_size: [517, 263],
+        image: Ok(load("provisional", [258, 131])),
+    });
+    let display = displayed_image(&h.app).unwrap();
+    assert_eq!(display.sensor_size, [517, 263]);
+    assert!(reduced_display(&h.app));
+    assert!(h.app.run("render.result.view", json!({"view":"actual"})).is_err());
+
+    // A native-sized final replaces the checkpoint and makes Actual available.
+    h.app.render_workspace.preview_image = None;
+    (info.width, info.height) = (517, 263);
+    h.app.render_workspace.image_info = Some(info);
+    h.app.render_workspace.image = Some((job, Ok(load("final", [517, 263]))));
+    assert!(!reduced_display(&h.app));
+    h.app.run("render.result.view", json!({"view":"actual"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Actual);
 }
 
 #[test]
@@ -3730,6 +3821,120 @@ fn render_only_revisions_preserve_model_source_bindings() {
 }
 
 #[test]
+fn creating_parameter_group_preserves_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+    let source = h.app.session.doc.clone();
+    let next_id = source.next_id;
+
+    let group = h.app.run("parameters.group.create", json!({"name":"Fasteners"})).unwrap()["group"]["id"].as_u64().unwrap();
+    assert!(h.app.session.doc.next_id > next_id, "creating a parameter group allocates an id");
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "group creation does not change model geometry or materials");
+    setups::sync_revision(&mut h.app);
+    let after_create = image_request(&h.app).expect("group creation must refresh existing CPU reflection bindings");
+    assert_eq!(after_create["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    h.app.run("parameters.group.assign", json!({"name":"width","group":group})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "group assignment keeps CPU reflection bindings current");
+
+    h.app.run("parameters.group.rename", json!({"group":group,"name":"Hardware"})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "group rename keeps CPU reflection bindings current");
+
+    // Undoing back across group creation also preserves bindings when the model is unchanged.
+    for _ in 0..3 {
+        h.app.run("edit.undo", json!({})).unwrap();
+        setups::sync_revision(&mut h.app);
+        assert!(image_request(&h.app).is_ok(), "undoing group-only edits keeps CPU reflection bindings current");
+    }
+
+    // An actual material change still invalidates bindings and reports cpu_binding_stale.
+    let before_material = h.app.session.doc.clone();
+    h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_material)));
+    setups::sync_revision(&mut h.app);
+    assert_eq!(image_request(&h.app).unwrap_err(), h.app.tr_by_id("render.cpu_binding_stale"));
+
+    // An unrelated next_id advance without a matching group id is still rejected.
+    let before_extra = h.app.session.doc.clone();
+    let mut bumped = (*before_extra).clone();
+    bumped.next_id += 1;
+    h.app.session.doc = Arc::new(bumped);
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
+}
+
+#[test]
+fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    let root_ns = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.app.run("parameters.add", json!({"name":"servo.width","expression":"10 mm"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+
+    // Nested plain and empty namespace subgroup mutations preserve CPU reflection bindings.
+    let source = h.app.session.doc.clone();
+    let folder = h.app.run("parameters.group.create", json!({"name":"Hardware"})).unwrap()["group"]["id"].as_u64().unwrap();
+    let sub = h.app.run("parameters.group.create", json!({"name":"Fasteners","parent":folder})).unwrap()["group"]["id"].as_u64().unwrap();
+    let ns_sub = h.app.run("parameters.group.create", json!({"name":"mounting","parent":root_ns})).unwrap()["group"]["id"].as_u64().unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "subgroup creation must preserve model source");
+    setups::sync_revision(&mut h.app);
+    let after_sub = image_request(&h.app).expect("subgroup creation must keep CPU reflection bindings");
+    assert_eq!(after_sub["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    h.app.run("parameters.group.rename", json!({"group":sub,"name":"Bolts","parent":null})).unwrap();
+    h.app.run("parameters.group.rename", json!({"group":ns_sub,"name":"holes"})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "doc-only subgroup moves and empty namespace renames preserve bindings");
+
+    // Creating a group, undoing it, and creating another skips the undone ID via the engine's
+    // issued-ID floor; bindings must stay valid while unrelated next_id bumps stay rejected.
+    let before_undo_skip = h.app.session.doc.clone();
+    let g_id = h.app.run("parameters.group.create", json!({"name":"TempG"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let h_id = h.app.run("parameters.group.create", json!({"name":"TempH"})).unwrap()["group"]["id"].as_u64().unwrap();
+    assert!(h_id > g_id, "issued-ID floor must advance past undone group id {g_id}, got {h_id}");
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&before_undo_skip)), "skipped undone group IDs must keep model source equal");
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "undo + recreate group must not report render.cpu_binding_stale");
+
+    let before_transient = h.app.session.doc.clone();
+    let temp = h.app.run("parameters.group.create", json!({"name":"Transient"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.app.run("parameters.group.delete", json!({"group":temp})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&before_transient)));
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok());
+
+    let before_extra = h.app.session.doc.clone();
+    let mut bumped = (*before_extra).clone();
+    bumped.next_id += 1;
+    h.app.session.doc = Arc::new(bumped);
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
+    h.app.session.doc = before_extra;
+
+    // Renaming a populated namespace rewrites parameter names and invalidates the model source.
+    let before_ns_rename = h.app.session.doc.clone();
+    h.app.run("parameters.group.rename", json!({"group":root_ns,"name":"motor"})).unwrap();
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_ns_rename)));
+    setups::sync_revision(&mut h.app);
+    assert_eq!(image_request(&h.app).unwrap_err(), h.app.tr_by_id("render.cpu_binding_stale"));
+}
+
+#[test]
 fn numeric_editor_save_refreshes_only_unchanged_runtime_binding_sources() {
     use solidcraft_engine::render::job::ReflectionMode;
     for (method, change_geometry) in
@@ -4916,7 +5121,7 @@ fn large_image_display_uses_captured_profile_and_keeps_export_pixels_unchanged()
     let before = encoded.clone();
     assert!(decode_image(&encoded, 8200, 2).is_err(), "legacy default remains compact");
     let display = decode_render_image(&encoded, 8200, 2, CpuBudget::Workstation.image_limits(false), 1024).unwrap();
-    assert!(display.size[0] <= 1024 && display.size[1] >= 1);
+    assert!(display.resolution()[0] <= 1024 && display.resolution()[1] >= 1);
     assert_eq!(encoded, before, "the retained image is not rewritten for its display cache");
     assert!(decode_render_image(&encoded, 8199, 2, CpuBudget::Workstation.image_limits(false), 1024).is_err());
 }
@@ -6916,7 +7121,9 @@ fn render_workspace_shots_thumbnails_bound_invalidate_and_never_replace_results_
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(h.app.render_workspace.thumbnails.entries.len(), 16);
-    assert!(h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.size() == [104, 60])));
+    assert!(
+        h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.resolution() == [104, 60]))
+    );
     assert_eq!(h.app.render_workspace.image.as_ref().unwrap().1.as_ref().unwrap().id(), retained);
     assert_eq!(h.app.render_workspace.view.completed, Some(id));
     assert_eq!(h.app.session.render_job_handle(id).unwrap().frame().unwrap().unwrap().png(), png);
@@ -7207,13 +7414,13 @@ fn output_viewer_copy_uses_retained_final_pixels_and_refuses_missing_or_oversize
     ribbon::perform_job(&mut h.app, "render.start").unwrap();
     ribbon::perform_job(&mut h.app, "render.result.copy").unwrap();
     let image = h.app.render_workspace.clipboard_image.as_ref().unwrap();
-    assert_eq!(image.size, [16, 16]);
-    assert_eq!(image.pixels[0], egui::Color32::from_rgb(12, 34, 56));
+    assert_eq!(image.resolution(), [16, 16]);
+    assert_eq!(image.pixels()[0], egui::Color32::from_rgb(12, 34, 56));
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     h.frame();
     assert!(h.app.render_workspace.clipboard_image.is_none());
-    assert!(h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.size == [16,16])));
+    assert!(h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16,16])));
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!(undo, h.app.session.undo.len());
 }
@@ -7524,7 +7731,7 @@ fn retained_results_select_discard_copy_export_and_repaint_keep_exact_selected_p
         assert_eq!(h.app.render_workspace.image_info.as_ref().unwrap().job, jobs[2]);
     }
     h.app.run("render.result.copy", json!({})).unwrap();
-    assert!(h.app.render_workspace.clipboard_image.as_ref().unwrap().pixels.iter().all(|pixel| *pixel == Color32::from_rgb(40, 40, 60)));
+    assert!(h.app.render_workspace.clipboard_image.as_ref().unwrap().pixels().iter().all(|pixel| *pixel == Color32::from_rgb(40, 40, 60)));
     let frame = h.app.session.render_job_handle(jobs[2]).unwrap().frame().unwrap().unwrap();
     let path = h.dir.join("selected-result.png");
     h.app.run("render.export", json!({"path":path})).unwrap();
@@ -7813,6 +8020,9 @@ fn render_assign_gestures_paint_sample_copy_paste_escape_and_failed_pick() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
+    // Painting the appearance it already has is no step, so the second click paints another.
+    assign::tile(&mut h.app, json!({"appearance":"ABS - Blue"}), false).unwrap();
+    h.frames(3);
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 2);
     h.step(&json!({"widget":"Undo"})).unwrap();
@@ -9014,7 +9224,7 @@ fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
     let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
     frame.textures_delta.clear();
     assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
-        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+        if solidcraft_viewport_egui::picture(&cb.callback).is_some_and(|p| p.kind == solidcraft_viewport_egui::PictureKind::Viewport))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9208,10 +9418,10 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         let mut model = 0;
         for shape in shapes {
             if let egui::Shape::Callback(callback) = &shape.shape
-                && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
             {
-                feedback += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                model += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                feedback += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::ProductHighlight);
+                model += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::Viewport);
             }
         }
         (feedback, model)
@@ -9228,10 +9438,8 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         .iter()
         .find_map(|shape| {
             if let egui::Shape::Callback(callback) = &shape.shape {
-                callback
-                    .callback
-                    .downcast_ref::<egui_wgpu::Callback>()
-                    .and_then(|callback| callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>())
+                solidcraft_viewport_egui::picture(&callback.callback)
+                    .and_then(|picture| picture.get::<solidcraft_viewport_egui::ProductHighlightCallback>())
             } else {
                 None
             }
@@ -11520,7 +11728,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         let draft = light::editor_draft(&h.app).unwrap();
         assert_eq!(draft.0, "directional:0");
-        assert_eq!(draft.2, 3.0_f64.log2());
+        assert_eq!(draft.2, 3.0_f64.det_log2());
         assert_eq!(draft.3, 0.0);
         h.step(&json!({"click":{"handle":"render:tree:lights"}})).unwrap();
         click_gpu_light_add(&mut h, "sun");
@@ -11543,7 +11751,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         h.step(&json!({"click":{"handle":"render:tree:light:1"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:1".into()));
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.det_log2());
         let document = h.app.session.doc.clone();
         let visibility = h.app.render_workspace.view.lights.visibility.clone();
         let selected = h.app.render_workspace.view.selection.clone();
@@ -11653,7 +11861,7 @@ fn verified_numerical_light_undo_redo_preserves_same_source_visibility_and_selec
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         assert!(h.app.render_workspace.view.lights.visibility.muted.contains("directional:0"));
         assert_eq!(light::rows(&h.app).unwrap()[0].intensity, intensity);
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.det_log2());
     }
 }
 
@@ -12145,6 +12353,11 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         assert!(h.app.render_workspace.view.job.is_none());
+        // A section's cut face is no surface of the gray canvas either.
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}})).unwrap();
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, outer);
+        assert_eq!(crate::prefs::model_point_under(&h.app, &proj, from), None, "{preset}: no cut face beyond the image");
     }
 }
 
@@ -15416,7 +15629,8 @@ fn host_bounded_results_and_comparison_actions_are_visible_and_clickable() {
         click(&mut h, "render:result-copy");
         let mut copied = false;
         for _ in 0..4 {
-            copied |= h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.size == [16, 16]));
+            copied |=
+                h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16, 16]));
             h.frame();
         }
         assert!(copied, "Copy must receive a real pointer click inside the card");
@@ -16639,7 +16853,7 @@ fn render_quality_denoise_mask_displays_categorical_receipt_exports_and_returns_
     assert_eq!(inspect_state(&h.app)["displayed_receipt"]["kind"], "denoise_mask");
     assert_eq!(inspect_state(&h.app)["displayed_receipt"]["job"], json!(job));
     let texture = h.app.render_workspace.denoise_mask_image.as_ref().unwrap().1.as_ref().unwrap();
-    assert_eq!(texture.size(), [16, 8]);
+    assert_eq!(texture.resolution(), [16, 8]);
     assert_eq!(output.textures_delta.set.get(&texture.id()).unwrap().first().unwrap().options, egui::TextureOptions::NEAREST);
     output.textures_delta.clear();
     assert_eq!(h.app.render_workspace.denoise_mask_info.as_ref().unwrap().png_sha256, metadata.sha256);

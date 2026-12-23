@@ -74,6 +74,11 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn face_sheet(&self, face: usize) -> Result<Self::Body, Self::Error>;
+    /// One sheet of the asked body's faces `faces`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn faces_sheet(&self, faces: &[usize]) -> Result<Self::Body, Self::Error>;
     /// `sheet` thickened by `thickness` to both sides.
     ///
     /// # Errors
@@ -195,6 +200,32 @@ fn blended_within<O: CarryOnOps>(
     ops.boolean(rounded, &waste, CarryOnBool::Cut).ok()?
 }
 
+/// Whether the material `added` to the body reaches behind `c`'s other face, where a blend adds none
+/// ([`CarriedFace::behind_other`]): the slab cut a bore through that face in two, and the blend
+/// filled the end past the slab as a pocket. `false` where the other face is no plane, or where a
+/// step fails.
+fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, room: f64) -> bool {
+    let Some(behind) = c.behind_other(room) else {
+        return false;
+    };
+    let plane = Plane {
+        origin: v(c.origin),
+        x: Vec3::new(behind.x.x, behind.x.y, behind.x.z),
+        y: Vec3::new(behind.y.x, behind.y.y, behind.y.z),
+    };
+    let region = Region2 {
+        outer: polygon(&behind.outline),
+        holes: vec![],
+    };
+    let [from, to] = behind.along;
+    let Ok(space) = ops.extrude(&plane, &[region], from, to) else {
+        return false;
+    };
+    space
+        .iter()
+        .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
+}
+
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
 /// built with that face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
@@ -203,13 +234,15 @@ fn blended_within<O: CarryOnOps>(
 /// box on the other face's side of it), joined to `body`. The prism and the box reach as far from
 /// the plane, and the box from the edge's line, as the added material's exact box is across, and
 /// a margin more (`size`, the body's size, sets it): that material touches the edge, so none of
-/// it stands further off. Where cutting the added material at the outline fails (the contact line
-/// runs only just past it, thinner than the boolean's tolerance), the blended body less what lies
+/// it stands further off. Where cutting the added material at the outline or joining it back to
+/// `body` fails (the contact line runs only just past it, thinner than the boolean's tolerance,
+/// or the clipped wedge meets `body` along a grazing seam), the blended body less what lies
 /// outside the body, the slab and the kept region, with no composed history; where that fails
 /// too, the first route's failure.
 ///
-/// A face whose blend fails with the face carried on, or that rolls off the other face and
-/// loses the carried face, gives way to the next. `Ok(None)` where no face builds and none
+/// A face whose blend fails with the face carried on, that rolls off the other face and
+/// loses the carried face, or whose blend adds material behind the other face
+/// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
 /// failed at a later step.
 ///
 /// # Errors
@@ -295,26 +328,36 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&prism, &beyond, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let what = "keeping the added material within the face's outline";
-        let kept = ops
+        let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
-            .map_err(failed(what))
-            .and_then(|k| k.ok_or_else(nothing(what)));
-        let (joined, history) = match kept {
-            Ok(kept) => {
+            .map_err(failed(
+                "keeping the added material within the face's outline",
+            ))
+            .and_then(|k| {
+                k.ok_or_else(nothing(
+                    "keeping the added material within the face's outline",
+                ))
+            })
+            .and_then(|kept| {
                 let what = "joining the added material to the body";
-                (
-                    ops.boolean(body, &kept, CarryOnBool::Union)
-                        .map_err(failed(what))?
-                        .ok_or_else(nothing(what))?,
-                    true,
-                )
+                let joined = ops
+                    .boolean(body, &kept, CarryOnBool::Union)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))?;
+                Ok((joined, kept))
+            });
+        let (joined, added, history) = match joined_direct {
+            Ok((joined, kept)) => (joined, Some(kept), true),
+            Err(first) => {
+                let joined =
+                    blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;
+                let added = ops.boolean(&joined, body, CarryOnBool::Cut).ok().flatten();
+                (joined, added, false)
             }
-            Err(first) => (
-                blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?,
-                false,
-            ),
         };
+        if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
+            return Err(None);
+        }
         let joined = ops
             .closed(joined)
             .map_err(failed("checking that the result is closed"))?;
@@ -349,6 +392,91 @@ pub fn carry_on<O: CarryOnOps>(
         }
     }
     first.map_or(Ok(None), Err)
+}
+
+/// A concave blend of a closed loop of edges round a boss's foot whose contact line runs off the
+/// flat face it rolls on, built with that face carried on (`plan`, as
+/// [`super::carried_loop_ordered`] measures it): `blend` of the loop on `body` with the face
+/// carried on as a slab behind its plane, and of the material that adds, what stands over the
+/// plane's faces (their sheet thickened along the normal) joined to `body`. The prism reaches as
+/// far from the plane as the added material's exact box is across, and a margin more (`size`,
+/// the body's size, sets it): that material touches the loop, so none of it stands further off.
+/// `Ok(None)` where the blend fails with the face carried on too, or where the result adds no
+/// material.
+///
+/// # Errors
+/// The step that failed after the blend built.
+pub fn carry_on_loop<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    plan: &super::CarriedLoop,
+    size: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let plane = Plane {
+        origin: v(plan.origin),
+        x: v(plan.x),
+        y: v(plan.y),
+    };
+    let what = "building the slab that carries the face on";
+    let slab = ops
+        .extrude(
+            &plane,
+            &[Region2 {
+                outer: polygon(&plan.outline),
+                holes: vec![],
+            }],
+            plan.depth[0],
+            plan.depth[1],
+        )
+        .map_err(failed(what))?;
+    let slab = slab.into_iter().next().ok_or_else(nothing(what))?;
+    let what = "joining the slab to the body";
+    let carried = ops
+        .boolean(body, &slab, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let Ok(rounded) = blend(&carried) else {
+        return Ok(None);
+    };
+    let what = "cutting the carried-on body from the blended one";
+    let fill = ops
+        .boolean(&rounded, &carried, CarryOnBool::Cut)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let sheet = ops
+        .faces_sheet(&plan.faces)
+        .map_err(failed("taking the flat faces' sheet"))?;
+    let bounds = ops
+        .exact_bounds(&fill)
+        .map_err(failed("measuring the added material's box"))?;
+    let room = solidcore::blend::carried_face::keep_room(
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z],
+        size,
+    );
+    let prism = ops
+        .thicken_both_sides(&sheet, room.thickness)
+        .map_err(failed("thickening the flat faces' sheet"))?;
+    let what = "keeping the added material over the flat faces";
+    let kept = ops
+        .boolean(&fill, &prism, CarryOnBool::Intersect)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let what = "joining the added material to the body";
+    let joined = ops
+        .boolean(body, &kept, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let joined = ops
+        .closed(joined)
+        .map_err(failed("checking that the result is closed"))?;
+    let what = "measuring the result";
+    if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {
+        Ok(Some(joined))
+    } else {
+        Ok(None)
+    }
 }
 
 /// A concave chamfer whose leg along the walls would stand proud of the outside surface past

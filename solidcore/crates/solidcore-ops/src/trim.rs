@@ -34,7 +34,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
+use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
+use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
@@ -42,12 +43,14 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
+use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
 use solidcore::topology::brep::p2::{is_manifold_solid, is_sheets};
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
 };
 use solidcore::topology::brep::p5::remove_faces_notified;
+use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, VertexId};
@@ -57,7 +60,7 @@ use crate::body::{finish, finish_proved, Body, Expect};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
-use crate::session::{run_on, run_taking, with_body};
+use crate::session::{read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, Result};
@@ -73,6 +76,10 @@ pub const MAX_PICKS: usize = 10_000;
 
 /// Why [`trim_by_dropped_curves`] refuses a curve the kernel's drop lands on no face.
 const CURVE_LANDS_NOWHERE: &str = "a curve drops onto no face of the body";
+
+/// Why [`trim_sheet`] refuses a point as near one region as another, as its
+/// [`Error::Unsupported`] carries it: a caller that words this refusal itself compares with it.
+pub const SHEET_PICK_ON_A_CUT: &str = "a point to keep is on the cut between regions";
 
 /// Why [`trim_by_dropped_curves`] refuses a point that picks no one region.
 const PICK_ON_A_CUT: &str =
@@ -264,13 +271,43 @@ pub fn split_face_by_curves(
     Ok((b, regions))
 }
 
+/// Whether `b` is one or more sheets, each open or closed: [`is_sheets`], or a body whose edges
+/// are lamina or manifold and that bounds empty space only (every region beside the infinite one
+/// void), as open sheets joined all round make one, alone or beside open ones. A body with
+/// material is neither.
+fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
+    if is_sheets(k, b)? {
+        return Ok(true);
+    }
+    let infinite = b.infinite_region();
+    let regions = brep_p1::regions(b, None)?;
+    if regions.len() < 2 {
+        return Ok(false);
+    }
+    for r in regions {
+        if Some(r) != infinite && b.region(r)?.is_void() != 1 {
+            return Ok(false);
+        }
+    }
+    if is_manifold_solid(b)? {
+        return Ok(true);
+    }
+    for e in brep_p1::edges(b, None)? {
+        if !edge_is_lamina(b, e)? && !edge::is_manifold(b, e)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
 /// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. With `closed`, `body` may also be one
-/// closed manifold shell (a closed sheet), whose regions are cut the same way. Both operands
-/// are unchanged.
+/// remain traversable unless the cutter meets them. Either operand may be a closed sheet
+/// ([`is_sheets_open_or_closed`]). With `closed`, `body` may also be a closed manifold body
+/// that holds material (a closed sheet a caller keeps as one), whose regions are cut the same
+/// way. Both operands are unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice or an operand that is not one or more sheets
@@ -298,14 +335,14 @@ fn sheet_regions(
     let (cut, common, tolerance) = run_on(name, &[("brep", body), ("sheet", sheet)], |k| {
         let mut a = {
             let b = body.lock();
-            if !(is_sheets(k, &b)? || (closed && is_manifold_solid(&b)?)) {
+            if !(is_sheets_open_or_closed(k, &b)? || (closed && is_manifold_solid(&b)?)) {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
         };
         let mut t = {
             let b = sheet.lock();
-            if !is_sheets(k, &b)? {
+            if !is_sheets_open_or_closed(k, &b)? {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
@@ -363,7 +400,8 @@ fn sheet_regions(
 /// connected regions nearest `points`. Intersections are the boolean's common edges, not
 /// extended face surfaces; original face joins remain traversable unless the cutter meets
 /// them ([`sheet_regions`]). Picks use distances to exact trimmed faces, with the body's own
-/// tolerance deciding an ambiguous pick on the cut. Both operands and their provenance are
+/// tolerance deciding an ambiguous pick on the cut. Either may be a closed sheet (a closed
+/// body with nothing inside), which a trim opens. Both operands and their provenance are
 /// preserved.
 ///
 /// # Errors
@@ -413,9 +451,7 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
             .get(1)
             .is_some_and(|(_, second)| are_same_to_tol(*second, nearest, tolerance))
         {
-            return Err(Error::Unsupported(
-                "a point to keep is on the cut between regions",
-            ));
+            return Err(Error::Unsupported(SHEET_PICK_ON_A_CUT));
         }
         kept.push(r);
     }
@@ -716,7 +752,7 @@ pub fn remove_feature_with_crossing_patches(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, true)
+    remove_extended_feature(body, order, faces, true, None)
 }
 
 /// Remove a connected group of faces bounded by a single loop by extending their
@@ -733,7 +769,142 @@ pub fn remove_extending_neighbours(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, false)
+    remove_extended_feature(body, order, faces, false, None)
+}
+
+/// [`remove_extending_neighbours`] with the neighbours extended by `distance` (mm) instead of
+/// the automatic twice the loop's box size. A long loop around a small corner (a long round
+/// ending in a tangent chain) extends its neighbours far past where they meet, where a
+/// curved one can cross the others again and leave the patch open; a distance near the
+/// corner's size closes it.
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite and positive; as
+/// [`remove_extending_neighbours`] otherwise.
+pub fn remove_extending_neighbours_by(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+) -> Result<Option<(Body, History)>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    remove_extended_feature(body, order, faces, false, Some(distance))
+}
+
+/// [`remove_extending_neighbours`] (or [`remove_extending_neighbours_by`] with a `distance`)
+/// where a neighbour that runs a picked round on past one of its ends is capped across that
+/// end instead of extended ([`crate::round_end::round_end_caps`]): the round taken from the
+/// middle of a tangent chain of rounds, the next round running smoothly on from it into the
+/// gap. `None` without such a neighbour, as where the loop does not close.
+///
+/// # Errors
+/// As [`remove_extending_neighbours_by`].
+pub fn remove_extending_neighbours_capping_round_ends(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: Option<f64>,
+) -> Result<Option<(Body, History)>> {
+    if distance.is_some_and(|d| !(d.is_finite() && d > 0.0)) {
+        return Err(Error::Argument);
+    }
+    if faces.is_empty() || faces.len() > MAX_FACES {
+        return Err(Error::Argument);
+    }
+    let caps = crate::round_end::round_end_caps(body, order, faces)?;
+    if caps.is_empty() {
+        return Ok(None);
+    }
+    remove_extended_feature_capped(body, order, faces, false, distance, &caps)
+}
+
+/// [`remove_extending_neighbours`], and where solidcore's own distance leaves the patch open
+/// (a long round's loop extends a curved neighbour round past where it meets the others),
+/// [`remove_extending_neighbours_by`] a quarter, a sixteenth and a sixty-fourth of the body's
+/// size (the diagonal of its exact box). Where none closes it, the same again with
+/// [`remove_extending_neighbours_capping_round_ends`]: a neighbour that runs a picked round on
+/// past its end (the next round of a tangent chain, whose extension only touches the others)
+/// is capped across that end, so the round's sharp edge stops there in a flat face; a capped
+/// try that fails is followed by a shorter one, one that does not close ends the search. `None`
+/// where no try closes the loop; a try that fails is passed over like one that does not close.
+///
+/// # Errors
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
+pub fn remove_extending_neighbours_retrying(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+) -> Result<Option<(Body, History)>> {
+    let passed_over = |e: Error| match e {
+        Error::Cancelled => Err(e),
+        _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
+        _ => Ok(None),
+    };
+    if let Some(removed) = remove_extending_neighbours(body, order, faces).or_else(passed_over)? {
+        return Ok(Some(removed));
+    }
+    let shorter = read_body("remove_extending_neighbours_retrying", body, |k, b| {
+        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+    })?;
+    for d in shorter {
+        if let Some(removed) =
+            remove_extending_neighbours_by(body, order, faces, d).or_else(passed_over)?
+        {
+            return Ok(Some(removed));
+        }
+    }
+    for d in [None].into_iter().chain(shorter.map(Some)) {
+        match remove_extending_neighbours_capping_round_ends(body, order, faces, d) {
+            Ok(Some(removed)) => return Ok(Some(removed)),
+            // no round end to cap, or capped it does not close: a shorter distance changes
+            // neither
+            Ok(None) => return Ok(None),
+            Err(e) => passed_over(e).map(drop)?,
+        }
+    }
+    Ok(None)
+}
+
+/// The neighbours of record faces `faces` of `body` (indices into `order`) that removing
+/// them leaves with no area, not picked themselves, in face order: a band from a picked
+/// chamfer's rail to where its other neighbour, run on over the chamfer's place, meets the
+/// band's surface (a groove's side beside a plug joined back into a notch or a hole,
+/// [`solidcore::blend::fillet_removal::ring::bands_left_without_area`]). They go with the
+/// picked faces: no neighbour extended into the gap can close over them.
+///
+/// # Errors
+/// [`Error::Argument`] for a face past `order`; the kernel's errors.
+pub fn faces_left_without_area(body: &Body, order: &Order, faces: &[usize]) -> Result<Vec<usize>> {
+    let picked = faces
+        .iter()
+        .map(|&i| order::face(order, i))
+        .collect::<Result<Vec<_>>>()?;
+    let found: Vec<FaceId> = read_body("faces_left_without_area", body, |k, b| {
+        let mut found = Vec::new();
+        for &f in &picked {
+            let tol = solidcore::topology::face::p2::tolerance(b, f)?;
+            for band in bands_left_without_area(k, b, f, tol)? {
+                if !picked.contains(&band) && !found.contains(&band) {
+                    found.push(band);
+                }
+            }
+        }
+        Ok(found)
+    })?;
+    let mut indices = found
+        .iter()
+        .map(|f| {
+            order
+                .faces
+                .iter()
+                .position(|g| g == f)
+                .ok_or(Error::Exception)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    indices.sort_unstable();
+    Ok(indices)
 }
 
 fn remove_extended_feature(
@@ -741,11 +912,39 @@ fn remove_extended_feature(
     order: &Order,
     faces: &[usize],
     crossing_pair: bool,
+    distance: Option<f64>,
+) -> Result<Option<(Body, History)>> {
+    remove_extended_feature_capped(body, order, faces, crossing_pair, distance, &[])
+}
+
+/// `caps` name faces of `body` itself; they are capped in its copy.
+fn remove_extended_feature_capped(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    crossing_pair: bool,
+    distance: Option<f64>,
+    caps: &[EndCap],
 ) -> Result<Option<(Body, History)>> {
     if faces.is_empty() || faces.len() > MAX_FACES {
         return Err(Error::Argument);
     }
     let (result, mapped) = body.copy_with_order(order)?;
+    // the copy's face at the record index of each capped face
+    let caps = caps
+        .iter()
+        .map(|c| {
+            let i = order
+                .faces
+                .iter()
+                .position(|&f| f == c.face)
+                .ok_or(Error::Argument)?;
+            Ok(EndCap {
+                face: order::face(&mapped, i)?,
+                ..*c
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let picked = faces
         .iter()
         .map(|&i| order::face(&mapped, i))
@@ -782,6 +981,11 @@ fn remove_extended_feature(
             }) {
                 return Ok(false);
             }
+            if let Some(d) = distance {
+                executive.set_base_ext_dist(d);
+                executive.set_feature_ext_dist(d);
+            }
+            executive.set_end_caps(&caps);
             if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
             }

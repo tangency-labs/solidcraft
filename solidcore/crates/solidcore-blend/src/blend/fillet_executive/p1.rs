@@ -500,13 +500,19 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self_intersection_handler: None,
             mark_corner_patches: false,
             cliff_overflow: false,
+            end_runs: Vec::new(),
             continued_cliffs: BTreeMap::new(),
             open_ends: Vec::new(),
             overflow_first: false,
             classify_only: false,
             roll_over_pass: false,
+            seam_split: false,
             concave_overflow_trim: true,
+            keep_edges: false,
+            split_ends_at_notches: false,
+            tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
+            crossed_gap: false,
             overflow_edges: Vec::new(),
             mitred_edges: Vec::new(),
             overflow_end_pairs: Vec::new(),
@@ -515,8 +521,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             fit_radius: -1.0,
             fit_edge: None,
             fit_kind: super::p3::FitKind::Radius,
+            fit_open_limit: -1.0,
             fit_setback: -1.0,
             rollover_adjusting: false,
+            rail_retry: None,
+            polygons_at_their_limit: false,
+            polygons_near_their_limit: false,
         }
     }
 
@@ -1040,6 +1050,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         self.fit_radius = size;
                         self.fit_edge = Some(edge);
                         self.fit_kind = kind;
+                        self.fit_open_limit = -1.0;
                     }
                     self.error.note_vertex_error(
                         vertex,

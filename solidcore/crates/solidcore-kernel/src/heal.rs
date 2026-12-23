@@ -7,9 +7,11 @@
 pub mod bad_gaps;
 pub mod coincident_edges;
 pub mod curve_cusps;
+pub mod face_loops;
 pub mod face_props;
 pub mod gap;
 pub mod heal_data;
+pub mod partial_coincidence;
 pub mod periodic_seams;
 pub mod stitch;
 pub mod tolerance_defects;

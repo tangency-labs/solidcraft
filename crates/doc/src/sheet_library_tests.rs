@@ -1,6 +1,7 @@
 use super::*;
 use crate::Document;
 use crate::sheet::RuleValues;
+use cad_geom::det::DetMath;
 
 fn values(rule: &SheetRule) -> RuleValues {
     match Document::default().rule_values(&std::collections::BTreeMap::new(), rule) {
@@ -114,7 +115,7 @@ fn aluminium_copper_and_brass_gauges_are_brown_and_sharpe() {
         assert!(rows.len() >= 8, "{material}");
         for r in rows {
             let n = gauge_number(r);
-            assert_eq!(inches(r), rounded4(0.005 * 92f64.powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
+            assert_eq!(inches(r), rounded4(0.005 * 92f64.det_powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
         }
     }
     // The values the tables print: 16 ga is 0.0508 in, 10 ga 0.1019 in.
@@ -229,6 +230,44 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(csv.lines().nth(1).is_some_and(|l| l.starts_with("\"'=1+1")), "{csv}");
 }
 
+/// The shape of the relief beside a bend's end is a rule's own setting; a pack exported from
+/// rules with an obround or tear relief gives them back with it, in JSON and in CSV. A row that
+/// gives no shape (a pack from before the column) is rectangular, and a shape that is not one of
+/// the three is refused naming the column.
+#[test]
+fn a_rules_bend_relief_shape_survives_a_pack_round_trip() {
+    let base = standard().rules[0].clone();
+    let rules = ["obround", "tear", "rectangular"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let mut r = base.clone();
+            r.sources.clear();
+            r.rule.name = format!("Relief {shape} {i}");
+            r.rule.bend_relief_shape = (*shape).into();
+            r
+        })
+        .collect::<Vec<_>>();
+    let pack = RulePack { rules, ..RulePack::default() };
+    for (kind, text) in [("JSON", write_json(&pack)), ("CSV", write_csv(&pack))] {
+        let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{kind}: {e}\n{text}"));
+        let shapes = back.pack.rules.iter().map(|r| r.rule.bend_relief_shape.as_str()).collect::<Vec<_>>();
+        assert_eq!(shapes, ["obround", "tear", "rectangular"], "{kind}");
+        assert!(back.skipped.is_empty(), "{kind}: {:?}", back.skipped);
+    }
+    // Without the column or key a rule keeps the default, as every pack written before it does.
+    let old = "name,thickness,k_factor,bend_radius\nOld,2 mm,0.4,2 mm\n";
+    assert_eq!(read(old.as_bytes()).map(|r| r.pack.rules[0].rule.bend_relief_shape.clone()), Ok("rectangular".into()));
+    // A shape the rule cannot have is refused, naming the column.
+    for bad in [
+        "name,thickness,k_factor,bend_radius,bend_relief_shape\nBad,2 mm,0.4,2 mm,round\n".to_string(),
+        r#"{"format":"solidcraft-sheet-rules","rules":[{"name":"Bad","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","bend_relief_shape":"round"}]}"#.into(),
+    ] {
+        let error = read(bad.as_bytes()).expect_err("round is not a bend relief shape").to_string();
+        assert!(error.contains("bend_relief_shape") && error.contains("rectangular, obround or tear"), "{error}");
+    }
+}
+
 /// A pack row keeps a rule's 90° bend deduction or allowance (`unfold_method` and `unfold_value`)
 /// on export and import (#6794, #25852), alongside the K-factor it works out to (so older builds
 /// that skip those two fields still unfold the same way).
@@ -323,6 +362,15 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
     assert_eq!((first.name.as_str(), first.material.as_str(), first.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0.8 * Thickness"));
     assert_eq!(first.gap, SheetRule::steel().gap);
     assert_eq!(read.pack.rules.len(), 2);
+}
+
+#[test]
+fn a_semicolon_separated_csv_pack_is_read_with_its_decimal_commas() {
+    let csv = "Name;Thickness;K_Factor;Bend_Radius;Material\r\nShop CRS 16;1,52 mm;0,42;\"0,8 * Thickness\";CRS\r\n";
+    let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let rule = &read.pack.rules[0].rule;
+    assert_eq!((rule.name.as_str(), rule.material.as_str(), rule.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0,8 * Thickness"));
+    assert_eq!(read.pack.rules.len(), 1);
 }
 
 #[test]

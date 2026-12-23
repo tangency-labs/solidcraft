@@ -4,6 +4,7 @@
 //! `sketch.edit_text` live; the whole gesture is one undo step and Esc cancels it (the drag
 //! shares [`crate::viewport::Viewport::text_drag`] with moving a text, so it ends and cancels
 //! the same way). A drag from anywhere else inside the frame moves the text ([`grab_inside`]).
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -59,7 +60,7 @@ impl Frame {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -76,8 +77,8 @@ struct Drag {
     grab: Grab,
     /// The text as it was when the drag started.
     start: Frame,
-    /// Undo depth at the start: every frame folds into one step.
-    depth: usize,
+    /// The undo history at the start: every frame folds into one step.
+    before: crate::undo_merge::GestureStart,
     /// Where the pointer went down (sketch coordinates).
     press: Vec2,
 }
@@ -210,7 +211,7 @@ pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Ok(result) = app.session.execute("edit.checkpoint", &json!({})) else { return false };
     let Some(checkpoint) = result["checkpoint"].as_u64() else { return false };
     app.viewport.text_drag = Some((checkpoint, start.link.clone()));
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, depth: app.session.undo.len(), press: at }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, before: crate::undo_merge::GestureStart::of(&app.session.undo), press: at }));
     true
 }
 
@@ -249,7 +250,7 @@ fn follow(d: &Drag, to: Vec2, shift: bool) -> Option<(Vec2, f64, f64)> {
             if a.len() < 1e-9 || b.len() < 1e-9 {
                 return None;
             }
-            let mut turn = b.y.atan2(b.x) - a.y.atan2(a.x);
+            let mut turn = b.y.det_atan2(b.x) - a.y.det_atan2(a.x);
             if shift {
                 let step = ANGLE_STEP_DEG.to_radians();
                 turn = ((f.angle + turn) / step).round() * step - f.angle;
@@ -273,7 +274,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         params["height"] = json!(height);
     }
     if app.session.execute("sketch.edit_text", &params).is_ok() {
-        app.session.undo.truncate(d.depth + 1);
+        d.before.fold(&mut app.session.undo);
     }
 }
 
@@ -281,7 +282,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     let _ = app.session.execute("sketch.drag_end", &json!({}));
-    app.session.undo.truncate(d.depth + 1);
+    d.before.fold(&mut app.session.undo);
     crate::sketch_text_move::end_drag(app);
 }
 
@@ -340,7 +341,7 @@ mod tests {
     }
 
     fn drag(grab: Grab, start: Frame, press: Vec2) -> Drag {
-        Drag { grab, start, depth: 0, press }
+        Drag { grab, start, before: crate::undo_merge::GestureStart::of(&[]), press }
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub use solidcraft_viewport_gpu::view::{
     extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
 };
 
+pub(crate) mod mesh_picture;
+
 /// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
 /// picture covers the window from its centre, so a narrower window keeps the middle of it, and
 /// panels and the view's own size don't move it.
@@ -76,7 +78,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         None => {}
     }
     if let Some(texture) = &picture.texture {
-        painter.image(texture.id(), rect, background_uv(texture.size_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
+        painter.image(texture.id(), rect, background_uv(texture.resolution_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
     }
     ctx.data_mut(|d| d.insert_temp(id, picture));
 }
@@ -114,7 +116,12 @@ pub(crate) fn report_gpu_error(e: &wgpu::Error) {
 /// count the device can't draw falls back to the largest supported count up to the default (4x),
 /// not to 1x, so an 8x chosen on another device still antialiases here.
 pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
-    let requested = backend_samples(backend, chosen.max(1));
+    supported_samples(backend_samples(backend, chosen.max(1)), supported)
+}
+
+/// `requested` where the device draws it (`supported`; empty: unknown), else the largest
+/// supported count up to the default (4x), as [`scene_samples`] falls back.
+pub(crate) fn supported_samples(requested: u32, supported: &[u32]) -> u32 {
     if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
         requested
     } else {
@@ -173,12 +180,28 @@ pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
 }
 pub use solidcraft_viewport_gpu::DeviceLost;
 
+/// Whether headless picture workers (Home thumbnails, save previews) may share the window's
+/// GPU device from background threads. OpenGL uses a single WGL/EGL context per device, so
+/// off-thread captures bounce that context against the window thread while it paints.
+#[cfg(not(target_arch = "wasm32"))]
+fn can_capture_off_thread(backend: wgpu::Backend) -> bool {
+    backend != wgpu::Backend::Gl
+}
+
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
 /// designs and saves) on the app's own device, with the viewport's pipelines (native only: a
 /// browser cannot wait for the GPU to hand a picture back); where the device cannot, the CPU
 /// rasterizer draws them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
+    let backend = rs.adapter.get_info().backend;
+    if !can_capture_off_thread(backend) {
+        log::info!(
+            "pictures of the model are drawn by the CPU rasterizer: {backend:?} uses one context and cannot be shared with background capture threads"
+        );
+        install_cpu_picture_renderer();
+        return;
+    }
     match solidcraft_viewport_gpu::capture::Capturer::new(&rs.adapter, rs.device.clone(), rs.queue.clone()) {
         Ok(capturer) => install_capturer(capturer.watching(solidcraft_viewport_egui::window_device(rs).lost.flag())),
         Err(e) => {
@@ -296,7 +319,8 @@ mod cpu_picture_tests {
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
-        let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+        let guides =
+            solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
         let backdrop = super::cpu_picture(&scene, &cam, 64, 64);
         assert_eq!(backdrop.rgba[3], 255, "with a backdrop, every pixel is opaque");
@@ -386,11 +410,11 @@ mod test_support {
             for clipped in &out.shapes {
                 crate::test_support::each_shape(&clipped.shape, &mut |shape| {
                     if let egui::Shape::Callback(callback) = shape
-                        && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                        && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
                     {
-                        self.product_highlight_callbacks +=
-                            usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                        self.viewport_callbacks += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                        use solidcraft_viewport_egui::PictureKind;
+                        self.product_highlight_callbacks += usize::from(picture.kind == PictureKind::ProductHighlight);
+                        self.viewport_callbacks += usize::from(picture.kind == PictureKind::Viewport);
                     }
                 });
             }
@@ -524,7 +548,7 @@ mod test_support {
 pub(crate) use test_support::{EguiFixture, test_picture_renderer};
 
 /// The shader's analysis colours and flags for the theme's colours.
-pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
     solidcraft_viewport_gpu::view::analysis_colors(c)
 }
 
@@ -636,7 +660,7 @@ pub(crate) fn render_offscreen(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen(
         scene,
@@ -685,7 +709,7 @@ pub(crate) fn render_product_offscreen(
             product: true,
             srgb,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -704,7 +728,7 @@ struct Offscreen<'a> {
     product: bool,
     srgb: bool,
     analysis: [f32; 8],
-    analysis_colors: [f32; 36],
+    analysis_colors: [f32; 44],
     ssaa: f32,
     ao_radius: f32,
     ao_samples: u32,
@@ -740,7 +764,7 @@ pub(crate) fn render_offscreen_preview(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -773,7 +797,7 @@ pub(crate) fn render_ao_offscreen(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -806,7 +830,7 @@ pub(crate) fn render_offscreen_ssaa(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -841,7 +865,7 @@ pub(crate) fn render_offscreen_ao(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples,
@@ -862,7 +886,7 @@ pub(crate) fn render_offscreen_layers(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen_layers(
         scene,
@@ -960,6 +984,7 @@ fn offscreen_layers(
         ao_radius,
         ao_samples,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         ssaa,
         sky: [0.0; 4],
@@ -1163,6 +1188,7 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     /// #26214: a background picture the operating system has no thread to read is reported like
     /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
     /// ended the app.
@@ -1198,6 +1224,16 @@ mod tests {
         assert_eq!(super::scene_sample_choices(Backend::Vulkan, vec![1, 2, 4, 8]), [1, 2, 4, 8]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opengl_keeps_off_thread_picture_captures_on_the_cpu_rasterizer() {
+        use egui_wgpu::wgpu::Backend;
+        assert!(!super::can_capture_off_thread(Backend::Gl));
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+            assert!(super::can_capture_off_thread(backend), "{backend:?}");
+        }
+    }
+
     #[test]
     fn blur_radius_schedule_and_hostile_values() {
         use crate::blur::{schedule, validate_radius};
@@ -1210,13 +1246,13 @@ mod tests {
             let (actual, offset) = schedule(radius).unwrap();
             assert_eq!(actual, steps);
             assert!(offset.is_finite() && offset > 0.0);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - radius / 2.0).abs() < 0.0001);
         }
         for cap in 2..=5 {
             let (steps, offset) = crate::blur::schedule_capped(40.0, cap).unwrap();
             assert_eq!(steps, cap);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - 20.0).abs() < 0.0001, "tier cap must preserve target radius");
         }
     }
@@ -2178,7 +2214,7 @@ mod background_picture_tests {
         assert!(super::decode_background(b"not a picture", 8192).is_err());
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().size, [10, 5]);
+        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().resolution(), [10, 5]);
     }
 
     /// #19138: a photo stored turned (EXIF orientation 6) is the background picture upright: a
@@ -2187,6 +2223,6 @@ mod background_picture_tests {
     fn a_background_photo_with_an_exif_orientation_stands_upright() {
         let plain = super::decode_background(&crate::test_pictures::jpeg(40, 60, None), 8192).unwrap();
         let turned = super::decode_background(&crate::test_pictures::jpeg(60, 40, Some(6)), 8192).unwrap();
-        assert_eq!((plain.size, turned.size), ([40, 60], [40, 60]));
+        assert_eq!((plain.resolution(), turned.resolution()), ([40, 60], [40, 60]));
     }
 }

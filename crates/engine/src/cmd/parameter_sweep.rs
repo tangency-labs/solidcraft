@@ -4,6 +4,7 @@
 //! design, many sizes) can be checked across its whole range before it is trusted, and the
 //! report says what moved where, so a lost face or a flipped joint is found before a part is.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,7 +106,7 @@ fn look(s: &Session) -> Look {
 /// The angle between two directions, in degrees (none if either has no length).
 fn degrees(a: Vec3, b: Vec3) -> Option<f64> {
     let (a, b) = (a.normalized()?, b.normalized()?);
-    Some(a.dot(b).clamp(-1.0, 1.0).acos().to_degrees())
+    Some(a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees())
 }
 
 /// What changed from `base` (the design as it is) to `at` (at one value).
@@ -281,7 +282,7 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         SweepSummary { values: 0, ok: 0, slowest_ms: 0.0, failed: 0, joints_lost: 0, joints_flipped: 0, sketches_flipped: 0, sketches_failed: 0 };
     for value in values {
         let mut x = s.scratch();
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let changed = x.execute("parameters.change", &json!({"name": name, "expression": value}));
         let ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
         summary.slowest_ms = summary.slowest_ms.max(ms);

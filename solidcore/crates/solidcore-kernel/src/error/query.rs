@@ -149,6 +149,10 @@ pub enum QueryFailure {
     /// into another ring ([`crate::query::poly::PolyBrep::link_radials`] given an edge
     /// that already had radials). [`ErrorKind::InvalidInput`].
     PolyRadialRingNotClosed,
+    /// The ray fired to classify a point reaches the edge it hits in the surface of one of the
+    /// edge's faces: stepping back from the hit runs on the boundary between two of the edge's
+    /// sectors, so neither holds the ray. Class `failed`.
+    RayAlongFace,
     /// No ray fired from the point found the region it lies in (every ray, both ways, failed
     /// or found none). Class `failed`.
     RegionNotFound,
@@ -178,6 +182,10 @@ pub enum QueryFailure {
     /// line's one error is ends that coincide, the caller's points). Status
     /// `SM_ERR_NULL_POINTER`, [`ErrorKind::InvalidInput`].
     UvLineNotMade,
+    /// The ray fired to classify a point reaches a vertex whose edges and faces, each read
+    /// alone, put the ray's start in different regions: no region holds the ray for certain.
+    /// Class `failed`.
+    VertexSectorsDisagree,
     /// A vertex use of the caller's body has no vertex. [`ErrorKind::InvalidInput`].
     VertexuseWithoutVertex,
     /// A vector the query unitizes or measures an angle with has zero length, so it has no
@@ -216,13 +224,15 @@ impl QueryFailure {
             | Self::PolyLoopEmpty
             | Self::PolyLoopNotClosed
             | Self::PolyRadialRingNotClosed
+            | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
             | Self::SurfaceWithoutNurbs
             | Self::TangentAlongEdge
-            | Self::UnsupportedObjectKind => SM_ERR,
+            | Self::UnsupportedObjectKind
+            | Self::VertexSectorsDisagree => SM_ERR,
             Self::EdgeWithoutCurve
             | Self::FaceWithoutFaceuse
             | Self::FaceWithoutSurface
@@ -267,11 +277,14 @@ impl QueryFailure {
             | Self::NoLoopClassifies
             | Self::NoLoopTouches
             | Self::NoStationDropped
+            | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
-            | Self::TangentAlongEdge => ErrorKind::Failed,
+            | Self::TangentAlongEdge
+            | Self::VertexSectorsDisagree
+            | Self::NoTrimmedCache => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EdgeWithoutCurve
             | Self::EdgeuseOrientationUnset
@@ -296,7 +309,7 @@ impl QueryFailure {
             | Self::UvLineNotMade
             | Self::VertexuseWithoutVertex
             | Self::ZeroLengthVector => ErrorKind::InvalidInput,
-            Self::Missing(_) | Self::NoTrimmedCache => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::SurfaceWithoutNurbs | Self::UnsupportedObjectKind => ErrorKind::Unsupported,
         }
     }
@@ -358,6 +371,9 @@ impl core::fmt::Display for QueryFailure {
             Self::PolyRadialRingNotClosed => {
                 f.write_str("the poly edge's radial ring does not lead back to it")
             }
+            Self::RayAlongFace => f.write_str(
+                "the ray reaches the edge it hits in the surface of one of the edge's faces",
+            ),
             Self::RegionNotFound => f.write_str("no ray fired from the point found its region"),
             Self::RegionWithoutShells => f.write_str("the region has no shells"),
             Self::SegmentOutsideTree => f.write_str("the segment meets no subdivision tree node"),
@@ -371,6 +387,9 @@ impl core::fmt::Display for QueryFailure {
                 f.write_str("the solution's object is not a vertex, curve, edge, surface or face")
             }
             Self::UvLineNotMade => f.write_str("the UV line could not be made"),
+            Self::VertexSectorsDisagree => f.write_str(
+                "the ray reaches a vertex whose edges and faces put its start in different regions",
+            ),
             Self::VertexuseWithoutVertex => f.write_str("the vertex use has no vertex"),
             Self::ZeroLengthVector => f.write_str("a vector of zero length has no direction"),
         }
@@ -407,6 +426,10 @@ pub(super) mod tests {
     /// recorded with (#21871).
     #[test]
     fn query_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            QueryFailure::NoTrimmedCache,
+            ErrorKind::Failed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (QueryFailure::BoundOverflows, ErrorKind::Failed),
             (QueryFailure::BoundaryNotIntersected, ErrorKind::Failed),
@@ -426,12 +449,13 @@ pub(super) mod tests {
             (QueryFailure::NoLoopClassifies, ErrorKind::Failed),
             (QueryFailure::NoLoopTouches, ErrorKind::Failed),
             (QueryFailure::NoStationDropped, ErrorKind::Failed),
-            (QueryFailure::NoTrimmedCache, ErrorKind::Missing),
+            (QueryFailure::RayAlongFace, ErrorKind::Failed),
             (QueryFailure::RegionNotFound, ErrorKind::Failed),
             (QueryFailure::RegionWithoutShells, ErrorKind::Failed),
             (QueryFailure::SegmentOutsideTree, ErrorKind::Failed),
             (QueryFailure::SteppedOffOnFirstStep, ErrorKind::Failed),
             (QueryFailure::TangentAlongEdge, ErrorKind::Failed),
+            (QueryFailure::VertexSectorsDisagree, ErrorKind::Failed),
             (QueryFailure::ZeroLengthVector, ErrorKind::InvalidInput),
         ]);
     }
@@ -510,6 +534,8 @@ pub(super) mod tests {
             (F::NoFoot, SM_ERR, K::Failed),
             (F::SteppedOffOnFirstStep, SM_ERR, K::Failed),
             (F::TangentAlongEdge, SM_ERR, K::Failed),
+            (F::RayAlongFace, SM_ERR, K::Failed),
+            (F::VertexSectorsDisagree, SM_ERR, K::Failed),
             (F::RegionWithoutShells, SM_ERR, K::Failed),
             (F::NoEdgeGiven, SM_ERR_NULL_POINTER, K::InvalidInput),
             (F::UvLineNotMade, SM_ERR_NULL_POINTER, K::InvalidInput),
@@ -531,7 +557,7 @@ pub(super) mod tests {
             ),
             (F::BoundaryNotIntersected, SM_ERR, K::Failed),
             (F::NoLoopClassifies, SM_ERR, K::Failed),
-            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Failed),
             (F::UndefinedScale, SM_ERR_INVALID_INPUT, K::InvalidInput),
             (F::PolyEdgeNotContinuing, SM_ERR, K::InvalidInput),
             (F::PolyLoopEmpty, SM_ERR, K::InvalidInput),

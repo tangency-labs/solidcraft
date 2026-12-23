@@ -1253,7 +1253,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CsGlobalSolver<'t, '_, O
         // (surface::surface::p5)
         // the solutions name the solve's curve and surface (`&crCurve`, `this`)
         if let Some(operands) = &self.operands {
-            cs_identical_solutions_in(self.kernel, &self.base, self.surface, sol1, sol2, operands)
+            cs_identical_solutions_in(
+                self.kernel,
+                &self.base,
+                self.surface,
+                self.curve,
+                sol1,
+                sol2,
+                operands,
+            )
         } else {
             let domains = super::p1::SolveOperands {
                 operands: [
@@ -1261,7 +1269,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CsGlobalSolver<'t, '_, O
                     super::p5::surface_operand(&self.base, 1, self.surface_cache, self.surface),
                 ],
             };
-            cs_identical_solutions_in(self.kernel, &self.base, self.surface, sol1, sol2, &domains)
+            cs_identical_solutions_in(
+                self.kernel,
+                &self.base,
+                self.surface,
+                self.curve,
+                sol1,
+                sol2,
+                &domains,
+            )
         }
     }
 }
@@ -1980,6 +1996,101 @@ impl Surface {
         approx_tol_3d: f64,
         skip_continuity_checks: bool,
     ) -> Result<LiftedCurve> {
+        self.lift_curve_inner(
+            k,
+            uv_domain,
+            uv_curve,
+            interval,
+            approx_tol_3d,
+            skip_continuity_checks,
+            false,
+            &[],
+        )
+    }
+
+    /// Like [`Self::lift_curve`], but constrains the 3D approximation so that the lifted
+    /// curve matches `uv_curve`'s parameterisation (`||lifted(t) - surface(uv(t))|| <=
+    /// approx_tol_3d` at equal `t`) rather than only geometric distance. Needed when the
+    /// lifted 3D curve and `uv_curve` are kept as a paired edge curve and UV trim curve or
+    /// trimmed at UV-space intersection parameters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lift_curve`].
+    pub fn lift_curve_matching_parameterization(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        uv_curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        skip_continuity_checks: bool,
+    ) -> Result<LiftedCurve> {
+        self.lift_curve_inner(
+            k,
+            uv_domain,
+            uv_curve,
+            interval,
+            approx_tol_3d,
+            skip_continuity_checks,
+            true,
+            &[],
+        )
+    }
+
+    /// Not upstream (#33282): [`Self::lift_curve_matching_parameterization`] with the
+    /// approximation also broken at `breaks`, parameters of `uv_curve` where its trace may
+    /// turn sharper than its own knots and the surface's say: where an extended UV curve
+    /// leaves its own piece, and runs off the surface onto its extension. A cubic span
+    /// across such a point is only accepted when halving it reaches the shortest span the
+    /// fit tests, a fixed share of the whole curve, and there it may lie far off: an edge's
+    /// curve extended ten of its lengths each way and lifted to a third of its tolerance
+    /// was 1.2e-4 mm off at its own ends, where the trace crossed the surface's side.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lift_curve`]; `InvalidInput` when a break is not finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lift_curve_matching_parameterization_breaking_at(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        uv_curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        skip_continuity_checks: bool,
+        breaks: &[f64],
+    ) -> Result<LiftedCurve> {
+        if breaks.iter().any(|b| !b.is_finite()) {
+            return Err(SolidError::invalid_input(
+                OP_LIFT,
+                "a break parameter is not finite",
+            ));
+        }
+        self.lift_curve_inner(
+            k,
+            uv_domain,
+            uv_curve,
+            interval,
+            approx_tol_3d,
+            skip_continuity_checks,
+            true,
+            breaks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn lift_curve_inner(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        uv_curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        skip_continuity_checks: bool,
+        match_parameterization: bool,
+        extra_breaks: &[f64],
+    ) -> Result<LiftedCurve> {
         let mut max_approx_dev = 0.0;
 
         // Test to see if the UV curve corresponds to an ISO curve
@@ -2093,6 +2204,17 @@ impl Surface {
             }
         }
 
+        // (not upstream, #33282) the caller's breaks, but none within `EFF_ZERO_SQRT` of a
+        // break already there, all in order
+        if !extra_breaks.is_empty() {
+            for &b in extra_breaks {
+                if !break_params.iter().any(|&x| (x - b).abs() <= EFF_ZERO_SQRT) {
+                    break_params.push(b);
+                }
+            }
+            break_params.sort_by(f64::total_cmp);
+        }
+
         let surface = self.clone_for_evaluation()?;
 
         let mut curves_3d: Vec<Curve> = Vec::new();
@@ -2169,10 +2291,9 @@ impl Surface {
                 continue;
             }
 
-            // approximate the trace with a 3D BSplineCurve to approx_tol_3d (SER:
-            // checked; bOptMatchParameterization FALSE)
+            // approximate the trace with a 3D BSplineCurve to approx_tol_3d
             let (curve, max_dist) =
-                trace.approximate_curve(k, &ivl_breaks, approx_tol_3d, false)?;
+                trace.approximate_curve(k, &ivl_breaks, approx_tol_3d, match_parameterization)?;
             max_approx_dev = max2(max_approx_dev, max_dist);
 
             // save lifted curve approximations
@@ -2298,6 +2419,44 @@ mod tests {
                     || mid.distance(Point3::new(2.0, 1.0, 0.0)) <= 1e-12,
                 "{mid:?}"
             );
+        }
+    }
+
+    /// #33282: a break that is not a number is refused, before the iso-line shortcut that
+    /// would never look at it; finite breaks and none lift the line as before.
+    #[test]
+    fn a_lift_broken_at_a_non_finite_parameter_is_refused() {
+        let k = &Kernel::default();
+        let s = bspline_surface(
+            1,
+            1,
+            &[
+                &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
+                &[Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 0.0)],
+            ],
+        );
+        let uv_line = Curve::from(crate::curve::line::Line::from_points(
+            Point3::new(0.25, 0.0, 0.0),
+            Point3::new(0.25, 1.0, 0.0),
+            2,
+        ));
+        let dom = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let lift = |breaks: &[f64]| {
+            s.lift_curve_matching_parameterization_breaking_at(
+                k, &dom, &uv_line, &ivl, 1e-6, false, breaks,
+            )
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(lift(&[0.5, bad]), Err(SolidError::InvalidInput { .. })),
+                "{bad}"
+            );
+        }
+        for good in [&[][..], &[0.5][..]] {
+            let mid = lift(good).unwrap().curve.evaluate_point(k, 0.5).unwrap();
+            let want = s.evaluate_point(k, Point2::new(0.25, 0.5)).unwrap();
+            assert!(mid.distance(want) <= 1e-12, "{mid:?} vs {want:?}");
         }
     }
 
@@ -3006,5 +3165,62 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// `lift_curve_matching_parameterization` keeps `||lifted(t) - surface(uv(t))|| <= tol`
+    /// at every parameter `t`, even when the UV curve is a non-iso degree-3 spline along a
+    /// curved torus meridian where geometric-only fitting drifts tangentially past `tol`
+    /// (SolidCraft #32413).
+    #[test]
+    fn lift_curve_matching_parameterization_keeps_torus_meridian_paired() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let placement = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 12.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &placement, 6.0, 2.0, TorusOptions::default(), None)
+                .unwrap(),
+        );
+        let dom = torus.natural_uv_domain_with_nurb(&k).unwrap();
+        let v_ivl = dom.v_interval();
+
+        // Cubic B-spline running along u = dom.min().x across the torus meridian with a
+        // slightly non-linear parameterisation, bypassing the degree-1 iso shortcut.
+        let v0 = v_ivl.min();
+        let v1 = v_ivl.max();
+        let dv = v1 - v0;
+        let pts = [
+            CPoint::from_point(Point3::new(dom.min().x, v0, 0.0)),
+            CPoint::from_point(Point3::new(dom.min().x, v0 + 0.28 * dv, 0.0)),
+            CPoint::from_point(Point3::new(dom.min().x, v0 + 0.72 * dv, 0.0)),
+            CPoint::from_point(Point3::new(dom.min().x, v1, 0.0)),
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let uv_bs = BSplineCurve::from_data(2, 3, 7, 3, &pts, &knots).unwrap();
+        let uv_curve = Curve::from(uv_bs);
+        let ivl = uv_curve.natural_interval();
+        let tol = 3.3e-6;
+
+        let lifted = torus
+            .lift_curve_matching_parameterization(&k, &dom, &uv_curve, &ivl, tol, false)
+            .unwrap();
+        let mut worst = 0.0_f64;
+        for i in 0..=200 {
+            let t = ivl.evaluate(f64::from(i) / 200.0);
+            let uv = uv_curve.evaluate_point(&k, t).unwrap();
+            let on_surf = torus.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let on_curve = lifted.curve.evaluate_point(&k, t).unwrap();
+            worst = worst.max(on_surf.distance(on_curve));
+        }
+        assert!(
+            worst <= tol,
+            "parametric mismatch {worst:e} exceeded tol {tol:e}"
+        );
     }
 }

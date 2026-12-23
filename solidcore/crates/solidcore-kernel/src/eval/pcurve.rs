@@ -43,6 +43,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::SolidError;
+use std::collections::HashMap;
 
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
 /// means the bounds on the signed area could not establish its sign.
@@ -665,28 +666,30 @@ pub fn boundary_covers(
 
 /// Which of a clamped patch's four natural sides (in [`boundary_of`]'s order: the u-curve at
 /// the start of v, at its end, the v-curve at the start of u, at its end) is a single point,
-/// every control point of it at one position within 10⁻⁹ (1 + the patch's size) of the first.
-/// `None` for a patch that is not clamped.
+/// via [`NlSurface::clamped_collapsed_side`] at `10⁻⁹ + 4 ε |p|` mm (covering one-point
+/// rounding at large coordinates while keeping tiny non-collapsed edges such as 10⁻⁵ mm at
+/// 10⁶ mm uncollapsed). `None` for a patch that is not clamped.
 fn collapsed_sides(n: &Nurbs) -> Option<[bool; 4]> {
+    use crate::nurbs::srf_basic::NetSide;
+
     let nl = n.nl_surface()?;
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
-    let sides = [
-        (Direction::U, v0),
-        (Direction::U, v1),
-        (Direction::V, u0),
-        (Direction::V, u1),
-    ];
-    let mut out = [false; 4];
-    for (flat, (dir, at)) in out.iter_mut().zip(sides) {
-        let iso = extract_iso_crv(nl, at, dir).ok()?;
-        let pts: Vec<Vec3> = iso.cpts().iter().map(point_of).collect::<Option<_>>()?;
-        let first = *pts.first()?;
-        let size = pts.iter().fold(0.0_f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        });
-        *flat = pts.iter().all(|p| p.dist(first) <= 1e-9 * (1.0 + size));
-    }
-    Some(out)
+    let _ = patch_box(nl)?;
+    let (nu, nv) = (nl.n(), nl.m());
+    let side_tol = |i: usize, j: usize| -> Option<f64> {
+        let p = point_of(&nl.cpt(i, j).ok()?)?;
+        let scale = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        Some(1e-9 + 4.0 * f64::EPSILON * scale)
+    };
+    Some([
+        nl.clamped_collapsed_side(NetSide::VMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::VMax, None, side_tol(0, nv)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMax, None, side_tol(nu, 0)?)
+            .is_some(),
+    ])
 }
 
 /// How far outside a parameter range of a box a parameter is still inside it, as
@@ -1206,8 +1209,9 @@ fn each_pcurve(
     tolerance: f64,
 ) -> Result<Vec<Vec<Result<Curve2>>>> {
     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
-    // A seam edge used twice is worked out once.
-    let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
+    // A seam edge used twice is worked out once: each edge's use worked out so far, by edge (a
+    // perforated plate's face has an edge or more for every hole).
+    let mut done: HashMap<u32, Result<Curve2>> = HashMap::new();
     let mut out = Vec::new();
     for (w, l) in loops.iter().enumerate() {
         let mut pcs = Vec::new();
@@ -1226,7 +1230,7 @@ fn each_pcurve(
                     .map_err(|e| Error::Invalid(format!("loop {w} use {i}: {e}")))?));
                 continue;
             }
-            if let Some((_, pc)) = done.iter().find(|(e, _)| *e == u.edge) {
+            if let Some(pc) = done.get(&u.edge) {
                 pcs.push(pc.clone());
                 continue;
             }
@@ -1256,7 +1260,7 @@ fn each_pcurve(
             if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
                 return Err(e);
             }
-            done.push((u.edge, pc.clone()));
+            done.insert(u.edge, pc.clone());
             pcs.push(pc);
         }
         out.push(pcs);
@@ -2073,6 +2077,156 @@ fn move_by(c: &mut Curve2, d: usize, by: f64) {
     }
 }
 
+/// Prove that the entire lifted span from the trim's end to `at` stays within
+/// `reach` of its lift at `at`. Undecidable enclosures are refused.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    overhang_bound(trim, surface, first, at).is_some_and(|b| b.is_finite() && b <= reach)
+}
+
+fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::station::Nurbs as Net;
+    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
+    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred, NurbsCurve};
+
+    let (u, pw): (_, Vec<f64>) = match trim {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            if homogeneous
+                .iter()
+                .any(|&[_, _, w]| !w.is_finite() || w <= 0.0)
+            {
+                return None;
+            }
+            (
+                knots,
+                homogeneous
+                    .iter()
+                    .flat_map(|&[x, y, w]| [x, y, 0.0, w])
+                    .collect(),
+            )
+        }
+    };
+    let n = pw.len() / 4;
+    let p = u.len().checked_sub(n.checked_add(1)?)?;
+    let (&lo, &hi) = (u.get(p)?, u.get(n)?);
+    if !at.is_finite() || at < lo || at > hi {
+        return None;
+    }
+    let end = if first { lo } else { hi };
+    let curve = NurbsCurve {
+        p,
+        n,
+        u: u.clone(),
+        pw,
+    };
+    // Restricted positive-weight controls enclose excursions between coincident ends.
+    let span = curve_control_box(&curve, Ivl::new(end.min(at), end.max(at)))?;
+    let anchor = curve_derivs_over_centred(&curve, Ivl::from(at), 0, None).ok()?;
+    let (b, a) = (&span, anchor.first()?);
+    let magnitude = |x: Ivl| Ivl::from(x.lo.abs().max(x.hi.abs()));
+    let du = magnitude(b.x - a.x);
+    let dv = magnitude(b.y - a.y);
+    let norm = |v: Vec3| {
+        let x = Ivl::from(v.x);
+        let y = Ivl::from(v.y);
+        let z = Ivl::from(v.z);
+        Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+    };
+    let evaluator = SurfaceEval::new(surface).ok()?;
+    let (bu, bv) = match &evaluator {
+        SurfaceEval::Eval(EvalSurface::Plane { du, dv, .. }, _) => (norm(*du), norm(*dv)),
+        SurfaceEval::Cylinder { axes, radius } => (
+            Ivl::from(radius.abs()) * (norm(axes.x) + norm(axes.y)),
+            norm(axes.z),
+        ),
+        SurfaceEval::Cone {
+            axes,
+            radius_at_origin,
+            slope,
+        } => {
+            let r = magnitude(Ivl::from(*radius_at_origin) + Ivl::from(*slope) * b.y);
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, norm(axes.z) + Ivl::from(slope.abs()) * radial)
+        }
+        SurfaceEval::Sphere { axes, radius } => {
+            let r = Ivl::from(radius.abs());
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, r * (radial + norm(axes.z)))
+        }
+        SurfaceEval::Torus {
+            axes, major, minor, ..
+        } => {
+            let radial = norm(axes.x) + norm(axes.y);
+            (
+                (Ivl::from(major.abs()) + Ivl::from(minor.abs())) * radial,
+                Ivl::from(minor.abs()) * (radial + norm(axes.z)),
+            )
+        }
+        SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+            let [p, q] = n.degree();
+            let [nu, nv] = n.count();
+            let [u, v] = n.knots();
+            let mut pw = Vec::new();
+            for i in 0..nu {
+                for j in 0..nv {
+                    pw.extend(*n.ctrl().get(j.checked_mul(nu)?.checked_add(i)?)?);
+                }
+            }
+            let net = Net {
+                p,
+                q,
+                nu,
+                nv,
+                u: u.clone(),
+                v: v.clone(),
+                pw,
+            };
+            // A trim along the patch's boundary has its box past the boundary knot by the
+            // interval arithmetic's own outward rounding. `du` and `dv` keep the whole box.
+            let [u0, u1] = within_knots(b.x, &net.u, p, nu)?;
+            let [v0, v1] = within_knots(b.y, &net.v, q, nv)?;
+            let d = nurbs_partials_over_box(&net, u0, u1, v0, v1, 1, 0).ok()?;
+            let bound = |v: crate::blend::fillet_section::series::V3<Ivl>| {
+                let x = magnitude(v.x);
+                let y = magnitude(v.y);
+                let z = magnitude(v.z);
+                Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+            };
+            (bound(d.at(1, 0)), bound(d.at(0, 1)))
+        }
+        SurfaceEval::Eval(..) => return None,
+    };
+    // Integrate the two partial bounds along the straight segment in the UV box.
+    Some((du * bu + dv * bv).hi)
+}
+
+/// `x` cut to the parameter range of `knots` (degree `p`, `n` control points), where it
+/// runs past an end by no more than the rounding of that end; `None` where it runs farther.
+fn within_knots(
+    x: crate::blend::fillet_section::interval::Ivl,
+    knots: &[f64],
+    p: usize,
+    n: usize,
+) -> Option<[f64; 2]> {
+    let (&lo, &hi) = (knots.get(p)?, knots.get(n)?);
+    let rounding = |knot: f64| 1e-12 * (1.0 + knot.abs());
+    if !(lo <= hi && x.lo >= lo - rounding(lo) && x.hi <= hi + rounding(hi)) {
+        return None;
+    }
+    Some([x.lo.max(lo).min(hi), x.hi.max(lo).min(hi)])
+}
+
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
 pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
     let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
@@ -2104,15 +2258,15 @@ pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
     let p = knots.len().checked_sub(count + 1)?;
     // Outside its interval, past the rounding `eval` allows at its ends, it has no point.
     find_span(knots, p, count, t)?;
-    let (first, ders) = super::plan::basis::basis_derivatives(knots, p, count, t, 1)?;
+    let (first, [values, slopes]) =
+        super::plan::basis::basis_derivatives_array::<2>(knots, p, count, t, 1)?;
     // The homogeneous point and its derivative, then the quotient rule: C' = (A' − w′C) / w.
     let (mut a, mut d) = ([0.0; 3], [0.0; 3]);
-    for (j, n) in ders.iter().enumerate() {
+    for (j, (&n0, &n1)) in values.iter().zip(&slopes).take(p + 1).enumerate() {
         let q = match c {
             Curve2::Spline { points, .. } => points.get(first + j).map(|&[u, v]| [u, v, 1.0])?,
             Curve2::RationalSpline { homogeneous, .. } => *homogeneous.get(first + j)?,
         };
-        let (n0, n1) = (*n.first()?, n.get(1).copied().unwrap_or(0.0));
         for ((ak, dk), qk) in a.iter_mut().zip(d.iter_mut()).zip(q) {
             *ak += n0 * qk;
             *dk += n1 * qk;
@@ -2199,22 +2353,22 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
     Some(n)
 }
 
-/// Most knots a cut takes (the neutral `cad-nurbs`' bound, which its cut checks).
-use cad_nurbs::knot_cut::MAX_KNOTS;
+/// Most knots a cut takes (the neutral `solidcore-nurbs`' bound, which its cut checks).
+use solidcore_nurbs::knot_cut::MAX_KNOTS;
 
-/// The knot span of a parameter (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::find_span;
+/// The knot span of a parameter (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::find_span;
 
-/// Boehm insertion and the exact cut (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::knot_cut::insert_guide_knot;
+/// Boehm insertion and the exact cut (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::knot_cut::insert_guide_knot;
 #[cfg(test)]
-use cad_nurbs::knot_cut::insert_knot;
-pub use cad_nurbs::knot_cut::segment;
-use cad_nurbs::knot_cut::{segment_data, SegmentError};
+use solidcore_nurbs::knot_cut::insert_knot;
+pub use solidcore_nurbs::knot_cut::{drop_unsupported_knots, segment};
+use solidcore_nurbs::knot_cut::{segment_data, SegmentError};
 
 /// The kernel's error for a cut refusal of `operation`.
 fn into_solid(error: SegmentError, operation: &'static str) -> SolidError {
-    use cad_nurbs::knot_cut::Kind;
+    use solidcore_nurbs::knot_cut::Kind;
     match error.kernel_reason() {
         (Kind::InvalidInput, reason) => SolidError::invalid_input(operation, reason),
         (Kind::PortInvariant, reason) => SolidError::port_invariant(operation, reason),
@@ -2231,7 +2385,7 @@ pub(crate) fn segment_guide(
     a: f64,
     b: f64,
 ) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    cad_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
+    solidcore_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
         .map_err(|error| into_solid(error, "eval::pcurve::segment_guide"))
 }
 
@@ -2367,9 +2521,17 @@ mod tests;
 /// Moves the end knots of a clamped knot vector onto `interval`'s ends when both lie within
 /// `rounding` of them and are not already there: a trim built over an edge whose parameter
 /// range starts a rounding error off the record's (`5.6e-17` where the record says `0`) then
-/// covers the interval exactly. Every knot equal to the first (last) moves with it. Returns
-/// whether a knot moved; a vector or interval that is not ascending is left alone.
-pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> bool {
+/// covers the interval exactly. Every knot equal to the first (last) moves with it, and so does
+/// one the move would leave outside the interval. Where that joins an end's run to an interior
+/// knot already on the interval's end, the run passes `degree + 1`: the basis functions left
+/// without support go with their control points ([`drop_unsupported_knots`]). Returns whether a
+/// knot moved; a vector or interval that is not ascending is left alone.
+pub fn snap_end_knots<T>(
+    knots: &mut Vec<f64>,
+    points: &mut Vec<T>,
+    interval: [f64; 2],
+    rounding: f64,
+) -> bool {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return false;
     };
@@ -2381,12 +2543,16 @@ pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> b
     if !(near(first, lo) && near(last, hi)) || (first == lo && last == hi) {
         return false;
     }
+    let Some(degree) = knots.len().checked_sub(points.len() + 1) else {
+        return false;
+    };
     for knot in knots.iter_mut() {
-        if *knot == first {
+        if *knot == first || *knot < lo {
             *knot = lo;
-        } else if *knot == last {
+        } else if *knot == last || *knot > hi {
             *knot = hi;
         }
     }
+    drop_unsupported_knots(degree, knots, points);
     true
 }

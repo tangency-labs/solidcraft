@@ -1,5 +1,6 @@
 //! The instantaneous motion a joint value gives a selected occurrence. Probe the same
 //! placement graph and loop solver as a drive, including reversed joints and motion links.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -39,10 +40,27 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let values = joint_values(asm);
     let mut report = Solution::default();
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     let built = build(doc, asm, st, &held_contents, &values, &mut report, start);
     let tree = &built.tree;
-    if tree.fixed.contains_key(&occurrence) || !tree.parent.contains_key(&occurrence) || !report.errors.is_empty() {
+    if tree.fixed.contains_key(&occurrence) || !tree.parent.contains_key(&occurrence) {
+        return Vec::new();
+    }
+    // A joint left out for an error may be what holds a part of this chain, so the chain moves
+    // nothing then. One between other parts says nothing about it (#36275).
+    let mut chain = BTreeSet::from([occurrence]);
+    for (id, _) in &tree.path(occurrence).1 {
+        if let Some(j) = tree.joints.get(id) {
+            chain.extend([j.a.occurrence, j.b.occurrence].into_iter().filter(|o| !tree.fixed.contains_key(o)));
+        }
+    }
+    let left_out: BTreeSet<u64> = report.errors.iter().map(|(id, ..)| *id).collect();
+    if asm
+        .joints
+        .iter()
+        .chain(&held_contents)
+        .any(|j| left_out.contains(&j.id) && (chain.contains(&j.a.occurrence) || chain.contains(&j.b.occurrence)))
+    {
         return Vec::new();
     }
     let Some(base) = tree.world(occurrence, &values) else { return Vec::new() };
@@ -102,7 +120,11 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
                 let held = Held::from([((id, index), q)]);
                 // `changed` is the solver's joints already: they are solved as they are.
                 let solved = solve_as_given(doc, &changed, st, &held, Analysis::Placement, start);
-                if solved.conflicts.is_empty() && solved.errors.is_empty() { solved.world.get(&occurrence).copied() } else { None }
+                if solved.conflicts.is_empty() && solved.errors.iter().all(|(id, ..)| left_out.contains(id)) {
+                    solved.world.get(&occurrence).copied()
+                } else {
+                    None
+                }
             };
             let Some(next) = next else { continue };
             let delta = mat_mul(&next, &inverse);
@@ -125,12 +147,12 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
 fn axis_of(delta: Mat, step: f64, reference: Vec3, joint: u64, index: usize) -> Option<MotionAxis> {
     let (x, y, z) = (apply_vector(&delta, Vec3::X), apply_vector(&delta, Vec3::Y), apply_vector(&delta, Vec3::Z));
     let sine = Vec3::new(y.z - z.y, z.x - x.z, x.y - y.x);
-    let angle = sine.len().atan2(x.x + y.y + z.z - 1.0);
+    let angle = sine.len().det_atan2(x.x + y.y + z.z - 1.0);
     let translation = apply_point(&delta, Vec3::ZERO);
     let (origin, axis, angular, scale) = if angle > 1e-8 {
         let axis = sine.normalized()? * step.signum();
         let transverse = translation - axis * translation.dot(axis);
-        let centre = (transverse + axis.cross(transverse) / (angle * step.signum() * 0.5).tan()) * 0.5;
+        let centre = (transverse + axis.cross(transverse) / (angle * step.signum() * 0.5).det_tan()) * 0.5;
         (centre + axis * reference.dot(axis), axis, true, angle / step.abs())
     } else {
         (reference, (translation / step).normalized()?, false, translation.len() / step.abs())

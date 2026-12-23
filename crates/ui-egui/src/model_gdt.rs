@@ -395,7 +395,9 @@ fn planes(app: &SolveApp, component: u64) -> Vec<(On, String, Plane)> {
         .filter_map(|p| Some((On::Plane(p.id), p.name.clone(), model_annotations::plane_of(app, p.id)?)))
         .collect();
     for (view, name) in VIEWS {
-        let Some(plane) = solidcraft_engine::annotation_view_plane(view) else { continue };
+        let Some(plane) = solidcraft_engine::annotation_view_plane(view).map(|p| model_annotations::placed_frame(app, component, p)) else {
+            continue;
+        };
         let same = |o: &Plane| o.origin.dist(plane.origin) < 1e-9 && o.x.dist(plane.x) < 1e-9 && o.y.dist(plane.y) < 1e-9;
         if !out.iter().any(|(_, _, o)| same(o)) {
             let label = solidcraft_ui_text::format("ui.model_gdt.new_plane", &[("name", solidcraft_ui_text::tr_label(name))]);
@@ -431,7 +433,10 @@ fn on(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<(On, Plane)> {
     });
     match chosen {
         Some(On::Plane(id)) => Some((On::Plane(id), model_annotations::plane_of(app, id)?)),
-        Some(On::View(view)) => Some((On::View(view), solidcraft_engine::annotation_view_plane(view)?)),
+        // A new view plane stands where it will once made: at its component's place (#33815).
+        Some(On::View(view)) => {
+            Some((On::View(view), model_annotations::placed_frame(app, component, solidcraft_engine::annotation_view_plane(view)?)))
+        }
         None => {
             let offered = planes(app, component);
             let on = facing(app, &offered)?;
@@ -593,8 +598,9 @@ fn plane_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[
 /// What OK runs for Annotation Plane: `annotation.plane.add` on what was picked or the view's plane
 /// chosen, for the component; nothing for a plane the component has, which OK makes active.
 fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let source = match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => json!({"plane": name}),
+    let picked = selection::items(inputs, 0).first();
+    let source = match picked {
+        Some(Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
         Some(Sel::Face { point, .. }) => json!({"face": [point.x, point.y, point.z]}),
         Some(_) => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         None => match on(app, k, inputs).map(|(on, _)| on) {
@@ -603,7 +609,12 @@ fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(
             None => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         },
     };
-    Ok(vec![(PLANE.to_string(), json!({"component": component(app, k, inputs), "on": source}))])
+    let mut params = json!({"component": component(app, k, inputs), "on": source});
+    // A construction plane picked by its id names the annotation plane as before: by its name.
+    if let Some(Sel::Plane { name, feature: Some(_) }) = picked {
+        params["name"] = json!(name);
+    }
+    Ok(vec![(PLANE.to_string(), params)])
 }
 
 /// The commands OK runs: the new view plane's `annotation.plane.add` when it goes on one (its
@@ -828,7 +839,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
 /// construction plane's, else the one chosen. A picked face shows itself picked.
 fn shown_plane(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Plane> {
     match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => crate::dialogs::plane_by_name(&app.session, name),
+        Some(Sel::Plane { name, feature }) => crate::dialogs::plane_of_pick(&app.session, name, *feature),
         Some(_) => None,
         None => on(app, k, inputs).map(|(_, plane)| plane),
     }
@@ -907,6 +918,20 @@ mod tests {
         assert!(h.app.session.doc.annotations.planes.is_empty(), "undo takes the plane and the datum");
     }
 
+    /// An annotation plane on a picked construction plane is named after it, as before the pick
+    /// carried the plane's feature id (#28984); the id finds the plane.
+    #[test]
+    fn an_annotation_plane_on_a_picked_construction_plane_takes_its_name() {
+        let mut h = Harness::new();
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        let (k, mut inputs) = tool(&h, PLANE);
+        inputs[0].items = vec![Sel::Plane { name: "Shelf".into(), feature: Some(shelf) }];
+        let cmds = commands(&h.app, &k, &inputs).unwrap();
+        assert_eq!(cmds[0].1, json!({"component": 0, "on": {"plane": shelf.to_string()}, "name": "Shelf"}));
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!(h.app.session.doc.annotations.planes[0].name, "Shelf");
+    }
+
     /// A placed frame goes with Delete while it is open in its tool, or from its right-click menu,
     /// one undo step each; its datum's frames stay.
     #[test]
@@ -964,6 +989,8 @@ mod tests {
         let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the plane dimension tool opens") };
         let mut k = (**k).clone();
         assert_eq!(k.what, What::Dimension);
+        let title = crate::dialogs::report_title(h.app.dialog.as_ref().unwrap());
+        assert_eq!(title, "Dimension", "an issue report names the tool in words, not by its message id (#35651)");
         let mut inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
         assert!(commands(&h.app, &k, &inputs).is_err(), "nothing measured yet");
         inputs[0].items = vec![Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(40.0, 0.0, 30.0) }];
@@ -1056,6 +1083,32 @@ mod tests {
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
     }
+
+    /// A dimension on the annotation plane of a component placed away from the origin is drawn on
+    /// the edges it measures, where the component is, not at the component's own coordinates
+    /// (#33815).
+    #[test]
+    fn a_dimension_on_a_placed_components_plane_stands_on_the_edges_it_measures() {
+        let mut h = Harness::new();
+        let created = h.app.run("component.create", json!({"name": "Frame", "grounded": false})).unwrap();
+        let (frame, occurrence) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 20, "height": 30, "body_name": "Bar"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [60, 0, 190]})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"component": frame, "on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        // The bar's two upright front edges, picked where the placed bar has them: x = 60 and 160.
+        let edges = json!([{"body": "Bar", "edge": [60, 0, 205]}, {"body": "Bar", "edge": [160, 0, 205]}]);
+        h.app.run("sketch.dimension", json!({"sketch": plane, "entities": edges, "text_at": [50, 50]})).unwrap();
+        h.frames(2);
+        let on = model_annotations::plane_of(&h.app, plane).expect("the plane is worked out");
+        let now = solidcraft_engine::annotation_plane_now(&h.app.session, h.app.session.doc.annotations.plane(plane).unwrap());
+        let xs: Vec<f64> = (0..now.sketch.points.len()).filter_map(|i| now.sketch.point(i)).map(|p| on.to_world(p).x).collect();
+        let (low, high) = xs.iter().fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(*x), h.max(*x)));
+        assert!((low - 60.0).abs() < 1e-6 && (high - 160.0).abs() < 1e-6, "drawn on the edges, not 60 mm to their left: {xs:?}");
+        let o = on.origin;
+        assert!((o.x - 60.0).abs() < 1e-9 && o.y.abs() < 1e-9 && (o.z - 190.0).abs() < 1e-9, "the plane stands at the component's origin: {o:?}");
+    }
+
     /// In an assembly, an annotation on a sub-component's face is that component's, not the root's:
     /// it goes on that component's plane, takes that component's next datum letter and standard,
     /// and its editor sets that component's standard.

@@ -42,6 +42,11 @@ pub struct RouteAnchor {
     /// spans can slide. Read only where the route holds lengths.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slides: bool,
+    /// A flat cable's face normal at this anchor, in the component's own frame: it turns with
+    /// the part. Unit length. Read only on a route with a ribbon [`RouteSection`]
+    /// (`format/pending/route-ribbon-section.rs`). `None`: the ribbon's face is held elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Vec3>,
     /// The linked sources the anchor was made against: for every link that keeps a
     /// component the occurrence path places, the link's component and the source
     /// fingerprint as the document last read it. A link gone, a fingerprint changed, or a
@@ -103,6 +108,66 @@ pub struct CableRoute {
     /// no shape is solved for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<f64>>,
+    /// The cable's cross-section when it is not round: a flat cable's width and thickness
+    /// (`format/pending/route-ribbon-section.rs`). `None`: a round cable of [`Self::od`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<RouteSection>,
+    /// The installation the user accepted (`route.accept`): the cable's solved shape where the
+    /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
+    /// so a later solve follows the cable the user installed instead of starting cold — a fold
+    /// with two mirror shapes comes up on whichever side the solver lands. `None`: none was
+    /// accepted, or the route was edited past it (its anchors or lengths changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<AcceptedInstallation>,
+}
+
+/// A cable's cross-section that is not round.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RouteSection {
+    /// A flat cable (a ribbon, such as a flat flexible cable): `width` across its face and
+    /// `thickness` through it, in mm. It bends over its face; a bend in its own plane
+    /// (edgewise) is what `route.check` flags, and it twists between the anchors that hold its
+    /// face ([`RouteAnchor::normal`]).
+    Ribbon { width: f64, thickness: f64 },
+}
+
+/// The installation a route's user accepted, as it stood where it was accepted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedInstallation {
+    /// Each span's centreline, in world mm at the accepted pose: its length and its points,
+    /// one a segment end.
+    pub spans: Vec<AcceptedSpan>,
+    /// Each anchor's world point at the accepted pose, in route order: the record of where the
+    /// parts were placed when the user accepted the installation.
+    pub anchors: Vec<Vec3>,
+    /// Each anchor's world direction there, where it had one: the record of how the cable left
+    /// and arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<Option<Vec3>>,
+}
+
+/// One span of an accepted installation's centreline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedSpan {
+    /// The span's length, in mm.
+    pub length_mm: f64,
+    /// The span's points, one a segment end, in world mm at the accepted pose.
+    pub points: Vec<Vec3>,
+}
+
+impl AcceptedInstallation {
+    /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
+    /// `None` where a saved span's points do not make a centreline (two points a segment apart
+    /// coincide): the caller solves cold and says so.
+    pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
+        let spans = self
+            .spans
+            .iter()
+            .map(|span| solidcraft_feature_route::shape::SpanShape::from_points(span.length_mm, span.points.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        Some(solidcraft_feature_route::shape::Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    }
 }
 
 impl Document {
@@ -133,7 +198,9 @@ impl Document {
             // directly linked STEP file, which the Import feature keeps as its text — the
             // source file itself, which the fingerprint already pins.
             let (records_sha256, payload_is_file) = self.feature(source.feature).map_or((None, false), |feature| match &feature.kind {
-                crate::FeatureKind::Import { records: Some(records), .. } => (records.digest().ok().map(|digest| digest.sha256.clone()), false),
+                crate::FeatureKind::Import { records: Some(records), .. } => {
+                    (solidcraft_kernel::records_digest(records).ok().map(|digest| digest.sha256.clone()), false)
+                }
                 crate::FeatureKind::Import { records: None, step, .. } if !step.is_empty() && source.step_names.is_some() => (None, true),
                 _ => (None, false),
             });
@@ -160,7 +227,7 @@ impl Document {
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
         let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
         self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id } => route(self, id) != route(other, id),
+            crate::FeatureKind::CableBody { route: id, .. } => route(self, id) != route(other, id),
             _ => false,
         })
     }

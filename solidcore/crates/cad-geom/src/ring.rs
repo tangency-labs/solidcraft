@@ -126,15 +126,34 @@ impl Planar for [f64; 2] {
 }
 
 impl<P: Planar> Ring<P> {
-    /// The area the ring encloses, positive when it runs counter-clockwise.
+    /// The area the ring encloses, positive when it runs counter-clockwise. Summed about the
+    /// first point, so that a small ring far from the origin keeps its digits.
     pub fn signed_area(&self) -> f64 {
+        let Some((ox, oy)) = self.first().map(|o| o.xy()) else {
+            return 0.0;
+        };
         0.5 * self
             .edges()
             .map(|(a, b)| {
                 let ((ax, ay), (bx, by)) = (a.xy(), b.xy());
+                let (ax, ay, bx, by) = (ax - ox, ay - oy, bx - ox, by - oy);
                 ax * by - ay * bx
             })
             .sum::<f64>()
+    }
+
+    /// Nonzero containment: directed crossings of a ray from `p` along +x.
+    /// Unlike even-odd containment, an area covered twice in the same direction stays inside.
+    pub fn contains_nonzero(&self, p: P) -> bool {
+        let (px, py) = p.xy();
+        let mut winding = 0i64;
+        for (a, b) in self.edges() {
+            let ((ax, ay), (bx, by)) = (a.xy(), b.xy());
+            if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) {
+                winding += if by > ay { 1 } else { -1 };
+            }
+        }
+        winding != 0
     }
 
     /// Even-odd containment: whether a ray from `p` along +x crosses the ring an odd number of
@@ -157,7 +176,13 @@ impl Ring<Vec3> {
     /// its length the area it encloses when flat; `area_vector().dot(n)` is the area seen along
     /// the unit vector `n`, positive when the ring runs counter-clockwise about it.
     pub fn area_vector(&self) -> Vec3 {
-        self.edges().fold(Vec3::ZERO, |s, (a, b)| s + a.cross(*b)) * 0.5
+        // About the first point, as `signed_area`.
+        let Some(&o) = self.first() else {
+            return Vec3::ZERO;
+        };
+        self.edges()
+            .fold(Vec3::ZERO, |s, (a, b)| s + (*a - o).cross(*b - o))
+            * 0.5
     }
 }
 
@@ -211,6 +236,19 @@ impl<T, E: Ends> FromIterator<T> for Chain<T, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonzero_contains_keeps_twice_covered_regions() {
+        let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+        let twice: Ring<_> = square.into_iter().chain(square).collect();
+        assert!(!twice.contains([1.0, 1.0]));
+        assert!(twice.contains_nonzero([1.0, 1.0]));
+        assert!(!twice.contains_nonzero([3.0, 1.0]));
+        let reversed: Ring<_> = twice.iter().rev().copied().collect();
+        assert!(reversed.contains_nonzero([1.0, 1.0]));
+        let cancelled: Ring<_> = square.into_iter().chain(square.into_iter().rev()).collect();
+        assert!(!cancelled.contains_nonzero([1.0, 1.0]));
+    }
 
     #[test]
     fn a_ring_closes_and_a_path_does_not() {
@@ -272,5 +310,19 @@ mod tests {
             }
         );
         assert!(Path::<Vec2>::default().bounds().is_empty());
+    }
+
+    /// A small ring far from the origin keeps its area: the sums run about its first point.
+    #[test]
+    fn a_ring_far_from_the_origin_keeps_its_area() {
+        for far in [1e3, 1e5, 1e7] {
+            let corners = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)];
+            let square = Ring::from(corners.map(|(x, y)| Vec2::new(far + x, 0.7 * far + y)));
+            let area = square.signed_area();
+            assert!((area - 1e-4).abs() < 1e-10, "{far}: {area}");
+            let lifted = Ring::from(corners.map(|(x, y)| Vec3::new(far + x, 0.7 * far + y, far)));
+            let n = lifted.area_vector();
+            assert!(n.dist(Vec3::new(0.0, 0.0, 1e-4)) < 1e-10, "{far}: {n:?}");
+        }
     }
 }

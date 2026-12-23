@@ -2,6 +2,7 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -173,13 +174,13 @@ fn a_hole_on_a_curved_face_starts_on_the_exact_surface() {
     };
     let mut cases: Vec<(&str, Make, Vec3, Vec3)> = Vec::new();
     for a in [1.3, 4.0, 7.7, 33.0] {
-        let (c, s) = (deg(a).cos(), deg(a).sin());
+        let (c, s) = (deg(a).det_cos(), deg(a).det_sin());
         // Radial into the Ø40 cylinder at mid-height.
         cases.push(("cylinder", cylinder, Vec3::new(20.0 * c, 20.0 * s, 20.0), Vec3::new(-c, -s, 0.0)));
         // Radial (square to the cone's axis) into the cone at z = 10, where its radius is 10.
         cases.push(("cone", cone, Vec3::new(10.0 * c, 10.0 * s, 10.0), Vec3::new(-c, -s, 0.0)));
         // Towards the centre of the R20 sphere, 25° above its equator.
-        let (ce, se) = (deg(25.0).cos(), deg(25.0).sin());
+        let (ce, se) = (deg(25.0).det_cos(), deg(25.0).det_sin());
         let u = Vec3::new(ce * c, ce * s, se);
         cases.push(("sphere", sphere, u * 20.0, -u));
     }
@@ -215,7 +216,7 @@ fn holes_at_sketch_points_start_on_a_curved_faces_exact_surface() {
     let at: Vec<Vec3> = angles
         .iter()
         .enumerate()
-        .map(|(i, a)| Vec3::new(20.0 * a.to_radians().sin() * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 5.0 + 10.0 * i as f64))
+        .map(|(i, a)| Vec3::new(20.0 * a.to_radians().det_sin() * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 5.0 + 10.0 * i as f64))
         .collect();
     for (id, p) in ids.iter().zip(&at) {
         run(&mut s, "sketch.point", json!({"point": [p.x, p.z], "id": id}));
@@ -241,7 +242,7 @@ fn holes_at_sketch_points_start_on_a_curved_faces_exact_surface() {
 fn a_hole_placed_on_a_curved_faces_display_facet_starts_on_the_exact_surface() {
     for inside in [0.023_45, 0.02, 0.001] {
         for a in [1.3_f64, 33.0] {
-            let (c, sn) = (a.to_radians().cos(), a.to_radians().sin());
+            let (c, sn) = (a.to_radians().det_cos(), a.to_radians().det_sin());
             let u = Vec3::new(c, sn, 0.0);
             let placed = Vec3::new(0.0, 0.0, 20.0) + u * (20.0 - inside);
             let dir = u * -1.0;
@@ -305,7 +306,7 @@ fn an_oblique_axis_from_a_place_inside_a_curved_face_starts_on_the_exact_surface
 /// over its depth and the body is solid 2 mm below its bottom.
 #[test]
 fn a_hole_whose_axis_runs_along_its_face_starts_where_it_was_placed_silently() {
-    let (c, sn) = (33f64.to_radians().cos(), 33f64.to_radians().sin());
+    let (c, sn) = (33f64.to_radians().det_cos(), 33f64.to_radians().det_sin());
     let dir = Vec3::new(0.0, 0.0, -1.0);
     for z in [30.0, 40.0] {
         let placed = Vec3::new(20.0 * c, 20.0 * sn, z);
@@ -517,7 +518,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_circles() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "patterned circles");
@@ -580,7 +581,7 @@ fn a_hole_on_a_sketch_alone_drills_standalone_point_without_pattern_centre() {
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push(extra);
@@ -640,7 +641,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_hub_circle_at_pattern_centre() {
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push([cx, cy]);
@@ -699,7 +700,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_coordinate_pattern_centre(
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push([cx, cy]);
@@ -715,7 +716,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_pattern_centre() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
 
@@ -760,7 +761,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_bolt_circle_pattern_centre() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "construction bcd + bolts");
@@ -792,7 +793,7 @@ fn a_hole_on_a_sketch_alone_with_only_patterned_lines_errors() {
 fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_pattern_centres() {
     let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
     let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
-    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).det_powi(2) * height;
 
     // 1. Pattern centred on the auto-projected circular face's rim centre ("c1.center").
     {
@@ -848,7 +849,7 @@ fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_patter
 fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_drills_regular_ellipse_at_rim_centre() {
     let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
     let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
-    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).det_powi(2) * height;
 
     for (label, construction, expected_holes, centre_must_be_solid) in
         [("authored regular ellipse on c1.center", false, 5.0, false), ("construction ellipse on c1.center", true, 4.0, true)]
@@ -1216,10 +1217,10 @@ fn drilled_sketch_points_break_through_a_sloping_back_face() {
     assert!(result.error.is_none());
     // The cylindrical bore and cone, less the oblique conical cap outside x = z/4.
     let r = 2.5;
-    let k = 59f64.to_radians().tan();
+    let k = 59f64.to_radians().det_tan();
     let tip = r / k;
     let outside = 4.0 - (5.0 - tip);
-    let cap = pi() * k * k * outside.powi(3) / (3.0 * (1.0 - (k / 4.0).powi(2)).powf(1.5));
+    let cap = pi() * k * k * outside.det_powi(3) / (3.0 * (1.0 - (k / 4.0).det_powi(2)).det_powf(1.5));
     let expected = 2.0 * (pi() * r * r * (10.0 + tip / 3.0) - cap);
     let left = volume(&mut s);
     // The measured curved faces are tessellated; 0.05 mm³ is 0.013% of the removed material.
@@ -1365,7 +1366,7 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     assert!(solid_at(&s, 1.0, 29.0, 5.0));
     // Integrate the right width 30 - sqrt(400 - t²) and the left width
     // 10 - sqrt(400 - t²), with t = y - 10, then multiply by the plate thickness.
-    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).asin());
+    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).det_asin());
     let left_start = 300.0_f64.sqrt();
     let right_area = 30.0 * 30.0 - (circle_integral(20.0) - circle_integral(-10.0));
     let left_area = 10.0 * (20.0 - left_start) - (circle_integral(20.0) - circle_integral(left_start));
@@ -1679,7 +1680,7 @@ fn a_construction_point_is_not_a_hole_site_and_the_flag_is_saved() {
 #[test]
 fn a_counterbore_into_a_slanted_face_opens_the_whole_face() {
     let mut s = crate::session();
-    let rise = 60.0 * 40f64.to_radians().tan();
+    let rise = 60.0 * 40f64.to_radians().det_tan();
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, -rise], [60, -80], [0, -80]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1692,7 +1693,7 @@ fn a_counterbore_into_a_slanted_face_opens_the_whole_face() {
     // The axis enters the slanted face at z = rise / 2; the counterbore's floor is 20 above that.
     let entry = rise / 2.0;
     let floor = entry + 20.0;
-    let expected = std::f64::consts::PI * (11.0f64.powi(2) * 20.0 + 5.25f64.powi(2) * (80.0 - floor));
+    let expected = std::f64::consts::PI * (11.0f64.det_powi(2) * 20.0 + 5.25f64.det_powi(2) * (80.0 - floor));
     let cut = block - volume(&mut s);
     assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, the two cylinders from the face {expected} mm³");
     // Air on the low side of the counterbore and of the bore, just above the slanted face there.
@@ -1744,7 +1745,7 @@ fn a_position_hole_reports_how_far_it_moved_to_the_first_face() {
             }
         }
         // Either position cuts a radius-2 bore 3 mm deep from the plate top.
-        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     }
 }
 
@@ -1766,10 +1767,10 @@ fn a_hole_from_its_position_cuts_a_stepped_cylinder_and_survives_reopen_and_para
 
     // The wide step intersects only the rib, from z = 16 to z = 13. The wall is 3 mm from the
     // axis, so the radius-5 segment is a sector less a triangle with half-chord 4 mm.
-    let segment = 5.0_f64.powi(2) * (3.0_f64 / 5.0).acos() - 3.0 * 4.0;
+    let segment = 5.0_f64.det_powi(2) * (3.0_f64 / 5.0).det_acos() - 3.0 * 4.0;
     // The narrow bore misses the rib and cuts from z = 10 to z = 5 in the plate.
     let plate_and_rib = 40.0 * 40.0 * 10.0 + 17.0 * 40.0 * 10.0;
-    let expected = 3.0 * segment + pi() * 2.0_f64.powi(2) * 5.0;
+    let expected = 3.0 * segment + pi() * 2.0_f64.det_powi(2) * 5.0;
     let check = |s: &mut Session, removed: f64| {
         let got = plate_and_rib - volume(s);
         assert!((got - removed).abs() < 1e-3, "removed {got} mm³, expected {removed} mm³");
@@ -1783,7 +1784,7 @@ fn a_hole_from_its_position_cuts_a_stepped_cylinder_and_survives_reopen_and_para
     reopened.refresh();
     check(&mut reopened, expected);
     change(&mut reopened, "drill_depth", "13 mm");
-    check(&mut reopened, expected + pi() * 2.0_f64.powi(2) * 2.0);
+    check(&mut reopened, expected + pi() * 2.0_f64.det_powi(2) * 2.0);
 }
 
 #[test]
@@ -1819,7 +1820,7 @@ fn a_position_hole_reports_the_distance_when_its_named_face_moves() {
     let note = timeline["note"].as_str().expect("the snap distance is reported after the face moves");
     assert!(note.contains("6 mm") && note.contains("first face"), "{note}");
     // Following the face still places the radius-2 bore between z = 10 and z = 7.
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(!solid_at(&s, 20.0, 20.0, 8.0) && solid_at(&s, 20.0, 20.0, 6.0));
 }
 
@@ -1841,7 +1842,7 @@ fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_i
     // Edited inside the part, the start stays at z = 5 (a 5 mm bore down to the bottom) and the
     // feature says it is inside, as the failed creation above says.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 5.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 5.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
     // Edited beside the part, where the axis reaches no face, it stays there, cuts nothing and says so.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [60, 20, 16]}}));
@@ -1900,7 +1901,7 @@ fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
         let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": 0.3, "diameter": 4, "name": "H"}));
         let note = r["note"].as_str().unwrap_or_default();
         assert!(note.contains("9.5 mm") && note.contains("first face"), "far={far}: {r}");
-        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.powi(2) * 0.3);
+        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.det_powi(2) * 0.3);
         assert!(!said(&s, "H").contains("not on a face"), "far={far}: {}", said(&s, "H"));
     }
 }
@@ -1916,7 +1917,7 @@ fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
         "solid.hole",
         json!({"position": [20, 20, 5], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "from_position": true, "name": "H"}),
     );
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}: {r}", said(&s, "H"));
     // From the air it is silent: the start is where it was asked to be.
     let mut s = crate::session();
@@ -1992,7 +1993,7 @@ fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
         let plate = len * 40.0 * 20.0;
         change(&mut s, "h", "20 mm");
         assert!(said(&s, "H").contains("the hole's start is inside the body"), "len={len}: {}", said(&s, "H"));
-        exactly(plate - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        exactly(plate - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
         assert!(solid_at(&s, 20.0, 20.0, 17.0), "len={len}: material over the start stays");
         assert!(!solid_at(&s, 20.0, 20.0, 15.9) && !solid_at(&s, 20.0, 20.0, 13.1), "len={len}: the bore runs from z = 16");
         assert!(solid_at(&s, 20.0, 20.0, 12.9), "len={len}: the bore ends at z = 13");
@@ -2002,7 +2003,7 @@ fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
     snap_plate(&mut s);
     let r = run(&mut s, "solid.hole", snap_drill(json!([20, 20, 10.5]), json!(3)));
     assert!(r["note"].as_str().is_some_and(|n| n.contains("0.5 mm")), "{r}");
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
 }
 
 /// The same on a 20 m plate with a radius-1 rod joined along its top: the axis x = 101 only
@@ -2031,7 +2032,7 @@ fn a_free_start_inside_the_body_has_no_run_on() {
     run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(solid_at(&s, 20.0, 20.0, 5.000_1), "material just above the start stays");
     assert!(!solid_at(&s, 20.0, 20.0, 4.999_9), "the bore starts at the start");
 }
@@ -2094,8 +2095,8 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
     let one: f64 = (0..n)
         .map(|i| {
             let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-            let w = r * t.sin();
-            2.0 * r * t.cos() * ((ro * ro - w * w).sqrt() - (ri * ri - w * w).sqrt()) * r * t.cos() * step
+            let w = r * t.det_sin();
+            2.0 * r * t.det_cos() * ((ro * ro - w * w).sqrt() - (ri * ri - w * w).sqrt()) * r * t.det_cos() * step
         })
         .sum();
     let expected = std::f64::consts::PI * (ro * ro - ri * ri) * len - 2.0 * one;
@@ -2336,13 +2337,14 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 20.0, 20.0, 16.0));
 }
 
+#[cfg(feature = "solidcore")]
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
 fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
     let mut s = crate::session();
     let (a0, a1) = (-63.0_f64.to_radians(), -45.0_f64.to_radians());
     let (r_in, r_out) = (988.0_f64, 1000.0 + eps);
-    let pt = |r: f64, a: f64| [r * a.cos(), r * a.sin()];
+    let pt = |r: f64, a: f64| [r * a.det_cos(), r * a.det_sin()];
 
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -85.0, "name": "Sector"}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": pt(r_in, a0), "sweep": 18.0, "id": "inner"}));
@@ -2375,7 +2377,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     let base_vol = body_volume(&mut s, "SectorBody");
 
     let theta = -60.95_f64.to_radians();
-    let (c, sn) = (theta.cos(), theta.sin());
+    let (c, sn) = (theta.det_cos(), theta.det_sin());
     let x_dir = if inward_plane_normal { [sn, -c, 0.0] } else { [-sn, c, 0.0] };
     run(
         &mut s,
@@ -2406,6 +2408,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     (s, base_vol)
 }
 
+#[cfg(feature = "solidcore")]
 /// Countersunk holes sketched on a plane tangent to a cylindrical face succeed and preserve
 /// continuous removed volume when the cylinder protrudes past the sketch plane by sub-tolerance
 /// amounts (1e-9 .. 1e-6 mm) as well as below and above the tolerance band.
@@ -2446,6 +2449,7 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band(
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Flipping a countersunk hole sketched on a plane tangent to a cylindrical face (so it drills away
 /// from the cylinder into air) succeeds cleanly across the sub-tolerance band instead of failing in
 /// boolean radial-sector culling.
@@ -2496,8 +2500,8 @@ fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_on
             let expected: f64 = (0..n)
                 .map(|i| {
                     let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-                    let y = 2.0 * t.sin();
-                    2.0 * 2.0 * t.cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.cos() * step
+                    let y = 2.0 * t.det_sin();
+                    2.0 * 2.0 * t.det_cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.det_cos() * step
                 })
                 .sum();
             let removed = before - volume(&mut s);
@@ -2537,7 +2541,7 @@ fn an_axis_entering_a_thin_sheet_at_an_edge_moves_to_it_on_a_long_sheet_too() {
 /// 2 pi / 3 (8000 - 399^1.5) - 18 pi = 6.2439 mm^3.
 #[test]
 fn an_axis_through_a_spheres_pole_moves_to_the_pole() {
-    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.powf(1.5)) - 18.0 * pi();
+    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.det_powf(1.5)) - 18.0 * pi();
     for (x, z, moved) in [(0.0, 25.0, "Start moved 5 mm"), (0.0, 20.5, "Start moved 0.5 mm"), (1e-9, 25.0, "Start moved 5 mm")] {
         let mut s = crate::session();
         run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "S"}));
@@ -2625,7 +2629,7 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
 /// Every hole that is made starts on the exact surface and its bore ends 3 deep from there.
 #[test]
 fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
-    let (c25, s25) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    let (c25, s25) = (25f64.to_radians().det_cos(), 25f64.to_radians().det_sin());
     // (kind, the commands that make the solid, a point on the face, the unit direction square
     // into the material there, whether the face is convex towards the material there)
     let mut cases: Vec<(String, Vec<Value>, Vec3, Vec3, bool)> = Vec::new();
@@ -2743,7 +2747,7 @@ fn pocket_hole_removed(z0: f64, extra: Value) -> (f64, Value) {
 #[test]
 fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let from_position = pi() * r * r * 0.3 + tip;
     let (removed, reply) = pocket_hole_removed(0.0, json!({}));
     assert!((removed - from_position).abs() < 1e-6, "removed {removed}, expected {from_position}");
@@ -2754,7 +2758,7 @@ fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor(
 #[test]
 fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchanged() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let (removed, _) = pocket_hole_removed(0.0, json!({"from_position": true}));
     assert!((removed - (pi() * r * r * 0.3 + tip)).abs() < 1e-6, "{removed}");
     let (removed, _) = pocket_hole_removed(-2.0, json!({}));
@@ -2766,7 +2770,7 @@ fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchan
 #[test]
 fn a_hole_in_the_air_above_a_pockets_mouth_still_snaps_to_the_first_face() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let (removed, reply) = pocket_hole_removed(1.0, json!({}));
     assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
     let note = reply["note"].as_str().expect("the snap is reported");
@@ -2890,6 +2894,29 @@ fn an_air_start_snaps_to_the_entry_face_and_a_position_depth_ending_above_it_is_
     assert!(e.contains("references"), "{e}");
 }
 
+/// The note about a start that moved to the face names the distance in the design's length unit: 3 mm is 0.11811024 in
+/// in an inch design, which says no millimetres, and a millimetre design says 3 mm as before. Every reply that carries
+/// the note says it so: the hole command's, `timeline.inspect` of the hole and the hole's row in `document.inspect`.
+#[test]
+fn the_note_about_a_moved_start_names_its_distance_in_the_designs_unit() {
+    let notes = |units: &str| {
+        let mut s = crate::session();
+        s.doc_mut().units = units.into();
+        run(&mut s, "solid.box", json!({"length": "20 mm", "width": "20 mm", "height": "10 mm", "name": "Plate"}));
+        let off_face = json!({"position": ["10 mm", "10 mm", "13 mm"], "direction": [0, 0, -1], "diameter": "4 mm", "depth": "5 mm", "name": "Hole"});
+        let text = |v: &serde_json::Value| v["note"].as_str().unwrap_or_default().to_string();
+        let reply = text(&run(&mut s, "solid.hole", off_face));
+        let inspected = text(&run(&mut s, "timeline.inspect", json!({"feature": "Hole"})));
+        let document = run(&mut s, "document.inspect", json!({}));
+        let row = document["timeline"].as_array().and_then(|rows| rows.iter().find(|r| r["name"] == "Hole")).map(text).unwrap_or_default();
+        [reply, inspected, row]
+    };
+    let in_mm = "Start moved 3 mm to the first face along the axis.".to_string();
+    let in_inches = "Start moved 0.11811024 in to the first face along the axis.".to_string();
+    assert_eq!(notes("mm"), [in_mm.clone(), in_mm.clone(), in_mm]);
+    assert_eq!(notes("in"), [in_inches.clone(), in_inches.clone(), in_inches]);
+}
+
 /// Editing a hole measured from its position, the Hole window sends back the entry it shows as
 /// the position: the hole keeps its position and so its depth (#21556).
 #[test]
@@ -2940,9 +2967,9 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     let v: f64 = (0..n)
         .map(|i| {
             let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-            let x = r * t.sin();
+            let x = r * t.det_sin();
             let wall = (ro * ro - x * x).sqrt() - (ri * ri - x * x).sqrt();
-            2.0 * r * t.cos() * wall * r * t.cos() * step
+            2.0 * r * t.det_cos() * wall * r * t.det_cos() * step
         })
         .sum();
     // The 118 deg tip cone has height h = 1.5/tan(59 deg) and volume π·1.5²·h/3. That cone
@@ -2958,7 +2985,7 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     for seam in [0.0_f64, 1.0, 30.0, 120.0, 200.0] {
         let mut s = crate::session();
         let rad = seam.to_radians();
-        let (c, sn) = (rad.cos(), rad.sin());
+        let (c, sn) = (rad.det_cos(), rad.det_sin());
         run(
             &mut s,
             "sketch.create",
@@ -3203,21 +3230,20 @@ fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_on
     }
 }
 
-/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
-/// in a 5 mm hole is refused, never skipped.
+/// Where material is removed, the thread is never skipped: 50 mm of thread in a 5 mm hole threads
+/// the whole wall and says so (#30844).
 #[test]
-fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+fn a_tapped_hole_that_removes_material_threads_its_whole_wall_when_the_thread_runs_past_it() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
-    let refused = s
-        .execute(
-            "solid.hole",
-            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
-        )
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    assert!(refused.contains("thread depth"), "{refused}");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+    );
+    let warning = said(&s, "Hole");
+    assert!(warning.contains("thread depth 50 mm is longer than the") && warning.contains("threaded along the whole wall"), "{warning}");
+    assert_eq!(s.model.state().threads.len(), 1);
 }
 
 /// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
@@ -3358,7 +3384,7 @@ fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
 fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
     let theta = 35.0_f64.to_radians();
     let (r_cyl, h_cyl) = (20.0_f64, 40.0_f64);
-    let entry = Vec3::new(r_cyl * theta.cos(), r_cyl * theta.sin(), 20.0);
+    let entry = Vec3::new(r_cyl * theta.det_cos(), r_cyl * theta.det_sin(), 20.0);
 
     // 1. Oblique counterbore: exact volume and air on the high (-Y) side of the rim.
     let mut s = crate::session();
@@ -3387,7 +3413,7 @@ fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
         .map(|i| {
             let dy = -7.0 + (i as f64 + 0.5) * dy_step;
             let chord_z = 2.0 * (49.0 - dy * dy).sqrt();
-            let x_surf = (r_cyl * r_cyl - (entry.y + dy).powi(2)).sqrt();
+            let x_surf = (r_cyl * r_cyl - (entry.y + dy).det_powi(2)).sqrt();
             chord_z * (x_surf - floor_x) * dy_step
         })
         .sum();
@@ -3517,7 +3543,7 @@ fn holes_into_concave_inside_fillet_open_mouth_lips() {
     assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
     for deg in [15.0_f64, 75.0] {
         let a = deg.to_radians();
-        assert!(!solid_at(&s, 20.0 - 5.2 * a.sin(), 20.0, 15.0 - 5.2 * a.cos()), "fillet lip at {deg}° remained");
+        assert!(!solid_at(&s, 20.0 - 5.2 * a.det_sin(), 20.0, 15.0 - 5.2 * a.det_cos()), "fillet lip at {deg}° remained");
     }
     assert!(solid_at(&s, 10.0, 20.0, 5.0));
 
@@ -3529,7 +3555,7 @@ fn holes_into_concave_inside_fillet_open_mouth_lips() {
         &mut s,
         "solid.hole",
         json!({
-            "position": [20.0 - 5.0 * a30.sin(), 20.0, 15.0 - 5.0 * a30.cos()],
+            "position": [20.0 - 5.0 * a30.det_sin(), 20.0, 15.0 - 5.0 * a30.det_cos()],
             "direction": [0, 0, -1],
             "diameter": 4,
             "depth": 8,
@@ -3577,7 +3603,7 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
         &mut s,
         "solid.hole",
         json!({
-            "position": [5.0 - 5.0 * a30.sin(), 0.0, 20.0 - 5.0 * a30.cos()],
+            "position": [5.0 - 5.0 * a30.det_sin(), 0.0, 20.0 - 5.0 * a30.det_cos()],
             "direction": [0, 0, -1],
             "diameter": 4,
             "depth": 8,
@@ -3693,4 +3719,87 @@ fn an_edit_naming_no_direction_keeps_the_stored_one_only_for_a_saved_hole() {
     let e = now.execute("timeline.redefine", &json!({"feature": "Hole", "command": "solid.hole", "params": params})).unwrap_err().to_string();
     assert!(e.contains("is not on a face of a body"), "{e}");
     assert!((volume(&mut now) - BOX_VOLUME).abs() < 1e-6, "the refused edit changed the hole");
+}
+
+/// A tapped hole's bare `diameter` is in the design's unit, as the hole keeps it: in an inch
+/// design 0.1965 in (4.99 mm) is a drill an M6 thread takes, where the check read 0.1965 mm and
+/// refused it as smaller than the thread's minor diameter.
+#[test]
+fn a_tapped_holes_bare_drill_is_checked_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 0.8, "diameter": 0.1965}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    // A 4.99 mm drill 0.8 in (20.32 mm) deep removes more than a 4.9 mm cylinder that deep.
+    let removed = before - volume(&mut s);
+    assert!(removed > std::f64::consts::PI * 2.45 * 2.45 * 20.32, "removed {removed} mm³");
+}
+
+/// A pick on the display facets of an inside curved face (a bore) lies slightly in the air on the
+/// open side of the exact surface; within the 0.025 mm curved-face band it is accepted without an
+/// explicit `direction`, moves onto the exact bore face, and reports how far it moved, while a
+/// point further into the air (or in the air beside a flat or convex face) is still refused.
+#[test]
+fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Base", "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"height": 60, "diameter": 40, "base": [50, 0, 40], "axis": "Y", "operation": "cut", "targets": ["Base"]}));
+    let before = volume(&mut s);
+    // 0.02 mm off the Ø40 bore on the open side (issue #32415 repro): accepted and drilled.
+    let bore_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.99, 30, 22.696812], "tip_angle": "118 deg", "name": "BoreHole",
+    });
+    let reply = run(&mut s, "solid.hole", bore_hole);
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{reply}");
+    assert_eq!(said(&s, "BoreHole"), "");
+    assert!(before - volume(&mut s) > 250.0, "expected Ø6 x 12 mm drilled hole to remove material");
+    // 0.5 mm into the air inside the same bore is past CURVED_FACE_BAND and remains refused.
+    let far_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.75, 30, 23.1125], "tip_angle": "118 deg",
+    });
+    let far = s.execute("solid.hole", &far_hole).unwrap_err().to_string();
+    assert!(far.contains("is not on a face of a body"), "{far}");
+    // 0.02 mm in the air outside a convex cylinder (whose chords lie inside the material) remains refused.
+    let mut convex = crate::session();
+    run(&mut convex, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
+    let out = convex
+        .execute("solid.hole", &json!({"type": "drilled", "diameter": "6 mm", "depth": "8 mm", "position": [20.02, 0, 20]}))
+        .unwrap_err()
+        .to_string();
+    assert!(out.contains("is not on a face of a body"), "{out}");
+}
+
+/// A hole typed onto a partial revolve's round wall drills along the wall's normal, also where the
+/// point lies in the plane of the revolve's end face. A turn of 270 deg ends in the plane x = 0, and
+/// (0, 2, 5) is the middle of the outer wall there; a turn of 300 deg ends in the plane at 300 deg,
+/// which holds the wall's point at 120 deg. The point was taken for "on that flat face", and the hole
+/// drilled sideways along its normal and cut half what it cuts anywhere else on the wall.
+#[test]
+fn a_hole_typed_where_a_partial_revolves_wall_meets_its_end_planes_drills_into_the_wall() {
+    let removed = |angle: &str, at: [f64; 3], direction: Option<[f64; 3]>| -> f64 {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [5, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": angle, "operation": "new", "body_name": "Ring"}));
+        let before = volume(&mut s);
+        let mut hole = json!({"position": at, "diameter": 1.2, "depth": 1, "name": "Hole"});
+        if let Some(d) = direction {
+            hole["direction"] = json!(d);
+        }
+        run(&mut s, "solid.hole", hole);
+        before - volume(&mut s)
+    };
+    for (angle, deg) in [("270 deg", 90.0_f64), ("300 deg", 120.0)] {
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
+        let at = [5.0 * c, 2.0, 5.0 * sn];
+        let into_wall = removed(angle, at, Some([-c, 0.0, -sn]));
+        let typed = removed(angle, at, None);
+        assert!(into_wall > 1.1, "{angle}: the reference hole removes {into_wall} mm3");
+        assert!((typed - into_wall).abs() < 1e-6, "{angle}: a hole typed at {at:?} removes {typed} mm3, along the wall's normal {into_wall} mm3");
+    }
 }

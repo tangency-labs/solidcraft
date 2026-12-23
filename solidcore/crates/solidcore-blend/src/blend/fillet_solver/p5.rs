@@ -41,6 +41,7 @@ mod recovery;
 
 #[path = "p5/end_sections_fit.rs"]
 mod end_sections_fit;
+pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
 mod rails_fit;
@@ -93,6 +94,12 @@ pub trait RailClassificationContext {
     /// (`FilletSession::set_concave_overflow_trim`); on everywhere else.
     fn trims_concave_overflow(&self) -> bool {
         true
+    }
+    /// Not upstream: whether a round whose rail crosses a gap in its face, out over the edge past
+    /// the side edge at an end and back over it, runs on past the gap instead of ending there
+    /// (`FilletSession::set_run_on_past_gaps`); off everywhere else.
+    fn runs_on_past_gaps(&self) -> bool {
+        false
     }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
@@ -389,6 +396,52 @@ impl FilletSolver {
                     adjusted_corners,
                     ownership,
                 )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Not upstream: the pieces of the solver's planned end, after its trace
+    /// (`Recovery::apply_end_plan`). A plan is held by its body vertex: the solver's
+    /// edge use is turned between the plan and the corner topology, and from there on the
+    /// rails run from the solver's vertex 0 to its vertex 1.
+    ///
+    /// # Errors
+    /// Those of the pieces' construction; a defect for a plan at neither vertex of the solver.
+    pub fn apply_end_plans_with_ops(
+        solver: &mut dyn FilletSolverOps,
+        k: &Kernel,
+        target: &mut Brep,
+        fillets: &mut FilletBrep,
+        context: &mut impl RailClassificationContext,
+        ownership: &mut impl RolloverOwnership,
+    ) -> Result<()> {
+        for slot in 0..2 {
+            let Some(plan) = solver.solver().end_plans.get(slot).cloned().flatten() else {
+                continue;
+            };
+            let end = usize::from(solver.solver().vertex(target, 1)? == Some(plan.at));
+            if solver.solver().vertex(target, end)? != Some(plan.at) {
+                return Err(SolidError::blend_null_defect(
+                    OP,
+                    "a planned end is at neither vertex of its solver's edge",
+                ));
+            }
+            // the plan is an End's: its last piece ends at Q and R, a radius past the bound
+            let Some(last) = recovery::planned::LastPieceEnd::of_end(solver.solver(), &plan)?
+            else {
+                continue;
+            };
+            context.with_split_corners(&mut |corners| {
+                recovery::Recovery {
+                    solver,
+                    k,
+                    target,
+                    fillets,
+                    corners,
+                    ownership,
+                }
+                .apply_end_plan(end, &plan, &last)
             })?;
         }
         Ok(())

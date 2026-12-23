@@ -103,6 +103,15 @@
 //!   (`sm_SetXSectEdgeThroughPoint`), and kept only when certified to put the end within
 //!   half the vertex tolerance without pushing another valid end out; otherwise, and for a
 //!   curve kind neither edit applies to, the edge stays as upstream leaves it.
+//! - **A source point on a seam stays on it.** A vertex definition held by a seam edge of
+//!   one object has its position on that seam (`resolve_vertex_definition`). Its merge into
+//!   the other object ([`PointClassification::merge_into_brep`], told by
+//!   [`PointClassification::set_src_on_seam`]) keeps a vertex it makes by splitting an edge
+//!   at that position and grows its tolerance over the gap to the split point, where
+//!   upstream puts the vertex between the two. A vertex the object already had is merged as
+//!   upstream merges it. An existing spline edge on a sphere that a second body shares is split
+//!   about 1e-8 from the seam point, and the vertex between them was up to that far beside
+//!   the seam: the face's seam test refused it as an edge near the seam (test 36).
 //! - **Mutable topology.** [`BrepMerge`] supplies an arena, resolved target,
 //!   handle mapping and notification environment for [`PointClassification::merge_into_brep`],
 //!   and [`CombineBrep`] the arena and notifications
@@ -531,6 +540,9 @@ pub struct PointClassification<O> {
     sss_point_flag: bool,
     /// `m_vSSSPoint`.
     sss_point: Point3,
+    /// Not upstream: the source point lies on a seam edge of the other object of its
+    /// vertex definition ([`Self::set_src_on_seam`]).
+    src_on_seam: bool,
 }
 
 /// A regular chart marker together with the complete material trim that it marks.
@@ -664,6 +676,7 @@ impl<O: ClassObject> PointClassification<O> {
             pre_snap_param: self.pre_snap_param,
             sss_point_flag: self.sss_point_flag,
             sss_point: self.sss_point,
+            src_on_seam: self.src_on_seam,
         })
     }
 
@@ -687,6 +700,7 @@ impl<O: ClassObject> PointClassification<O> {
             pre_snap_param: BIG_DOUBLE,
             sss_point_flag: false,
             sss_point: Point3::new(0.0, 0.0, 0.0),
+            src_on_seam: false,
         }
     }
 
@@ -710,6 +724,7 @@ impl<O: ClassObject> PointClassification<O> {
         self.pre_snap_param = BIG_DOUBLE;
         self.sss_point_flag = false;
         self.sss_point = Point3::new(0.0, 0.0, 0.0);
+        self.src_on_seam = false;
     }
 
     /// Copies everything from `other` except the surf/surf/surf point
@@ -1183,6 +1198,16 @@ impl<O: ClassObject> PointClassification<O> {
     pub fn set_sss_point(&mut self, sss_point: Point3) {
         self.sss_point_flag = true;
         self.sss_point = sss_point;
+    }
+
+    /// Not upstream: says whether the source point of the next [`Self::merge_into_brep`]
+    /// lies on a seam edge of the other object of the classification's vertex definition.
+    /// The vertex definition's imprint sets it for the merge into the object that does not
+    /// carry the seam and clears it afterwards
+    /// (`ProtoTopologyManager::imprint_vertex_definition`); the merge then keeps a vertex it
+    /// makes at the source point. An existing vertex is merged as without it.
+    pub fn set_src_on_seam(&mut self, src_on_seam: bool) {
+        self.src_on_seam = src_on_seam;
     }
 
     /// The zone tolerance of what was classified (`GetTolerance`, the obsolete name of
@@ -1882,7 +1907,8 @@ impl<O: ClassObject> PointClassification<O> {
                 ))
             }
         };
-        let _initial_point = b.vertex(vertex_id)?.point;
+        let initial_point = b.vertex(vertex_id)?.point;
+        let on_pole = !vertex::poles_at(k, b, vertex_id, initial_point)?.is_empty();
         self.set_class_object(
             PointClassType::Vertex,
             Some(handle(EntityRef::Vertex(vertex_id))),
@@ -1900,19 +1926,55 @@ impl<O: ClassObject> PointClassification<O> {
                 &|vu| (env.key_of)(EntityRef::Vertexuse(vu)),
             )
         };
-        if self.sss_point_flag {
+        if self.sss_point_flag && !on_pole {
             set_point(b, env, self.sss_point)?;
         }
         let point = b.vertex(vertex_id)?.point;
-        let merged = merge_vertex_neighborhood(
-            src_point,
-            self.src_zone_tol_3d(),
-            point,
-            vertex::tolerance(b, vertex_id)?,
-            point.scaled_zero(),
-        );
+        let v_tol = vertex::tolerance(b, vertex_id)?;
+        let merged = if on_pole {
+            // Not upstream (#29959): keep a pole vertex on its surface pole instead of
+            // shifting it to the neighbourhood midpoint (which exposes an unedged seam
+            // stub and fails `SmFace::Test #31`), growing its tolerance to cover the
+            // merged neighbourhood around the pole.
+            let gap = point.distance(src_point);
+            let mut cover = max2(v_tol, self.src_zone_tol_3d() + gap);
+            if self.sss_point_flag {
+                cover = max2(cover, point.distance(self.sss_point));
+            }
+            MergedVertex {
+                position: point,
+                zone_tol_3d: cover,
+                exact: gap < point.scaled_zero(),
+            }
+        } else if self.src_on_seam && !matches!(target, EntityRef::Vertex(_)) {
+            // Not upstream: the source point is the vertex definition's position, which its
+            // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
+            // merge made (an edge's split point) stays there and its tolerance grows to
+            // cover the neighbourhood of the split point. The neighbourhood midpoint would
+            // leave the seam by half the gap's part across it, and the vertex of the result
+            // would be a near miss of the seam (`SmFace::Test #36`) once that part reaches
+            // 1e-9. A vertex the object already had is merged as upstream merges it: it
+            // ends edges at its own point and keeps its place when its tolerance covers the
+            // source point.
+            let gap = point.distance(src_point);
+            MergedVertex {
+                position: src_point,
+                zone_tol_3d: max2(self.src_zone_tol_3d(), v_tol + gap),
+                exact: gap < point.scaled_zero(),
+            }
+        } else {
+            merge_vertex_neighborhood(
+                src_point,
+                self.src_zone_tol_3d(),
+                point,
+                v_tol,
+                point.scaled_zero(),
+            )
+        };
         vertex::set_exact(b, vertex_id, merged.exact)?;
-        set_point(b, env, merged.position)?;
+        if !on_pole {
+            set_point(b, env, merged.position)?;
+        }
         vertex::set_tolerance(b, vertex_id, merged.zone_tol_3d, true, true)?;
         // Not upstream (#21340): the merged neighbourhood is a ball of radius
         // `zone_tol_3d` around the merged position, and it holds the edge ends at the old

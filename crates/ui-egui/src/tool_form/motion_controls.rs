@@ -1,8 +1,8 @@
 //! Shared rendering for time series, keyframes and playback controls.
 use crate::ui_kit::BackingTooltipExt as _;
-use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use solidcraft_panel_layout::form::Transport;
+use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::form::Transport;
 
 fn short(v: f64) -> String {
     let a = v.abs();
@@ -110,12 +110,19 @@ pub(super) fn key_strip(ui: &mut egui::Ui, keys: &[u32], total: u32, now: u32, t
     let p = ui.painter();
     p.rect_filled(r, t.radius_sm.saturating_sub(1), t.field);
     let x = |s: u32| r.left() + 6.0 + (r.width() - 12.0) * s as f32 / total.max(1) as f32;
-    // Keys joined by a line (the motion between them).
-    let pts: Vec<Pos2> = keys.iter().map(|s| pos2(x(*s), r.center().y)).collect();
-    if pts.len() > 1 {
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, t.accent.gamma_multiply(0.6))));
+    // Keys joined by a line (the motion between them): one straight line from the first to the last.
+    let (first, last) = (keys.iter().min(), keys.iter().max());
+    if let (Some(a), Some(b)) = (first, last)
+        && a != b
+    {
+        p.line_segment([pos2(x(*a), r.center().y), pos2(x(*b), r.center().y)], Stroke::new(1.5, t.accent.gamma_multiply(0.6)));
     }
-    for q in pts {
+    // One diamond per pixel column: a study keyed at every step has several keys to a pixel, and
+    // drew thousands of diamonds over each other at every frame while it played.
+    let mut columns: Vec<i32> = keys.iter().map(|s| x(*s).round() as i32).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    for q in columns.into_iter().map(|c| pos2(c as f32, r.center().y)) {
         p.add(egui::Shape::convex_polygon(
             vec![q + vec2(0.0, -5.0), q + vec2(5.0, 0.0), q + vec2(0.0, 5.0), q + vec2(-5.0, 0.0)],
             t.accent,

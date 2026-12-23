@@ -179,6 +179,19 @@ fn takes_drawing_line_type(id: &str) -> bool {
         )
 }
 
+/// Offset and Blend Curve make curves from curves already there. In Construction mode they make
+/// construction curves, as the drawing tools do (#29333): the command is asked for them, so they
+/// are made in its own undo step. Centerline and Infinite are line types for lines drawn, so they
+/// leave these commands alone. A caller's own `construction` is kept.
+pub fn construction_policy(app: &SolveApp, id: &str, params: &mut Value) {
+    if matches!(id, "sketch.offset" | "sketch.blend_curve")
+        && mode(app) == 1
+        && let Some(params) = params.as_object_mut()
+    {
+        params.entry("construction").or_insert(json!(true));
+    }
+}
+
 /// Curves a drawing command just made take the drawing line type.
 pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
@@ -218,7 +231,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     };
     let rest: Vec<String> = curves.iter().filter(|c| !lines.contains(c)).cloned().collect();
     // Part of the drawing's own undo step.
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     if !lines.is_empty() {
         let line_type = if m == 3 { "sketch.infinite" } else { "sketch.centerline" };
         let _ = app.session.execute(line_type, &json!({ "curves": lines, "value": true }));
@@ -226,7 +239,19 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
     }
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
+}
+
+/// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
+/// that made it.
+pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
+    if !app.preferences.sketch_grid_hidden || !matches!(id, "sketch.create" | "sketch.create3d") {
+        return;
+    }
+    let Some(sketch) = app.session.active_sketch else { return };
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+    let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
+    start.join(&mut app.session.undo);
 }
 
 /// Selected curves of the active sketch.
@@ -484,7 +509,12 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
-        return if image_tool(app) { image_tool_presentation(app) } else { crate::assemble_snap::presentation(app) };
+        return if image_tool(app) {
+            image_tool_presentation(app)
+        } else {
+            // An environment's card (Form, Assemble).
+            crate::environment::card_presentation(app)
+        };
     }
     if crate::brush_3d::active(app) {
         return Some(crate::panel_runtime::PanelPresentation {
@@ -517,14 +547,46 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     })
 }
 
+/// Only offer individual geometric constraints. Delete expands a shared midpoint glyph,
+/// and removing a pattern relation breaks the whole pattern. Dimensions own parameters.
+fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> {
+    use solidcraft_engine::sketch::ConstraintKind::Midpoint;
+    use std::collections::HashSet;
+
+    if ss.report.redundant.is_empty() || !ss.report.shown_ok() || !ss.report.keeps_orientation() {
+        return Vec::new();
+    }
+    let sk = &ss.sketch;
+    let mut eligible: HashSet<_> = ss.report.redundant.iter().map(String::as_str).collect();
+    for id in sk.groups.iter().flat_map(|g| &g.held).chain(sk.patterns.iter().flat_map(|p| &p.instances).flat_map(|i| &i.constraints)) {
+        eligible.remove(id.as_str());
+    }
+    let mut midpoints = HashSet::new();
+    let mut shared = HashSet::new();
+    for c in &sk.constraints {
+        if !c.driven
+            && let Midpoint { p, .. } = c.kind
+            && !midpoints.insert(p)
+        {
+            shared.insert(p);
+        }
+    }
+    sk.constraints
+        .iter()
+        .filter(|c| eligible.contains(c.id.as_str()) && !c.driven && !c.kind.is_dimension())
+        .filter(|c| !matches!(c.kind, Midpoint { p, .. } if shared.contains(&p)))
+        .map(|c| Sel::SketchConstraint { id: c.id.clone() })
+        .collect()
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
-        } else if crate::assemble_snap::bar_shown(app) {
-            crate::assemble_snap::bar(app, ui);
+        } else {
+            crate::environment::show_card(app, ui);
         }
         return;
     }
@@ -544,7 +606,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         return;
     }
-    let (opts, remaining, solved, total, geometry, open_ends, untied_ends) = {
+    let (opts, remaining, solved, total, geometry, open_ends, untied_ends, redundant) = {
         let Some(active) = app.session.active_sketch else { return };
         let st = crate::open_meshing::session_world(&app.session);
         let Some(ss) = st.sketch(active) else { return };
@@ -556,6 +618,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
+            if app.tool.is_none() && app.dialog.is_none() && !ss.sketch.view.hide_constraints { redundant_constraints(ss) } else { Vec::new() },
         )
     };
     let is_fully_constrained = remaining == 0 && solved && geometry;
@@ -594,6 +657,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
+    // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
+    let picks_inside = app.preferences.sketch_picks_inside_only;
+    let mut picks_inside_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -606,6 +672,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cancel = false;
     let mut slice_changed = false;
     let mut tie = false;
+    let mut select_redundant = false;
     let mut start = None;
     // A group open for editing its contents: its name, and Close Group.
     let open_group = crate::sketch_group_tree::open_group(app);
@@ -621,6 +688,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
+    // Automatic placement of new dimension values (#29994): the first row under More, with or
+    // without the Dimension tool, so it never moves and can be set before the tool starts.
+    let dim_auto = crate::dim_view::auto_place();
+    let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -651,6 +722,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
         None => selected_types,
     };
+    let mut plane_hovered = false;
+    let mut plane_clicked = false;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -673,6 +746,26 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
+        if !redundant.is_empty() {
+            let label = tr!("sketch.select_redundant", count = &redundant.len().to_string());
+            let button = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal).backing_on_hover_text(tr!("sketch.select_redundant_tip"));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
+            select_redundant = button.clicked();
+        }
+        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+            && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
+        {
+            let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
+            let button = crate::ui_kit::row(ui, tr!("ui.viewport_status_section_plane"), |ui| {
+                crate::ui_kit::button(ui, &value, crate::ui_kit::Button::Ghost)
+                    .backing_on_hover_text(tr!("sketch_panel.change_plane_tip", plane = &value))
+            });
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_target("sketch_palette:plane", button.rect.intersect(ui.clip_rect()));
+            plane_hovered = button.hovered();
+            plane_clicked = button.clicked();
+        }
         if open_ends > 0 {
             let text = tr!("sketch.open_ends", count = &open_ends.to_string());
             ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
@@ -772,7 +865,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
                 let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
-                crate::ui_kit::IconSegment { key, icon, tip }
+                crate::ui_kit::IconSegment { key, icon, tip, enabled: true }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
             if crate::ui_kit::segmented_icons(ui, &mut selected, &segments, &row_types) {
@@ -807,13 +900,36 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some((choice, _)) = orientation_row {
             chosen_dim_orientation = choice;
         }
-        crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
+        let dim_controls = orientation_row.map(|(_, area)| area);
+        let mut auto_row = None;
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
+        let fold_top = ui.next_widget_position().y;
+        let mut content_top = None;
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
+            let top = ui.next_widget_position().y;
+            content_top = Some(top);
+            dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_auto_place",
+                tr!("ui.palette_dimension_auto_place"),
+                dim_auto,
+                tr!("ui.palette_dimension_auto_place_tip"),
+            );
+            // A click on it leaves a value being typed open, as the orientation row does.
+            // only its visible part: the palette scrolls, and a row scrolled out of view must not
+            // take canvas clicks below a short palette (#29994 review)
+            auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
+            picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "picks_inside_sketch",
+                tr!("ui.palette_picks_inside_sketch"),
+                picks_inside,
+                tr!("ui.palette_picks_inside_sketch_tip"),
+            );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -841,6 +957,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         section_alias("sketch_palette:options_fold", more);
+        // More's own header, folded or open: the click that opens it leaves a value being typed
+        // open too, so Automatic placement under it is reached with the value kept (#29994
+        // review). Its width is the palette's rows' (`min_rect`), not the window's, and only its
+        // visible part counts: a header scrolled below a short palette takes no canvas click.
+        // A part wholly out of view is no rect at all, so it adds nothing to the union.
+        let fold_bottom = content_top.unwrap_or_else(|| ui.min_rect().bottom());
+        let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom).intersect(ui.clip_rect());
+        // Each row is kept on its own, never their union: the union would also cover the rows
+        // between them (Construction mode), where a value being typed must not stay open.
+        crate::dim_view::set_palette_orientation_rects(
+            dim_controls.filter(|r| r.is_positive()),
+            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+        );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
         // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions
@@ -888,14 +1017,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::Panel::pinned_footer(ui, "shared_sketch_palette_footer", 2, draw_footer).response.rect.height()
         };
         let top = ui.cursor().top();
-        let t = Tokens::get();
-        let body_inset = egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8);
+        let body_inset = body_inset();
         let options = egui::ScrollArea::vertical()
             .id_salt("sc_palette_options")
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| egui::Frame::NONE.inner_margin(body_inset).show(ui, draw_body));
         crate::scenario::publish_rect("sketch_palette:options", options.inner_rect);
+        crate::scenario::publish_count("sketch_palette:options:scroll_y", f64::from(options.state.clamped_offset().y));
+        crate::scenario::publish_count("sketch_palette:options:content_height", f64::from(options.content_size.y));
         crate::panel_runtime::report_content_extent(ui, top, options.content_size.y + footer_height, false);
     });
     if set.is_none() && slice_changed {
@@ -911,14 +1041,30 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
     }
+    if let Some(sketch) = app.session.active_sketch {
+        let owner = (app.session.uid, sketch);
+        let hover = plane_hovered.then_some(owner);
+        if app.hovered_sketch_plane != hover {
+            app.hovered_sketch_plane = hover;
+            ctx.request_repaint();
+        }
+        if change_plane_confirmed(&ctx, owner, plane_clicked) {
+            app.leave_sketch("sketch.finish", Some(owner));
+            return;
+        }
+    }
     if let Some(choice) = chosen_open_view {
         app.ui.sketch_open_view = choice;
     }
     if let Some((key, on)) = set {
+        let grid = key == "grid";
         let mut params = serde_json::Map::new();
         params.insert(key, Value::Bool(on));
-        if let Err(error) = app.run("sketch.options", Value::Object(params)) {
-            app.set_status(error, true);
+        match app.run("sketch.options", Value::Object(params)) {
+            // Kept for the next new sketch (#28838).
+            Ok(_) if grid => app.preferences.sketch_grid_hidden = !on,
+            Ok(_) => {}
+            Err(error) => app.set_status(error, true),
         }
     }
     // With a construction line tool running, the Construction mode box switches the tool's
@@ -953,6 +1099,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
+    if picks_inside_clicked {
+        app.preferences.sketch_picks_inside_only = !picks_inside;
+    }
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
@@ -967,6 +1116,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         app.ui.spline_degree = degree_text;
     }
+    if dim_auto_clicked {
+        crate::dim_view::set_auto_place(!dim_auto);
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);
         crate::dim_view::restore_edit_focus(&ctx);
@@ -979,6 +1132,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if tie && let Err(error) = app.run("sketch.loose_ends.tie", json!({})) {
         app.set_status(error, true);
+    }
+    if select_redundant {
+        match app.run("select.set", json!({ "items": redundant })) {
+            Ok(_) => {
+                // Delete also acts on picks outside the session selection.
+                crate::sketch3d::pick(app, None);
+                crate::model_notes::select(app, None);
+                app.tree.picked_components.clear();
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_timeline_groups.clear();
+            }
+            Err(error) => app.set_status(error, true),
+        }
     }
     if close_group && let Some((_, group)) = &open_group {
         crate::sketch_group_tree::close_contents(app, group);
@@ -1000,9 +1168,32 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Choosing a new support needs the model picker. Make finishing the current edit explicit
+/// and let the normal Redefine Sketch Plane panel preview the change before applying it.
+fn change_plane_confirmed(ctx: &egui::Context, owner: (u64, u64), clicked: bool) -> bool {
+    use crate::ui_kit::{Action, Confirm};
+    let id = egui::Id::unique(("sketch_palette_plane", owner));
+    if !clicked && !ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false)) {
+        return false;
+    }
+    let (closed, action) =
+        Confirm::new(id, "plane", tr!("cmd.sketch_redefine")).actions(tr!("ui.finish_sketch"), tr!("ui.cancel"), None).show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, tr!("sketch_panel.change_plane_confirm"), crate::ui_kit::Text::Inline);
+        });
+    ctx.data_mut(|data| data.insert_temp(id, !closed && action == Action::None));
+    action == Action::Ok
+}
+
+/// The inner margin of the options panel's body, between the panel's edge and its rows: the
+/// sketch palette's and Assemble mode's snap bar's.
+pub(crate) fn body_inset() -> egui::Margin {
+    let t = Tokens::get();
+    egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {
@@ -1062,24 +1253,86 @@ mod tests {
         for &(key, _) in TOGGLES {
             let before = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
-            let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:{key}")).unwrap();
+            let states: Vec<bool> = TOGGLES.iter().map(|&(k, _)| option_on(&h, k)).collect();
+            // Test change: below the navigator the column is shorter and the last option sits
+            // under the pinned footer; scroll each option into view first, as a person would, and
+            // check that this option (and no other) flipped, so a click on a neighbour can't pass.
+            let at = scroll_into_options(&mut h, &format!("sketch_palette:toggle:{key}"));
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             assert_ne!(h.app.session.doc.to_json(), before, "{key}");
+            for (&(other, _), was) in TOGGLES.iter().zip(&states) {
+                assert_eq!(option_on(&h, other), *was != (other == key), "clicking {key}: {other}");
+            }
+            if key == "grid" {
+                assert!(h.app.preferences.sketch_grid_hidden, "the choice is kept for the next new sketch");
+            }
             assert_eq!(h.app.session.undo.len(), undo + 1, "{key}");
             assert_eq!(h.app.session.active_sketch, Some(active));
             h.app.run("edit.undo", json!({})).unwrap();
             h.settle();
             assert_eq!(h.app.session.doc.to_json(), before, "{key}");
         }
-        let construction = crate::scenario::handle_at("sketch_palette:toggle:construction_mode").unwrap();
+        let construction = scroll_into_options(&mut h, "sketch_palette:toggle:construction_mode");
         h.call("ui.click", json!({"x":construction.x,"y":construction.y}));
         assert_eq!(mode(&h.app), 1);
         h.call("ui.click", json!({"x":construction.x,"y":construction.y}));
         assert_eq!(mode(&h.app), 0);
-        let infinite = crate::scenario::handle_at("dialog:Line Type:infinite").expect("the Infinite segment is drawn");
+        assert!(crate::scenario::handle_at("dialog:Line Type:infinite").is_some(), "the Infinite segment is drawn");
+        let infinite = scroll_into_options(&mut h, "dialog:Line Type:infinite");
         h.call("ui.click", json!({"x":infinite.x,"y":infinite.y}));
         assert_eq!(mode(&h.app), 3);
         set_mode(&mut h.app, 0);
+    }
+
+    /// Scrolls the palette's options area until the named handle is inside it, as a person
+    /// would, and returns where to click. Fails if the handle never comes into view.
+    fn scroll_into_options(h: &mut crate::scenario::Harness, handle: &str) -> egui::Pos2 {
+        for _ in 0..8 {
+            let at = crate::scenario::handle_at(handle).unwrap();
+            let options = crate::scenario::rect_of("sketch_palette:options").unwrap().shrink(8.0);
+            if options.contains(at) {
+                break;
+            }
+            let delta = if at.y > options.bottom() { -120 } else { 120 };
+            h.call("ui.scroll", json!({"x":options.center().x,"y":options.center().y,"delta":delta}));
+            settle_scroll(h);
+        }
+        assert!(!h.ctx.input(|input| input.is_scrolling()), "{handle}: the options area is still scrolling");
+        let at = crate::scenario::handle_at(handle).unwrap();
+        let options = crate::scenario::rect_of("sketch_palette:options").unwrap();
+        assert!(options.contains(at), "{handle} scrolls into view: {at:?} outside {options:?}");
+        at
+    }
+
+    /// Follows the wheel's actual smoothing, rather than clicking the palette's moving content.
+    fn settle_scroll(h: &mut crate::scenario::Harness) {
+        h.settle();
+        for _ in 0..120 {
+            if h.ctx.input(|input| !input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
+    }
+
+    /// Whether the active sketch's palette option `key` is on, read from the sketch itself.
+    fn option_on(h: &crate::scenario::Harness, key: &str) -> bool {
+        let world = h.app.session.world_state().unwrap();
+        let view = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.view;
+        match key {
+            "grid" => !view.hide_grid,
+            "snap" => !view.no_snap,
+            "slice" => view.slice,
+            "show_profile" => !view.hide_profile,
+            "show_points" => !view.hide_points,
+            "show_dimensions" => !view.hide_dimensions,
+            "show_constraints" => !view.hide_constraints,
+            "show_projected" => !view.hide_projected,
+            "show_construction" => !view.hide_construction,
+            "show_control_polygons" => !view.hide_control_polygons,
+            "sketch_3d" => view.three_d,
+            _ => panic!("unknown palette option {key}"),
+        }
     }
 
     #[test]
@@ -1287,6 +1540,27 @@ mod tests {
         }
     }
 
+    /// #37132: with the undo history full, a line drawn as construction, or as a centerline, is
+    /// still one undo step.
+    #[test]
+    fn a_line_type_joins_the_drawn_lines_undo_step_with_a_full_history() {
+        for m in [1, 2] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.fill_undo_history();
+            set_mode(&mut h.app, m);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,10]],"infer":false})).unwrap();
+            let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.clone();
+            assert!(curves(&h).iter().any(|c| if m == 1 { c.construction } else { c.centerline }), "mode {m}: the line has its type");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(curves(&h).is_empty(), "mode {m}: one undo takes the line away");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
+            set_mode(&mut h.app, 0);
+        }
+    }
+
     #[test]
     fn reference_curve_commands_keep_the_drawing_line_type_policy() {
         solidcraft_engine_app::install();
@@ -1360,7 +1634,23 @@ mod tests {
             h.call("ui.resize", json!({"width":1400,"height":height}));
             h.call("ui.prefs", json!({"ui_scale":scale}));
             h.settle();
+            // Below the navigator the column is shorter: scroll the fold out from under the pinned
+            // footer first, as a person would.
+            for _ in 0..8 {
+                let fold = crate::scenario::handle_at("sketch_palette:options_fold").unwrap();
+                let footer_top = crate::scenario::rect_of("sketch_palette:finish").unwrap().top();
+                if fold.y < footer_top - 4.0 {
+                    break;
+                }
+                h.call("ui.scroll", json!({"x":fold.x,"y":fold.y.min(footer_top - 20.0),"delta":-120}));
+                settle_scroll(&mut h);
+            }
+            assert!(!h.ctx.input(|input| input.is_scrolling()), "scale{scale} height{height}: the options area is still scrolling");
             let at = crate::scenario::handle_at("sketch_palette:options_fold").unwrap();
+            assert!(
+                at.y < crate::scenario::rect_of("sketch_palette:finish").unwrap().top(),
+                "scale{scale} height{height}: the fold scrolls into view"
+            );
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             let baseline = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
@@ -1370,7 +1660,8 @@ mod tests {
             let options = crate::scenario::rect_of("sketch_palette:options").unwrap();
             assert!(vp.contains_rect(options));
             h.call("ui.scroll", json!({"x":options.center().x,"y":options.center().y,"delta":-1000}));
-            h.settle();
+            settle_scroll(&mut h);
+            assert!(!h.ctx.input(|input| input.is_scrolling()), "scale{scale} height{height}: the options area is still scrolling");
             assert_eq!(h.app.session.doc.to_json(), baseline);
             assert_eq!(h.app.session.undo.len(), undo);
             let [x, y] = h.widget("3D Sketch").unwrap();
@@ -1485,7 +1776,7 @@ mod tests {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         // A half disc of radius 10: the arc over the top, a U of lines under it. The arc's left end
         // is 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
-        let left = -(100.0_f64 - 0.002_f64.powi(2)).sqrt();
+        let left = -(100.0_f64 - 0.002_f64.det_powi(2)).sqrt();
         h.app.run("sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[left,0.002]})).unwrap();
         h.app.run("sketch.line", json!({"points":[[left,-0.002],[left,-10],[10,-10],[10,0]],"infer":false,"connect":false})).unwrap();
         h.app.run("sketch.constraint.coincident", json!({"a":"l3.end","b":"a1.start"})).unwrap();
@@ -1672,6 +1963,39 @@ mod tests {
         assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
     }
 
+    /// #29333: in Construction mode, Offset and Blend Curve make construction curves, in the
+    /// command's own undo step; in Normal mode they make normal ones. Centerline mode leaves them
+    /// alone: it is a line type for lines drawn.
+    #[test]
+    fn offset_and_blend_curve_follow_construction_mode() {
+        for (mode_now, construction) in [(1, true), (0, false), (2, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[60,0]],"ids":["base"]})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,30],[60,30]],"ids":["keep"]})).unwrap();
+            set_mode(&mut h.app, mode_now);
+            let sid = h.app.session.active_sketch.unwrap();
+            for (command, params) in [
+                ("sketch.offset", json!({"curves":["base"],"distance":5,"chain":false})),
+                ("sketch.blend_curve", json!({"a":"base.end","b":"keep.end"})),
+            ] {
+                let history = h.app.session.undo.len();
+                let made = h.app.run(command, params).unwrap()["curves"].clone();
+                let made: Vec<String> = made.as_array().unwrap().iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
+                assert!(!made.is_empty(), "{command}");
+                let state = h.app.session.model.state();
+                let sketch = &state.sketch(sid).unwrap().sketch;
+                for id in &made {
+                    let curve = &sketch.curves[sketch.curve_index(id).unwrap()];
+                    assert_eq!(curve.construction, construction, "mode {mode_now}, {command}: {id}");
+                    assert!(!curve.centerline, "mode {mode_now}, {command}: {id}");
+                }
+                assert_eq!(h.app.session.undo.len(), history + 1, "mode {mode_now}, {command}: one undo step");
+            }
+            set_mode(&mut h.app, 0);
+        }
+    }
+
     /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
     /// the cubic until a degree is set there; the canvas takes every click as before (no box sits
     /// on it); a degree set mid-spline changes the spline being drawn and stays for the next one;
@@ -1749,7 +2073,7 @@ mod tests {
         let ring: Vec<[f64; 2]> = (0..7)
             .map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / 7.0;
-                [(15.0 * a.cos()).round(), (15.0 * a.sin()).round()]
+                [(15.0 * a.det_cos()).round(), (15.0 * a.det_sin()).round()]
             })
             .collect();
         for p in &ring {
@@ -1910,12 +2234,14 @@ mod tests {
         assert_ne!(line(&h), "No geometry yet", "a drawn rectangle is geometry");
     }
 
-    /// One Esc cancels the tool and keeps the sketch open; two quick presses finish it (the
-    /// sketch is kept and listed in the timeline), also when the first press cancelled a tool.
+    /// One Esc cancels the tool and keeps the sketch open; with "Double Esc finishes the sketch"
+    /// on, two quick presses finish it (the sketch is kept and listed in the timeline), also when
+    /// the first press cancelled a tool.
     #[test]
     fn escape_cancels_then_a_quick_second_escape_finishes_the_sketch() {
         let apart = |h: &mut crate::scenario::Harness| h.frames(60);
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.settle();
@@ -1956,15 +2282,15 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
     }
 
-    /// With "Double Esc finishes the sketch" off (#12069), any number of quick presses only cancel
-    /// the tool and the selection, and the sketch stays open, blank or not; Finish Sketch still
-    /// ends it. On (the default) keeps the double press finishing it.
+    /// With "Double Esc finishes the sketch" off (#12069, the default since the owner asked on
+    /// 2026-12-13), any number of quick presses only cancel the tool and the selection, and the
+    /// sketch stays open, blank or not; Finish Sketch still ends it. On keeps the double press
+    /// finishing it.
     #[test]
     fn escape_never_leaves_the_sketch_when_the_double_press_preference_is_off() {
-        assert!(crate::prefs::Prefs::default().escape_twice_finishes_sketch, "the default keeps today's double Esc");
+        assert!(!crate::prefs::Prefs::default().escape_twice_finishes_sketch, "by default a double Esc stays in the sketch");
         let mut h = crate::scenario::Harness::new();
-        h.call("ui.prefs", json!({"escape_twice_finishes_sketch": false}));
-        assert!(!h.app.preferences.escape_twice_finishes_sketch, "set through the control channel");
+        assert!(!h.app.preferences.escape_twice_finishes_sketch, "a new app starts with it off");
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
         let sketch = h.app.session.active_sketch;
@@ -2005,11 +2331,13 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none(), "on: a double Esc finishes the sketch");
     }
 
-    /// A double Esc on a sketch left blank takes it away (no empty sketch in the browser or the
-    /// timeline, one undo step) and leaves the view alone; one line is enough to keep it.
+    /// With "Double Esc finishes the sketch" on, a double Esc on a sketch left blank takes it away
+    /// (no empty sketch in the browser or the timeline, one undo step) and leaves the view alone;
+    /// one line is enough to keep it.
     #[test]
     fn a_quick_double_escape_discards_a_blank_sketch_and_keeps_one_with_a_line() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.call("ui.view", json!({"view": "iso"}));
         h.frames(3);
         let undo = h.app.session.undo.len();

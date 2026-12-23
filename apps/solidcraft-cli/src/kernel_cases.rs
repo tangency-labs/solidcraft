@@ -4,6 +4,9 @@
 //! outcome, one closed valid solid per body, the expected counts). One kernel per run; kernels
 //! are never compared with each other. See tests/kernel-cases/README.md.
 
+use cad_geom::det::DetMath;
+use cad_geom::expected_measure::{ExpectedMeasure, MEASURE_ACCURACY};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 
@@ -275,7 +278,7 @@ fn curvature_jumps(body: &solidcraft_engine::kernel::Body, near: [f64; 3], withi
     };
     let all_ends: Vec<(Vec3, Vec3)> = seams.iter().filter_map(|s| ends(s)).flatten().collect();
     let weld = 1e-6 * within.max(1.0);
-    let cos = SEAM_ANGLE_DEG.to_radians().cos();
+    let cos = SEAM_ANGLE_DEG.to_radians().det_cos();
     // A vertex turns where another seam leaves it other than straight on.
     let turns = |p: Vec3, d: Vec3| all_ends.iter().any(|(q, e)| q.dist(p) <= weld && (*e - d).len() > 1e-9 && -e.dot(d) < cos);
     let (mut worst, mut worst_clear, mut stations) = (0.0f64, 0.0f64, 0usize);
@@ -495,7 +498,7 @@ fn dxf_layers(text: &str) -> Value {
         let all = |c: &str| group.iter().filter(|p| p.0 == c).filter_map(|p| p.1.parse::<f64>().ok()).collect::<Vec<_>>();
         let layer = group.iter().find(|p| p.0 == "8").map_or("0", |p| p.1);
         let length = match kind {
-            "LINE" => Some((num("11") - num("10")).hypot(num("21") - num("20"))),
+            "LINE" => Some((num("11") - num("10")).det_hypot(num("21") - num("20"))),
             "CIRCLE" => Some(std::f64::consts::TAU * num("40")),
             "ARC" => Some(num("40") * (num("51") - num("50")).rem_euclid(360.0).to_radians()),
             "LWPOLYLINE" => {
@@ -505,15 +508,15 @@ fn dxf_layers(text: &str) -> Value {
                 {
                     pts.push(p);
                 }
-                Some(pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum())
+                Some(pts.windows(2).map(|w| (w[1].0 - w[0].0).det_hypot(w[1].1 - w[0].1)).sum())
             }
             "ELLIPSE" => {
                 // Arc length of c + cos t·major + sin t·ratio·minor, t from 41 to 42, by Simpson's rule.
-                let (a, b) = (num("11").hypot(num("21")), num("11").hypot(num("21")) * num("40"));
+                let (a, b) = (num("11").det_hypot(num("21")), num("11").det_hypot(num("21")) * num("40"));
                 let (t0, t1) = (num("41"), num("42"));
                 let sweep = if t1 > t0 { t1 - t0 } else { t1 - t0 + std::f64::consts::TAU };
                 let n = 4096;
-                let speed = |t: f64| (a * t.sin()).hypot(b * t.cos());
+                let speed = |t: f64| (a * t.det_sin()).det_hypot(b * t.det_cos());
                 let h = sweep / n as f64;
                 let weight = |k: usize| match k {
                     0 => 1.0,
@@ -881,6 +884,8 @@ fn check_case_in(
     let mark = solidcraft_engine::profile::mark();
     // The fallbacks counted before this case: the process counts across every case it runs.
     let fell_before: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks().into_iter().collect();
+    #[cfg(feature = "solidcore-attempts")]
+    let _ = solidcraft_engine::kernel::blend_attempts_jsonl();
     let clock = std::time::Instant::now();
     if capture.is_some() {
         solidcraft_engine::kernel::smlib_trace::start();
@@ -896,6 +901,15 @@ fn check_case_in(
     }
     // The commands' own time, without process start or grading: the ladder's timing golden.
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
+    // The construction paths the commands' blends tried, each with its time and outcome
+    // (`solidcore::attempts`, feature `solidcore-attempts`); grading's own blends are not counted.
+    #[cfg(feature = "solidcore-attempts")]
+    {
+        let tried: Vec<Value> = solidcraft_engine::kernel::blend_attempts_jsonl().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if !tried.is_empty() {
+            out["attempts"] = json!(tried);
+        }
+    }
     // On another kernel, what of the commands' work fell back to solidcore, by kind (the rig's
     // `--strict` grades on it); nothing on solidcore.
     let fallbacks: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks()
@@ -1119,7 +1133,7 @@ fn check_case_in(
     out["mesh"] = mesh_tally.to_json();
     let has = |k: &str| want.get(k).is_some_and(|v| !v.is_null());
     let rel = want["tolerance"]["rel"].as_f64().unwrap_or(REL_TOL);
-    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
+    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).det_powi(2) + (b.1[1] - b.0[1]).det_powi(2) + (b.1[2] - b.0[2]).det_powi(2)).sqrt();
     let want_bbox = v3(&want["bbox"]["min"]).zip(v3(&want["bbox"]["max"]));
     let abs = want["tolerance"]["abs_mm"].as_f64().unwrap_or_else(|| ABS_FRAC * want_bbox.map(diag).unwrap_or_else(|| diag(got.bbox)).max(1.0));
     // A count is exact, or an inclusive range `[min, max]` where the geometry only bounds it.
@@ -1138,13 +1152,10 @@ fn check_case_in(
     count(&mut c, "edges", edges);
     count(&mut c, "vertices", vertices);
     // A measure is a value within `rel`, or an inclusive range `[min, max]` where analysis only
-    // bounds it (a cut removes at most its tool's volume).
+    // bounds it (a cut removes at most its tool's volume): solidcore's replay grades by the same rule.
     let measure = |c: &mut Checks, k: &str, g: f64| {
         if has(k) {
-            match want[k].as_array() {
-                Some(r) => c.push(k, json!(g), want[k].clone(), within(r, g)),
-                None => c.rel(k, g, want[k].as_f64(), rel),
-            }
+            c.push(k, json!(g), want[k].clone(), meets(&want[k], g, rel));
         }
     };
     measure(&mut c, "volume_mm3", got.volume);
@@ -1269,12 +1280,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     failures(&results).map_or(Ok(()), Err)
 }
 
-/// `g` lies in the inclusive range `[min, max]`; a range without both ends holds nothing.
-fn within(range: &[Value], g: f64) -> bool {
-    match (range.first().and_then(Value::as_f64), range.get(1).and_then(Value::as_f64), range.len()) {
-        (Some(lo), Some(hi), 2) => lo <= g && g <= hi,
-        _ => false,
-    }
+/// `g`, measured at SolidCraft's accuracy ([`MEASURE_ACCURACY`]), meets the case's expected
+/// measure `want` at the relative tolerance `rel`: a value within `rel`, or the inclusive range
+/// `[min, max]` ([`ExpectedMeasure::admits`], the rule solidcore's replay of the corpus grades
+/// by). A `want` that is neither, such as a list without both ends, holds nothing.
+fn meets(want: &Value, g: f64, rel: f64) -> bool {
+    ExpectedMeasure::deserialize(want).is_ok_and(|w| w.admits(g, rel, MEASURE_ACCURACY))
 }
 
 #[cfg(test)]
@@ -1439,11 +1450,14 @@ mod tests {
 
     #[test]
     fn a_measure_range_holds_its_ends_and_nothing_outside() {
-        let r = [json!(22500.0), json!(24000.0)];
-        assert!(within(&r, 22500.0) && within(&r, 24000.0) && within(&r, 23000.0));
-        assert!(!within(&r, 22499.9) && !within(&r, 24000.1));
-        assert!(!within(&[json!(1.0)], 1.0), "one end is no range");
-        assert!(!within(&[json!(1.0), json!(2.0), json!(3.0)], 1.5), "three ends are no range");
+        let r = json!([22500.0, 24000.0]);
+        assert!(meets(&r, 22500.0, 0.0) && meets(&r, 24000.0, 0.0) && meets(&r, 23000.0, 0.0));
+        assert!(!meets(&r, 22499.9, REL_TOL) && !meets(&r, 24000.1, REL_TOL), "a range is not widened");
+        assert!(!meets(&json!([1.0]), 1.0, REL_TOL), "one end is no range");
+        assert!(!meets(&json!([1.0, 2.0, 3.0]), 1.5, REL_TOL), "three ends are no range");
+        // a value is met within `rel` of its size: 5600 mm² takes 5594.4 to 5605.6, not 5520
+        assert!(meets(&json!(5600.0), 5605.6, REL_TOL) && !meets(&json!(5600.0), 5520.0, REL_TOL));
+        assert!(!meets(&json!("5600"), 5600.0, REL_TOL), "a string is no measure");
     }
 
     #[test]

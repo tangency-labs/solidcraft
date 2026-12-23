@@ -69,6 +69,13 @@ impl Brep {
         core::mass_properties(self.core(), relative_accuracy)
     }
 
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Brep::mass_properties`]' work and leaving on the body what that leaves. `false` says
+    /// nothing (a thin shell, a body turned inside out): [`Brep::mass_properties`] then decides.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        core::clearly_encloses_volume(self.core())
+    }
+
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
     /// and face on its exact curve or surface, not grown by tolerances or control hulls.
     pub fn bounds(&self) -> Result<([f64; 3], [f64; 3])> {
@@ -103,6 +110,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.
@@ -168,7 +176,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = ((rb - rt).det_powi(2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),

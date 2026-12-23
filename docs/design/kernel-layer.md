@@ -40,6 +40,10 @@ kernel. I want high cohesion and low coupling:
   (`solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs`) and `cad-values` (§3). A CI check
   enforces it (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only
   shrinks: when you remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
+  Kernel work kept inside an open maths crate is still the kernel's: T-splines
+  (`solidcore_nurbs::tspline`) are reached through `solidcraft_kernel::tspline`, kernel-api's
+  `TSplines` family, so another kernel can answer or refuse them. `cargo xtask layers` fails on an
+  app crate naming such a module (`xtask/src/kernel_modules.rs`).
 - **All geometry maths goes in solidcore,** in every app crate, feature crates included. App code
   calls a kernel operation through `kernel-api`, or a maths function in one of solidcore's open
   crates; it does not write its own.
@@ -138,7 +142,7 @@ Contents:
 - **Every operation already runs on the record and comes back as one.** A `Body` *is* its
   schema 4 record (`solidcore_record::brep::Brep`, in canonical order). The solidcore forms
   (`Body::smlib`, `Body::ops`) are caches built from that record on first use.
-- **The adapter pattern already exists.** `crates/kernel/src/offset_backend.rs` and
+- **The adapter pattern already exists.** `crates/kernel-solidcore/src/offset_backend.rs` and
   `smlib_boolean.rs` already do what an adapter must do:
   1. send the record in, tagging each face and edge with its record index;
   2. run the operation;
@@ -152,7 +156,7 @@ Contents:
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `crates/kernel-api` (`solidcraft-kernel-api`, new) | the `Backend` trait, `OpKind`, `Route`, `Made`, `ExchangeLoss`, `BackendError`, and the neutral input types (profiles, path segments, extents) | the kernel-neutral value-type crate (§3) and `thiserror`, never a solidcore crate. Until stage 5 of §12 it still uses `solidcore-record`'s data types |
+| `crates/kernel-api` (`solidcraft-kernel-api`, new) | the `Backend` trait, `OpKind`, `Route`, `Made`, `ExchangeLoss`, `BackendError`, and the neutral input types (profiles, path segments, extents) | the kernel-neutral value-type crate (§3), `solidcore-failure` (a failure's plain data: its code and class, which every kernel names alike, RFC 0024 §14.2) and `thiserror`, never a solidcore crate with a body or a kernel in it. Until stage 5 of §12 it still uses `solidcore-record`'s data types |
 | `crates/kernel` (`solidcraft-kernel`, as now) | the **router**: the same public functions as today, each picking its backend from the route; the `Body` type and its caches of backend forms; the record services' public face | `kernel-api`, and each adapter crate (solidcore's always; the others behind features) |
 | `crates/kernel-solidcore` (new; today's solidcore code in `crates/kernel` and `crates/smlib`, moved) | the solidcore adapter: `impl Backend for Solidcore`, plus every call SolidCraft makes into `solidcore-ops`, `-tess` and `-step` | `kernel-api`, the solidcore crates |
 | `crates/kernel-<name>` (only if someone brings another kernel; none is planned) | that kernel's adapter, written and maintained by whoever brings that kernel, not by us | `kernel-api`, that kernel |
@@ -419,6 +423,14 @@ Each conversion is counted per call site, so the rig shows what each stage still
   and the router's `Body` handle only. They never name solidcore, its crates or its types.
 - **A kernel is a build feature of the composition root.** solidcore is the default kernel and the
   one we ship. A build without it still compiles, with a stub kernel in its place (below).
+- **A kernel whose adapter lives outside this tree registers from its own binary.** The adapter
+  crate builds against `kernel-api` alone, as `crates/kernel-probe` does. Its binary calls
+  `solidcraft_cli::register_kernel` and then `solidcraft_cli::run` (or `solidcraft::run` for the
+  desktop app, which re-exports the hook as `solidcraft::register_kernel`). The kernel then joins the
+  composition root's list (`compiled_kernels`), and `SOLIDCRAFT_KERNEL`, `--kernel` and
+  `--kernel-route` choose it by name. Nothing in this tree calls the hook, so the builds we ship
+  are unchanged. A kernel registered after the router starts is refused by name, and so is one
+  under a name the router handles itself or a name already taken.
 
 ### Save files stay kernel-neutral
 
@@ -511,9 +523,12 @@ What moves, one landable pull request each, with no path change for any caller:
    booleans, sweep, loft, blends, offsets, queries, tessellation, mass).
 4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
    `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
-   exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
-   structural validation, the native body file and the STEP model and parser. A schema change is
-   still made in the solidcore tree, and still updates every adapter (as above).
+   exchange format"), so its types move too. Structural validation moves with the schema: it is
+   the types' own methods (`Brep::validate`, the history's composition, a part's renumbering),
+   checks with no maths, and a type's methods live in its crate (amendment, 2026-12-13).
+   solidcore-record keeps what is solidcore's about it: the native body file and the STEP model
+   and parser, and it re-exports the schema under its own paths, so no caller changes. A schema
+   change is still made in the solidcore tree, and still updates every adapter (as above).
 5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
    geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
    kernel-api may depend on no `solidcore*` crate.

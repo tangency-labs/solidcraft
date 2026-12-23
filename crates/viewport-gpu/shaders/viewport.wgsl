@@ -12,8 +12,8 @@ struct U {
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
     ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
-    // blocked; curvature flat, middle, tight
-    ana_c: array<vec4<f32>, 8>,
+    // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
+    ana_c: array<vec4<f32>, 10>,
     ana_f: vec4<f32>,  // x = 1: stripe the negative draft and blocked faces
     depth: vec4<f32>,  // x = 1: reversed depth (1 near, 0 far); y, z: the faces' push (`FACE_BIAS`); w: the first motion slot that moves
     // Where the drawn geometry is moved in the world: identity, or a dragged component's move
@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
@@ -210,8 +210,8 @@ struct TOut {
     // every vertex shader that gives none: a struct's fields start at zero).
     @location(4) v: f32,
     @location(5) @interpolate(flat) hv: u32,
-    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (0 for
-    // every vertex shader that gives none), and its direction.
+    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (2 for a
+    // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
@@ -605,7 +605,11 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        if (u.ana.x < 6.5 || overhanging(i)) {
+        if (u.ana.x > 7.5) {
+            if (thickness_shaded(i)) {
+                return analysis(i, k);
+            }
+        } else if (u.ana.x < 6.5 || overhanging(i)) {
             return analysis(i, k);
         }
     }
@@ -623,7 +627,7 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     // about 1.5 px wide, on the visible surface only (depth-correct).
     if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6) {
         let a = 1.0 - smoothstep(fw * 0.8, fw * 2.0, abs(ndv));
-        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a), c.a);
+        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a * select(1.0, STUDIO_SILHOUETTE, in_studio())), c.a);
     }
     return c;
 }
@@ -824,6 +828,18 @@ fn overhanging(i: TOut) -> bool {
     return excess > 4.7683716e-7 && dot(i.wp, direction) - plate > slack;
 }
 
+/// Whether Thickness Analysis (mode 8) colours this fragment instead of leaving the body's own
+/// shading: triangles without values (unmeasured or excluded by `edge_margin`) keep body shading,
+/// and in `focus` mode (`u.pull.y > 0.5`) only clipped out-of-range regions are coloured.
+fn thickness_shaded(i: TOut) -> bool {
+    if (i.hv == 0u) { return false; }
+    if (u.pull.y <= 0.5) { return true; }
+    let eps_min = 1e-5 * max(abs(u.ana.z), 1e-3);
+    if (i.v > u.ana.z + eps_min) { return true; }
+    let eps_max = 1e-5 * max(abs(u.ana.y), 1e-3);
+    return u.pull.x > 0.5 && i.v < u.ana.y - eps_max;
+}
+
 /// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
 fn analysis(i: TOut, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
@@ -845,6 +861,24 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         // frame to frame while the view turned (#2153). Straight ahead is white.
         let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x > 7.5) {
+        // Thickness Analysis: negated thickness on the curvature ramp from `ana.y` (-thick_end)
+        // to `ana.z` (-min), with out-of-range regions clipped and contrast-hatched in every mode.
+        let eps_min = 1e-5 * max(abs(u.ana.z), 1e-3);
+        if (i.v > u.ana.z + eps_min) {
+            // Below `min`: black with always-on +45 degree light hatch.
+            let c = clip_hatch(i, u.ana_c[8].rgb, u.ana_c[9].rgb, 1.0);
+            return out_color(vec4<f32>(c, 1.0));
+        }
+        let eps_max = 1e-5 * max(abs(u.ana.y), 1e-3);
+        if (u.pull.x > 0.5 && i.v < u.ana.y - eps_max) {
+            // Above `max` (only when `max` is set): shaded white with always-on -45 degree dark hatch.
+            let c = clip_hatch(i, u.ana_c[9].rgb, u.ana_c[8].rgb, -1.0);
+            return out_color(vec4<f32>(c * lit, 1.0));
+        }
+        let t = clamp((i.v - u.ana.y) / max(u.ana.z - u.ana.y, 1e-12), 0.0, 1.0);
+        return out_color(vec4<f32>(ramp(t) * lit, 1.0));
     }
     if (u.ana.x < 2.5 || u.ana.x > 6.5) {
         var c = u.ana_c[1].rgb;
@@ -914,6 +948,14 @@ fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
     let h = fract((i.pos.x + i.pos.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
+}
+
+/// Always-on 45 degree contrast hatch for Thickness out-of-range regions: `dir = +1` (+45 deg,
+/// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
+/// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
+fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
+    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 
 @fragment
@@ -1033,6 +1075,29 @@ fn finishes() -> bool {
 fn only_finished() -> bool {
     return (u32(u.sky.w) & 4u) != 0u;
 }
+
+/// Whether every opaque face is lit by the studio (the modeling viewport): shading tells the faces
+/// apart, so the lines round them are drawn lighter than on plain shading.
+fn in_studio() -> bool {
+    return finishes() && !only_finished();
+}
+/// The model's own edges in the studio: this share of their width (under a pixel a line is drawn a
+/// pixel wide and fainter, see `line_vertex`), and the silhouettes' strength.
+const STUDIO_EDGE: f32 = 0.5;
+const STUDIO_SILHOUETTE: f32 = 0.3;
+/// The width that marks a model edge (`EDGE_WIDTH` in view.rs).
+const MODEL_EDGE: f32 = 1.3;
+
+/// What a face without a material of its own is made of in the studio: satin machined metal, in the
+/// body's colour. Metallic and perceptual roughness as in glTF, and what it reflects head on.
+const SATIN_METALLIC: f32 = 0.45;
+const SATIN_ROUGHNESS: f32 = 0.34;
+const SATIN_F0: f32 = 0.06;
+/// The studio's exposure, before the tone map.
+const STUDIO_EXPOSURE: f32 = 1.08;
+/// Without perspective every point of a flat face has the same view direction and would reflect one
+/// flat tone. For reflections only, the view leans outward by this much at the window's edges.
+const STUDIO_SPREAD: f32 = 0.4;
 
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
 // prefiltered for image-based lighting (split-sum). Mip k of the specular map is the studio
@@ -1160,6 +1225,21 @@ fn px_per_mm(p: vec3<f32>, d: vec3<f32>) -> f32 {
     return length((b.xy / b.w - a.xy / a.w) * 0.5 * u.screen.xy);
 }
 
+/// One octave of brushed-metal grain. Taken as fixed components rather than indexing `const vec3`
+/// with a loop counter: Intel's Ivy Bridge OpenGL 4.0 driver (`ig7icd64.dll`) dereferences null in
+/// `glLinkProgram` when a `const vec3` is indexed dynamically.
+fn brush_octave(s: f32, px: f32, along: Along, period: f32, length: f32, weight: f32, seed: f32) -> f32 {
+    let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
+    if (fade <= 0.0) { return 0.0; }
+    // Each line has its own scratch; a pixel between two blends them over a sharp step, so
+    // lines read as lines, not as soft bands.
+    let x = s / period;
+    let g = floor(x);
+    let w = smoothstep(0.3, 0.7, x - g);
+    let line = mix(scratch(g, seed, period, length, along), scratch(g + 1.0, seed, period, length, along), w);
+    return fade * weight * line;
+}
+
 fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: vec4<f32>, turn_along: vec3<f32>) -> Brush {
     // shortcut: no appearance says "brushed", so every metal between polished and blasted is; a
     // brushed flag in the look is the upgrade if polished-but-rough metals need to stay plain.
@@ -1181,7 +1261,13 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         // The turn about the axis, 0..1, from a frame square to it.
         let e1 = normalize(cross(a, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(a.x) > 0.9)));
         let turn = atan2(dot(radial, cross(a, e1)), dot(radial, e1)) / 6.2831853 + 0.5;
-        if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
+        if (turn_at.w > 1.5 && dot(round_across, round_across) > 1e-8) {
+            // A sphere: rings of latitude about the axis, spaced by the arc from the pole, so the
+            // grooves run on without a jump where a cylinder's and a flat face's rules would meet.
+            across = normalize(round_across);
+            s = length(r) * acos(clamp(dot(r, a) / max(length(r), 1e-9), -1.0, 1.0));
+            along = Along(turn, 1.0, length(radial));
+        } else if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
             // A face across the axis, faced on the lathe: circles about the centre.
             across = normalize(flat_across);
             s = length(radial);
@@ -1194,20 +1280,9 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         }
     }
     let px = px_per_mm(p, across);
-    var grain = 0.0;
-    for (var k = 0; k < 3; k++) {
-        let period = BRUSH_PERIODS[k];
-        let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
-        if (fade <= 0.0) { continue; }
-        // Each line has its own scratch; a pixel between two blends them over a sharp step, so
-        // lines read as lines, not as soft bands.
-        let x = s / period;
-        let g = floor(x);
-        let w = smoothstep(0.3, 0.7, x - g);
-        let seed = 7919.0 * f32(k);
-        let line = mix(scratch(g, seed, period, BRUSH_LENGTHS[k], along), scratch(g + 1.0, seed, period, BRUSH_LENGTHS[k], along), w);
-        grain += fade * BRUSH_WEIGHTS[k] * line;
-    }
+    let grain = brush_octave(s, px, along, BRUSH_PERIODS.x, BRUSH_LENGTHS.x, BRUSH_WEIGHTS.x, 0.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.y, BRUSH_LENGTHS.y, BRUSH_WEIGHTS.y, 7919.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.z, BRUSH_LENGTHS.z, BRUSH_WEIGHTS.z, 15838.0);
     return Brush(across, grain * 2.0 * strength, strength);
 }
 
@@ -1220,15 +1295,30 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
     let pbr = (i.h >> 24u) != 0u;
-    let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
-    let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
+    // it has: the darker the colour, the more it is paint.
+    let own = srgb_decode(base.rgb);
+    let light = smoothstep(0.02, 0.25, max(own.r, max(own.g, own.b)));
+    let metallic = select(SATIN_METALLIC * light, f32((i.h >> 8u) & 255u) / 255.0, pbr);
+    let satin = select(SATIN_ROUGHNESS, f32((i.h >> 16u) & 255u) / 255.0, pbr);
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
     // The view per pixel in perspective: a flat face then reflects a gradient, not one colour.
     let back = normalize(u.back.xyz);
     var v = back;
-    if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - i.wp); }
+    // `seen` is the view reflections are looked up with, in a parallel view leaned outward
+    // (`STUDIO_SPREAD`); Fresnel and occlusion keep the true view.
+    var seen = v;
+    if (u.eye.w > 0.5) {
+        v = normalize(u.eye.xyz - i.wp);
+        seen = v;
+    } else {
+        let at = u.vp * vec4<f32>(i.wp, 1.0);
+        let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
+        let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
+        seen = normalize(back - STUDIO_SPREAD * (right * (at.x / at.w) + above * (at.y / at.w)));
+    }
     let nv = clamp(dot(n, v), 0.0, 1.0);
     let up = normalize(u.sky.xyz);
     var front = back - up * dot(back, up);
@@ -1237,12 +1327,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let side = cross(up, front);
     // Brushed metal reflects a streak across its grooves: Filament's bent normal for anisotropy
     // (getReflectedVector), along the grooves' cross direction.
-    let streak = cross(brush.across, v);
+    let streak = cross(brush.across, seen);
     // A scratch tilts the surface a little across the grooves, so it catches the light on its own.
     let scratched = normalize(n + brush.across * (BRUSH_TILT * brush.grain));
     let bent = normalize(mix(scratched, cross(streak, brush.across), BRUSH_ANISOTROPY * brush.strength));
     // Filament getSpecularDominantDirection, whose roughness is a (perceptual squared).
-    let r = normalize(mix(reflect(-v, bent), n, a * a));
+    let r = normalize(mix(reflect(-seen, bent), n, a * a));
     let rl = vec3<f32>(dot(r, side), dot(r, up), dot(r, front));
     let nl = vec3<f32>(dot(n, side), dot(n, up), dot(n, front));
     // Khronos getIBLRadianceGGX: lod = perceptual roughness × (mips - 1).
@@ -1250,12 +1340,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
-    let albedo = srgb_decode(base.rgb) * (1.0 + BRUSH_SHADE * brush.grain);
+    let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
-    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(0.04)));
+    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
-    let mapped = pbr_neutral(mix(dielectric, metal, metallic));
+    let mapped = pbr_neutral(STUDIO_EXPOSURE * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
 }
@@ -1434,6 +1524,8 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     let lifted = (wbits & 0x80000000u) != 0u;
     var wa = bitcast<f32>(wbits);
     if (lifted) { wa = f32((wbits >> 24u) & 127u) / 8.0; }
+    // Shaded styles only (`screen.w`): a wireframe is nothing but its edges.
+    if (wbits == bitcast<u32>(MODEL_EDGE) && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
     var z = base.z;
@@ -1467,13 +1559,15 @@ struct IOut {
 @group(1) @binding(1) var img_s: sampler;
 
 @vertex
-fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
+fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
+    // placed like its scene, as the face is (`placed_by`).
+    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 

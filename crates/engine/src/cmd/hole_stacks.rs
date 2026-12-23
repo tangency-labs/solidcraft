@@ -12,6 +12,7 @@ use crate::params::{bad, bool_, num, string_list};
 use crate::schema::hole_stacks::{
     HoleStacks, HoleStacksParams, Layer as LayerOut, LoneHole, MAX_AXIS_TOLERANCE, MAX_RANGES, MAX_TOUCHING, Slot as SlotOut, Stack as StackOut,
 };
+use crate::schema::holes::Unchecked;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -31,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.hole_stacks", 
          touching?: mm (largest gap between layers, default 0.05); axis_tolerance?: mm (largest offset between hole axes, default 0.1) \
          → stacks: [{axis (unit, from the start into the stack: −z for a vertical stack), start, end: [x,y,z] on the axis, grip_mm, \
          layers: [{body, d_mm, t: [t0, t1] (mm from start), slot?: {length_mm, along}}]}] (two or more bodies each); \
-         lone: [{body, d_mm, at, axis, depth_mm, slot?}] (holes in no stack). Standard parts' bodies count only when named in `bodies`",
+         lone: [{body, d_mm, at, axis, depth_mm, slot?}] (holes in no stack); unchecked: [{body, reason}] (mesh bodies: no exact faces to read holes from). Standard parts' bodies count only when named in `bodies`",
     )];
 
 /// What the call asks for.
@@ -93,19 +94,26 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     // Standard parts already placed (a washer's or nut's hole) are not part of the assembly's
     // stacks unless asked for by name.
     let mut names: Vec<String> = Vec::new();
-    let mut records: Vec<&solidcraft_kernel::api::record::brep::Brep> = Vec::new();
+    let mut solids: Vec<&solidcraft_doc::ModelBody> = Vec::new();
+    // A mesh body has no exact faces to read holes from: it is listed as not checked, not left out
+    // without a word.
+    let mut unchecked: Vec<Unchecked> = Vec::new();
     for b in &st.bodies {
         let take = if o.bodies.is_empty() { !s.doc.parts.contains_key(&s.doc.model_body_component(b)) } else { o.bodies.contains(&b.name) };
-        if take {
-            records.push(b.body.record());
+        if take && b.body.is_mesh() {
+            unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
+        } else if take {
+            solids.push(b);
             names.push(b.name.clone());
         }
     }
-    if records.len() > MAX_BODIES {
+    if solids.len() > MAX_BODIES {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `bodies`)")));
     }
-    let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(
-        &records,
+    let out = super::holes::stacks_of(
+        &s.doc,
+        &st,
+        &solids,
         &solidcraft_feature_holes::hole_stacks_data::Options {
             touching: o.touching,
             axis_tolerance: o.axis_tolerance,
@@ -146,5 +154,5 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
             slot: h.slot.map(slot),
         })
         .collect();
-    serde_json::to_value(HoleStacks { stacks, lone }).map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(HoleStacks { stacks, lone, unchecked }).map_err(|e| bad(cmd, e.to_string()))
 }

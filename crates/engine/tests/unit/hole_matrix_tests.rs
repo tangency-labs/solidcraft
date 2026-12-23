@@ -13,6 +13,7 @@
 //! case that passes fails the test (take it off the list), and so does an unlisted one that fails.
 //! `HOLE_MATRIX_BLESS=1 cargo test -p solidcraft-engine hole_matrix` rewrites the list.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -151,7 +152,7 @@ fn cyl(r: f64, h: f64) -> f64 {
 
 /// The drill point of a 118° drill on a hole of radius r.
 fn tip(r: f64) -> f64 {
-    let h = r / (59.0f64.to_radians()).tan();
+    let h = r / (59.0f64.to_radians()).det_tan();
     PI * r * r * h / 3.0
 }
 
@@ -163,7 +164,7 @@ fn csink(rc: f64, r: f64) -> (f64, f64) {
 
 /// The part of a disc of radius r whose centre is `a` inside a straight edge.
 fn disc_inside(r: f64, a: f64) -> f64 {
-    PI * r * r - (r * r * (a / r).acos() - a * (r * r - a * a).sqrt())
+    PI * r * r - (r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt())
 }
 
 /// A radial hole of radius r, `depth` deep, drilled into a cylinder of radius `rr` from its
@@ -185,7 +186,7 @@ fn radial(rr: f64, r: f64, depth: f64) -> f64 {
 /// hole, each less the bore's disc.
 fn bridges(rc: f64, r: f64) -> f64 {
     let q = r + 0.01;
-    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).asin());
+    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).det_asin());
     0.2 * (slot - PI * r * r) + 0.2 * (4.0 * q * q - PI * r * r)
 }
 
@@ -400,7 +401,7 @@ fn cases() -> Vec<Case> {
             hole(json!({"position": [20, 15, 20], "depth": 10, "type": "drilled"})),
             blind + tip(r),
             r,
-            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().tan()))],
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().det_tan()))],
         )
         .faces(2),
         Case::new(
@@ -436,7 +437,7 @@ fn cases() -> Vec<Case> {
             hole(json!({"position": [20, 15, 20], "depth": 10, "type": "counterbore", "cb_diameter": 12, "cb_depth": 3, "tip_angle": "118 deg", "bridge": "0.2 mm"})),
             cyl(6.0, 3.0) + cyl(r, 7.0) + tip(r) + bridges(6.0, r),
             r,
-            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().tan()))],
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().det_tan()))],
         )
         .faces(12),
         Case::new(
@@ -1091,13 +1092,50 @@ fn a_refused_hole_names_the_value_at_fault() {
     let blank = json!({"position": [0, 0, 10], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": " "});
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
     let e = refused(json!({"diameter": 6, "type": "countersink", "cs_diameter": 3}));
-    assert!(e.contains("the countersink must be wider than the hole") && !e.contains("angle"), "{e}");
+    assert!(e.contains("the countersink must be at least as wide as the hole") && !e.contains("angle"), "{e}");
+    // A counterbore is refused for the limit it passes, with the values: its width, its depth being
+    // none, and its depth reaching the end of the hole, were one message ("must be wider than the
+    // hole and shallower than it"). A hole too small to make is refused with the floor, not as
+    // "must be positive" when it is.
+    let cbore = |cb_diameter: f64, cb_depth: f64, depth: Option<f64>| {
+        let mut p = json!({"diameter": 6, "type": "counterbore", "cb_diameter": cb_diameter, "cb_depth": cb_depth});
+        if let Some(depth) = depth {
+            p["depth"] = json!(depth);
+        }
+        refused(p)
+    };
+    let e = cbore(4.0, 3.0, Some(5.0));
+    assert!(e.contains("must be wider than the hole: its 4 mm diameter is not wider than the hole's 6 mm") && !e.contains("shallower"), "{e}");
+    let e = cbore(11.0, 0.0, Some(5.0));
+    assert!(e.contains("the counterbore depth must be more than 0 mm, not 0 mm") && !e.contains("wider"), "{e}");
+    let e = cbore(11.0, 7.0, Some(5.0));
+    assert!(e.contains("must be shallower than the hole's 5 mm depth: its 7 mm depth") && !e.contains("wider"), "{e}");
+    for (d, shown) in [(json!(0), "0"), (json!(-3), "-3"), (json!(1e-9), "0.000000001")] {
+        let e = refused(json!({"diameter": d}));
+        assert!(e.contains("the hole diameter must be more than 0.000002 mm") && e.contains(&format!("not {shown} mm")), "{d}: {e}");
+    }
     for d in [json!(1e9), json!(-2e12)] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("`diameter` must be a number between -1e9 and 1e9") && !e.contains("needs"), "{d}: {e}");
     }
     let e = refused(json!({}));
     assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{e}");
+    // A size given as something unusable is named, not said to be missing. Null and blank text are
+    // left out, and still say what is needed.
+    for d in [json!(true), json!([6]), json!({"a": 1})] {
+        let e = refused(json!({"diameter": d}));
+        assert!(e.contains("`diameter` must be a number or an expression") && !e.contains("needs"), "{d}: {e}");
+    }
+    for key in ["thread", "clearance"] {
+        for v in [json!(6), json!(true), json!(["M6"])] {
+            let e = refused(json!({ key: v }));
+            assert!(e.contains(&format!("`{key}` must be text, such as \"M6\"")) && !e.contains("needs"), "{key} {v}: {e}");
+        }
+    }
+    for p in [json!({"diameter": null}), json!({"diameter": " ", "thread": null})] {
+        let e = refused(p.clone());
+        assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{p}: {e}");
+    }
 }
 
 // ---- the run-on above the entry face (#10695) ----------------------------------------------
@@ -1343,6 +1381,48 @@ fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
         let p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": far});
         assert!(run(&mut s, "solid.hole", p).is_err(), "far {far} is taken");
     }
+}
+
+/// #17908: an entry seat and a far seat that meet in the plate would cut the bore away and leave
+/// a hole as wide as the seats: refused, naming both depths and the hole's length. Seats that leave
+/// some bore between them still build.
+#[test]
+fn seats_at_both_ends_that_meet_are_refused() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = |kind: Value, far: Value| {
+        let mut p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.4, "far": far});
+        if let (Some(p), Some(kind)) = (p.as_object_mut(), kind.as_object()) {
+            p.extend(kind.clone());
+        }
+        p
+    };
+    let cbore = |depth: f64| json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": depth});
+    // A 90° countersink 20 mm across on a 6.4 mm hole is 6.8 mm deep; one 13 mm across, 3.3 mm.
+    let csink = |d: f64| json!({"type": "countersink", "cs_diameter": d});
+    for (near, far, depths) in [
+        (cbore(6.0), json!("same"), "6 mm deep at its entry and 6 mm"),
+        // Seats that only touch leave no bore either.
+        (cbore(5.0), json!("same"), "5 mm deep at its entry and 5 mm"),
+        (csink(20.0), json!("same"), "6.8 mm deep at its entry and 6.8 mm"),
+        (cbore(7.0), csink(13.0), "7 mm deep at its entry and 3.3 mm"),
+        (json!({}), cbore(4.0), ""),
+    ] {
+        let p = hole(near.clone(), far.clone());
+        match run(&mut s, "solid.hole", p) {
+            Ok(_) if depths.is_empty() => {}
+            Ok(_) => panic!("{near} with far {far} built: its seats meet in the 10 mm plate"),
+            Err(e) => assert!(
+                !depths.is_empty() && e.contains("two seats meet") && e.contains(depths) && e.contains("10 mm long"),
+                "{near}, far {far}: {e}"
+            ),
+        }
+    }
+    // Seats that leave bore between them build: 4 + 3.3 mm of the 10.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    run(&mut s, "solid.hole", hole(cbore(4.0), csink(13.0))).unwrap();
+    assert!(solid_at(&s, Vec3::new(20.0 + 3.5, 20.0, 5.0)), "the plate beside the bore");
 }
 
 /// #17908: a far seat comes out of the bodies the hole cuts. A hole aimed at the upper of two

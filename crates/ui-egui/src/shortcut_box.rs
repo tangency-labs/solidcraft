@@ -1,5 +1,7 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
+use cad_geom::det::DetMath;
+
 #[cfg(test)]
 use crate::modules::command_search::command_score;
 use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
@@ -10,6 +12,7 @@ use crate::ui_kit::{Container, Surface};
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::command_specs;
+use solidcraft_views::WindowId;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -25,6 +28,8 @@ pub(crate) const MAX_RESULTS: usize = 80;
 pub struct ShortcutBox {
     /// Fallback anchor when there is no ribbon (headless tests).
     at: Option<Pos2>,
+    /// The view window the box was opened in, with its design's tab; none for the main window.
+    pub(crate) window: Option<(u64, WindowId)>,
     /// The highlighted row.
     index: usize,
     /// What is typed.
@@ -38,6 +43,8 @@ pub struct ShortcutBox {
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
     design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
+    /// The last ranking of the commands, reused while its query and inputs are unchanged.
+    pub(crate) ranking: std::cell::RefCell<Option<crate::modules::command_search::Ranking>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -76,7 +83,7 @@ impl Reveal {
         if !animate || !(0.0..REVEAL_PULSE).contains(&t) {
             return if self.preview { 1.0 } else { 0.0 };
         }
-        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).cos()) as f32
+        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).det_cos()) as f32
     }
 }
 
@@ -130,9 +137,10 @@ impl ShortcutBox {
     }
     /// A command was run from the box: it goes to the front of the recent list.
     pub fn used(&mut self, id: &str) {
-        if solidcraft_engine::find_command(id).is_none() {
+        // Kept under the command's own id, however it was typed (`SOLID.Box`).
+        let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
-        }
+        };
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
@@ -307,9 +315,36 @@ fn closest(query: &str) -> Option<&'static str> {
         .map(|(_, label)| label)
 }
 
-/// Open the box at a point (the cursor), or at the middle of the window.
+/// The window being drawn, as [`ShortcutBox::window`] names it.
+fn this_window(app: &SolveApp) -> Option<(u64, WindowId)> {
+    app.view_windows.is_child().then(|| (app.docs.current_tab(), app.view_windows.current_window()))
+}
+
+/// Whether the box is open in the window being drawn (#36860).
+pub(crate) fn open_here(app: &SolveApp) -> bool {
+    app.ui.palette_open && app.sbox.window == this_window(app)
+}
+
+/// Closes the box open in another window on a click or Esc in this one, as a click outside it does
+/// there.
+pub(crate) fn dismiss_elsewhere(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.ui.palette_open && !open_here(app) && ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) {
+        close(app);
+        ctx.request_repaint();
+    }
+}
+
+/// Closes the box when the view window it is open in is gone.
+pub(crate) fn retain_window(app: &mut SolveApp, windows: &[(u64, WindowId)]) {
+    if app.ui.palette_open && app.sbox.window.is_some_and(|window| !windows.contains(&window)) {
+        close(app);
+    }
+}
+
+/// Open the box in the window being drawn, at a point (the cursor) or at the middle.
 pub fn open(app: &mut SolveApp, at: Option<Pos2>) {
     app.ui.palette_open = true;
+    app.sbox.window = this_window(app);
     app.sbox.at = at;
     app.sbox.index = 0;
     app.sbox.set_query(String::new());
@@ -358,19 +393,21 @@ pub(crate) fn activate_command(app: &mut SolveApp, id: &'static str) {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let screen = ctx.content_rect();
-    let open = app.ui.palette_open;
+    let open = open_here(app);
+    dismiss_elsewhere(app, ctx);
+    let elsewhere = app.ui.palette_open && !open;
     // Respect egui's instant/reduced animation policy, with a 120 ms upper bound.
     let progress = ctx.animate_bool_with_time_and_easing(
-        egui::Id::unique("sc_search_expansion"),
+        egui::Id::unique(("sc_search_expansion", ctx.viewport_id())),
         open,
         ctx.global_style().animation_time.clamp(0.0, 0.12),
         egui::emath::easing::cubic_out,
     );
     let ribbon = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")));
     if !open {
-        app.sbox.focus = false;
+        app.sbox.focus &= elsewhere;
         ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("sc_sbox_text")));
-        if progress == 0.0 {
+        if progress == 0.0 && !elsewhere {
             app.sbox.at = None;
         }
         if ribbon.is_none() && progress == 0.0 {
@@ -439,10 +476,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // the ribbon goes under (Preferences, say); open, its sheet floats over everything. The
     // folded ribbon's panels, open over the view (#10112), keep it on top of them too.
     let floating = open || progress > 0.0 || app.ui.ribbon_open;
+    // A view window's ribbon is a layer over its view, so there the closed field goes on that
+    // layer, directly above the ribbon, or the ribbon would cover it.
+    let order = if floating {
+        egui::Order::Foreground
+    } else if app.shell.ribbon_overlay.is_some() {
+        let ribbon = crate::toolbar::pop_out_ribbon_layer(ctx);
+        ctx.set_sublayer(ribbon, egui::LayerId::new(ribbon.order, egui::Id::unique("sc_sbox")));
+        ribbon.order
+    } else {
+        egui::Order::Background
+    };
     let response = Container::new(ctx, Surface::Popup)
         .area(egui::Id::unique("sc_sbox"))
         .fixed_pos(pos)
-        .order(if floating { egui::Order::Foreground } else { egui::Order::Background })
+        .order(order)
         .fade_in(false)
         .constrain(false)
         .show(ctx, |ui| {
@@ -459,7 +507,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         ui,
                         &mut query,
                         invalid,
-                        std::mem::take(&mut app.sbox.focus),
+                        open && std::mem::take(&mut app.sbox.focus),
                         open,
                         ui_kit::SearchFieldGeometry {
                             height: field_size.y,
@@ -625,7 +673,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             post(&search.query, Act::Focus, Phase::Commit);
             app.apply_module_intents(ctx);
         }
-        app.record_search(ctx, search, results, open_field);
+        if !elsewhere {
+            app.record_search(ctx, search, results, open_field);
+        }
         return;
     }
     app.sbox.closing_text = query.clone();
@@ -745,6 +795,8 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // #32368: Convert STL to STEP has no dialog and needs its two file names.
+        assert!(hidden.contains("file.stl_to_step"), "search offers Convert STL to STEP, which can only fail from there");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
@@ -804,6 +856,24 @@ mod tests {
             assert!(ids(&search(&app, query)).contains(&id), "{query:?} still offers {id}");
             assert!(crate::toolbar::file_menu_row(id).is_some(), "{id} starts through the File menu");
         }
+    }
+
+    /// Installed Slicers only answers with what it found: picked from search, it says so in the
+    /// status line instead of doing nothing visible (#29524).
+    #[test]
+    fn installed_slicers_picked_from_search_shows_what_it_found() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(ids(&search(&app, "installed slicers")).contains(&"file.slicers"));
+        activate_command(&mut app, "file.slicers");
+        let (text, _, error) = app.status.clone().expect("picking Installed Slicers shows a status line");
+        assert!(!error, "{text}");
+        let found = app.session.execute("file.slicers", &json!({})).expect("file.slicers runs");
+        assert_eq!(text, app.slicers_found_status(&found));
+        // The text for each answer, with slicers made up: the machine running the test may have none.
+        assert_eq!(app.slicers_found_status(&json!({"slicers": []})), "No slicer found");
+        let two =
+            json!({"slicers": [{"id": "prusa", "name": "PrusaSlicer", "program": "/a"}, {"id": "orca", "name": "OrcaSlicer", "program": "/b"}]});
+        assert_eq!(app.slicers_found_status(&two), "Slicers found: PrusaSlicer, OrcaSlicer");
     }
 
     #[test]
@@ -1013,7 +1083,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
@@ -1078,6 +1148,20 @@ mod tests {
         run_typed(&mut app, r#"not.a.command {}"#);
         assert!(app.status.as_ref().is_some_and(|(m, _, err)| *err && m.contains("no command")), "{:?}", app.status);
         assert_eq!(app.session.doc.features.len(), before + 1);
+    }
+
+    /// A command id typed in another case runs the command, and the recent list keeps it under its
+    /// own id, once: an empty search lists it first, as when it was typed as it is spelled.
+    #[test]
+    fn a_line_typed_in_another_case_is_recent_under_the_command_id() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let before = app.session.doc.features.len();
+        app.sbox.used("solid.box");
+        app.sbox.used("solid.shell");
+        run_typed(&mut app, r#"SOLID.Box {"length": 10, "width": 10, "height": 10}"#);
+        assert_eq!(app.session.doc.features.len(), before + 1, "{:?}", app.status);
+        assert_eq!(app.sbox.recent, ["solid.box", "solid.shell"]);
+        assert_eq!(search(&app, "").first().map(|row| row.0), Some("solid.box"));
     }
 
     #[test]

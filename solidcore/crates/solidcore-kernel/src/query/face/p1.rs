@@ -71,7 +71,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::shell::{self, ShellType};
 use crate::topology::{
     edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, BrepEdit, EdgeId, EdgeuseId,
-    FaceId, LoopId, RegionId, ShellId,
+    FaceId, LoopId, LoopuseStart, RegionId, ShellId,
 };
 use crate::{EntityRef, Result, SolidError};
 
@@ -629,7 +629,7 @@ pub fn calculate_bounding_box_in(
     if tight {
         return tight_face_box(k, lb, f);
     }
-    loose_face_box(k, lb.get(), f, None)
+    loose_face_box(k, lb.get(), f, EdgeBoxLookup::None)
 }
 
 /// Loose face bounding box reusing edge loose boxes already computed by
@@ -640,14 +640,42 @@ pub(crate) fn calculate_bounding_box_with_edges(
     f: FaceId,
     edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
 ) -> Result<Extent3d> {
-    loose_face_box(k, b, f, Some(edge_boxes))
+    loose_face_box(k, b, f, EdgeBoxLookup::Map(edge_boxes))
+}
+
+/// Loose face bounding box reusing unexpanded edge boxes indexed by `EdgeId::index()`
+/// (e.g., from [`crate::topology::brep_cache::BrepCache::build_trees`]).
+pub(crate) fn calculate_bounding_box_with_edge_slice(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &[Option<Extent3d>],
+) -> Result<Extent3d> {
+    loose_face_box(k, b, f, EdgeBoxLookup::Slice(edge_boxes))
+}
+
+#[derive(Clone, Copy)]
+enum EdgeBoxLookup<'a> {
+    None,
+    Map(&'a std::collections::HashMap<EdgeId, Extent3d>),
+    Slice(&'a [Option<Extent3d>]),
+}
+
+impl EdgeBoxLookup<'_> {
+    fn get(self, e: EdgeId) -> Option<Extent3d> {
+        match self {
+            Self::None => None,
+            Self::Map(map) => map.get(&e).copied(),
+            Self::Slice(slice) => slice.get(e.index() as usize).copied().flatten(),
+        }
+    }
 }
 
 fn loose_face_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    edge_boxes: Option<&std::collections::HashMap<EdgeId, Extent3d>>,
+    edge_boxes: EdgeBoxLookup<'_>,
 ) -> Result<Extent3d> {
     let mut face_box = Extent3d::new();
 
@@ -658,29 +686,111 @@ fn loose_face_box(
     let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
 
     // If one of the directions of the surface is linear we can compute the bounding box
-    // using the edges and vertices.
+    // using the edges and vertices. Walk the upward faceuse's loopuses directly without
+    // allocating intermediate vertex/edge lists (Extent3d::union is idempotent).
     if u_deg == 1 || v_deg == 1 {
-        for v in super::p2::face_vertices(b, f, false, None)? {
-            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
-            v_box.expand_absolute(vertex::tolerance(b, v)?);
-            face_box = face_box.union(&v_box);
-        }
+        if let Some(fu) = fp2::upward_faceuse(b, f)? {
+            let max_eus = b.edgeuses().len();
+            let loopuses = &b.faceuse(fu)?.loopuses;
 
-        // Now load the Edge Tree
-        for e in topology_traverser::face_edges(b, f)? {
-            if let Some(&cached) = edge_boxes.and_then(|map| map.get(&e)) {
-                if b.edge(e)?.curve.is_some() {
-                    let mut e_box = cached;
-                    e_box.expand_absolute(edge::tolerance(b, e)?);
-                    face_box = face_box.union(&e_box);
+            // Vertex pass (matching `face_vertices` error order)
+            for &lu in loopuses {
+                match b.loopuse(lu)?.start {
+                    LoopuseStart::Vertexuse(Some(vu)) => {
+                        let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                            SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                        })?;
+                        let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                        v_box.expand_absolute(vertex::tolerance(b, v)?);
+                        face_box = face_box.union(&v_box);
+                    }
+                    LoopuseStart::Vertexuse(None) => {
+                        return Err(SolidError::invalid_input(
+                            OP_FACE_BOX,
+                            "vertex loop use without vertex use",
+                        ));
+                    }
+                    LoopuseStart::Edgeuse(Some(start)) => {
+                        let mut eu = Some(start);
+                        let mut steps = 0usize;
+                        while let Some(cur) = eu {
+                            if steps > max_eus {
+                                return Err(SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "loop use CCW chain does not close",
+                                ));
+                            }
+                            steps += 1;
+                            let eu_rec = b.edgeuse(cur)?;
+                            let vu = eu_rec.vertexuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "edge use without vertex use",
+                                )
+                            })?;
+                            let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                            })?;
+                            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                            v_box.expand_absolute(vertex::tolerance(b, v)?);
+                            face_box = face_box.union(&v_box);
+                            eu = eu_rec.ccw;
+                            if eu == Some(start) {
+                                break;
+                            }
+                        }
+                    }
+                    LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => {}
                 }
-            } else if let Some(curve) = edge::curve(b, e)? {
-                let mut e_box = curve
-                    .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
-                    .normal
-                    .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "missing edge box"))?;
-                e_box.expand_absolute(edge::tolerance(b, e)?);
-                face_box = face_box.union(&e_box);
+            }
+
+            // Edge pass (matching `face_edges`, reusing precomputed edge boxes when available)
+            for &lu in loopuses {
+                if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
+                    let mut eu = Some(start);
+                    let mut steps = 0usize;
+                    while let Some(cur) = eu {
+                        if steps > max_eus {
+                            return Err(SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "loop use CCW chain does not close",
+                            ));
+                        }
+                        steps += 1;
+                        let eu_rec = b.edgeuse(cur)?;
+                        let e = eu_rec.edge.ok_or_else(|| {
+                            SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "GetEdges: edge use without edge",
+                            )
+                        })?;
+                        if let Some(cached) = edge_boxes.get(e) {
+                            if b.edge(e)?.curve.is_some() {
+                                let mut e_box = cached;
+                                e_box.expand_absolute(edge::tolerance(b, e)?);
+                                face_box = face_box.union(&e_box);
+                            }
+                        } else if let Some(curve) = edge::curve(b, e)? {
+                            let mut e_box = curve
+                                .calculate_bounding_box(
+                                    k,
+                                    &edge::interval(b, e)?,
+                                    NORMAL_BOX,
+                                    true,
+                                )?
+                                .normal
+                                .ok_or_else(|| {
+                                    SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
+                                })?;
+                            e_box.expand_absolute(edge::tolerance(b, e)?);
+                            face_box = face_box.union(&e_box);
+                        }
+                        eu = eu_rec.ccw;
+                        if eu == Some(start) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -690,6 +800,29 @@ fn loose_face_box(
 
     // Set output and return
     Ok(face_box)
+}
+
+/// Not upstream: for a face whose surface is linear in one direction, the box of the surface over
+/// its UV domain (for a B-spline, its control net), grown by the face tolerance; `None` for any
+/// other face. [`calculate_bounding_box`] boxes such a face by its vertices and edges alone,
+/// which holds it only when the linear direction is one span: with an interior knot there, the
+/// surface can bulge between its edges (#30729 review: a quadratic-by-linear net raised at its
+/// middle control point reaches z = 1 while its edges stay at z = 0). The control net holds every
+/// point of the surface, so a box that must hold the whole face takes this one too.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of the surface's degree, its
+/// UV domain and its box.
+pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    let u_deg = surface.degree_with_nurb(k, SurfParamType::U)?;
+    let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
+    if u_deg != 1 && v_deg != 1 {
+        return Ok(None);
+    }
+    surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
 }
 
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
@@ -1578,6 +1711,35 @@ pub fn point_within_face_outline(
     point_on_face_within(k, b, f, point, tolerance, opts)
 }
 
+/// (not upstream) Whether `point` lies on face `f` within `tolerance` away from its edges and
+/// vertices: [`point_on_face`], with the classification inside the face's trimmed area.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`].
+pub fn point_inside_face(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
+    let opts = Point3dClassifyOptions::default();
+    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+        return Ok(false);
+    };
+    if pc.point_class() != PointClassType::Face {
+        return Ok(false);
+    }
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
+    let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(false);
+    };
+    Ok(point.distance(nearest) <= tolerance)
+}
+
 /// [`point_on_face`] with the classification's loop options `opts`.
 fn point_on_face_within(
     k: &Kernel,
@@ -1813,6 +1975,75 @@ pub fn edge_curve_on_classify(
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+
+    /// #30729 review: a face quadratic in U and linear in V with an interior V knot at 0.5, its
+    /// 3 x 3 net flat at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5)
+    /// (the quadratic Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its
+    /// four boundary curves stay at z = 0. The loose box, made of the edges and vertices of a
+    /// face linear in one direction, misses that point; the ray box holds it through the
+    /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
+    #[test]
+    fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
+        assert!(
+            loose.max_at(2) < 0.5,
+            "the loose box stops at its edges: {loose:?}"
+        );
+        let ray = crate::query::api_queries::brep_ray_box(&k, &b).unwrap();
+        assert!(
+            ray.max_at(2) >= 1.0,
+            "the ray box holds the bulge at z = 1: {ray:?}"
+        );
+        let bulge = [0.5, 0.5, 1.0];
+        assert!(
+            bulge
+                .iter()
+                .enumerate()
+                .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
+            "{ray:?}"
+        );
+    }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::math::det;

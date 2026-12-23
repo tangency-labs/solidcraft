@@ -17,6 +17,7 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 | `Failure::remedy()` | `Remedy` and `ErrorKind::remedy()` in `crates/solidcore-failure/src/remedy.rs` | What to do about the failure: a different size (the fit, where the check computed one; none where it found that no size builds), a named change of the input, `Unsupported` (this kernel does not build it), more fuel, or a report. Derived from the kind and the fit of the error that decides the failure's class, never stored. |
 | ops `Error` | `crates/solidcore-ops/src/error.rs` | What applications see. `status()` maps every `SolidError` to it. |
 | ops `Error::remedy()` | same | What a caller can do about an ops error, as `Remedy` with edges by the index the error names them by: one arm per variant, following its fields (a size it names is the fit where the refusing check bounds the sizes at it), and the kind's own remedy where the variant carries the kernel's kind. `None` where the error names no way out. |
+| `FailureCode`, `ErrorClass` | `crates/solidcore-failure/src/code.rs`, re-exported under `solidcore_ops` and `solidcore::error` | What failed as stable data (§3.1): the call, the kind's code, the routine and the error's class. `SolidError::failure_code()` makes it for a kernel error, ops' `Error::failure_code()` for a failure ops decided itself. |
 | failure hook | `crates/solidcore-ops/src/session.rs`, `Failure` | The failed call's name, its error as text, and its input bodies as `.smb`. |
 | kernel rig | `crates/solidcore/tests/kernel_cases/`, runner `crates/solidcore-ops/tests/kernel_cases.rs` | Operation-level cases as data: the calls (`op`, `inputs`, `params`, `outputs` or `error`), the operand records, the fix set; replayed on the kernel alone. `KERNEL_CASES_CASE` selects cases by name. |
 
@@ -32,7 +33,7 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 
 ### 3.1 The failure code
 
-ops gains one plain value, taken from the `SolidError` before `status()` maps it:
+ops gives one plain value, taken from the `SolidError` before `status()` maps it. The type lives in `solidcore-failure`, so an application names it without ops:
 
 ```rust
 /// What failed, as stable data: the same failure always gives the same code.

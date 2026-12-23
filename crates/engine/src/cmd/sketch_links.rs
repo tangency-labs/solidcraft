@@ -861,7 +861,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     // The new source, resolved as a new link of its own in a scratch copy of the sketch.
     let mut others = sk.clone();
     others.links.retain(|l| l.id != link);
-    let (src, placement) = super::sketch_project::pick(s, &doc, id, &others, reference, cmd, true)?;
+    let (src, placement) = super::sketch_project::pick(s, &doc, id, &others, reference, cmd, true, super::sketch_project::PickedIn::Component)?;
     super::sketch_project::refresh(s, &doc, id, &mut sk);
     let mut scratch = sk.clone();
     let what = src.describe();
@@ -876,6 +876,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.source = new.source;
         l.face_name = new.face_name;
         l.edge_name = new.edge_name;
+        l.vertex_name = new.vertex_name;
         l.placement = new.placement;
         // The new source's captured sketch frames (#17980), none when it is not another sketch.
         l.sketch_placements = new.sketch_placements;
@@ -888,7 +889,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.curve_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
-    let update = sk.update_link_named_detail(&link, &geom, &new.curve_edges)?;
+    let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;

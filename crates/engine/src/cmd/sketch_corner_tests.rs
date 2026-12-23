@@ -2,6 +2,7 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -272,7 +273,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                     let mut s = new_sketch();
                     let c = Vec2::new(10.0, 10.0);
                     let phi = degrees.to_radians();
-                    let (u, v) = (Vec2::X, Vec2::new(phi.cos(), phi.sin()));
+                    let (u, v) = (Vec2::X, Vec2::new(phi.det_cos(), phi.det_sin()));
                     let corner = json!([c.x, c.y]);
                     let far_a = json!([40, 10]);
                     let far = c + v * 30.0;
@@ -297,7 +298,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                         let k = sk(&s);
                         let (pa, pb) = k.curves[k.curve_index(&curves(&out)[0]).unwrap()].kind.ends().unwrap();
                         let opposite = std::f64::consts::PI - phi.abs() - a.to_radians();
-                        let second = d * a.to_radians().sin() / opposite.sin();
+                        let second = d * a.to_radians().det_sin() / opposite.det_sin();
                         let expected = [c + u * d, c + v * second];
                         for (p, want) in [pa, pb].into_iter().zip(expected) {
                             assert!(k.point(p).unwrap().dist(want) < 1e-6, "{degrees} {reverse_a} {reverse_b} {swap}: {:?} vs {want:?}", k.point(p));
@@ -346,6 +347,43 @@ fn a_chamfer_where_two_lines_lie_in_line_is_refused() {
             assert_eq!(sk(&s).curves.len(), n, "{cmd} at {far:?}");
         }
     }
+}
+
+/// A chamfer distance of zero or less is refused as a wrong size, not as "too large for these
+/// lines" (which is what a corner too short for the distance says), for each of the three chamfers.
+#[test]
+fn a_chamfer_distance_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let n = sk(&s).curves.len();
+    let cases = [
+        ("sketch.chamfer.equal_distance", json!({"distance": 0}), "distance"),
+        ("sketch.chamfer.equal_distance", json!({"distance": -1}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 0, "distance2": 2}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 0}), "distance2"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": -3}), "distance2"),
+        ("sketch.chamfer.distance_angle", json!({"distance": 0, "angle": 45}), "distance"),
+        ("sketch.chamfer.distance_angle", json!({"distance": -2, "angle": 45}), "distance"),
+    ];
+    for (cmd, mut p, name) in cases {
+        p["a"] = json!(c[0]);
+        p["b"] = json!(c[1]);
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{name}` must be positive")), "{cmd} {p}: {e}");
+        assert_eq!(sk(&s).curves.len(), n, "{cmd} {p}");
+        // The same distances on several corners at once are refused alike.
+        let mut many = p.clone();
+        many["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[1], "b": c[2]}]);
+        if let Some(o) = many.as_object_mut() {
+            o.remove("a");
+            o.remove("b");
+        }
+        let e = s.execute(cmd, &many).unwrap_err().to_string();
+        assert!(e.contains("must be positive"), "{cmd} {many}: {e}");
+    }
+    // A corner too short for a positive distance still says so.
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": c[0], "b": c[1], "distance": 25})).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
 }
 
 /// A round that would use up a whole arc is refused, as one too large for two lines is: a
@@ -655,6 +693,50 @@ fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
     assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
 }
 
+/// #34795: a square stands on a plate whose top edge runs past the square's corner on both sides.
+/// A solved sketch leaves the square's corner a few millionths of a millimetre off the plate's
+/// top edge (the solver accepts such a residual, and profiles count the end as touching), and
+/// Sketch Fillet refused the corner as if the two lines did not meet: "doesn't reach the other
+/// line, and its end that would move there is held by other geometry". It refused the same way
+/// after Break split the plate's edge at the corner. The corner is rounded, the plate's edge is
+/// split there and its far piece is kept.
+#[test]
+fn a_fillet_rounds_a_corner_standing_a_hair_off_an_edge_that_runs_past_it() {
+    let off = 5e-6;
+    let side = |r: &Value, k: &str| r["sides"][k].as_str().unwrap().to_string();
+    for broken in [false, true] {
+        let mut s = new_sketch();
+        let sq = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [17, 17]}));
+        let plate = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-45, -21], "p1": [35, -17.0 - off]}));
+        let (left, top) = (side(&sq, "left"), side(&plate, "top"));
+        if broken {
+            run(&mut s, "sketch.break", json!({"curve": top, "points": [[-17.0, -17.0 - off]]}));
+        }
+        let r = s.execute("sketch.fillet", &json!({"a": top, "b": left, "end": "start", "radius": 2}));
+        let r = r.unwrap_or_else(|e| panic!("broken {broken}: {e}"));
+        assert!(solved(&s), "broken {broken}: {r}");
+        let k = sk(&s);
+        let arc = k.curve_index(&curves(&r)[0]).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+        assert!((k.radius(arc).unwrap() - 2.0).abs() < 1e-7, "broken {broken}");
+        assert!(k.point(c).unwrap().dist(Vec2::new(-15.0, -15.0)) < 1e-4, "broken {broken}: centre {:?}", k.point(c));
+        // The plate's edge still reaches its far corner (-45, -17): its piece past the corner is kept.
+        let reaches = k.curves.iter().any(|cv| {
+            matches!(cv.kind, CurveKind::Line { a, b } if [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-45.0, -17.0)) < 1e-4))
+                && [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-17.0, -17.0)) < 1e-4)))
+        });
+        assert!(reaches, "broken {broken}: the plate's edge from the corner to (-45, -17) is kept");
+    }
+    // An end exactly on a line, 5e-6 mm from the line's held end (the origin): still a T-junction
+    // split there, as before, though that end lies within `END_TOL` of the origin.
+    let mut s = new_sketch();
+    let line = |s: &mut Session, pts: Value| curves(&run(s, "sketch.line", json!({"points": pts, "connect": false, "infer": false})))[0].clone();
+    let bar = line(&mut s, json!(["origin", [10, 0]]));
+    let stem = line(&mut s, json!([[5e-6, 0], [5e-6, 10]]));
+    let r = run(&mut s, "sketch.fillet", json!({"a": bar, "b": stem, "end": "end", "radius": 0.1}));
+    assert!(solved(&s), "{r}");
+}
+
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
 /// line is cut back to its ends (#16238). Lines that lie on each other, or that do not overlap,
 /// are refused, and an ordinary corner fillet is as before.
@@ -691,7 +773,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
         let Some(Shape::Round { start, sweep, .. }) = k.shape(arc) else { panic!("a round") };
         assert!((sweep.abs() - PI).abs() < 1e-6, "{end}: a half circle, sweep {sweep}");
         let mid = start + sweep * 0.5;
-        assert!((mid.cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
+        assert!((mid.det_cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
         let (a0, a1) = ends(&s, &la);
         let (b0, b1) = ends(&s, &lb);
         if end == "start" {
@@ -783,7 +865,7 @@ fn check_round(s: &Session, before: &solidcraft_sketch::Sketch, arc_id: &str, si
 /// w / (1 + w) again, with w the cosine of half its sweep.
 #[test]
 fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
-    let w = std::f64::consts::FRAC_PI_4.cos();
+    let w = std::f64::consts::FRAC_PI_4.det_cos();
     let rho = w / (1.0 + w);
     let want_c = Vec2::new(2.0, 10.0 - 140f64.sqrt());
     let want_line = Vec2::new(0.0, want_c.y);
@@ -815,8 +897,8 @@ fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
                 panic!("`{c}` stays a conic")
             };
             let (to_end, to_cut) = (Vec2::new(10.0, 0.0), on_round - Vec2::new(0.0, 10.0));
-            let half = 0.5 * to_end.cross(to_cut).atan2(to_end.dot(to_cut)).abs();
-            let w = half.cos();
+            let half = 0.5 * to_end.cross(to_cut).det_atan2(to_end.dot(to_cut)).abs();
+            let w = half.det_cos();
             assert!((kept - w / (1.0 + w)).abs() < 1e-12, "rho {kept} for a sweep of {}°", 2.0 * half.to_degrees());
         }
     }
@@ -1361,13 +1443,13 @@ fn a_fillet_on_3d_lines_lies_in_the_plane_of_the_two_lines() {
     assert!(wires_solved(&s), "{r}");
     let corner = Vec3::new(60.0, 0.0, 0.0);
     let (u, v) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(30.0, 40.0, 30.0) * (1.0 / 3400f64.sqrt()));
-    let half = 0.5 * (-30.0 / 3400f64.sqrt()).acos();
-    let d = 10.0 / half.tan();
+    let half = 0.5 * (-30.0 / 3400f64.sqrt()).det_acos();
+    let d = 10.0 / half.det_tan();
     let (ta, tb) = (corner + u * d, corner + v * d);
     assert!(fit(&s, &c[0])[1].dist(ta) < 1e-6 && fit(&s, &c[1])[0].dist(tb) < 1e-6, "{:?} {:?}", fit(&s, &c[0]), fit(&s, &c[1]));
     let a = arc3(&s, &curves(&r)[0]);
     let bisector = (u + v).normalized().unwrap();
-    assert!(a.center.dist(corner + bisector * (10.0 / half.sin())) < 1e-6, "{a:?}");
+    assert!(a.center.dist(corner + bisector * (10.0 / half.det_sin())) < 1e-6, "{a:?}");
     assert!((a.radius - 10.0).abs() < 1e-9, "{a:?}");
     assert!(a.normal.cross(u.cross(v).normalized().unwrap()).len() < 1e-9, "the arc's plane is the lines' plane: {a:?}");
     // The arc starts on the first line named (`c[1]`) and ends on the second, square to each.
@@ -1523,7 +1605,7 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
     }
     // The outline: both discs, less their lens, and the two webs the rounds fill (a triangle of
     // the three centres, each side 40 mm, less the circles' and the round's 60° sectors in it).
-    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 2000f64.sqrt();
+    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).det_acos() - 20.0 * 2000f64.sqrt();
     let web = 0.5 * 40.0 * h - (900.0 * PI / 3.0 - lens / 2.0) - 100.0 * PI / 6.0;
     let want = 2.0 * PI * 900.0 - lens + 2.0 * web;
     assert!((area(&s) - want).abs() < 1e-6 * want, "area {} against {want}", area(&s));
@@ -1551,12 +1633,28 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
         assert!(e.contains(why), "{circles}: {e}");
         assert_eq!(s.doc.to_json(), before, "{circles}");
     }
-    // A circle and a line are still not a corner.
+    // A crossing circle and line now form a supported corner; the circle opens into an arc.
     let mut s = new_sketch();
     let c = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
     let l = curves(&run(&mut s, "sketch.line", json!({"points": [[-40, 10], [40, 10]], "connect": false})))[0].clone();
-    let e = s.execute("sketch.fillet", &json!({"a": l, "b": c, "radius": 5})).unwrap_err().to_string();
-    assert!(e.contains(&format!("`{c}` is a circle")), "{e}");
+    let before = s.doc.to_json();
+    let f = run(&mut s, "sketch.fillet", json!({"a": l, "b": c, "radius": 5}));
+    assert_eq!(curves(&f).len(), 1);
+    assert!(solved(&s));
+    let k = sk(&s);
+    let ci = k.curve_index(&c).unwrap();
+    assert!(matches!(k.curves[ci].kind, CurveKind::Arc { .. }));
+    assert!((k.radius(ci).unwrap() - 30.0).abs() < 1e-7);
+    let fi = k.curve_index(&curves(&f)[0]).unwrap();
+    assert!((k.radius(fi).unwrap() - 5.0).abs() < 1e-7);
+    // Tangency to y=10 places the round's centre exactly 5 mm from that line.
+    let centre = k.center(fi).unwrap();
+    assert!(((centre.y - 10.0).abs() - 5.0).abs() < 1e-7);
+    // Tangency to R30 requires an internal R25 or external R35 centre distance.
+    let distance = centre.dist(k.center(ci).unwrap());
+    assert!((distance - 25.0).abs().min((distance - 35.0).abs()) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// A small circle that lies mostly inside a large one keeps its inner piece, its longer one
@@ -1584,12 +1682,13 @@ fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
     // The area by Green's theorem round the outline, counter-clockwise: the large circle from its
     // upper tangent point the long way round, the lower round, the small circle's inner piece
     // (clockwise about its centre), the upper round. Angles from the centres found above.
-    let arc =
-        |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| 0.5 * (r * r * (a1 - a0) + r * (cx * (a1.sin() - a0.sin()) - cy * (a1.cos() - a0.cos())));
-    let (t1, t2) = (h.atan2(23.7), h.atan2(23.7 - 25.0));
-    let on1 = (30.0 * t1.cos(), 30.0 * t1.sin());
-    let on2 = (25.0 + 10.0 * t2.cos(), 10.0 * t2.sin());
-    let (f1, f2) = ((on1.1 - h).atan2(on1.0 - 23.7), (on2.1 - h).atan2(on2.0 - 23.7));
+    let arc = |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| {
+        0.5 * (r * r * (a1 - a0) + r * (cx * (a1.det_sin() - a0.det_sin()) - cy * (a1.det_cos() - a0.det_cos())))
+    };
+    let (t1, t2) = (h.det_atan2(23.7), h.det_atan2(23.7 - 25.0));
+    let on1 = (30.0 * t1.det_cos(), 30.0 * t1.det_sin());
+    let on2 = (25.0 + 10.0 * t2.det_cos(), 10.0 * t2.det_sin());
+    let (f1, f2) = ((on1.1 - h).det_atan2(on1.0 - 23.7), (on2.1 - h).det_atan2(on2.0 - 23.7));
     let round = (f1 - f2).rem_euclid(2.0 * PI);
     let want = arc((0.0, 0.0), 30.0, t1, 2.0 * PI - t1)
         + arc((23.7, -h), 3.0, -f1, -f1 + round)
@@ -1786,4 +1885,146 @@ fn fillet_rounds_arcs_and_lines_meeting_at_a_t_junction_or_crossing() {
         assert!(err.contains("share a corner point"), "{err}");
         assert_eq!(s.doc.to_json(), before);
     }
+}
+
+/// #27442: A 3D filleted route tied to included points from a moving component solves with 0 DOF
+/// across large hinge rotations and rebuilds the swept pipe cleanly instead of leaving stale
+/// curves behind.
+#[test]
+fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angles() {
+    use std::f64::consts::PI;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["BaseBox"], "component": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Arm", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["ArmBox"], "component": "Arm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "limits": [[-10, 100]],
+            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+            "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+        }),
+    );
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_arm"}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -10]}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_base"}));
+    run(&mut s, "sketch.point3d", json!({"point": [20, 0, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "B_plane"}));
+    let route = run(&mut s, "sketch.create", json!({"plane": "B_plane", "name": "B_route"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let included = run(
+        &mut s,
+        "sketch.include_3d",
+        json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
+    );
+    let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
+    let q_wires: Vec<String> = {
+        let k = sk(&s);
+        links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
+    };
+    let lines = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]}));
+    let arc = curves(&run(&mut s, "sketch.fillet", json!({"a": &lines[0], "b": &lines[1], "radius": 3})))[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}));
+    run(&mut s, "sketch.create", json!({"plane": "B_start", "name": "B_section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sweep = run(
+        &mut s,
+        "solid.sweep",
+        json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    for deg in [0.0_f64, 5.0, 10.0, 20.0, 40.0, 60.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": deg}));
+        let route_res = s.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "deg={deg}: route={route_res:?}");
+        let sweep_res = s.model.result(sweep).unwrap();
+        assert!(sweep_res.error.is_none() && sweep_res.warning.is_none(), "deg={deg}: sweep={sweep_res:?}");
+
+        let st = s.model.state();
+        let ss = st.sketch(route).unwrap();
+        let wires_rep = ss.report.wires.as_ref().expect("wire solve report");
+        assert!(wires_rep.ok && wires_rep.dof == 0, "deg={deg}: {wires_rep:?}");
+
+        let pt = |id: &str| ss.sketch.wires.iter().find(|w| w.id == id).unwrap().pts[0];
+        let (p0, p1, p2) = (pt(&q_wires[0]), pt(&q_wires[1]), pt(&q_wires[2]));
+        // Independently derive expected world positions from the hinge angle (rotation by
+        // `deg` about +Y at the origin) rather than trusting sketch anchors alone.
+        let (s_rad, c_rad) = deg.to_radians().det_sin_cos();
+        let expected_p0 = cad_values::Vec3::new(-20.0 * s_rad, 0.0, -20.0 * c_rad);
+        let expected_p1 = cad_values::Vec3::new(-10.0 * s_rad, 0.0, -10.0 * c_rad);
+        let expected_p2 = cad_values::Vec3::new(20.0, 0.0, -10.0);
+        assert!(p0.dist(expected_p0) < 1e-6, "deg={deg}: p0={p0:?} expected={expected_p0:?}");
+        assert!(p1.dist(expected_p1) < 1e-6, "deg={deg}: p1={p1:?} expected={expected_p1:?}");
+        assert!(p2.dist(expected_p2) < 1e-6, "deg={deg}: p2={p2:?} expected={expected_p2:?}");
+        let (u, v) = ((expected_p0 - expected_p1).normalized().unwrap(), (expected_p2 - expected_p1).normalized().unwrap());
+        let alpha = u.cross(v).len().det_atan2(u.dot(v));
+        let setback = 3.0 / (0.5 * alpha).det_tan();
+        let expected_len = (expected_p0.dist(expected_p1) - setback) + 3.0 * (PI - alpha) + (expected_p2.dist(expected_p1) - setback);
+        let expected_vol = PI * expected_len;
+
+        let body = &st.body("B_pipe").expect("B_pipe built").body;
+        assert_eq!(body.topology().face_count(), 5, "deg={deg}: expected 5 faces");
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
+    }
+}
+
+/// #31467: a fillet by corner point leaves out a projected line. The refusal names it and says to
+/// use Break Link, and nothing changes. After Break Link the corner rounds.
+#[test]
+fn a_fillet_by_point_names_the_projected_line_it_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10 mm"}));
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 10]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let edge = k.curves.iter().enumerate().find(|(i, _)| k.is_linked_curve(*i)).map(|(_, c)| c.id.clone()).expect("the edge is projected");
+    let corner = k.points.iter().find(|p| p.link.is_some() && p.pos.dist(Vec2::new(40.0, 0.0)) < 1e-6).map(|p| p.id.clone()).expect("its end");
+    run(&mut s, "sketch.line", json!({"points": [corner, [40, -20]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.fillet", &json!({"points": [corner], "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("`{edge}` is projected")) && e.contains("Break Link"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}
+
+/// #35322: a fillet by corner point rounds a line and an arc when a construction line ends at the
+/// corner too, as the `a`, `b` form does.
+#[test]
+fn a_fillet_by_point_rounds_a_line_and_an_arc_beside_a_construction_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [0, -20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": "l1.end", "end": "l1.start", "through": [-5, -5]}));
+    run(&mut s, "sketch.construction", json!({"value": true, "curves": ["l1"]}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
 }

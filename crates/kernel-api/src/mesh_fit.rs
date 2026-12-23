@@ -34,7 +34,7 @@ pub struct MeshReconstruction {
 }
 
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshRepairReport {
     /// Triangles of the mesh given.
     pub triangles_before: usize,
@@ -67,6 +67,15 @@ pub struct MeshRepairReport {
     /// Holes left open as the rim of a part flat to within the rounding of its coordinates, which
     /// may be a lone sheet or a solid too thin to tell.
     pub sheets_left_open: usize,
+    /// The mesh can be split into closed, consistently wound shells that share edges. Only set
+    /// when the repair could not close the mesh; the shells are not separated.
+    pub shells_sharing_edges: bool,
+    /// The mesh is one closed surface that touches itself along this many edges, each of four
+    /// triangles (#33929): the repair cannot close it. Only set when the repair could not close
+    /// the mesh, and the shells do not share edges.
+    pub pinched_edges: usize,
+    /// The ends (mm) of the first edge the surface touches itself along.
+    pub first_pinched_edge: Option<[Vec3; 2]>,
 }
 
 impl MeshRepairReport {

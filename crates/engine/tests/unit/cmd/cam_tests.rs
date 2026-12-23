@@ -2,6 +2,7 @@
 //! angle verification across all four lift laws, C0/C1 continuity, undercutting refusal, and
 //! hostile parameter safety (#24700).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
@@ -41,7 +42,7 @@ fn pure_dwell_roller_cam_matches_exact_cylinder_and_bore_volume() {
     assert!((r["min_curvature_radius"].as_f64().unwrap() - 26.0).abs() < 1e-9);
 
     // Exact cylinder minus coaxial bore: pi * (20^2 - 5^2) * 10 = 3750 * pi mm^3.
-    let expected_vol = PI * (20.0_f64.powi(2) - 5.0_f64.powi(2)) * 10.0;
+    let expected_vol = PI * (20.0_f64.det_powi(2) - 5.0_f64.det_powi(2)) * 10.0;
     let vol = r["volume_mm3"].as_f64().unwrap();
     assert!((vol - expected_vol).abs() / expected_vol < 1e-3, "measured volume {vol} vs exact {expected_vol}");
 
@@ -84,7 +85,7 @@ fn harmonic_cam_extrude_matches_analytical_polar_area_and_kinematics() {
     // Exact polar area integral:
     // A = (pi/4) * [r0^2 + (r0+h)^2 + 2*((r0 + h/2)^2 + h^2/8)].
     let a = r0 + 0.5 * h;
-    let exact_area = 0.25 * PI * (r0 * r0 + (r0 + h).powi(2) + 2.0 * (a * a + h * h / 8.0));
+    let exact_area = 0.25 * PI * (r0 * r0 + (r0 + h).det_powi(2) + 2.0 * (a * a + h * h / 8.0));
     let expected_vol = exact_area * t;
     let vol = r["volume_mm3"].as_f64().unwrap();
     assert!((vol - expected_vol).abs() / expected_vol < 2e-3, "measured volume {vol} vs exact {expected_vol}");
@@ -118,8 +119,8 @@ fn cycloidal_roller_cam_on_xz_plane_with_bore_succeeds_and_reports_kinematics() 
     assert!((r["max_lever_radius"].as_f64().unwrap() - want_lever).abs() < 1e-3);
     // Must be a valid solid between base-circle-less-bore and max-radius-less-bore cylinder volumes.
     let vol = r["volume_mm3"].as_f64().unwrap();
-    let min_vol = PI * (30.0_f64.powi(2) - 6.0_f64.powi(2)) * 12.0;
-    let max_vol = PI * (42.0_f64.powi(2) - 6.0_f64.powi(2)) * 12.0;
+    let min_vol = PI * (30.0_f64.det_powi(2) - 6.0_f64.det_powi(2)) * 12.0;
+    let max_vol = PI * (42.0_f64.det_powi(2) - 6.0_f64.det_powi(2)) * 12.0;
     assert!(vol > min_vol && vol < max_vol, "vol {vol} not in ({min_vol}, {max_vol})");
 }
 
@@ -148,7 +149,7 @@ fn linear_spiral_cam_keeps_sharp_corners_and_matches_analytical_volume() {
     assert_eq!(r["profile_curves"], 2);
     let want_lever = h / PI;
     assert!((r["max_lever_radius"].as_f64().unwrap() - want_lever).abs() < 1e-9);
-    let want_phi = (want_lever / r0).atan().to_degrees();
+    let want_phi = (want_lever / r0).det_atan().to_degrees();
     assert!((r["max_pressure_angle_deg"].as_f64().unwrap() - want_phi).abs() < 1e-6);
 
     // Exact area of symmetric Archimedean spiral (0..pi rising r0..r0+h, pi..2pi returning):

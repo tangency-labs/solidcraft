@@ -16,11 +16,12 @@ use std::sync::mpsc::{Receiver, Sender};
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use solidcraft_engine::io::vfs;
 
-use crate::{disk, keep};
+use crate::disk::{self, LEGACY_RECOVERY, RECOVERY, RECOVERY_META};
+use crate::keep;
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
+    FileList, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
 };
 
 /// Where OPFS files appear to the engine.
@@ -29,15 +30,6 @@ pub const OPFS: &str = disk::OPFS_PREFIX;
 pub const DOWNLOADS: &str = disk::DOWNLOADS_PREFIX;
 /// Files brought in from the computer.
 pub const UPLOAD: &str = "/upload/";
-/// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
-/// `solidcraft_engine::io::DESIGN_EXT`.
-const RECOVERY: &str = "recovery.sc";
-/// The autosaves earlier releases kept, newest first, one per entry of
-/// `solidcraft_engine::io::LEGACY_DESIGN_EXTS` (compatibility shim, docs/compatibility.md): the
-/// newest is recovered when there is no current one.
-const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
-const RECOVERY_META: &str = "recovery.json";
-
 /// A kept copy includes both the document and its unfinished Form revision.
 pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
 
@@ -50,6 +42,8 @@ pub enum Intent {
     Insert,
     /// Import it as a theme: it was dropped on Preferences' Import tile (#8226).
     Theme,
+    /// Open a design from the computer under the storage path it was given ([`keep_arrival`]).
+    Kept,
 }
 
 /// A stored design, as the file panel lists it.
@@ -102,9 +96,14 @@ pub struct Files {
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
+    /// it is (`disk::rename_waits`, `disk::save_waits`).
+    renaming: RefCell<Vec<(String, String)>>,
     /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
     writes: RefCell<VecDeque<Write>>,
     writing: Cell<bool>,
+    /// The paths of the writes queued or under way.
+    pending: RefCell<Vec<String>>,
 }
 
 pub type SaveOutcome = Result<(), String>;
@@ -127,6 +126,12 @@ impl Files {
     pub fn failed_disk(&self, path: &str, error: &str) {
         self.unsaved.borrow_mut().push(path.to_string());
         self.say(format!("Not saved to your computer: {error}"), true);
+    }
+
+    /// Whether a file is stored at `path`, or is about to be: a save reaches the engine's files
+    /// only once the browser has it.
+    pub fn taken(&self, path: &str) -> bool {
+        vfs::exists(path) || self.pending.borrow().iter().any(|p| p == path)
     }
 
     /// A file arrived from the computer.
@@ -231,6 +236,34 @@ async fn file_handle(dir: &FileSystemDirectoryHandle, name: &str, create: bool) 
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(create);
     JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await.map_err(err)?.dyn_into().map_err(|_| "not a file".to_string())
+}
+
+// Direct-mapped slots cap disk use at 512 MiB per channel. The directory is
+// separate from user files, so startup never loads cache data into the VFS.
+pub(crate) const MESH_SLOTS: usize = 128;
+pub(crate) const MESH_FILE_LIMIT: usize = 4 * 1024 * 1024;
+async fn mesh_file(slot: usize, create: bool) -> Result<FileSystemFileHandle, String> {
+    if !(1..=MESH_SLOTS).contains(&slot) {
+        return Err("invalid mesh slot".into());
+    }
+    let opts = FileSystemGetDirectoryOptions::new();
+    opts.set_create(create);
+    let dir: FileSystemDirectoryHandle =
+        JsFuture::from(root().await?.get_directory_handle_with_options("display-cache", &opts)).await.map_err(err)?.dyn_into().map_err(err)?;
+    file_handle(&dir, &slot.to_string(), create).await
+}
+pub(crate) async fn load_mesh(slot: usize) -> Result<Vec<u8>, String> {
+    let file: web_sys::File = JsFuture::from(mesh_file(slot, false).await?.get_file()).await.map_err(err)?.dyn_into().map_err(err)?;
+    if file.size() > MESH_FILE_LIMIT as f64 {
+        return Err("mesh cache entry too large".into());
+    }
+    blob_bytes(&file).await
+}
+pub(crate) async fn store_mesh(slot: usize, data: &[u8]) -> Result<(), String> {
+    if data.len() > MESH_FILE_LIMIT {
+        return Err("mesh cache entry too large".into());
+    }
+    write_handle(&mesh_file(slot, true).await?, data).await
 }
 
 async fn write_file(name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -418,6 +451,47 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
     });
 }
 
+/// Does the browser's storage itself hold a file at `path` now? Another tab's saves are in it,
+/// but not in this tab's files.
+async fn stored(path: String) -> Result<bool, String> {
+    let name = path.strip_prefix(OPFS).unwrap_or(&path);
+    if local_only() {
+        let key = crate::channel::key(&format!("{LOCAL_PREFIX}{name}"));
+        return local()?.get_item(&key).map(|v| v.is_some()).map_err(err);
+    }
+    match JsFuture::from(root().await?.get_file_handle(name)).await {
+        Ok(_) => Ok(true),
+        Err(e) => match Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).as_deref() {
+            Some("NotFoundError") => Ok(false),
+            // A folder of that name is in the way.
+            Some("TypeMismatchError") => Ok(true),
+            _ => Err(err(e)),
+        },
+    }
+}
+
+/// The path to keep the design `name` at in the browser's storage without replacing a file
+/// that is not the design's `own` ([`disk::unused_save_path`]).
+pub async fn unused_save_path(files: &Files, name: &str, own: &[String]) -> Result<String, String> {
+    disk::unused_save_path(name, own, |path| files.taken(path), stored).await
+}
+
+/// Give a design brought in from the computer an unused path in the browser's storage, then
+/// queue it again under that path. Storage that can't be asked costs the stored copy, never the
+/// open: the design then opens from memory, and Save As is how to keep it.
+pub fn keep_arrival(files: &Rc<Files>, name: String, bytes: Vec<u8>) {
+    let files = files.clone();
+    spawn_local(async move {
+        match unused_save_path(&files, &name, &[]).await {
+            Ok(path) => files.arrive(path, bytes, Intent::Kept),
+            Err(e) => {
+                files.say(format!("{name}: not kept in this browser: {e}"), true);
+                files.arrive(format!("{UPLOAD}{name}"), bytes, Intent::Kept);
+            }
+        }
+    });
+}
+
 /// Store what commands wrote: OPFS paths into OPFS, download paths as downloads.
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
@@ -443,6 +517,10 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
         let _ = done.send(Err(format_write_error(shown, error)));
         return reply;
     }
+    if let Some(why) = path.strip_prefix(OPFS).and_then(|name| disk::save_waits(&files.renaming.borrow(), name)) {
+        let _ = done.send(Err(why));
+        return reply;
+    }
     flush(files);
     let snapshot = vfs::snapshot(&path);
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
@@ -450,6 +528,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
 }
 
 fn enqueue(files: &Rc<Files>, write: Write) {
+    files.pending.borrow_mut().push(write.path.clone());
     files.writes.borrow_mut().push_back(write);
     if files.writing.replace(true) {
         return;
@@ -495,6 +574,10 @@ fn enqueue(files: &Rc<Files>, write: Write) {
                     let shown = solidcraft_ui_egui::display_user_path(&path);
                     files.say(format_write_error(shown, &e), true);
                 }
+            }
+            let written = files.pending.borrow().iter().position(|p| *p == path);
+            if let Some(i) = written {
+                files.pending.borrow_mut().remove(i);
             }
             files.wake();
         }
@@ -584,6 +667,12 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     if let Some(why) = disk::stored_name_refusal(to, &reserved) {
         return Err(why);
     }
+    if let Some(why) = disk::rename_kind_refusal(from, to) {
+        return Err(why);
+    }
+    if let Some(why) = disk::rename_waits(&files.renaming.borrow(), from, to) {
+        return Err(why);
+    }
     if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
@@ -593,8 +682,16 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     flush(files);
     let path = format!("{OPFS}{to}");
     let snapshot = vfs::snapshot(&path);
+    // Both names are held until the app has followed the rename (`rename_settled`).
+    files.renaming.borrow_mut().push((from.to_string(), to.to_string()));
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
     Ok(reply)
+}
+
+/// A rename of `from` is over (its copy stored or not) and the app has followed it: its two names
+/// may be renamed and saved again.
+pub fn rename_settled(files: &Files, from: &str) {
+    files.renaming.borrow_mut().retain(|(old, _)| old != from);
 }
 
 /// Keep (or drop) the autosave of the open design. A previous asynchronous
@@ -715,19 +812,6 @@ fn reloaded() -> bool {
     let Some(performance) = web_sys::window().and_then(|w| w.performance()) else { return false };
     let entry = performance.get_entries_by_type("navigation").get(0);
     Reflect::get(&entry, &"type".into()).ok().and_then(|t| t.as_string()).is_some_and(|t| t == "reload")
-}
-
-/// A stored path for `name` that no stored file has: `name`, else `name (2)`, `name (3)`…
-pub fn free_name(name: &str) -> String {
-    let (stem, ext) = name.rsplit_once('.').map(|(s, e)| (s.to_string(), format!(".{e}"))).unwrap_or((name.to_string(), String::new()));
-    for i in 1..1000 {
-        let n = if i == 1 { name.to_string() } else { format!("{stem} ({i}){ext}") };
-        let p = format!("{OPFS}{n}");
-        if !vfs::exists(&p) {
-            return p;
-        }
-    }
-    format!("{OPFS}{stem} ({}){ext}", js_sys::Date::now() as u64)
 }
 
 pub enum RecoveredCopy {
@@ -933,6 +1017,40 @@ pub fn pick_upload(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::
     }
 }
 
+/// Ask for one or more files of these types. Insert Mesh uses this. The answer is each file's
+/// path in the engine's files; none when the dialog was closed or nothing could be read.
+pub fn pick_uploads(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::Future<Output = Vec<String>> + use<> {
+    let chosen = choose_files(&disk::input_accept(extensions, apple_touch()));
+    let limit = disk::upload_limit(extensions);
+    let files = files.clone();
+    async move {
+        let read = async {
+            let value = JsFuture::from(chosen?).await.map_err(err)?;
+            let Ok(list) = value.dyn_into::<FileList>() else { return Ok(Vec::new()) };
+            let mut paths = Vec::new();
+            for i in 0..list.length() {
+                let Some(file) = list.get(i) else { continue };
+                let name = file.name();
+                if limit.is_some_and(|max| !file.size().is_finite() || file.size() > max as f64) {
+                    return Err(format!("{name}: the file is too large"));
+                }
+                let bytes = blob_bytes(&file).await.map_err(|e| format!("{name}: {e}"))?;
+                let path = format!("{UPLOAD}{name}");
+                vfs::insert(&path, bytes);
+                paths.push(path);
+            }
+            Ok(paths)
+        };
+        match read.await {
+            Ok(paths) => paths,
+            Err(e) => {
+                files.say(format!("open: {e}"), true);
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// The page runs on an iPhone or iPad, whose file inputs offer every file (`disk::input_accept`).
 fn apple_touch() -> bool {
     web_sys::window().is_some_and(|w| {
@@ -961,6 +1079,33 @@ fn choose_file(accept: &str) -> Result<js_sys::Promise, String> {
                 input.files().and_then(|list| list.get(0))
             });
             let _ = resolve.call1(&JsValue::UNDEFINED, &file.map_or(JsValue::NULL, JsValue::from));
+        });
+        input.set_onchange(Some(done.unchecked_ref()));
+        input.set_oncancel(Some(done.unchecked_ref()));
+    });
+    input.click();
+    Ok(promise)
+}
+
+/// Show a hidden `<input type=file multiple>` offering `accept` (call in the click). The promise
+/// answers the picked [`FileList`], or `null` when the dialog is closed.
+fn choose_files(accept: &str) -> Result<js_sys::Promise, String> {
+    let doc = web_sys::window().and_then(|w| w.document()).ok_or("this page can't show a file dialog")?;
+    let input = doc.create_element("input").map_err(err)?.dyn_into::<web_sys::HtmlInputElement>().map_err(|_| "no file input".to_string())?;
+    input.set_type("file");
+    input.set_accept(accept);
+    input.set_multiple(true);
+    input.set_attribute("style", "display:none").map_err(err)?;
+    doc.body().ok_or("this page has no body")?.append_child(&input).map_err(err)?;
+    let promise = js_sys::Promise::new(&mut |resolve: Function, _reject: Function| {
+        let done = Closure::once_into_js(move |event: web_sys::Event| {
+            let list = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).and_then(|input| {
+                input.set_onchange(None);
+                input.set_oncancel(None);
+                input.remove();
+                input.files()
+            });
+            let _ = resolve.call1(&JsValue::UNDEFINED, &list.map_or(JsValue::NULL, JsValue::from));
         });
         input.set_onchange(Some(done.unchecked_ref()));
         input.set_oncancel(Some(done.unchecked_ref()));

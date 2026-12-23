@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::{AnalysisParams, OverhangParams, OverhangReportParams};
@@ -124,7 +125,7 @@ fn overhang_report_checks_a_countersink_at_its_angle_limit() {
     assert_eq!(report["face_count"], 1, "{report}");
     // Area of the 45° frustum with mouth radius 4.5 mm and throat radius 2.25 mm,
     // less the 0.0001 mm build-plate band at its mouth.
-    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.powi(2) - 2.25_f64.powi(2));
+    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.det_powi(2) - 2.25_f64.det_powi(2));
     assert!((report["total_area_mm2"].as_f64().unwrap() - expected).abs() < 0.02, "{report}");
     assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
 }
@@ -166,6 +167,18 @@ fn overhang_report_excludes_the_plate_and_keeps_small_raised_faces_separate() {
     assert_eq!(own["complete"], true, "{own}");
     assert_eq!(own["face_count"], 0, "{own}");
     assert!((own["plate_level_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{own}");
+}
+
+#[test]
+fn overhang_report_with_nothing_overhanging_totals_plain_zero() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length":12,"width":10,"height":8})).unwrap();
+    for params in [json!({}), json!({"angle":0}), json!({"angle":90})] {
+        let report = s.execute("inspect.overhang.report", &params).unwrap();
+        assert_eq!(report["face_count"], 0, "{report}");
+        // Printed as the agent reads it: `0.0`, not `-0.0`.
+        assert_eq!(report["total_area_mm2"].to_string(), "0.0", "{params}: {report}");
+    }
 }
 
 #[test]

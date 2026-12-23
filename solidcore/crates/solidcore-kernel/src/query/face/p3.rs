@@ -118,6 +118,8 @@
 //! - **Loops.** The trimmed-face search (WR-588) takes its cells from an explicit
 //!   stack, not recursion, bounded at `FACE_EXTREME_MAX_DEPTH` (16 halvings) and
 //!   `FACE_EXTREME_MAX_CELLS` (4096 cells); a cell past either counts with its own bound.
+//!   Not the fork's (#37200): a B-spline face's cells left at the cell limit are searched on,
+//!   the one with the greatest bound first, up to as many again ([`greatest_first`]).
 //!   Not the fork's (#21660): on a surface open both ways the search starts from the box of
 //!   the face's UV trims, not the surface's whole domain; a cell no trim box meets whose
 //!   middle is outside the face is set aside; a surface without a subpatch (an offset) is
@@ -156,6 +158,8 @@
 //!   interval, and stops after [`MAX_UV_STEP_OFF_ROUNDS`] rounds when the curve
 //!   derivative vanishes and the step-off never clamps). The bisector tries at most 6
 //!   angles per edge use. No recursion.
+
+mod greatest_first;
 
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
@@ -967,70 +971,84 @@ pub fn calculate_tight_bounding_box_into(
     // its trim (`sm_FaceDirectedMax`), not the surface's global ones alone. The starting
     // values are the box of the vertices and edges, as the fork's.
     let (lo, hi) = (face_bbox.min(), face_bbox.max());
-    let x_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(1.0, 0.0, 0.0),
-        hi.x,
-    )?;
-    let x_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(-1.0, 0.0, 0.0),
-        -lo.x,
-    )?;
-    let y_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 1.0, 0.0),
-        hi.y,
-    )?;
-    let y_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, -1.0, 0.0),
-        -lo.y,
-    )?;
-    let z_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 0.0, 1.0),
-        hi.z,
-    )?;
-    let z_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 0.0, -1.0),
-        -lo.z,
-    )?;
+    // (not upstream: the six searches worked out beside each other where the face needs no
+    // edit, [`directed_maxes_beside`]; else one after another, as before)
+    let starts = [
+        (Vec3::new(1.0, 0.0, 0.0), hi.x),
+        (Vec3::new(-1.0, 0.0, 0.0), -lo.x),
+        (Vec3::new(0.0, 1.0, 0.0), hi.y),
+        (Vec3::new(0.0, -1.0, 0.0), -lo.y),
+        (Vec3::new(0.0, 0.0, 1.0), hi.z),
+        (Vec3::new(0.0, 0.0, -1.0), -lo.z),
+    ];
+    let tops = if let Some(tops) =
+        directed_maxes_beside(k, lb.get(), f, &uv_domain, face_zone_tol_3d, &starts)
+    {
+        tops
+    } else {
+        let mut tops = [0.0; 6];
+        for (top, &(dir, best)) in tops.iter_mut().zip(&starts) {
+            *top = face_directed_max(k, lb, f, surface, &uv_domain, face_zone_tol_3d, dir, best)?;
+        }
+        tops
+    };
+    let [x_max, x_min, y_max, y_min, z_max, z_min] = tops;
+    let (x_min, y_min, z_min) = (-x_min, -y_min, -z_min);
     face_bbox.add_point(Point3::new(x_min, y_min, z_min));
     face_bbox.add_point(Point3::new(x_max, y_max, z_max));
     *out = face_bbox;
     Ok(())
+}
+
+/// Not upstream: [`calculate_tight_bounding_box_into`]'s six searches for the face's extremes
+/// ([`face_directed_max`], one direction and its starting value each of `starts`) worked out
+/// beside each other ([`crate::beside::work_out_beside`]), each on the B-rep read only
+/// ([`LazyBrep::Prepared`]) and a copy of the face's surface for evaluation, in the
+/// directions' order. A search that would make a UV trim or another edit fails there
+/// (`PreparationRequired`), as does one that fails at all: then `None`, every answer is
+/// dropped, and the caller searches one direction after another as before (and fails where it
+/// fails). Where all six are found, no search makes an edit, so each is the search the caller
+/// would make, on the same B-rep and surface from the same start: the same extreme, taken with
+/// the work it counted. `None` too where the kernel works alone
+/// ([`crate::beside::works_alone`]) or the workers do not run.
+fn directed_maxes_beside(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv_domain: &Extent2d,
+    face_zone_tol_3d: f64,
+    starts: &[(Vec3, f64); 6],
+) -> Option<[f64; 6]> {
+    if crate::beside::works_alone(k) {
+        return None;
+    }
+    let made = crate::beside::work_out_beside(k, starts.len(), |wk, i| {
+        let &(dir, best) = starts.get(i)?;
+        let surface = face_surface(b, f, OP_TIGHT)
+            .ok()?
+            .clone_for_evaluation()
+            .ok()?;
+        let mut read = LazyBrep::Prepared(b);
+        face_directed_max(
+            wk,
+            &mut read,
+            f,
+            &surface,
+            uv_domain,
+            face_zone_tol_3d,
+            dir,
+            best,
+        )
+        .ok()
+    })?;
+    if made.iter().any(|m| m.answer().is_none()) {
+        return None;
+    }
+    let mut tops = [0.0; 6];
+    for (top, m) in tops.iter_mut().zip(made) {
+        *top = m.take(k)?;
+    }
+    Some(tops)
 }
 
 /// Whether `e` holds no point: still the inside-out extent of [`Extent3d::new`] on some
@@ -2667,7 +2685,8 @@ fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCe
 ///
 /// otherwise the cell is divided ([`cell_division`]: at the knots inside it, a way within
 /// one span left whole while the other has a knot inside, else at its middles; WR-651).
-/// A cell left at [`FACE_EXTREME_MAX_DEPTH`] or past [`FACE_EXTREME_MAX_CELLS`] counts
+/// A B-spline face's cells left at [`FACE_EXTREME_MAX_CELLS`] go to [`greatest_first::settle`]
+/// (#37200). Any other cell left at [`FACE_EXTREME_MAX_DEPTH`] or past that limit counts
 /// with its own bound (its enclosure's, else [`unsolved_cell_top`]). The cells are an explicit stack (no recursion), taken last
 /// first, as the fork's.
 ///
@@ -2947,6 +2966,24 @@ fn face_directed_max_with<'b>(
             divided += 1;
             divided > limits.max_cells
         };
+        // Not the fork's (#37200): at the cell limit the cells left, this one among them, are
+        // still to be cut finer where it matters most.
+        if let (true, Some(rounding), true) =
+            (divided > limits.max_cells, rounding, patch.is_some())
+        {
+            cells.push((cell, depth));
+            let search = greatest_first::Search {
+                face: f,
+                surface,
+                dir,
+                zone_tol,
+                rounding,
+                limits,
+            };
+            let left = std::mem::take(&mut cells);
+            best = greatest_first::settle(k, lb, &search, left, best, &mut set_aside, solve)?;
+            break;
+        }
         if exhausted {
             // The cell's own bound, never below `best`: no point of the cell lies above it
             // (#16249: its `-BIG_DOUBLE` threw away the box so far). Not the solver's
@@ -5147,6 +5184,83 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, corners);
         calculate_tight_bounding_box(&k, &b, f).unwrap().max().z
+    }
+
+    /// #37200: a face that touches a plane along slanted trims is boxed to that plane. Over the
+    /// triangle with barycentric coordinates `a, b, c` the height field is
+    /// `27 (27 a b c)^2`: 27 at the triangle's centre, where `a b c` is greatest (1/27), and zero
+    /// with its slope along every side, never below. Its control points pass the plane in
+    /// every cell on a side, so the search reaches its cell limit, and the cells it had left
+    /// counted with bounds far below the plane.
+    #[test]
+    fn a_face_that_touches_a_plane_along_slanted_trims_is_boxed_to_it() {
+        const N: usize = 6;
+        // Polynomials in u and v, `[i][j]` the factor of `u^i v^j`.
+        type Poly = [[f64; N + 1]; N + 1];
+        let corners = [(0.1, 0.1), (0.9, 0.2), (0.4, 0.9)];
+        let times = |a: &Poly, b: &Poly| {
+            let mut out: Poly = [[0.0; N + 1]; N + 1];
+            for (i, j, k, l) in
+                (0..=N)
+                    .flat_map(|i| (0..=N).map(move |j| (i, j)))
+                    .flat_map(|(i, j)| {
+                        (0..=N - i).flat_map(move |k| (0..=N - j).map(move |l| (i, j, k, l)))
+                    })
+            {
+                out[i + k][j + l] += a[i][j] * b[k][l];
+            }
+            out
+        };
+        let mut root: Poly = [[0.0; N + 1]; N + 1];
+        root[0][0] = 27.0;
+        for i in 0..3 {
+            let ((x0, y0), (x1, y1), (x2, y2)) =
+                (corners[i], corners[(i + 1) % 3], corners[(i + 2) % 3]);
+            // zero along the side from corner 0 to corner 1, one at corner 2
+            let at = |x: f64, y: f64| (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+            let mut side: Poly = [[0.0; N + 1]; N + 1];
+            side[0][0] = at(0.0, 0.0) / at(x2, y2);
+            side[1][0] = -(y1 - y0) / at(x2, y2);
+            side[0][1] = (x1 - x0) / at(x2, y2);
+            root = times(&root, &side);
+        }
+        let height = times(&root, &root);
+        // Bernstein's coefficients of `u^a` over degree N are `C(i, a) / C(N, a)`.
+        let choose = |n: usize, k: usize| {
+            (0..k).fold(1.0, |c, t| c * (n as f64 - t as f64) / (t as f64 + 1.0))
+        };
+        let net: Vec<Vec<CPoint>> = (0..=N)
+            .map(|i| {
+                (0..=N)
+                    .map(|j| {
+                        let mut z = 0.0;
+                        for (a, row) in height.iter().enumerate() {
+                            for (b, c) in row.iter().enumerate() {
+                                z += c * choose(i, a) / choose(N, a) * choose(j, b) / choose(N, b);
+                            }
+                        }
+                        let (x, y) = (20.0 * i as f64 / N as f64, 20.0 * j as f64 / N as f64);
+                        CPoint::new(x, y, 27.0 * z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots: Vec<f64> = [0.0, 1.0].into_iter().flat_map(|t| [t; N + 1]).collect();
+        let nurb = NurbSurface::new(net, N, N, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, &corners);
+        let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+        // The search ends within the zone tolerance.
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        assert!(tol <= 1e-4, "the face's tolerance {tol}");
+        assert!(
+            bx.min().z <= 1e-9 && bx.min().z >= -tol - 1e-6,
+            "z min {}",
+            bx.min().z
+        );
+        assert!((bx.max().z - 27.0).abs() <= 1e-6, "z max {}", bx.max().z);
     }
 
     /// #16356's ridge: `g` rises to 1.2791354208441552 at v = 0.20863 (exact in rationals),
@@ -7634,6 +7748,44 @@ mod tests {
     /// #24861: `face_directed_max` on a tilted sphere (bypassing `sphere_tight_box_complete`)
     /// also finds the exact maximum `5.0`, because `Signed3dDirectedMaximize` steps off the
     /// singular north pole instead of returning it unconverged.
+    #[test]
+    fn directed_maxes_beside_are_the_searches_one_after_another() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let rad = 20.0_f64.to_radians();
+        let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+        let y = z.cross(Vec3::X);
+        let mut frame = Axis2Placement::default();
+        frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+        let mut b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        transform(&mut k, &mut b, &frame, None, false).unwrap();
+        let f = faces(&b, None).unwrap()[0];
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = b.face(f).unwrap().uv_domain;
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        let starts = [
+            (Vec3::X, 0.0),
+            (-Vec3::X, 0.0),
+            (Vec3::Y, 0.0),
+            (-Vec3::Y, 0.0),
+            (Vec3::Z, 0.0),
+            (-Vec3::Z, 0.0),
+        ];
+        let Some(beside) = directed_maxes_beside(&k, &b, f, &dom, tol, &starts) else {
+            // (one core, or another test's call holds the workers)
+            return;
+        };
+        let mut lb = LazyBrep::from(&b);
+        for (got, &(dir, best)) in beside.iter().zip(&starts) {
+            let here = face_directed_max(&k, &mut lb, f, &surface, &dom, tol, dir, best).unwrap();
+            assert_eq!(got.to_bits(), here.to_bits(), "{dir:?}");
+        }
+    }
+
     #[test]
     fn face_directed_max_on_tilted_sphere_escapes_pole_to_find_maximum() {
         use crate::geom::axis2_placement::Axis2Placement;

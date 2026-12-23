@@ -49,6 +49,128 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: solids are read on up to 32 threads, not at most eight (2026-12-17)
+
+An import reads and orients its solids on worker threads (`step_in::parallel`). `workers()` gave
+it at most eight, and `bodies()` cut any count it was given to eight again. That cap was kept to
+hold peak memory (#25390). But the solids in memory at once are bounded by the import's batches,
+not by its threads: a batch holds at most `MAX_WINDOW` (64) jobs and the queue works at most two
+windows ahead. On a 20-thread machine a large assembly's profile sat flat at eight busy threads
+through most of its checks, with the other twelve idle.
+
+Now `workers()` is the machine's hardware thread count up to `MOST_WORKERS` (32; one in the
+browser, as before), and `bodies()` uses every worker it is given, up to its jobs. The bound of 32
+follows the kernel pool's measurements on many-core servers (#34241); counts above 20 are not
+measured here. `an_import_reads_its_solids_on_up_to_32_threads` checks the count, and that twenty
+different solids shared between 12, 16 and 20 workers import exactly as on one thread.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. Wall time and
+peak resident memory (`/usr/bin/time -v`):
+
+| File | Bodies | Runs | Before | After | Peak memory before | Peak memory after |
+|---|---:|---:|---:|---:|---:|---:|
+| `1-largest-parts-first.step` (#25383) | 121 | 5 | 2.06 s (1.87–2.07) | 1.97 s (1.94–2.04) | 0.49–0.51 GB | 0.49–0.51 GB |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:04.6–1:05.8 | 1:00.2–1:00.5 | 4.25–4.39 GB | 4.16–4.21 GB |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:12.0–2:12.2 | 1:49.6–1:50.2 | 4.78–4.83 GB | 4.79–4.84 GB |
+| Sherpa Mini extruder STEP | 51 | 2 | 3:37.1–3:38.1 | 3:37.7–3:38.2 | 1.54–1.56 GB | 1.63–1.66 GB |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 2 | 6:25.0–6:31.1 | 6:06.0–6:07.4 | 10.51–11.00 GB | 11.11–11.58 GB |
+
+The Sherpa import waits on one solid's repair, so more threads don't shorten it. Peak memory moves
+by at most about 6% (Sherpa 1.56 → 1.66 GB, V0 core 11.00 → 11.58 GB at most). With the
+trim-curve bound's rounding stop (#33331) also applied, the V0 core import takes 3:16 at 20
+threads against 3:36 at 8, and the measurements at 8 and 16 threads are identical.
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs are
+identical, each read by the build that saved it.
+
+## STEP import: the trim-curve check stops halving at rounding (2026-12-15)
+
+After the change below, the Sherpa Mini extruder STEP still spent 3 minutes in one solid's
+repair (the rear housing, `housing_rear_nema14`), on one thread. The repair checks each trim
+curve it cleans against the original, window by window between their knots. Most windows are
+unchanged, so the two curves agree there to rounding. The bound (`heal::stitch::bounds::centred`)
+halves a cell until its derivative term is a thousandth of its bound. But here the bound is the
+rounding itself: the difference at the cell's middle is an interval a few units in the last place
+wide around zero, and it is as wide on each half as on the cell. Halving shrinks only the
+derivative term, so the test never passed, and each such window halved to the 4,096-cell budget
+to move the bound in its last digits (1.10e-15 to 0.90e-15 on a sampled window). Through the
+first 8,192 bounds of that repair, the ones that ended below 1e-12 took 92% of the cells.
+
+A cell now also stops halving when its derivative term is within that rounding. A cell whose
+bound is more than about a thousand times the rounding passes the old test first, so only bounds
+at the rounding level change, and only in their rounding digits. For a polyline against itself
+with a knot more, checked window by window, the bound encloses 256 cells instead of 30,464
+(`a_piece_against_itself_stops_halving_at_the_rounding_of_their_difference`); a curve against
+itself 1e-3 to 1e-9 later is bounded bit for bit as before
+(`curves_apart_are_bounded_as_before_the_rounding_stop`).
+
+Cold imports, this change against main with the change below, alternating, on the machine and
+build of the change below:
+
+| File | Runs | Before | After | Import checks |
+|---|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP | 2 | 3:38.7–3:41.0 | 0:48.9–0:50.6 | 206 s → 36 s |
+| V0 core assembly (FreeCAD, 61 MB) | 2 | 6:38.5–6:40.7 | 3:52.9–3:53.0 | 289 s → 120 s |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2 | 2:43.2–2:43.2 | 2:40.1–2:41.8 | 94.6 s → 91.3 s |
+| CATALYST board (FreeCAD, 26 MB) | 2 | 1:09.1–1:09.8 | 1:09.1–1:10.0 | 13.2 s → 12.9 s |
+| V0-2 printer (FreeCAD, 5 MB) | 3 | 22.7 s (22.4–22.8) | 22.6 s (21.4–23.1) | 7.03 s → 7.01 s |
+
+Every file imports the same bodies and triangles, and each build's saved designs measure the
+same, body for body (volume, area, bounds and mass).
+
+## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
+
+A body's tolerance repair checks each trim curve it cleans against the original
+(`clean_degenerate_trims`). The check is a certified distance bound between the two curves
+(`heal::stitch::bounds::centred`), once per knot span of the trim. It splits the pair into up to
+4,096 cells. Each cell enclosed both curves four times and their rates twice, and each of those
+validated the whole spline: every knot and every control point. The rates copied the spline too.
+A cell only needs the control points of the spans it meets. So the work grew with the cells times
+the spans times the control points. On the public Sherpa Mini extruder STEP, one solid (the rear
+housing, `housing_rear_nema14`) spent 39 minutes there on one thread.
+
+Now a spline is validated and its data built once per bound. Each cell checks only that its range
+lies in the spline's interval: once the spline's storage is accepted, that is all the validation
+still decides. The spans a range meets and a knot's multiplicity are found by bisection in the
+nondecreasing knot vector, not by reading every knot. For a pair of 400-point splines the bound
+read a whole spline 32,514 times before and reads it at most 6 times now
+(`the_centred_bound_reads_each_whole_spline_a_fixed_number_of_times`).
+`a_spline_checked_once_encloses_each_cell_as_checking_it_per_cell_does` compares every box, rate
+and refusal of both paths, bit for bit, over more than 3,000 ranges.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. The V0 files are
+one user's FreeCAD designs of a Voron V0 printer:
+
+| File | Bodies | Runs | Before | After | Repair of the slowest solid |
+|---|---:|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP ([Annex Engineering](https://github.com/Annex-Engineering/Sherpa_Mini-Extruder/blob/e95e98dcb83f523c33f022acfd5be4893082ae3c/CAD/sherpa_mini_release_2_rev1.STEP)) | 51 | 1 | 38:58 | 3:21 | 2,327 s → 190 s |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 1 | 42:44 | 6:33 | the same housing part |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:57.1–2:57.3 | 2:40.5–2:41.3 | |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:10.2–1:10.6 | 1:08.4–1:08.6 | |
+| V0-2 printer (FreeCAD, 5 MB) | 201 | 3 | 24.1 s (23.6–24.5) | 23.3 s (21.6–23.4) | |
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs
+(each body's volume, area, bounds and mass) are identical, each read by the build that saved it.
+
+## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
+
+A solid with voids certified every shell's volume sign with the kernel's enclosure
+(`solidcore_step::kernel::shell_volume_positive`), one enclosure per shell, each on a body
+converted from the whole record. A six-shell part therefore ran six enclosures per read, and an
+import reads a part twice: at the stated tolerance, then at the finer one its smallest feature
+needs. `solidcore_step::kernel::shell_volume_positive_at_its_place` now tries the
+translation-invariant volume estimate first, as `solid_faces_out` has for a solid without voids:
+an estimate that puts the shell on the side its place gives it (the outer shell out, a void into
+its cavity) keeps that side, and only an estimate that does not asks for the certified enclosure,
+which alone turns a shell. The estimate settles only a shell whose sides the file writes
+consistently: after parity repair every shell's absolute side is still certified, as the import's
+stage 13 requires. A six-shell part whose voids are written as declared runs no enclosure
+per read (`a_solid_with_five_voids_is_oriented_without_an_enclosure`), while a void written
+facing out is still certified and turned. The file's shell order is still declared as kept only
+when every shell's side is known this way (`enclosing_shell_first`).
+
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
 
 SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
@@ -59,9 +181,10 @@ through the faces of the outer shell. The work grows with the voids times the ou
 in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
 
 The reader now says when the order is the file's and certain: a solid with voids whose outer
-shell was certified to face out and every void into its cavity
-(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
-with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+shell faces out and every void into its cavity, certified or met by the volume estimate on the
+side its place gives it (`solidcore_step::topology::Solid::enclosing_shell_first`). The import
+then makes SMLib's body with that order kept
+(`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
 test, and the body says its order is proven. A copy of the part moved to another place keeps it
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.
