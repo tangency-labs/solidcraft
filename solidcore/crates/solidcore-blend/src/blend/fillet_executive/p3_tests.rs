@@ -820,6 +820,7 @@ fn state() -> FilletExecutive<Handle> {
         concave_overflow_trim: true,
         keep_edges: true,
         split_ends_at_notches: false,
+        tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -834,6 +835,7 @@ fn state() -> FilletExecutive<Handle> {
         rollover_adjusting: false,
         rail_retry: None,
         polygons_at_their_limit: false,
+        polygons_near_their_limit: false,
     }
 }
 
