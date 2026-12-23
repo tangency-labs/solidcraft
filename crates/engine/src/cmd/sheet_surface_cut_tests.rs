@@ -1554,6 +1554,91 @@ fn a_round_hole_just_short_of_a_walls_end_at_a_closed_corner_is_a_hole_of_the_wa
     assert_eq!(after.2, before.2 + 1, "one more cut-out");
 }
 
+/// The tray of #36786: a 100 x 80 base on XY (T 2.5) with a wall 40 high outside each edge, where
+/// Corner Join runs the walls along x = 100 and x = 0 on over the ends of the other two, whole
+/// (`full_overlap`). Those walls were made as long as their edges, y 0..80, and the walls they
+/// cover stand one bend outside the base, so each runs on past its own outline.
+fn overlapping_tray() -> Session {
+    let mut s = session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Sketch1", "body_name": "Plate"}));
+    let edges = json!([[50, 0, 2.5], [100, 40, 2.5], [50, 80, 2.5], [0, 40, 2.5]]);
+    run(&mut s, "sheet.flange", json!({"edges": edges, "height": 40, "position": "outside"}));
+    let edge = |side: &str| format!("F3:bend.inner:F2:side:{side}|F3:top:F2:side:{side}");
+    for covering in ["l2", "l4"] {
+        for covered in ["l1", "l3"] {
+            run(&mut s, "sheet.corner_join", json!({"covering": edge(covering), "covered": edge(covered), "kind": "full_overlap"}));
+        }
+    }
+    s
+}
+
+/// #36786: a cut in the metal an overlap runs on past a wall's own outline takes what it covers.
+/// The wall along x = 100 (see `overlapping_tray`) lies at x 102.5..105 and the two it covers end
+/// at its inside face, so its ends run on by the sheet's thickness, 2.5, from the outline's ends at
+/// y = 82.5 and −2.5 to y = 85 and −5. Each cut goes square through the wall, so the sheet loses
+/// T = 2.5 times what the cut covers of it, folded, and the flat's material loses that area. By
+/// hand, z 20..30 unless given: across the whole overlap from inside the outline, y 82..85, 30 mm²;
+/// in the overlap alone, up to its end (y 83..85) or drawn past it (y 83..90), 20 mm²; short of its
+/// end, y 82..84 and from inside the outline to y 83, 20 and 30 mm²; up to the outline's end,
+/// y 80..82.5, 25 mm²; a round hole of radius 0.8 in the overlap, 0.64π, and one of radius 1 on
+/// the outline's end, π. The other end is the same turned round: y −5..−3, 20 mm².
+#[test]
+fn a_cut_in_the_metal_an_overlap_runs_past_a_walls_outline_takes_what_it_covers() {
+    let whole = overlapping_tray();
+    let (v0, flat0) = (exact_volume(&whole), flat_exact(&whole));
+    let rect = |a: f64, b: f64| ("sketch.rectangle.two_point", json!({"p0": [a, 20], "p1": [b, 30]}));
+    let round = |y: f64, r: f64| ("sketch.circle.center", json!({"center": [y, 25], "radius": r}));
+    // Whether the wall's outline can hold the cut, so that the sheet keeps none of its own.
+    let cases = [
+        ("across the overlap", rect(82.0, 85.0), 30.0, true),
+        ("in the overlap", rect(83.0, 85.0), 20.0, false),
+        ("in the overlap and past it", rect(83.0, 90.0), 20.0, false),
+        ("short of the overlap's end", rect(82.0, 84.0), 20.0, false),
+        ("from inside the outline", rect(80.0, 83.0), 30.0, false),
+        ("up to the outline's end", rect(80.0, 82.5), 25.0, false),
+        ("clear inside the outline", rect(70.0, 80.0), 100.0, true),
+        ("a hole in the overlap", round(83.7, 0.8), 0.64 * PI, false),
+        ("a hole on the outline's end", round(82.5, 1.0), PI, false),
+        ("in the overlap at the other end", rect(-5.0, -3.0), 20.0, false),
+    ];
+    for (what, (command, params), area, in_outline) in cases {
+        let mut s = overlapping_tray();
+        run(&mut s, "sketch.create", json!({"name": "Cut", "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, command, params);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        let (lost, want) = (v0 - exact_volume(&s), 2.5 * area);
+        assert!((lost - want).abs() < 1e-6 * v0, "{what}: the sheet lost {lost} of {want}");
+        let flat = flat_exact(&s);
+        assert!((flat0.0 - flat.0 - area).abs() < 1e-6 * flat0.0, "{what}: the flat lost {} of {area}", flat0.0 - flat.0);
+        assert_eq!(flat.3 == flat0.3, in_outline, "{what}: {} cuts of the sheet's", flat.3);
+    }
+}
+
+/// Two cuts in one overlap (see the test above), one after the other, each take what they cover:
+/// y 83..85 by z 20..30 and by z 32..36, 20 and 8 mm². Unfolded and folded again, the sheet weighs
+/// the same.
+#[test]
+fn two_cuts_in_one_overlap_each_take_what_they_cover() {
+    let mut s = overlapping_tray();
+    let v0 = exact_volume(&s);
+    let mut want = v0;
+    for (name, lo, hi) in [("Low", 20.0, 30.0), ("High", 32.0, 36.0)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [83, lo], "p1": [85, hi]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        want -= 2.5 * 2.0 * (hi - lo);
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "{name}: {} vs {want}", exact_volume(&s));
+    }
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "folded again: {} vs {want}", exact_volume(&s));
+}
+
 /// A U channel of 3 mm steel bent R5.25 from a contour run 440 along z, with four
 /// blade holes D4.5 drilled through its top web where the web runs into its bend: each hole
 /// crosses the line where the flat web turns tangent into the round. The crossing points sit on
