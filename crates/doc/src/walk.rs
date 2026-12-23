@@ -146,6 +146,7 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
 impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
@@ -178,6 +179,7 @@ impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
+impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
