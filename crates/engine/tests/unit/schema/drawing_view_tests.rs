@@ -83,11 +83,13 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows,
-    // a section view's line (#13046), a detail view's region and border (#25423), and the view's own name (#24734).
+    // a section view's line (#13046), a detail view's region and border (#25423), the view's own name (#24734),
+    // and the body whose flat a flat pattern view shows (#37216).
     theirs.extend(
         [
             "align",
             "axonometry",
+            "body",
             "border",
             "boundary",
             "boundary_mm",
