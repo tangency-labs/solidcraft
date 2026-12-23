@@ -13753,3 +13753,40 @@ fn a_spline_section_frame_saved_by_0_66_0_keeps_a_face_per_segment() {
     assert!(rel(*made_volume, *volume) < 1e-3, "{made_volume} vs {volume}");
     assert!(made_faces.len() < faces.len(), "made now: {made_faces:?}; saved: {faces:?}");
 }
+
+#[test]
+fn a_section_files_path_is_saved_relative_to_the_design_and_found_again_when_the_folder_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    std::fs::create_dir(&old).unwrap();
+    let dxf = old.join("bar.dxf");
+    let line = |a: [f64; 2], b: [f64; 2]| ("0", solidcraft_io::Geom2::Line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1])));
+    let bar = [line([0.0, 0.0], [20.0, 0.0]), line([20.0, 0.0], [20.0, 10.0]), line([20.0, 10.0], [0.0, 10.0]), line([0.0, 10.0], [0.0, 0.0])];
+    std::fs::write(&dxf, solidcraft_io::write_dxf_entities(&bar, 4)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Path", "body_name": "Bar", "profile_file": {"path": dxf}}));
+    let design = old.join("frame.sc");
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let source = |doc: &solidcraft_doc::Document| {
+        doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::FrameMember { profile: solidcraft_doc::frame::MemberProfile::Custom { origin: Some(o), .. }, .. } => {
+                o.file_path.clone()
+            }
+            _ => None,
+        })
+    };
+    let kept = solidcraft_io::read_design(&std::fs::read(&design).unwrap()).unwrap();
+    assert_eq!(source(&kept).as_deref(), Some("bar.dxf"));
+    std::fs::rename(&old, &new).unwrap();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": new.join("frame.sc")}));
+    let found = source(&opened.doc).unwrap();
+    assert_eq!(std::path::Path::new(&found).canonicalize().unwrap(), new.join("bar.dxf").canonicalize().unwrap());
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let v = opened.model.state().body("Bar").unwrap().body.volume_at(0.1).unwrap();
+    assert!((v - 20_000.0).abs() < 1.0, "{v}");
+}

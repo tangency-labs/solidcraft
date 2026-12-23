@@ -4387,7 +4387,44 @@ fn a_saved_section_file_on_a_server_not_allowed_is_not_read() {
         ..Default::default()
     };
     let mut picker = crate::frame_section_picker::SectionPicker::default();
+    let calls = solidcraft_engine::io::vfs::file_calls();
     picker.load_saved_custom(&[], "section.dxf", Some(&source), None);
+    assert_eq!(solidcraft_engine::io::vfs::file_calls(), calls, "nothing was asked of the disk or the network");
     assert!(picker.source_missing, "a refused path counts as a missing source file");
     assert!(picker.file_path.is_none());
+}
+
+#[test]
+fn the_wheel_over_the_section_canvas_zooms_it_and_leaves_the_sheet_where_it_is() {
+    use crate::frame_section_picker::SectionSource;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Frame"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [200, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Cells"})).unwrap();
+    for i in 0..40 {
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [i * 12, 0], "p1": [i * 12 + 10, 10]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let cells = h.app.session.doc.features.iter().find(|f| f.name == "Cells").unwrap().id;
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(2);
+    if let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        m.section_source = SectionSource::Sketch;
+        m.picker.open = true;
+        m.picker.design_sketch = Some(cells);
+    }
+    h.frames(3);
+    let canvas = crate::scenario::rect_of("frame_section:canvas").unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(canvas.center())]);
+    h.frame_with(vec![egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    }]);
+    h.frames(20);
+    let after = crate::scenario::rect_of("frame_section:canvas").unwrap();
+    assert!((after.top() - canvas.top()).abs() < 0.5, "the sheet scrolled under the wheel: {canvas:?} then {after:?}");
 }

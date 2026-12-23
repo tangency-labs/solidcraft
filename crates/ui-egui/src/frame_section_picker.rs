@@ -468,6 +468,10 @@ fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::
     });
     drag.swap(app);
     app.viewport.mouse = mouse;
+    // The wheel zooms the canvas: the sheet around it doesn't scroll as well.
+    if response.contains_pointer() {
+        crate::navigation::claim_wheel(ui.ctx());
+    }
 }
 
 /// Show the companion Section Picker sheet docked immediately to the left of the Frame Member dialog.
