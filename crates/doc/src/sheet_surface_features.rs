@@ -3788,7 +3788,11 @@ impl SurfaceSheet {
             turns.push((len, turn));
             before = heading;
         }
+        // Every line is on before any corner closes, the same order as a flange with further
+        // bends. Closing each line first would set a 45° end back before the next line is drawn
+        // on it, and the path would no longer match that flange.
         let mut made: Vec<usize> = Vec::with_capacity(turns.len());
+        let mut square = Vec::with_capacity(turns.len());
         let mut next = edge;
         for (k, &(height, turn)) in turns.iter().enumerate() {
             let line = |e: DocError| match e {
@@ -3798,12 +3802,15 @@ impl SurfaceSheet {
             // Each bend turns up from its panel's surface (away from the material), or toward
             // the material where the path turns down.
             let flip = turn < 0.0;
-            let j = self.add_flange_on(next, height, turn.abs(), radius, "inside", HeightFrom::Outer, flip).map_err(line)?;
+            let (j, sides) = self.flange_on(next, height, turn.abs(), radius, "inside", HeightFrom::Outer, flip).map_err(line)?;
             made.push(j);
+            square.extend(sides);
             if k + 1 < turns.len() {
                 next = self.far_edge(j).map_err(line)?;
             }
         }
+        self.close_flange_corners(&made)?;
+        self.slant_open_sides(&square)?;
         Ok(made)
     }
 
@@ -4424,7 +4431,10 @@ pub(crate) fn close_corners_on(
         let square = |lean: Option<f64>| lean.is_some_and(|s| s >= BUTT_SQUARE_SIN);
         let slant = |lean: Option<f64>| lean.is_some_and(|s| s < BUTT_SLANT_SIN);
         let (square_f, square_w) = (square(lean_f) && slant(lean_w), square(lean_w) && slant(lean_f));
-        if square_f || square_w {
+        // Both ends are still the square ends the flanges were drawn with. A side that already
+        // leans (a converted wall's tapered edge) is trimmed to the meeting line, as before.
+        let drawn_square = (square_f || square_w) && side_square_to_bend(&rf, &on_f, -1.0, e1) && side_square_to_bend(&rw, &on_w, side_w, e2);
+        if drawn_square {
             let square_is_f = square_f;
             let (region, origins_sq, an, side, end, at, m, corner, place_sq, place_sl, into, span) = if square_is_f {
                 (&rf, of.clone(), &on_f, -1.0, e1, s1, mf, cf, pf, pw, into_f, nb.length)
@@ -4597,6 +4607,38 @@ pub(crate) fn close_corners_on(
 /// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
 /// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
 const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
+
+/// Whether the side at the bend's end `end` still runs square to the bend: within about a
+/// degree of the bend's perpendicular. A flange is drawn that way. A converted wall whose side
+/// already leans is not.
+fn side_square_to_bend(region: &Region2, an: &Anchor, side: f64, end: f64) -> bool {
+    let (o, d, n) = (an.origin, an.dir, an.dir.perp() * side);
+    let offset = |p: Vec2| (p - o).dot(n);
+    let segs = &region.outer.segs;
+    let count = segs.len();
+    if count == 0 {
+        return false;
+    }
+    let size = crate::sheet_surface_cuts::loop_box(&region.outer).size().len().max(1.0);
+    let tol = (size * 1e-9).max(1e-8);
+    let on_anchor = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if offset(a).abs() <= tol && offset(b).abs() <= tol);
+    let corner = o + d * end;
+    let Some(k) = (0..count).find(|k| {
+        let before = *k;
+        let after = (*k + 1) % count;
+        segs.get(*k).is_some_and(|s| s.end().dist(corner) <= tol) && segs.get(before).is_some_and(on_anchor) != segs.get(after).is_some_and(on_anchor)
+    }) else {
+        return false;
+    };
+    let before = k;
+    let after = (k + 1) % count;
+    let Some(side_seg) = (if on_anchor(&segs[before]) { segs.get(after) } else { segs.get(before) }) else {
+        return false;
+    };
+    let Seg2::Line { a, b } = *side_seg else { return false };
+    let Some(u) = (b - a).normalized() else { return false };
+    u.dot(d).abs() < 0.02
+}
 
 /// Sine of the angle between a meeting line and a bend when that line is within 15° of square
 /// to the bend (`cos 15°`).
