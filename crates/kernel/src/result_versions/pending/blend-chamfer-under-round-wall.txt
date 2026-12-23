@@ -1,0 +1,1 @@
+blend: an equal chamfer that runs under a taller wall's round past the edge that touches the wall builds instead of being refused (#15082)
