@@ -1534,12 +1534,15 @@ pub enum FeatureKind {
         to_ref: Option<ObjectRef>,
     },
     Fillet {
-        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        /// Full round takes a side, the end to round and the opposite side, in order.
+        /// Other styles round the faces' current boundary edges on every replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
-        #[walk(length = style.radius_label())]
+        /// A full round takes its radius from the current walls and has no size input.
+        #[serde(default, skip_serializing_if = "str::is_empty")]
+        #[walk(length = style.radius_label(), when = !matches!(style, FilletStyle::FullRound))]
         radius: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -5164,6 +5167,8 @@ pub enum ExtendTo {
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// Replace a flat end with a round tangent to the end and both parallel sides.
+    FullRound,
     /// `radius` is the chord: the width across the blend.
     Chord,
     /// The feature's `radius` stores Distance 1. Both distances are measured along
@@ -5233,7 +5238,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant => "Radius",
+            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
