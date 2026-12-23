@@ -772,6 +772,100 @@ fn move_features_refuses_a_boolean_whose_inputs_would_be_split() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A 20 x 10 x 5 mm box `Bar` made by Box1, and the empty component Dest turned a quarter turn
+/// about Z. Returns Dest.
+fn bar_and_turned_component(s: &mut Session) -> u64 {
+    run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let dest = run(s, "component.create", json!({"name": "Dest", "activate": false}));
+    let turn = json!({"occurrence": dest["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(s, "occurrence.move", turn);
+    dest["component"].as_u64().unwrap()
+}
+
+/// Body `name` spans `min` to `max` in the world.
+fn assert_spans(s: &Session, name: &str, min: [f64; 3], max: [f64; 3], what: &str) {
+    let state = s.world_state().unwrap();
+    let b = state.body(name).unwrap_or_else(|| panic!("{what}: no body {name}")).body.exact_bounds().unwrap();
+    let [min, max] = [min, max].map(|[x, y, z]| Vec3::new(x, y, z));
+    assert!(b.min.dist(min) < 1e-9 && b.max.dist(max) < 1e-9, "{what}: {name} is at {b:?}, expected {min:?} to {max:?}");
+}
+
+/// A mirror of a body keeps its copy in place when only the body's feature, or only the mirror,
+/// moves into a turned component (#37336). The copy was mirrored from the body's coordinates in
+/// its own component, and landed at x -10 to 0, y -20 to 0.
+#[test]
+fn move_features_keeps_a_mirrored_body_in_place_when_the_mirror_and_its_body_part() {
+    for moves in [json!(["Box1"]), json!(["P"]), json!(["Box1", "P"])] {
+        let mut s = Session::default();
+        let dest = bar_and_turned_component(&mut s);
+        run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"}));
+        let check = |s: &Session, what: &str| {
+            assert_spans(s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], what);
+            assert_spans(s, "Bar (2)", [-20.0, 0.0, 0.0], [0.0, 10.0, 5.0], what);
+        };
+        check(&s, "before the move");
+        run(&mut s, "component.move_features", json!({"features": moves, "component": dest}));
+        check(&s, &format!("{moves} moved"));
+        run(&mut s, "edit.undo", json!({}));
+        check(&s, &format!("{moves} undone"));
+        run(&mut s, "edit.redo", json!({}));
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        check(&reopened, &format!("{moves} reopened"));
+    }
+}
+
+/// A mirror that joins its copy to the body keeps the joined body in place too (#37336): x -20 to 20.
+#[test]
+fn move_features_keeps_a_mirror_joined_to_its_body_in_place() {
+    let mut s = Session::default();
+    let dest = bar_and_turned_component(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "combine": true, "name": "P"}));
+    assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "before the move");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "after the move");
+}
+
+/// A mirror or pattern of a feature builds the feature again in its own component, so its copies
+/// would shift when only the feature moves into a turned component (#37336): the move is refused,
+/// naming what to move with it, and with that moved too every body stays in place.
+#[test]
+fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
+    let mirror = json!({"features": ["Box1"], "plane": {"origin": [-5, 0, 0], "normal": [1, 0, 0]}, "name": "P"});
+    let pattern = json!({"features": ["Box1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"});
+    let cases = [
+        ("solid.mirror", mirror, [-30.0, 0.0, 0.0], [-10.0, 10.0, 5.0]),
+        ("solid.pattern.rectangular", pattern, [0.0, 30.0, 0.0], [20.0, 40.0, 5.0]),
+    ];
+    for (command, params, min, max) in cases {
+        let mut s = Session::default();
+        let dest = bar_and_turned_component(&mut s);
+        run(&mut s, command, params);
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Bar").unwrap();
+        assert_spans(&s, &copy, min, max, command);
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (moved, too) in [("Box1", "P"), ("P", "Box1")] {
+            let e = s.execute("component.move_features", &json!({"features": [moved], "component": dest})).unwrap_err().to_string();
+            assert!(e.contains(&format!("moving would shift the body {copy}, which P makes: move {too} too")), "{command}: {e}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command}");
+        }
+        run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": dest}));
+        assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], command);
+        assert_spans(&s, &copy, min, max, command);
+    }
+}
+
+/// A rectangular pattern of a body keeps its copies in place when only the body's feature moves.
+#[test]
+fn move_features_keeps_a_patterned_body_in_place() {
+    let mut s = Session::default();
+    let dest = bar_and_turned_component(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Bar"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"}));
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], "body");
+    assert_spans(&s, "Bar (2)", [0.0, 30.0, 0.0], [20.0, 40.0, 5.0], "copy");
+}
+
 /// Each kind moves by its own step, all or nothing, as one undo step: a block's features without
 /// the cut that works on it break, so the first call changes nothing; with it, the second moves
 /// the placement, the features and the body that is not made by them, and skips the block they carry.

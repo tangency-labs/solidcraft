@@ -4,11 +4,12 @@
 //! the geometry stays where it is in the world (a moved feature's picks, planes and directions are
 //! re-expressed in the new component's frame). Bodies follow the feature that made them. The move
 //! is made on a scratch copy and the whole timeline is evaluated; the result is adopted only when
-//! no feature, moved or left behind, gained an error. Otherwise nothing changes.
+//! no feature, moved or left behind, gained an error and every body is where it was in the world.
+//! Otherwise nothing changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
+use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::explicit_planes;
@@ -173,6 +174,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    pin_split_mirrors(s, doc, &moved_bodies, dest);
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
     // the component they were authored in: those that moved are rewritten, nothing else changes.
     for f in &mut doc.features {
@@ -266,9 +268,90 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((name, error)) = broken {
         return Err(bad(cmd, format!("moving would break {name}: {error}")));
     }
+    if let Some(name) = displaced_body(s, &scratch, &before_errors) {
+        return Err(bad(cmd, shift_refusal(s, &name, &moving)));
+    }
     s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
+}
+
+/// The frame `body`'s geometry is in, in the world: its component's, then its offset.
+fn body_frame(doc: &Document, body: &ModelBody) -> Mat {
+    let frame = doc.component_transform(doc.model_body_component(body));
+    doc.model_body_offset(body).map_or(frame, |offset| mat_mul(&frame, offset))
+}
+
+/// Whether two frames place geometry alike.
+fn same_frame(a: &Mat, b: &Mat) -> bool {
+    a == b || mat_inverse(a).is_some_and(|inverse| is_identity(&mat_mul(&inverse, b)))
+}
+
+/// A mirror of bodies that saved no placements mirrors each body's own geometry, as if the body
+/// were in the mirror's frame. When the move to `dest` puts the two in different frames, the
+/// mirror in `doc` (the moved design) names the placement that shows each body, so each body is
+/// still mirrored where it is (#37336). A body that was in another frame than its mirror before
+/// the move leaves the mirror as it is.
+fn pin_split_mirrors(s: &Session, doc: &mut Document, moved_bodies: &BTreeSet<String>, dest: u64) {
+    let mut pinned = Vec::new();
+    for f in &doc.features {
+        let FeatureKind::Mirror { bodies, placements, .. } = &f.kind else { continue };
+        let Some(old) = s.doc.feature(f.id).filter(|_| !bodies.is_empty() && placements.is_empty()) else { continue };
+        let (before, after) = (s.doc.component_transform(old.component), doc.component_transform(f.component));
+        let st = s.model.state_before(f.id);
+        let mut split = false;
+        let paths: Option<Vec<Vec<u64>>> = bodies
+            .iter()
+            .map(|name| {
+                let body = st.body(name.as_ref()).filter(|b| same_frame(&before, &body_frame(&s.doc, b)))?;
+                let (owner, frame) = if moved_bodies.contains(name.as_ref()) {
+                    (dest, doc.component_transform(dest))
+                } else {
+                    (s.doc.model_body_component(body), body_frame(&s.doc, body))
+                };
+                split |= !same_frame(&after, &frame);
+                Some(doc.first_path(owner))
+            })
+            .collect();
+        if let Some(paths) = paths.filter(|_| split) {
+            pinned.push((f.id, paths));
+        }
+    }
+    for (id, paths) in pinned {
+        if let Some(FeatureKind::Mirror { placements, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) {
+            *placements = paths;
+        }
+    }
+}
+
+/// The first body that `after` shows elsewhere in the world than `before`, or in another shape, or
+/// not at all. A body of a feature that already had an error (`errors`) is not compared, nor is one
+/// the kernel cannot measure.
+fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
+    let (old, new) = (before.model.state(), after.model.state());
+    let compared: Vec<&ModelBody> = old.bodies.iter().filter(|b| !errors.get(&b.feature).copied().unwrap_or(false)).collect();
+    let stays = |a: &&ModelBody| {
+        new.body(&a.name)
+            .is_some_and(|b| super::super::component_link::same_shape(a, &body_frame(&before.doc, a), b, &body_frame(&after.doc, b)).unwrap_or(true))
+    };
+    let kept = solidcraft_kernel::map_on_threads(&compared, 16, stays);
+    compared.iter().zip(kept).find(|(_, kept)| *kept == Some(false)).map(|(b, _)| b.name.clone())
+}
+
+/// Why the move of `moving` is refused when it would shift body `name`, with what to move too: the
+/// pattern or mirror that makes the body, or what it copies when it is moving itself.
+fn shift_refusal(s: &Session, name: &str, moving: &BTreeSet<u64>) -> String {
+    let maker = s.model.state().body(name).and_then(|b| s.doc.feature(b.feature));
+    let Some(maker) = maker else { return format!("moving would shift the body {name}") };
+    let split: Vec<&str> = match &maker.kind {
+        _ if !moving.contains(&maker.id) => vec![maker.name.as_str()],
+        FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => {
+            features.iter().filter(|id| !moving.contains(&id.0)).filter_map(|id| s.doc.feature(id.0)).map(|f| f.name.as_str()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let why = format!("moving would shift the body {name}, which {} makes", maker.name);
+    if split.is_empty() { why } else { format!("{why}: move {} too", split.join(", ")) }
 }
 
 impl Session {
