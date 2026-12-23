@@ -7581,3 +7581,25 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
         near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
     }
 }
+
+/// #37162: a wall imported as a cubic with two triple knots 2e-9 apart, and a hole across that
+/// place. The hole's rim turned a corner at each of the two, with a span too short to be a curve
+/// between them, and was refused. The wall is the same cubic without the extra knots: the part has
+/// 870.7 mm² under it, 10 mm thick, and the 4 mm hole takes the integral of its chord times the
+/// wall's height, 255.252736 mm³.
+#[test]
+fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
+    let path = std::env::temp_dir().join(format!("solidcraft-two-breaks-{}.step", std::process::id()));
+    std::fs::write(&path, include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step")).unwrap();
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    s.execute("solid.cylinder", &json!({"base": [20, -5, 5], "axis": [0, 1, 0], "radius": 2, "height": 50, "operation": "cut"})).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty());
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
+}

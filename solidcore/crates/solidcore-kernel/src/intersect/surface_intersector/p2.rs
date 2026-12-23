@@ -1313,8 +1313,15 @@ impl SurfaceIntersector<'_> {
     /// Not upstream (#30534): drops interior trace points bounding any cubic Hermite span whose
     /// four Bezier control points all lie within `SmBSplineCurve::Test #15`'s internal-pole
     /// tolerance (`ZONE_TOL_3D / 10`), whenever merging the sub-pole span into an adjacent span
-    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints and C0 corner marks (`#18488`) are
-    /// never dropped, and traces with no sub-pole span are returned unchanged.
+    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints are never dropped, and traces with no
+    /// sub-pole span are returned unchanged.
+    ///
+    /// A C0 corner mark (`#18488`) is dropped only with the whole sub-pole span between two
+    /// corners (#37162: an imported wall with two triple knots 2e-9 apart, where the curve turned
+    /// a corner on each knot line, 8e-8 mm apart): the two corners become one, which comes in as
+    /// the first does and goes out as the second does. The spans on either side stay as they were
+    /// traced; the second one now starts at the first corner, no farther than the pole tolerance
+    /// from where it did, and that distance joins the deviation.
     ///
     /// # Errors
     ///
@@ -1330,6 +1337,7 @@ impl SurfaceIntersector<'_> {
         while pnts.len() >= 3 {
             k.check_cancelled(OP_FLUSH)?;
             let mut drop_idx: Option<usize> = None;
+            let mut merged_corner: Option<usize> = None;
             let last_idx = pnts.len() - 1;
             for i in 0..last_idx {
                 let (Some(a), Some(b)) = (pnts.get(i), pnts.get(i + 1)) else {
@@ -1337,6 +1345,10 @@ impl SurfaceIntersector<'_> {
                 };
                 if b.corner || !span_is_internal_pole(a, b, pole_tol) {
                     continue;
+                }
+                if i > 0 && a.corner && pnts.get(i + 2).is_some_and(|next| next.corner) {
+                    merged_corner = Some(i);
+                    break;
                 }
                 // Prefer dropping the interior end of this sub-pole span that merges cleanly
                 // into its neighbour without dropping either trace endpoint or either side of a
@@ -1358,16 +1370,26 @@ impl SurfaceIntersector<'_> {
                     }
                 }
             }
-            let Some(idx) = drop_idx else {
-                break;
+            let removed = match (merged_corner, drop_idx) {
+                (Some(i), _) => i..=i + 1,
+                (None, Some(i)) => i..=i,
+                (None, None) => break,
             };
-            if let Some(removed) = pnts.get(idx) {
-                deviation = deviation.max(removed.deviation);
-                angle = angle.max(removed.tangent_plane_angle_rad);
+            for p in pnts.get(removed.clone()).unwrap_or_default() {
+                deviation = deviation.max(p.deviation);
+                angle = angle.max(p.tangent_plane_angle_rad);
+            }
+            if let Some(i) = merged_corner {
+                // the two points of a corner share their curve parameter
+                let first = pnts.get(i - 1).map(|p| (p.curve_parameter, p.crv_pos()));
+                if let (Some((parameter, at)), Some(second)) = (first, pnts.get_mut(i + 2)) {
+                    deviation = deviation.max(at.distance(second.crv_pos()));
+                    second.curve_parameter = parameter;
+                }
             }
             let mut next_pnts = Vec::new();
             for (i, p) in pnts.into_iter().enumerate() {
-                if i != idx {
+                if !removed.contains(&i) {
                     next_pnts.push(p);
                 }
             }
