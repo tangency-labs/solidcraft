@@ -182,6 +182,23 @@ fn a_ring_0_69_0_ran_on_as_a_cone_is_a_ring_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// `offset-face-barrel-end-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the
+/// first barrel of [`a_barrel_s_end_moved_out_stays_on_the_barrel`], its end moved out by 0.8, whose
+/// wall 0.70.0 ran on straight. Opened, it is shown as saved; the rebuild carries the wall on round,
+/// says it came out differently and keeps the saved one, and Undo shows the barrel.
+#[test]
+fn a_barrel_0_70_0_ran_on_straight_is_a_barrel_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-barrel-end-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 6_733.454_720) < 1e-9, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Barrel came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 6_733.000_750_859) < 1e-8, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// A 30 x 24 x 20 block, its upright edges rounded by `side` and then its top's edges by `top`,
 /// or a pocket of that outline, 8 deep in a block, with its floor rounded the same way.
 fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
