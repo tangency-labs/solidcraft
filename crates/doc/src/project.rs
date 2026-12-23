@@ -2173,7 +2173,10 @@ fn straight_direction(wires: &[Vec<Vec3>], geom: &[LinkGeom]) -> Option<Vec3> {
             let tol = 1e-9 * d.len() * (1.0 + d.len());
             wire.iter().all(|p| cad_geom::vector::length(cad_geom::vector::cross((*p - a).into(), d.into())) <= tol).then_some(d)?
         }
-        ([], [LinkGeom::Line(a, b)]) => Vec3::new(b.x - a.x, b.y - a.y, 0.0),
+        ([], [LinkGeom::Line(a, b)]) => {
+            let d = *b - *a;
+            Vec3::new(d.x, d.y, 0.0)
+        }
         _ => return None,
     };
     (d.len() > 0.0).then_some(d)
