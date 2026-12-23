@@ -244,6 +244,61 @@ fn an_edit_shows_the_offsets_of_a_located_member() {
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
 }
 
+/// A file can hold a `locate` beside a member's `offset` (0.70.0 saves one): the member is built from
+/// its `locate`, and an edit of only its name leaves it there, alone and in groups.
+#[test]
+fn renaming_a_member_saved_with_a_locate_and_an_offset_leaves_it_in_place() {
+    fn add_locate(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.values_mut().for_each(add_locate);
+                if o.contains_key("offset") && o.contains_key("anchor") {
+                    o.insert("locate".into(), json!([0, -30]));
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(add_locate),
+            _ => {}
+        }
+    }
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    for grouped in [false, true] {
+        let mut app = frame_app();
+        let lines = frame_lines(&app);
+        let member_params = if grouped {
+            let groups = json!([
+                {"lines": [&lines[0]], "anchor": "bottom", "offset": [0, 50]},
+                {"lines": [&lines[1]], "anchor": "bottom", "offset": [0, 50]}
+            ]);
+            json!({"sketch": "Frame", "profile": tube, "groups": groups})
+        } else {
+            json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [0, 50]})
+        };
+        app.run("frame.member", member_params).unwrap();
+        let mut file: Value = serde_json::from_str(&app.session.doc.to_json()).unwrap();
+        add_locate(&mut file);
+        app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
+        app.session.refresh();
+        let boxes = |app: &mut SolveApp| {
+            let r = app.session.execute("inspect.measure", &json!({})).unwrap();
+            r["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| [b["bbox"]["min"][2].as_f64().unwrap(), b["bbox"]["max"][2].as_f64().unwrap()])
+                .collect::<Vec<_>>()
+        };
+        let before = boxes(&mut app);
+        assert!(before.iter().all(|z| (z[0] - 10.0).abs() < 1e-6 && (z[1] - 50.0).abs() < 1e-6), "built from its `locate`: {before:?}");
+        let f = app.session.doc.features.last().unwrap().id;
+        let mut e = edit_dialog(&app, f, None).unwrap();
+        assert_eq!(member(&mut e).offset[1], "10 mm", "the dialog shows where it is");
+        member(&mut e).name = "Rail".into();
+        let c = apply_commands(&app, &e).unwrap();
+        run_all(&mut app, c);
+        assert_eq!(boxes(&mut app), before, "grouped: {grouped}");
+    }
+}
+
 /// A member saved with `offset` opens with it in Offset A and B, in each group, and an edit of
 /// another value keeps it as an offset. Typing an offset over a `locate` saves an offset.
 #[test]

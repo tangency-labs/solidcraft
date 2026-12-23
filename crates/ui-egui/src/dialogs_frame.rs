@@ -2105,7 +2105,8 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     let up = serde_json::to_value(up).ok();
     m.up = UP_AXES.iter().position(|(a, _)| up.as_ref().and_then(Value::as_str) == Some(*a)).unwrap_or(0);
     m.locate = *locate;
-    m.from_anchor = *offset;
+    // Where a file holds both, the member is built from its `locate`, so the dialog shows that one.
+    m.from_anchor = offset.filter(|_| locate.is_none());
     m.name = body_name.clone().unwrap_or_default();
     // A located point stays as the feature has it (`m.locate`: the member stays where it is
     // attached); Offset A and B show it from the anchor, worked out once below (or once a section
@@ -2170,7 +2171,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                     lines: ids.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: path.0, id }).collect(),
                     anchor: anchor_index(g.anchor).unwrap_or(0),
                     locate: g.locate,
-                    from_anchor: g.offset,
+                    from_anchor: g.offset.filter(|_| g.locate.is_none()),
                     angle: g.angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default(),
                     mirror: g.mirror,
                     name: g.body_name.clone().unwrap_or_default(),
