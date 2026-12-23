@@ -5160,6 +5160,42 @@ mod native {
         assert_eq!(s.undo.len(), 1);
     }
 
+    /// #35773: an undo puts back an older id counter, and the next edit raises it before it runs
+    /// (#28014). That is no change of the design: a form opened after the undo runs at once. One
+    /// opened before a real edit is reviewed once, and runs with the revision the review gave.
+    #[test]
+    fn a_form_opened_after_an_undo_runs_and_an_older_one_is_reviewed_once() {
+        let f = Fixture::new("call $box");
+        let approval = Session::default().execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let call = |s: &Session, revision: u64| json!({"path":f.path(),"approval":approval,"entry":"make","form_guard":{"document_id":s.document_id,"revision":revision}});
+        let plane = |s: &mut Session, offset: u32| s.execute("construct.plane.offset", &json!({"base":"XY","offset":offset})).unwrap();
+        let mut s = Session::default();
+        plane(&mut s, 10);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids, "the undo left the id counter behind");
+        let revision = s.design_revision();
+        s.execute("construct.plane.offset", &json!({"base":"No such plane","offset":10})).unwrap_err();
+        assert_eq!(s.design_revision(), revision, "a refused edit keeps the revision");
+        let args = call(&s, revision);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "nothing changed since the form opened: {reply}");
+        assert_ne!(s.design_revision(), revision, "the run's own edit is a new revision");
+
+        let mut s = Session::default();
+        let opened = s.design_revision();
+        plane(&mut s, 10);
+        plane(&mut s, 20);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let args = call(&s, opened);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert_eq!(reply["form_validation"]["changed"], true, "a real edit is reviewed: {reply}");
+        let checked = reply["form_validation"]["revision"].as_u64().unwrap();
+        assert_eq!(checked, s.design_revision(), "the review names the revision the design still has");
+        let args = call(&s, checked);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "reviewed once: {reply}");
+    }
+
     #[test]
     fn edit_form_apply_replaces_storage_once_and_stale_inputs_are_revalidated() {
         let f = Fixture::new("call $box");

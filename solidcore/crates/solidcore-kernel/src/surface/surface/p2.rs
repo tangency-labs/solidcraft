@@ -7524,6 +7524,7 @@ impl DerivSurfDefinition<'_> {
                 deriv_surfs: Some([None, None]),
                 degree,
                 section_params: None,
+                homogeneous_spacing: false,
             },
         )
     }
