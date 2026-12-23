@@ -7,6 +7,11 @@
 //!
 //! A hollow open to the outside (a pocket behind a wall) is not a void shell, so its refusal
 //! stands.
+//!
+//! (tangency-labs/solidcraft#36428) The kernel judges no break-through for a chord-length or
+//! variable-radius round or a chamfer of two sizes: it builds them straight through a void they
+//! reach. Such a blend of a part with a void is built as above first, and kept where it opened a
+//! void ([`blend_opening_voids`]); else it is built as for any part.
 
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::EntityRef;
@@ -237,6 +242,8 @@ fn void_attributes(
 thread_local! {
     /// [`with_voids_kept`] is running on this thread.
     static VOIDS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_blends_through_voids`] is running on this thread.
+    static THROUGH_VOIDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether [`with_voids_kept`] is running on this thread.
@@ -280,6 +287,97 @@ pub(super) fn blend_past_voids(
     if each.len() != 1 && each.len() != edges.len() {
         return Ok(None);
     }
+    // the caller's judge is asked of the body it keeps, the voids cut again
+    let inner = BlendOptions {
+        judge: None,
+        ..options
+    };
+    past_voids(body, order, edges, options, Keep::Refused, |filled, at| {
+        blend_impl_in(
+            filled,
+            None,
+            kind,
+            at,
+            each,
+            &[],
+            &[],
+            Corners::Filled,
+            inner,
+            InTurn::Yes,
+            SplitEnds::No,
+        )
+        .map(|made| made.made)
+    })
+}
+
+/// (tangency-labs/solidcraft#36428) For a blend the kernel builds straight through a void: the
+/// blend `blend` makes of the edges at `edges` of `body` (through `order`), built on the part
+/// with its voids filled and the voids cut again, where that opened a void. `blend` is given
+/// the filled part and the same edges in its native edge list, and gives the faces it made
+/// where its caller reports them. `None`, `body` untouched, where it opened none (the blend is
+/// then built as for any part), where [`with_blends_through_voids`] is running, or where the
+/// blend of the filled part is not built. [`with_voids_kept`] does not hold it off: a tapered
+/// round is built as a variable one, at the full radius where its faces have the room.
+///
+/// # Errors
+/// As [`blend_past_voids`].
+pub(super) fn blend_opening_voids(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    options: BlendOptions,
+    blend: impl Fn(&Body, &[usize]) -> Result<Vec<usize>>,
+) -> Result<Option<Vec<usize>>> {
+    if THROUGH_VOIDS.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    // a body that cannot be read as a record has no void to open: the blend goes on as before
+    match body.to_record() {
+        Ok((record, _)) if !void_solids(&record).is_empty() => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        _ => return Ok(None),
+    }
+    let note = crate::session::note();
+    // the filled part has no void, so its blend does not come back here
+    let made = past_voids(body, order, edges, options, Keep::Opened, |filled, at| {
+        with_voids_kept(|| blend(filled, at))
+    });
+    match made {
+        Ok(Some(made)) => Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            Ok(None)
+        }
+    }
+}
+
+/// How many voids (bounded regions of empty space) `b` has.
+fn void_count(b: &rec::Brep) -> usize {
+    b.regions.iter().skip(1).filter(|r| r.void).count()
+}
+
+/// Which result [`past_voids`] keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// A blend that was refused: the result, its made faces found again.
+    Refused,
+    /// A blend that may be built as it is: the result only where a void opened.
+    Opened,
+}
+
+/// [`blend_past_voids`] and [`blend_opening_voids`]: `blend` on `body` with its voids filled,
+/// the voids cut again, `body` taking the result `keep` says.
+fn past_voids(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    options: BlendOptions,
+    keep: Keep,
+    blend: impl Fn(&Body, &[usize]) -> Result<Vec<usize>>,
+) -> Result<Option<Vec<usize>>> {
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -358,25 +456,8 @@ pub(super) fn blend_past_voids(
     let Some(at) = at else {
         return Ok(None);
     };
-    // the caller's judge is asked of the body it keeps, the voids cut again ([`done`] below)
-    let inner = BlendOptions {
-        judge: None,
-        ..options
-    };
-    let made = match blend_impl_in(
-        &filled,
-        None,
-        kind,
-        &at,
-        each,
-        &[],
-        &[],
-        Corners::Filled,
-        inner,
-        InTurn::Yes,
-        SplitEnds::No,
-    ) {
-        Ok(made) => made.made,
+    let made = match blend(&filled, &at) {
+        Ok(made) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
@@ -421,7 +502,7 @@ pub(super) fn blend_past_voids(
                 b.remove_attribute(EntityRef::Face(f), h)?;
             }
         }
-        if made.is_empty() {
+        if keep == Keep::Refused && made.is_empty() {
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
@@ -429,10 +510,29 @@ pub(super) fn blend_past_voids(
     let Some(made) = made else {
         return Ok(None);
     };
+    // a void the blend reaches is no void any more: its walls are part of the outer shell
+    if keep == Keep::Opened && void_count(&out.to_record()?.0) >= void_count(&record) {
+        return Ok(None);
+    }
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// `f`, with a chord-length or variable-radius round or a chamfer of two sizes it makes on this
+/// thread built straight through a void it reaches, as before such a blend opened it: for a
+/// design saved then, whose later features are on the void's walls.
+pub fn with_blends_through_voids<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            THROUGH_VOIDS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(THROUGH_VOIDS.with(|c| c.replace(true)));
+    f()
 }
 
 #[cfg(test)]

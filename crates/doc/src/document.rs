@@ -6237,6 +6237,19 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// Whether this is a blend that designs saved before [`Feature::opens_cavities`] built
+    /// straight through a closed cavity it reaches: a tapered, variable-radius or chord-length
+    /// fillet, or a chamfer of two sizes.
+    pub fn cuts_through_cavities(&self) -> bool {
+        match self {
+            FeatureKind::Fillet { style, fit, .. } => {
+                matches!(style, FilletStyle::Chord | FilletStyle::Variable { .. } | FilletStyle::Spline { .. }) || *fit == FilletFit::Taper
+            }
+            FeatureKind::Chamfer { distance2, angle, .. } => distance2.is_some() || angle.is_some(),
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {
@@ -7112,6 +7125,12 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// A Fillet or Chamfer whose blend opens a closed cavity it reaches, where
+    /// [`FeatureKind::cuts_through_cavities`] says it once cut straight through it. Set on new
+    /// features (`format/pending/blend-opens-cavities.rs`); one saved without it keeps the
+    /// cavity whole, for the features made on its walls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens_cavities: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10262,6 +10281,7 @@ impl Document {
         }
         let id = self.allocate_model_id()?;
         let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
+        let opens_cavities = matches!(&kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. });
         let f = Feature {
             id,
             name,
@@ -10276,6 +10296,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            opens_cavities,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

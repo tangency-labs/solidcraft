@@ -6441,6 +6441,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *normal = *kept;
         }
         slot.kind = kind;
+        // A blend edited into a kind it was not saved as opens cavities, as a new one does.
+        if !old.kind.cuts_through_cavities() && slot.kind.cuts_through_cavities() {
+            slot.opens_cavities = true;
+        }
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();

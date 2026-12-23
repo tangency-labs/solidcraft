@@ -134,7 +134,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
-pub use past_voids::with_voids_kept;
+pub use past_voids::{with_blends_through_voids, with_voids_kept};
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -3515,6 +3515,30 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
+    // (tangency-labs/solidcraft#36428) a chord-length round that reaches a void opens it
+    if kind == Blend::Chord
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+    {
+        let inner = BlendOptions {
+            judge: None,
+            ..options
+        };
+        let opened = past_voids::blend_opening_voids(body, order, edges, options, |filled, at| {
+            blend_impl_tried(
+                filled, None, kind, at, sizes, edge_turns, setbacks, corners, inner,
+            )
+            .map(|b| b.made)
+        })?;
+        if let Some(made) = opened {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
+        }
+    }
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
@@ -9244,6 +9268,21 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
+    // (tangency-labs/solidcraft#36428) a chamfer that reaches a void opens it; faces named by
+    // index are not found again on the filled part, so such a chamfer is built as it is
+    if in_turn == InTurn::No && !matches!(along, Along::Faces(_)) {
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        let opened = past_voids::blend_opening_voids(body, order, edges, options, |filled, at| {
+            chamfer_sides_impl(filled, None, at, along, distance, second, contract, in_turn)
+                .map(|()| Vec::new())
+        })?;
+        if opened.is_some() {
+            return Ok(());
+        }
+    }
     or_with_swept_walls(body, order, edges, || {
         chamfer_sides_impl_in(
             body, order, edges, along, distance, second, contract, in_turn,
@@ -9802,6 +9841,18 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
+    // (tangency-labs/solidcraft#36428) a round that reaches a void opens it
+    let options = BlendOptions {
+        contract,
+        ..BlendOptions::default()
+    };
+    let opened = past_voids::blend_opening_voids(body, None, edges, options, |filled, at| {
+        fillet_variable_chain_from_section(filled, at, start, degree, knots, radii, section)
+            .map(|()| Vec::new())
+    })?;
+    if opened.is_some() {
+        return Ok(());
+    }
     ConcaveTrim::run_or_retry(|trim| {
         with_body("fillet_variable_chain", body, |k, b| {
             let list = b.edge_list();
@@ -9885,6 +9936,27 @@ fn fillet_variable_impl(
     }
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
+    }
+    // (tangency-labs/solidcraft#36428) a round that reaches a void opens it; a start vertex
+    // named by index is not found again on the filled part, so such a round is built as it is
+    if matches!(start, VariableStart::Point(_)) {
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        let opened =
+            past_voids::blend_opening_voids(body, order, &[edge], options, |filled, at| {
+                let &[edge] = at else {
+                    return Err(Error::Argument);
+                };
+                fillet_variable_impl(
+                    filled, None, edge, start, degree, knots, radii, contract, section,
+                )
+                .map(|()| Vec::new())
+            })?;
+        if opened.is_some() {
+            return Ok(());
+        }
     }
     ConcaveTrim::run_or_retry(|trim| {
         with_body("fillet_variable", body, |k, b| {

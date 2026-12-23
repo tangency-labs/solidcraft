@@ -1,0 +1,1 @@
+blend: a chord-length or variable-radius round or a two-size chamfer whose band reaches into a void inside the part is built with the void opening into it, where it was built straight through the void (#36428)
