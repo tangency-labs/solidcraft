@@ -2416,12 +2416,42 @@ fn c3_make_intersector<'s>(
     // tracing criterion to avoid possible infinite looping (`IsArc` only runs when an
     // extension flag is set, as upstream's `&&`).
     let solver = ops.solver();
-    if (solver.extend_after || solver.extend_before)
-        && st.edge_curve.is_arc(k, 5, solver.approx_tol_3d)?.is_some()
-    {
-        // set max extension distance
-        let offset = offset_surface(ops, 0)?.offset_distance();
-        fi.base.base.set_extension_distance((5.0 * offset).abs());
+    if solver.extend_after || solver.extend_before {
+        if let Some((_, radius, _, _)) = st.edge_curve.is_arc(k, 5, solver.approx_tol_3d)? {
+            // set max extension distance
+            let offset = offset_surface(ops, 0)?.offset_distance();
+            let mut ext = (5.0 * offset).abs();
+            // Not upstream (#36260): on an open variable-radius arc, an extension past half the
+            // remaining gap around the circle crosses the perpendicular bisector between the arc's
+            // two ends, where global `drop_point` jumps from one end of the law to the other (as
+            // `VariableRadiusFs::cap_run_on` bounds non-periodic domain run-on by `(2 pi - theta) / 4`).
+            // Cap the extension distance to a quarter of the remaining gap on the inner spine radius,
+            // leaving constant-radius arcs unchanged.
+            if ops.solver_type()? == super::p1::FilletSolverType::VariableRadius && radius > 0.0 {
+                let full = 2.0 * std::f64::consts::PI * radius;
+                let edge_len = match st
+                    .edge_curve
+                    .length(k, &st.ivl, solver.approx_tol_3d * 10.0)
+                {
+                    Ok(l) => l,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => full,
+                };
+                let gap_rad = (full - edge_len) / radius;
+                if gap_rad > 1.0e-6 && gap_rad < 2.0 * std::f64::consts::PI {
+                    let spine_r = if radius > offset.abs() {
+                        radius - offset.abs()
+                    } else {
+                        radius
+                    };
+                    let cap = 0.25 * spine_r * gap_rad;
+                    if cap.is_finite() && cap > 0.0 && cap < ext {
+                        ext = cap;
+                    }
+                }
+            }
+            fi.base.base.set_extension_distance(ext);
+        }
     }
     Ok(fi)
 }

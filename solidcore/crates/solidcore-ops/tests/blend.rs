@@ -37570,6 +37570,239 @@ fn variable_round_line_arc_line_tangent_chains_round_all_three_edges_and_honor_c
     }
 }
 
+/// #36260 review: on a notched circular rim (post, bore, or boss foot) whose seam splits the rim
+/// into a long arc (`> 270°`) and a short arc, extending the long arc's variable-radius trace by
+/// `5 * r_max` can cross the perpendicular bisector of the remaining circle gap, causing global
+/// `drop_point` in `skin_splits` to jump to the far end of the law and fail with
+/// `SkinPastStationCap`. Capping variable-radius arc extension to `0.25 * spine_r * gap_rad` lets
+/// the exact arc-length law build across posts, bores, and boss feet of radii 5 to 30 mm.
+#[test]
+fn variable_round_on_notched_post_bore_and_boss_foot_stays_before_gap_bisector() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{fillet_variable_chain_from, BooleanOp};
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+
+    // 1. Exact case reported in PR #36260 review: post R = 10, H = 36.7735, notch w = 2.4 at
+    //    +y, variable round 1.0 -> 1.5 mm from (+1.2006, 9.9277, H).
+    let h = 36.773_493_583_463_21;
+    let z0 = 20.627_567_003_413_42;
+    let make_bherbruck_post = || {
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let pts = [
+            [1.200_588_120_787_472_5, 7.5, z0],
+            [1.200_588_120_787_473, 15.0, z0],
+            [-1.200_588_120_787_471_1, 15.0, z0],
+            [-1.200_588_120_787_471_6, 7.5, z0],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let tool = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(cyl, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let pick = [5.065_973_601_854_319, -8.621_827_617_466_913, h];
+    let start = [1.200_588_120_787_472, 9.927_667_810_932_434, h];
+
+    // Single-edge pick (`fillet_variable_from`) and full chain (`fillet_variable_chain_from`)
+    // both build with exact arc-length volume matching the symmetric reverse direction.
+    let single = make_bherbruck_post();
+    let seed = edge_at(&single, pick);
+    fillet_variable_from(&single, seed, start, 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 1.5]).unwrap();
+    assert!(single.check(CheckLevel::All).unwrap().is_valid());
+    let single_vol = volume(&single);
+    assert!(
+        (single_vol - 11_436.827).abs() < 0.05,
+        "single-edge volume={single_vol}"
+    );
+
+    let chained = make_bherbruck_post();
+    let seed_c = edge_at(&chained, pick);
+    let chain = tangent_chain(&chained, None, &[seed_c], &[], 1.0e-3).unwrap();
+    assert_eq!(chain.members.len(), 2);
+    fillet_variable_chain_from(
+        &chained,
+        &chain.members,
+        start,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0, 1.5],
+    )
+    .unwrap();
+    assert!(chained.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (volume(&chained) - single_vol).abs() < 1e-6,
+        "chain ({}) vs single ({single_vol})",
+        volume(&chained)
+    );
+
+    // 2. Sweep notched posts across radii 5..30, widths 1..20, and notch angles near the seam.
+    let make_post = |r_cyl: f64, w: f64, deg: f64| {
+        let th = deg.to_radians();
+        let (c, s) = (th.cos(), th.sin());
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r_cyl,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let hw = 0.5 * w;
+        let depth = (r_cyl * 0.3).max(2.0);
+        let r_in = r_cyl - depth;
+        let r_out = r_cyl + 5.0;
+        let rot = |lx: f64, ly: f64| [lx * c - ly * s, lx * s + ly * c, 15.0];
+        let pts = [
+            rot(r_in, -hw),
+            rot(r_out, -hw),
+            rot(r_out, hw),
+            rot(r_in, hw),
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let tool = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            25.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let body = boolean(cyl, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let opp = th + PI;
+        let pick_pt = [r_cyl * opp.cos(), r_cyl * opp.sin(), 30.0];
+        let half_ang = (hw / r_cyl).asin();
+        let st_ang = th + half_ang;
+        let start_pt = [r_cyl * st_ang.cos(), r_cyl * st_ang.sin(), 30.0];
+        (body, pick_pt, start_pt)
+    };
+    for (r_cyl, w, deg, r0, r1) in [
+        (5.0, 1.0, 60.0, 0.5, 1.0),
+        (5.0, 1.0, 90.0, 1.0, 0.5),
+        (10.0, 2.4, 90.0, 1.0, 1.5),
+        (10.0, 2.4, 60.0, 1.5, 1.0),
+        (20.0, 4.8, 90.0, 1.0, 2.0),
+        (30.0, 20.0, 90.0, 1.5, 3.0),
+    ] {
+        let (body, pick_pt, start_pt) = make_post(r_cyl, w, deg);
+        let seed_p = edge_at(&body, pick_pt);
+        fillet_variable_from(&body, seed_p, start_pt, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("post R={r_cyl} w={w} deg={deg} {r0}->{r1}: {e}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "post R={r_cyl} w={w} deg={deg} {r0}->{r1} invalid"
+        );
+    }
+
+    // 3. Notched bore (R = 10 hole through a 40x40x20 block, notch w = 2.4 at +y).
+    let make_bore = || {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        let hole = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let with_bore = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let notch = make_box([-1.2, 8.0, 0.0], [2.4, 6.0, 20.0]).unwrap();
+        boolean(with_bore, notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (r0, r1) in [(1.0, 1.5), (1.5, 1.0)] {
+        let body = make_bore();
+        let seed_b = edge_at(&body, [0.0, -10.0, 20.0]);
+        let start_b = [1.2, (100.0_f64 - 1.44).sqrt(), 20.0];
+        fillet_variable_from(&body, seed_b, start_b, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("bore {r0}->{r1}: {e}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+
+    // 4. Notched boss foot (R = 10 boss on a 40x40x10 base, notch w = 2.4 at +y).
+    let make_boss = || {
+        let base = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+        let boss = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 10.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let joined = boolean(base, boss, BooleanOp::Union).unwrap().unwrap();
+        let notch = make_box([-1.2, 7.5, 10.0], [2.4, 7.5, 25.0]).unwrap();
+        boolean(joined, notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (r0, r1) in [(1.0, 1.5), (1.5, 1.0)] {
+        let body = make_boss();
+        let seed_f = edge_at(&body, [0.0, -10.0, 10.0]);
+        let start_f = [1.2, (100.0_f64 - 1.44).sqrt(), 10.0];
+        fillet_variable_from(&body, seed_f, start_f, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("boss foot {r0}->{r1}: {e}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// A triangular prism with its sharp upright edge rounded by a radius that grows or shrinks along
 /// it, shelled inward with that round open: it builds whichever end the larger radius is at, and
 /// to the same volume. The walls' ends at the round are trimmed at each corner of the prism's lid
