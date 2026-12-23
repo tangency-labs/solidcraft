@@ -62,42 +62,130 @@ struct Links {
     next: EdgeuseId,
     last: EdgeuseId,
 }
+#[derive(Clone, Copy, Default)]
+enum ShellOwner {
+    #[default]
+    Empty,
+    One(crate::topology::ShellId),
+    Overflow,
+}
 struct Lists {
-    links: BTreeMap<EdgeuseId, Links>,
-    shell_members: BTreeSet<(crate::topology::ShellId, FaceuseId)>,
-    walks: BTreeMap<LoopuseId, Vec<EdgeuseId>>,
+    links: Vec<Option<Links>>,
+    links_overflow: BTreeMap<EdgeuseId, Links>,
+    shell_members: Vec<ShellOwner>,
+    shell_members_overflow: BTreeSet<(crate::topology::ShellId, FaceuseId)>,
+    walks: Vec<Option<Vec<EdgeuseId>>>,
+    walks_overflow: BTreeMap<LoopuseId, Vec<EdgeuseId>>,
 }
 impl Lists {
     fn new(b: &Brep) -> Self {
-        let mut links = BTreeMap::new();
+        let eu_slots = b
+            .edgeuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let fu_slots = b
+            .faceuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let lu_slots = b
+            .loopuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let mut links = vec![None; eu_slots];
+        let mut links_overflow = BTreeMap::new();
         for (_, e) in b.edges().iter() {
+            let len = e.edgeuses.len();
             for (i, &eu) in e.edgeuses.iter().enumerate() {
-                if let (Some(&next), Some(&last)) = (
-                    e.edgeuses.get((i + 1) % e.edgeuses.len()),
-                    e.edgeuses
-                        .get((i + e.edgeuses.len() - 1) % e.edgeuses.len()),
-                ) {
+                let next_i = if i + 1 == len { 0 } else { i + 1 };
+                let last_i = if i == 0 { len - 1 } else { i - 1 };
+                if let (Some(&next), Some(&last)) = (e.edgeuses.get(next_i), e.edgeuses.get(last_i))
+                {
                     // Membership is only valid when GetEdge points back to this list.
-                    links.entry(eu).or_insert(Links { next, last });
+                    if let Some(slot) = links.get_mut(eu.index() as usize) {
+                        if slot.is_none() {
+                            *slot = Some(Links { next, last });
+                        }
+                    } else {
+                        links_overflow.entry(eu).or_insert(Links { next, last });
+                    }
                 }
             }
         }
-        let mut shell_members = BTreeSet::new();
+        let mut shell_members = vec![ShellOwner::Empty; fu_slots];
+        let mut shell_members_overflow = BTreeSet::new();
         for (s, sh) in b.shells().iter() {
             if let ShellMembers::Faceuses(fus) = &sh.members {
                 for &fu in fus {
-                    shell_members.insert((s, fu));
+                    match shell_members.get_mut(fu.index() as usize) {
+                        Some(slot) => match *slot {
+                            ShellOwner::Empty => *slot = ShellOwner::One(s),
+                            ShellOwner::One(prev) if prev == s => {}
+                            ShellOwner::One(prev) => {
+                                shell_members_overflow.insert((prev, fu));
+                                shell_members_overflow.insert((s, fu));
+                                *slot = ShellOwner::Overflow;
+                            }
+                            ShellOwner::Overflow => {
+                                shell_members_overflow.insert((s, fu));
+                            }
+                        },
+                        None => {
+                            shell_members_overflow.insert((s, fu));
+                        }
+                    }
                 }
             }
         }
         Self {
             links,
+            links_overflow,
             shell_members,
-            walks: BTreeMap::new(),
+            shell_members_overflow,
+            walks: vec![None; lu_slots],
+            walks_overflow: BTreeMap::new(),
+        }
+    }
+    fn get_links(&self, eu: EdgeuseId) -> Option<Links> {
+        match self.links.get(eu.index() as usize) {
+            Some(&entry) => entry,
+            None => self.links_overflow.get(&eu).copied(),
+        }
+    }
+    fn has_links(&self, eu: EdgeuseId) -> bool {
+        self.get_links(eu).is_some()
+    }
+    fn has_shell_member(&self, s: crate::topology::ShellId, fu: FaceuseId) -> bool {
+        match self.shell_members.get(fu.index() as usize).copied() {
+            Some(ShellOwner::Empty) => false,
+            Some(ShellOwner::One(actual)) => actual == s,
+            Some(ShellOwner::Overflow) | None => self.shell_members_overflow.contains(&(s, fu)),
+        }
+    }
+    fn insert_walk(&mut self, lu: LoopuseId, walk: Vec<EdgeuseId>) {
+        if let Some(slot) = self.walks.get_mut(lu.index() as usize) {
+            *slot = Some(walk);
+        } else {
+            self.walks_overflow.insert(lu, walk);
+        }
+    }
+    fn has_walk(&self, lu: LoopuseId) -> bool {
+        match self.walks.get(lu.index() as usize) {
+            Some(slot) => slot.is_some(),
+            None => self.walks_overflow.contains_key(&lu),
+        }
+    }
+    fn walk_slice(&self, lu: LoopuseId) -> &[EdgeuseId] {
+        match self.walks.get(lu.index() as usize) {
+            Some(Some(cached)) => cached.as_slice(),
+            Some(None) => &[],
+            None => self.walks_overflow.get(&lu).map_or(&[], Vec::as_slice),
         }
     }
     fn mate(&self, b: &Brep, eu: EdgeuseId, radial: bool) -> Result<Option<EdgeuseId>> {
-        let Some(links) = self.links.get(&eu) else {
+        let Some(links) = self.get_links(eu) else {
             return Ok(None);
         };
         let data = b.edgeuse(eu)?;
@@ -111,9 +199,9 @@ impl Lists {
         let next = (primary == data.orientation) != radial;
         Ok(Some(if next { links.next } else { links.last }))
     }
-    fn walk(&mut self, b: &Brep, lu: LoopuseId) -> Result<Vec<EdgeuseId>> {
-        if let Some(cached) = self.walks.get(&lu) {
-            return Ok(cached.clone());
+    fn ensure_walk(&mut self, b: &Brep, lu: LoopuseId) -> Result<()> {
+        if self.has_walk(lu) {
+            return Ok(());
         }
         let mut out = Vec::new();
         if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
@@ -129,8 +217,8 @@ impl Lists {
                 }
             }
         }
-        self.walks.insert(lu, out.clone());
-        Ok(out)
+        self.insert_walk(lu, out);
+        Ok(())
     }
 }
 
@@ -185,7 +273,7 @@ fn req_eu(b: &Brep, r: &mut Reports<'_>, cache: &Lists, eu: EdgeuseId) -> Result
         }
     }
     for i in [140, 141] {
-        if !r.check(b, i, cache.links.contains_key(&eu), EntityRef::Edgeuse(eu))? {
+        if !r.check(b, i, cache.has_links(eu), EntityRef::Edgeuse(eu))? {
             return Ok(false);
         }
     }
@@ -224,7 +312,7 @@ fn req_lu(b: &Brep, r: &mut Reports<'_>, cache: &mut Lists, lu: LoopuseId) -> Re
             if !r.check(b, 146, current == first, EntityRef::Loopuse(lu))? {
                 return Ok(false);
             }
-            cache.walks.insert(lu, visited);
+            cache.insert_walk(lu, visited);
         }
         LoopuseStart::Vertexuse(Some(vu)) if !req_vu(b, r, vu)? => {
             return Ok(false);
@@ -467,14 +555,35 @@ pub(crate) fn validate_pointers_traced(
         b.tolerance() > EFF_ZERO,
         EntityRef::Brep(BrepId::from_index(0)),
     )?;
-    let mut live = BTreeSet::new();
+    let shell_slots = b
+        .shells()
+        .ids()
+        .next_back()
+        .map_or(0, |id| id.index() as usize + 1);
+    let lu_slots = b
+        .loopuses()
+        .ids()
+        .next_back()
+        .map_or(0, |id| id.index() as usize + 1);
+    let mut live_shells = vec![false; shell_slots];
+    let mut live_shells_overflow = BTreeSet::new();
+    let mut live_loopuses = vec![false; lu_slots];
+    let mut live_loopuses_overflow = BTreeSet::new();
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
-            live.insert((16013, s.index()));
+            if let Some(slot) = live_shells.get_mut(s.index() as usize) {
+                *slot = true;
+            } else {
+                live_shells_overflow.insert(s);
+            }
             if let ShellMembers::Faceuses(fus) = &b.shell(s)?.members {
                 for &fu in fus {
                     for &lu in &b.faceuse(fu)?.loopuses {
-                        live.insert((16004, lu.index()));
+                        if let Some(slot) = live_loopuses.get_mut(lu.index() as usize) {
+                            *slot = true;
+                        } else {
+                            live_loopuses_overflow.insert(lu);
+                        }
                     }
                 }
             }
@@ -483,9 +592,16 @@ pub(crate) fn validate_pointers_traced(
     for &e in b.edge_list() {
         for &eu in &b.edge(e)?.edgeuses {
             let ok = match b.edgeuse(eu)?.owner {
-                EdgeuseOwner::Shell(Some(s)) => live.contains(&(16013, s.index())),
+                EdgeuseOwner::Shell(Some(s)) => live_shells
+                    .get(s.index() as usize)
+                    .copied()
+                    .unwrap_or_else(|| live_shells_overflow.contains(&s)),
                 EdgeuseOwner::Loopuse(Some(lu)) => {
-                    live.contains(&(16004, lu.index())) && eu1::shell(b, eu)?.is_some()
+                    live_loopuses
+                        .get(lu.index() as usize)
+                        .copied()
+                        .unwrap_or_else(|| live_loopuses_overflow.contains(&lu))
+                        && eu1::shell(b, eu)?.is_some()
                 }
                 _ => false,
             };
@@ -716,7 +832,8 @@ pub(crate) fn validate_pointers_traced(
                     r.check(b, missing, false, EntityRef::Loopuse(this))?;
                     return Ok((PointerCheck::StoppedEarly, false));
                 }
-                for eu in cache.walk(b, this)? {
+                cache.ensure_walk(b, this)?;
+                for &eu in cache.walk_slice(this) {
                     r.check(b, offset, true, EntityRef::Edgeuse(eu))?;
                     let result = check_edgeuse_geometry(k, b, eu);
                     let good = match result {
@@ -746,11 +863,13 @@ pub(crate) fn validate_pointers_traced(
                     )?;
                 }
             }
-            let uses = cache.walk(b, lu)?;
-            let mates = cache.walk(b, lum)?;
+            cache.ensure_walk(b, lu)?;
+            cache.ensure_walk(b, lum)?;
+            let uses = cache.walk_slice(lu);
+            let mates = cache.walk_slice(lum);
             let mut mated = uses.len() == mates.len();
             if mated {
-                for eu in uses {
+                for &eu in uses {
                     match cache.mate(b, eu, false)? {
                         Some(m) if b.edgeuse(m)?.owner == EdgeuseOwner::Loopuse(Some(lum)) => {}
                         _ => {
@@ -871,7 +990,7 @@ pub(crate) fn validate_pointers_traced(
             let ok = b
                 .faceuse(this)?
                 .shell
-                .is_some_and(|s| cache.shell_members.contains(&(s, this)));
+                .is_some_and(|s| cache.has_shell_member(s, this));
             r.check(b, index, ok, EntityRef::Faceuse(this))?;
         }
     }
@@ -952,10 +1071,10 @@ fn check_edges(
         if turned_back {
             r.warning(b, 147, EntityRef::Edge(e))?;
         }
-        let uses = b.edge(e)?.edgeuses.clone();
-        r.check(b, 62, uses.len() % 2 == 0, EntityRef::Edge(e))?;
+        let uses = &b.edge(e)?.edgeuses;
+        r.check(b, 62, uses.len() & 1 == 0, EntityRef::Edge(e))?;
         let mut last = b.edgeuse(required(uses.last().copied())?)?.orientation;
-        for eu in uses {
+        for &eu in uses {
             let data = b.edgeuse(eu)?;
             r.check(b, 63, data.orientation != last, EntityRef::Edgeuse(eu))?;
             last = data.orientation;
@@ -2716,6 +2835,16 @@ fn ends_turned_back(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<
         let surface = surface.filter(|_| base.dim == 2);
         return Ok(turned_ends(k, nurb.cpts(), surface)?.is_some_and(|t| t.contains(&true)));
     }
+    // `Line::make_nurb_owned` always builds a 2-control-point degree-1 NURB (2 < 5, so
+    // `turned_ends` is always `None`), and only fails for extrusion/revolution owners.
+    if matches!(c.kind(), CurveKind::Line(_))
+        && !c.owner().is_some_and(|o| {
+            o.type_code == crate::geom::assert_array::labels::SURF_OF_EXTRUSION_TYPE
+                || o.type_code == crate::geom::assert_array::labels::SURF_OF_REVOLUTION_TYPE
+        })
+    {
+        return Ok(false);
+    }
     let mut copy = c.clone();
     let Some(base) = nurb_base(k, &mut copy, c.owner(), c.owner_zone_tol_3d())? else {
         return Ok(false);
@@ -2929,64 +3058,111 @@ fn edge_geometry(
     }
     // Interval and UV-distance mismatches only log warnings; they do not change
     // this function's status. Retain their actual evaluations and reversal edits.
-    for eu in b.edge(e)?.edgeuses.clone() {
-        if fix_tolerances {
-            if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-                let uv_ivl = trim.natural_interval();
-                // (statuses ignored upstream)
-                if !tol::are_same(uv_ivl.min(), ivl.min()) {
-                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+    if !fix_tolerances && !repair_ends {
+        for &eu in &b.edge(e)?.edgeuses {
+            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                let f = required(eu1::face(b, eu)?)?;
+                let s = required(b.face(f)?.surface.as_ref())?;
+                let domain = trim.natural_interval();
+                // not upstream: the gap below is only measured for the errors it can stop on;
+                // a straight trim on a plane against a line edge is two lines, which raise none
+                let straight = matches!(
+                    required(b.edge(e)?.curve.as_ref())?.kind(),
+                    CurveKind::Line(_)
+                ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                    && trim.degree()? == 1
+                    && trim.number_natural_knots(k)? == 4;
+                if !straight {
+                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                        k,
+                        trim.clone_for_evaluation()?,
+                        s.clone_for_evaluation()?,
+                        None,
+                        0,
+                    )?;
+                    let on_surface = Curve::from(on_surface);
+                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
+                        .curve_max_distance_between(
+                            k,
+                            &ivl,
+                            &on_surface,
+                            domain.min(),
+                            domain.max(),
+                            51,
+                            None,
+                        )
+                    {
+                        if err.is_unported_or_cancelled() {
+                            return Err(err);
+                        }
+                    }
                 }
-                if !tol::are_same(uv_ivl.max(), ivl.max()) {
-                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
-                }
+                // not upstream (WR-406, #891): the turn judged on the face's surface
+                turned_back |= ends_turned_back(k, trim, Some(s))?;
             }
         }
-        if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            let f = required(eu1::face(b, eu)?)?;
-            let s = required(b.face(f)?.surface.as_ref())?;
-            let domain = trim.natural_interval();
-            // not upstream: the gap below is only measured for the errors it can stop on;
-            // a straight trim on a plane against a line edge is two lines, which raise none
-            let straight = matches!(
-                required(b.edge(e)?.curve.as_ref())?.kind(),
-                CurveKind::Line(_)
-            ) && matches!(s.kind(), SurfaceKind::Plane(_))
-                && trim.degree()? == 1
-                && trim.number_natural_knots(k)? == 4;
-            if !straight {
-                let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                    k,
-                    trim.clone_for_evaluation()?,
-                    s.clone_for_evaluation()?,
-                    None,
-                    0,
-                )?;
-                let on_surface = Curve::from(on_surface);
-                if let Err(err) = required(b.edge(e)?.curve.as_ref())?.curve_max_distance_between(
-                    k,
-                    &ivl,
-                    &on_surface,
-                    domain.min(),
-                    domain.max(),
-                    51,
-                    None,
-                ) {
-                    if err.is_unported_or_cancelled() {
-                        return Err(err);
+    } else {
+        for eu in b.edge(e)?.edgeuses.clone() {
+            if fix_tolerances {
+                if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                    let uv_ivl = trim.natural_interval();
+                    // (statuses ignored upstream)
+                    if !tol::are_same(uv_ivl.min(), ivl.min()) {
+                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+                    }
+                    if !tol::are_same(uv_ivl.max(), ivl.max()) {
+                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
                     }
                 }
             }
-            // not upstream (WR-406, #891): the turn judged on the face's surface
-            let surface = required(b.face(f)?.surface.as_ref())?.clone_for_evaluation()?;
-            if !repair_ends {
-                turned_back |= ends_turned_back(k, trim, Some(&surface))?;
-            } else if reversed_needs_fix(k, trim, Some(&surface))? {
-                fix_reversed_on(
-                    k,
-                    required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
-                    Some(&surface),
-                )?;
+            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                let f = required(eu1::face(b, eu)?)?;
+                let s = required(b.face(f)?.surface.as_ref())?;
+                let domain = trim.natural_interval();
+                // not upstream: the gap below is only measured for the errors it can stop on;
+                // a straight trim on a plane against a line edge is two lines, which raise none
+                let straight = matches!(
+                    required(b.edge(e)?.curve.as_ref())?.kind(),
+                    CurveKind::Line(_)
+                ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                    && trim.degree()? == 1
+                    && trim.number_natural_knots(k)? == 4;
+                if !straight {
+                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                        k,
+                        trim.clone_for_evaluation()?,
+                        s.clone_for_evaluation()?,
+                        None,
+                        0,
+                    )?;
+                    let on_surface = Curve::from(on_surface);
+                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
+                        .curve_max_distance_between(
+                            k,
+                            &ivl,
+                            &on_surface,
+                            domain.min(),
+                            domain.max(),
+                            51,
+                            None,
+                        )
+                    {
+                        if err.is_unported_or_cancelled() {
+                            return Err(err);
+                        }
+                    }
+                }
+                // not upstream (WR-406, #891): the turn judged on the face's surface
+                if !repair_ends {
+                    turned_back |= ends_turned_back(k, trim, Some(s))?;
+                } else if reversed_needs_fix(k, trim, Some(s))? {
+                    let surface = s.clone_for_evaluation()?;
+                    fix_reversed_on(
+                        k,
+                        required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
+                        Some(&surface),
+                    )?;
+                }
             }
         }
     }

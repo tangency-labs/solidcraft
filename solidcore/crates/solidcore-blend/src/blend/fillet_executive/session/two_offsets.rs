@@ -1157,6 +1157,8 @@ impl FilletSession<'_> {
         use crate::error::blend::BlendFailure;
         const SAMPLES: u32 = 48;
 
+        // (#36895) each whole, past the splits of its faces' surfaces
+        let sides = super::fit_size::whole_side_edges(k, self.objects.target, edge)?;
         let target = &*self.objects.target;
         let fs = self
             .objects
@@ -1175,7 +1177,6 @@ impl FilletSession<'_> {
         if start.is_none() || start == end {
             return Ok(());
         }
-        let ends = [start, end];
         let mut faces = [None, None];
         for (rail, slot) in faces.iter_mut().enumerate() {
             if let Some(eu) = fs.edgeuse(rail)? {
@@ -1186,41 +1187,40 @@ impl FilletSession<'_> {
             return Ok(());
         };
         for (f_index, (face, other)) in [(f0, f1), (f1, f0)].into_iter().enumerate() {
-            for side in crate::topology::face::p4::edges(target, face, None, false, None)? {
-                if side == edge {
-                    continue;
-                }
-                let (a, b) = edge::start_end_vertices(target, side)?;
-                let far = if ends.contains(&a) {
-                    b
-                } else if ends.contains(&b) {
-                    a
-                } else {
+            for (pieces, far) in &sides {
+                let bounds = |&side: &EdgeId| -> Result<bool> {
+                    Ok(edge::faces(target, side, None)?.contains(&face))
+                };
+                let Some(first) = pieces.first() else {
                     continue;
                 };
-                let Some(far) = far else { continue };
+                if !bounds(first)? {
+                    continue;
+                }
                 // its far end lies back on G
-                let at = crate::topology::vertex::point(target, far)?;
+                let at = crate::topology::vertex::point(target, *far)?;
                 let gap =
                     crate::blend::fillet_cliff_overflow::distance_to_surface(k, target, other, at)?;
                 if gap > 10.0 * target.tolerance() {
                     continue;
                 }
-                let Some(curve) = edge::evaluation_curve(target, side)? else {
-                    continue;
-                };
-                let ivl = target.edge(side)?.interval;
                 let mut peak = 0.0_f64;
-                for i in 1..SAMPLES {
-                    k.check_cancelled(OP)?;
-                    let q =
-                        curve.evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))?;
-                    match crate::blend::blend_corner::end::ball_touching_on(
-                        k, target, fs, f_index, other, q, None,
-                    ) {
-                        Ok((false, _, held)) if held.is_finite() => peak = peak.max(held),
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Ok(_) | Err(_) => {}
+                for &side in pieces {
+                    let Some(curve) = edge::evaluation_curve(target, side)? else {
+                        continue;
+                    };
+                    let ivl = target.edge(side)?.interval;
+                    for i in 1..SAMPLES {
+                        k.check_cancelled(OP)?;
+                        let q = curve
+                            .evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))?;
+                        match crate::blend::blend_corner::end::ball_touching_on(
+                            k, target, fs, f_index, other, q, None,
+                        ) {
+                            Ok((false, _, held)) if held.is_finite() => peak = peak.max(held),
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Ok(_) | Err(_) => {}
+                        }
                     }
                 }
                 if peak > 0.0 && peak <= d {
@@ -1727,9 +1727,18 @@ impl FilletSession<'_> {
                 // and a groove removed 0.2502 held so, where its setbacks held from the real
                 // edge remove about 0.32 to 0.36 (the case's derivation) and main's one offset
                 // 0.4438. A single open edge is held, and so is a closed chain, as one whose
-                // edges' measured wedges differ is above.
+                // edges' measured wedges differ is above. So is one edge in pieces, split only
+                // where a surface beside it is (a cylinder's seam ends on it, #36895): each
+                // piece's run-on lies on the next one's own surfaces, and holds its setback there.
                 if on_chain.len() > 1 && !closed {
-                    runs_out = true;
+                    let mut whole = Vec::new();
+                    if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
+                        whole = super::fit_size::whole_edge(k, target, id)?.0;
+                    }
+                    runs_out = runs_out
+                        || !on_chain
+                            .iter()
+                            .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
                 }
                 for &other in &on_chain {
                     if runs_out {
