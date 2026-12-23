@@ -1052,7 +1052,9 @@ What the port does today:
   change, #24065) a strip took no class, and near the intersection tolerance (1.99e-5) the
   radial sector at a crossing line, stepped off it within the tolerance of the other wall,
   read it outside; either way the union was not a closed solid. A face is merged as a strip
-  only where its distance from the other wall is proved within twice the intersection tolerance
+  only where the other operand has a solid region (an open sheet wall has no interior material
+  for the witness point to classify into) and its distance from the other wall is proved within
+  twice the intersection tolerance
   over the whole face, from the definitions (as `band_witness` reads a crossing band: the radial
   sector steps off to the sum of the two edges' tolerances, so an overlap at or just past the
   intersection tolerance — including a nominal intersection-tolerance overlap nudged past it by

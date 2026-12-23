@@ -161,9 +161,22 @@ struct Boundary {
     arc_middles: Vec<Point3>,
 }
 
+/// Whether `b` has at least one non-infinite solid region. An open sheet (such as a cylinder
+/// wall used to split a solid) has none, so "the material just inside the other wall" does not
+/// exist on `opposite` (PR #35423).
+fn has_solid_region(b: &Brep) -> Result<bool> {
+    let infinite = b.infinite_region();
+    for r in bp1::regions(b, None)? {
+        if Some(r) != infinite && b.region(r)?.is_void() == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
 /// point whose class it takes, a hundred intersection tolerances inside that wall from the
-/// strip's middle; `None` where it is not proved to be one.
+/// strip's middle; `None` where it is not proved to be one or `opposite` is not a solid.
 ///
 /// # Errors
 ///
@@ -174,6 +187,9 @@ pub(crate) fn strip_witness(
     f: FaceId,
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
+    if !has_solid_region(opposite)? {
+        return Ok(None);
+    }
     if let Some(witness) = band_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
