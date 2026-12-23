@@ -33,9 +33,11 @@
 //!
 //! Not upstream. No recursion: the stretches are a list, of a bounded number.
 
+use std::cell::Cell;
+
 use crate::blend::chamfer_section::{self, Section};
 use crate::blend::contact_crossings::solve3;
-use crate::blend::fillet_executive::session::section_bends;
+use crate::blend::fillet_executive::session::{section_bends, section_is_exact};
 use crate::curve::curve::Curve;
 use crate::geom::extent1d::Extent1d;
 use crate::intersect::point_class::PointClassType;
@@ -43,7 +45,7 @@ use crate::math::{det, Point3, Vec3, PI};
 use crate::primitive::api_curves::create_line_segment;
 use crate::query::api_queries as q;
 use crate::query::{SurfaceFoot, UntrimmedSurface};
-use crate::surface::procedural_blend::chamfer::ChamferSize;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, topology_traverser, vertex, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Brep, Kernel, Result, SolidError};
@@ -345,7 +347,15 @@ impl Rail {
             } if d == e => Reach::Setback(d),
             BlendSize::Chamfer { size, first } => {
                 let middle = interval.evaluate(0.5);
-                Reach::Offsets(offsets_at(k, b, uses, faces, middle, size, first)?)
+                Reach::Offsets(offsets_at(
+                    k,
+                    b,
+                    (x.edge, uses),
+                    faces,
+                    middle,
+                    size,
+                    first,
+                )?)
             }
         };
         Ok(Some(Rail {
@@ -724,14 +734,15 @@ fn directions(k: &Kernel, b: &mut Brep, uses: [EdgeuseId; 2], t: f64) -> Result<
     Ok([one(uses[0])?, one(uses[1])?])
 }
 
-/// The offsets off the faces (in the order of `uses`) of a chamfer of `size` at parameter `t`: on
-/// the faces' curves there, or where those take none of these sizes on the straight section, as
-/// the fillet executive measures them. Both ways round where `first` is not told; none where a
+/// The offsets off the faces (in the order of `uses`) of a chamfer of `size` along `edge` at
+/// parameter `t`: on the faces' curves there where they are circles or lines all along the edge, and
+/// where they are not, or take none of these sizes, on the straight section, as the fillet executive
+/// measures them. Both ways round where `first` is not told; none where a
 /// way has no chamfer.
 fn offsets_at(
     k: &Kernel,
     b: &mut Brep,
-    uses: [EdgeuseId; 2],
+    (edge, uses): (EdgeId, [EdgeuseId; 2]),
     faces: [FaceId; 2],
     t: f64,
     size: ChamferSize,
@@ -747,20 +758,28 @@ fn offsets_at(
             return Ok(Vec::new());
         }
     }
-    let bends = section_bends(k, b, uses[0], uses[1], t)?.unwrap_or_default();
+    let bends = if section_is_exact(k, b, edge, uses[0], uses[1])? {
+        section_bends(k, b, uses[0], uses[1], t)?.unwrap_or_default()
+    } else {
+        [0.0; 2]
+    };
     let mut out = Vec::new();
     for (face, swapped) in faces.into_iter().zip([false, true]) {
         if first.is_some_and(|f| f != face) {
             continue;
         }
         let along = |bends: [f64; 2]| if swapped { [bends[1], bends[0]] } else { bends };
-        let section = match chamfer_section::offsets(wedge, along(bends), size)? {
-            Section::NoChamfer(_) => chamfer_section::offsets(wedge, [0.0; 2], size)?,
-            fits @ Section::Fits(_) => fits,
+        let offsets = match chamfer_section::offsets(wedge, along(bends), size)? {
+            Section::Fits(r) => Ok(r),
+            // One of the straight section's may be 0 or less, where a foot lies square under the
+            // other: distances 1 and 2 at 60 degrees, or any angle of 90.
+            Section::NoChamfer(_) => {
+                ChamferDefinition::new(size, wedge).and_then(|straight| straight.offsets())
+            }
         };
-        match section {
-            Section::Fits(r) => out.push(along(r)),
-            Section::NoChamfer(_) => return Ok(Vec::new()),
+        match offsets {
+            Ok(r) => out.push(along(r)),
+            Err(_) => return Ok(Vec::new()),
         }
     }
     Ok(out)
@@ -839,6 +858,8 @@ struct Follow<'a> {
     outlines: [Outline; 2],
     id: BrepId,
     touch: f64,
+    /// How many stations have been read, all the work there is.
+    stations: Cell<usize>,
 }
 
 impl<'a> Follow<'a> {
@@ -862,6 +883,7 @@ impl<'a> Follow<'a> {
             ],
             id,
             touch,
+            stations: Cell::new(0),
         })
     }
 
@@ -891,14 +913,12 @@ impl<'a> Follow<'a> {
         }
         stretches.reverse();
         let mut line = vec![first];
-        let mut read = 0_usize;
         while let Some((from, to)) = stretches.pop() {
             if self.is_a_point(&from, &to) {
                 line.push(to);
                 continue;
             }
-            read += 1;
-            if read > MOST_STATIONS {
+            if self.stations.get() >= MOST_STATIONS {
                 return Err(SolidError::Unsupported {
                     operation: OP,
                     reason: "a contact line runs along an edge of the face it lies on",
@@ -933,6 +953,7 @@ impl<'a> Follow<'a> {
     /// The contacts at `fraction` of the edge; `None` where the blend has no room there: no
     /// contact, or one on an edge of the face that is no side, or in another chain's strip.
     fn station(&self, k: &mut Kernel, b: &mut Brep, fraction: f64) -> Result<Option<Station>> {
+        self.stations.set(self.stations.get().saturating_add(1));
         let t = self.rail.interval.evaluate(fraction);
         let Some(there) = self.rail.contact(k, b, t, self.touch)? else {
             return Ok(None);
@@ -1144,7 +1165,7 @@ mod tests {
     use super::*;
     use crate::boolean::api_brep::boolean;
     use crate::geom::a_object::BooleanOperation;
-    use crate::primitive::api_primitives::{create_box, create_cylinder};
+    use crate::primitive::api_primitives::{create_box, create_cylinder, create_wedge};
 
     const TOUCH: f64 = 1e-5;
 
@@ -1200,6 +1221,15 @@ mod tests {
         edges_have_room(k, b, BrepId::from_index(0), &chains, TOUCH).unwrap()
     }
 
+    /// Whether a blend has room along `edge`, and the stations read to tell.
+    fn stations(k: &mut Kernel, b: &mut Brep, edge: EdgeId, size: BlendSize) -> (bool, usize) {
+        let chains = read(k, b, &[vec![BlendedEdge { edge, size }]], TOUCH).unwrap();
+        let follow =
+            Follow::new(b, &chains, 0, &chains[0][0], BrepId::from_index(0), TOUCH).unwrap();
+        let stays = follow.stays_on(k, b).unwrap();
+        (stays, follow.stations.get())
+    }
+
     /// Between square faces a round of r touches each r from the edge, a chamfer at its own
     /// distances, one of distance d and angle a at d and d tan a: so the 5 high wall is the least
     /// for a round, and 5.5 fits on the 6 wide floor alone (5.5 tan 30° = 3.175, 5.5 tan 45° = 5.5).
@@ -1225,6 +1255,42 @@ mod tests {
             (sized(lean(45.0), Some(floor)), false),
         ] {
             assert_eq!(fits(&mut k, &mut b, e, size), want, "{size:?}");
+        }
+        // The ends of the four even pieces and their middles answer for straight lines.
+        assert_eq!(
+            stations(&mut k, &mut b, e, BlendSize::Round(4.9)),
+            (true, 9)
+        );
+    }
+
+    /// A block whose side, 12 long, leans over its foot, 10 wide, at 60 degrees. A chamfer of distances
+    /// 1 and 2 there has the offsets (2 - 1 cos 60°) / sin 60° = √3 and (1 - 2 cos 60°) / sin 60° = 0:
+    /// one foot lies square under the other. One of distance d at 90° is the same, d and
+    /// d / cos 60° = 2d. Both have room, up to 2d = 10, the foot's width.
+    #[test]
+    fn a_chamfer_square_to_one_of_its_faces_has_room() {
+        let mut k = Kernel::default();
+        let lean = PI / 3.0;
+        let (up, over) = (12.0 * det::sin(lean), 12.0 * det::cos(lean));
+        let dims = [10.0, up, 15.0];
+        let mut b =
+            create_wedge(&mut k, Point3::ZERO, dims, [over, 10.0 + over], [0.0, 15.0]).unwrap();
+        let (edge, faces) = edge_at(&k, &b, Point3::new(0.0, 0.0, 7.5));
+        let square = |distance: f64| ChamferSize::DistanceAngle {
+            distance,
+            angle: 0.5 * PI,
+        };
+        let sizes = [
+            (ChamferSize::Distances([1.0, 2.0]), true),
+            (square(1.0), true),
+            (square(4.9), true),
+            (square(6.1), false),
+        ];
+        for (size, want) in sizes {
+            for first in [None, Some(faces[0]), Some(faces[1])] {
+                let size = BlendSize::Chamfer { size, first };
+                assert_eq!(fits(&mut k, &mut b, edge, size), want, "{size:?}");
+            }
         }
     }
 
@@ -1258,6 +1324,18 @@ mod tests {
         assert!(fits(&mut k, &mut b, e, BlendSize::Round(9.9)));
         assert!(fits(&mut k, &mut b, e, BlendSize::Round(9.999)));
         assert!(!fits(&mut k, &mut b, e, BlendSize::Round(10.1)));
+        // A stretch of angle a on the circle of radius R strays R a^2 / 8 from its chord, a quarter
+        // of that at half the length, so with 20 - R to the rim it is taken whole from
+        // a = 2 sqrt((20 - R) / R): pi sqrt(R / (20 - R)) stretches, 13.7, 44.3 and 444, or the next
+        // of 4, 8, 16, ... Each asks its middle, and so did each it was halved from.
+        for (radius, stretches) in [(9.0, 16), (9.9, 64), (9.999, 512)] {
+            let read = 5 + 2 * stretches - 4;
+            assert_eq!(
+                stations(&mut k, &mut b, e, BlendSize::Round(radius)),
+                (true, read),
+                "{radius}"
+            );
+        }
 
         let rim = foot(&b, Point3::new(0.0, 20.0, 5.0));
         let beside = edge::faces(&b, rim, None).unwrap();

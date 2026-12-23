@@ -307,7 +307,7 @@ fn face_holds(
 /// Whether the section across edge `id`, between the faces of its edge uses `u0`, `u1`, is
 /// exactly a circle or a line on each face and the same all along it ([`exact_section`], from
 /// the faces' kinds, at the edge's middle over its span).
-fn section_is_exact(
+pub(crate) fn section_is_exact(
     k: &Kernel,
     target: &mut crate::Brep,
     id: EdgeId,

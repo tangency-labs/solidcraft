@@ -124,7 +124,7 @@ mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
-pub(crate) use two_offsets::section_bends;
+pub(crate) use two_offsets::{section_bends, section_is_exact};
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
