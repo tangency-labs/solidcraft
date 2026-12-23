@@ -12,7 +12,7 @@
   "ar": {
     "file_menu.step_options": "خيارات STEP…",
     "step_export.named_selections": "تصدير التحديدات المسماة كأسماء أوجه STEP",
-    "step_export.named_selections_help": "يستخدم SolidCraft التحديدات التي تضم أوجهًا فقط ويكتب جميع الأجسام الموضوعة في ملف STEP مسطح. لكل وجه اسم واحد فقط."
+    "step_export.named_selections_help": "يستخدم التحديدات التي تضم أوجهًا فقط، ويكتب جميع الأجسام الموضوعة في ملف STEP مسطح بأداة الكتابة الخاصة بـ SolidCraft. لا يمكن أن يكون للوجه إلا اسم واحد."
   },
   "he": {
     "file_menu.step_options": "אפשרויות STEP…",

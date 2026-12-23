@@ -12,6 +12,8 @@
 //! `EndAtSmoothVertex`), and an edge has a blend where it has a blend edge use
 //! ([`edge::blend_edgeuse_or_why`]). No recursion.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
@@ -29,7 +31,9 @@ use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
-pub use crate::error::blend::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use crate::error::blend::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 pub use crate::topology::edge::NotBlendable;
 
 const OP: &str = "blend::blend_refusal";
@@ -88,6 +92,69 @@ fn runs_on_into(
     Ok(out)
 }
 
+struct ChainDsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    label: Vec<usize>,
+}
+
+impl ChainDsu {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+            size: vec![1; len],
+            label: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while let Some(&p) = self.parent.get(x) {
+            if p == x {
+                break;
+            }
+            let gp = self.parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = self.parent.get_mut(x) {
+                *slot = gp;
+            }
+            x = gp;
+        }
+        x
+    }
+
+    fn union_keep_first(&mut self, i: usize, j: usize) {
+        let ri = self.find(i);
+        let rj = self.find(j);
+        if ri == rj {
+            return;
+        }
+        let Some(&keep) = self.label.get(ri) else {
+            return;
+        };
+        let si = self.size.get(ri).copied().unwrap_or(1);
+        let sj = self.size.get(rj).copied().unwrap_or(1);
+        let (big, small) = if si >= sj { (ri, rj) } else { (rj, ri) };
+        if let Some(p) = self.parent.get_mut(small) {
+            *p = big;
+        }
+        if let Some(s) = self.size.get_mut(big) {
+            *s = si + sj;
+        }
+        if let Some(l) = self.label.get_mut(big) {
+            *l = keep;
+        }
+    }
+
+    fn finish(mut self) -> Vec<usize> {
+        let n = self.parent.len();
+        (0..n)
+            .map(|i| {
+                let r = self.find(i);
+                self.label.get(r).copied().unwrap_or(i)
+            })
+            .collect()
+    }
+}
+
 /// Which tangent chain among `edges` each of them is on: one number per edge, the same for
 /// two edges exactly when a run of edges of `edges` joins them, each running on into the next
 /// at a vertex as in [`tangent_chain`] (an edge not in `edges` joins nothing). A closed
@@ -101,34 +168,42 @@ pub fn chains_among(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Vec<usize>> {
-    let mut chains: Vec<usize> = (0..edges.len()).collect();
-    let mut ends = Vec::new();
-    for &e in edges {
-        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    let mut dsu = ChainDsu::new(edges.len());
+    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
+    let mut vertex_counts: HashMap<VertexId, usize> = HashMap::new();
+    let mut edge_index: HashMap<EdgeId, usize> = HashMap::with_capacity(edges.len());
+    for (i, &e) in edges.iter().enumerate() {
+        edge_index.entry(e).or_insert(i);
+        let pair = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+        if let Some(v) = pair[0] {
+            *vertex_counts.entry(v).or_insert(0) += 1;
+        }
+        if let Some(v) = pair[1] {
+            if pair[1] != pair[0] {
+                *vertex_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        ends.push(pair);
     }
     for (i, &e) in edges.iter().enumerate() {
         // only an edge sharing a vertex with another of them can run on into it
-        let meets = |(j, other): (usize, &[Option<VertexId>; 2])| {
-            let mine = ends.get(i).into_iter().flatten().flatten();
-            j != i && mine.into_iter().any(|v| other.contains(&Some(*v)))
-        };
-        if !ends.iter().enumerate().any(meets) {
+        let shares = ends
+            .get(i)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|v| vertex_counts.get(v).copied().unwrap_or(0) > 1);
+        if !shares {
             continue;
         }
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            let Some(j) = edges.iter().position(|&x| x == f) else {
+            let Some(&j) = edge_index.get(&f) else {
                 continue;
             };
-            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
-                for c in &mut chains {
-                    if *c == gone {
-                        *c = keep;
-                    }
-                }
-            }
+            dsu.union_keep_first(i, j);
         }
     }
-    Ok(chains)
+    Ok(dsu.finish())
 }
 
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
@@ -157,9 +232,10 @@ pub fn tangent_chain(
         ));
     }
     let mut chain: Vec<EdgeId> = Vec::new();
+    let mut seen: HashSet<EdgeId> = HashSet::with_capacity(edges.len());
     for &e in edges {
         b.edge(e)?;
-        if !chain.contains(&e) {
+        if seen.insert(e) {
             chain.push(e);
         }
     }
@@ -167,7 +243,8 @@ pub fn tangent_chain(
     while let Some(&e) = chain.get(next) {
         next += 1;
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !chain.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !seen.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                seen.insert(f);
                 chain.push(f);
             }
         }
@@ -186,9 +263,10 @@ pub fn continuation(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, true)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
@@ -238,9 +316,10 @@ pub fn chain_continuation(
             "a tangency angle between 0 and a right angle",
         ));
     }
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
@@ -751,5 +830,78 @@ mod tests {
         assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
         // Same polygon at r = 2.0 (< 3.3): rejected.
         assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
+    }
+
+    fn quick_find_reference(len: usize, merges: &[(usize, usize)]) -> Vec<usize> {
+        let mut chains: Vec<usize> = (0..len).collect();
+        for &(i, j) in merges {
+            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
+                for c in &mut chains {
+                    if *c == gone {
+                        *c = keep;
+                    }
+                }
+            }
+        }
+        chains
+    }
+
+    #[test]
+    fn chain_dsu_matches_quick_find_bit_for_bit() {
+        let small_cases: &[(usize, &[(usize, usize)])] = &[
+            (0, &[]),
+            (1, &[]),
+            (6, &[(0, 1), (1, 2), (3, 4), (4, 5), (2, 3)]),
+            (8, &[(7, 6), (5, 4), (6, 4), (0, 2), (2, 4), (1, 1), (4, 0)]),
+            (
+                10,
+                &[(0, 5), (2, 7), (5, 2), (9, 8), (8, 7), (1, 3), (3, 1)],
+            ),
+        ];
+        for &(len, merges) in small_cases {
+            let expected = quick_find_reference(len, merges);
+            let mut dsu = ChainDsu::new(len);
+            for &(i, j) in merges {
+                dsu.union_keep_first(i, j);
+            }
+            assert_eq!(dsu.finish(), expected, "len={len}, merges={merges:?}");
+        }
+
+        // Large chain parity check (n = 2000) alternating merge directions.
+        let n = 2000_usize;
+        let merges: Vec<(usize, usize)> = (0..n.saturating_sub(1))
+            .map(|i| if i % 3 == 0 { (i + 1, i) } else { (i, i + 1) })
+            .collect();
+        let expected = quick_find_reference(n, &merges);
+        let mut dsu = ChainDsu::new(n);
+        for &(i, j) in &merges {
+            dsu.union_keep_first(i, j);
+        }
+        assert_eq!(dsu.finish(), expected, "parity mismatch at n={n}");
+    }
+
+    #[test]
+    fn chains_among_and_tangent_chain_preserve_behavior_on_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let edges = crate::topology::brep::p1::edges(&b, None).unwrap();
+        let tangency = 0.25;
+        let chains = chains_among(&k, &mut b, &edges, tangency).unwrap();
+        assert_eq!(chains.len(), edges.len());
+        // Sharp box edges do not run on tangentially into one another.
+        assert_eq!(chains, (0..edges.len()).collect::<Vec<_>>());
+        // Duplicate edge in slice preserves distinct indices and completes cleanly.
+        let dup = vec![edges[0], edges[0], edges[1]];
+        assert_eq!(chains_among(&k, &mut b, &dup, tangency).unwrap().len(), 3);
+        // Deduplicating tangent_chain seed preserves order.
+        let tc = tangent_chain(&k, &mut b, &[edges[0], edges[0], edges[1]], tangency).unwrap();
+        assert_eq!(tc, vec![edges[0], edges[1]]);
+        assert_eq!(continuation(&k, &mut b, &edges, tangency).unwrap(), None);
+        assert_eq!(
+            chain_continuation(&k, &mut b, &edges, tangency).unwrap(),
+            None
+        );
     }
 }
