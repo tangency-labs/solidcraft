@@ -109,6 +109,16 @@ fn the_open_and_import_lists_are_these() {
     assert_eq!(import_extensions(false).join(" "), without);
 }
 
+/// What Insert Mesh and the chat's file dialog offer. A PLY can be read as a mesh, though opening
+/// one makes a point cloud.
+#[test]
+fn the_mesh_and_part_lists_are_these() {
+    assert_eq!(extensions_read_as(ImportTarget::Mesh).join(" "), "stl 3mf obj osd glb gltf usd usda usdc usdz ply");
+    let parts = "step stp igs iges fcstd 3dm prt asm stl 3mf obj osd glb gltf usd usda usdc usdz";
+    assert_eq!(part_extensions(true).join(" "), parts);
+    assert_eq!(part_extensions(false).join(" "), parts.replace("fcstd 3dm prt asm ", ""));
+}
+
 #[test]
 fn the_open_dialogs_groups_are_these() {
     let shown = |native: bool| import_filters(native).into_iter().map(|(label, exts)| format!("{label}: {}", exts.join(" "))).collect::<Vec<_>>();
@@ -120,7 +130,7 @@ fn the_open_dialogs_groups_are_these() {
         "FreeCAD and Rhino: fcstd 3dm",
         "Creo: prt asm",
         "KiCad PCB: kicad_pcb kicad_pro",
-        "Mesh (3MF, STL, OBJ, glTF): stl 3mf obj osd glb gltf",
+        "Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF): stl 3mf obj osd glb gltf",
         "OpenUSD: usd usda usdc usdz",
         "Point cloud (PLY, PCD, E57, XYZ, PTS, ASC): ply pcd e57 xyz pts asc",
         "Sketch drawings (DXF, SVG): dxf svg",
