@@ -113,8 +113,8 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
 ///
 /// The body is 10 * 10 * 10 and (10 + 20) / 2 * 10 * 10, together 2500. A chamfer of distance d
 /// between faces whose normals are a apart takes d^2 sin(a) / 2 off each unit of length: here 10 at
-/// a = pi/2 and 10 at a = pi/4. The design opens as saved, the note says that it came out
-/// differently, and Undo shows it with both chamfers.
+/// a = pi/2 and 10 at a = pi/4. The design opens as saved, the rebuild says the chamfers build now
+/// and shows both, and Undo shows it as saved.
 #[test]
 fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     let whole = 2500.0;
@@ -125,9 +125,9 @@ fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Bevels" && r.error.is_some()), "0.69.0 refused the chamfers");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Blocks came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Blocks");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!((volume(&mut opened) - bevelled).abs() < 1e-6, "rebuilt: {} vs {bevelled}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }

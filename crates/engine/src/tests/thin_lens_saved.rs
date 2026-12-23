@@ -105,10 +105,10 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
     let refused = opened.model.results.iter().find(|r| r.name == "Combine1").unwrap();
     assert!(refused.error.is_some(), "0.69.0 refused it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Post came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Post");
     let kept = volumes(&mut opened);
     assert!(apart(&kept), "kept as saved: {kept:?} against {whole} each");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let rebuilt = volumes(&mut opened);
     assert!(rebuilt.len() == 1 && rel(rebuilt[0], lens) < 2e-5, "{rebuilt:?} against {lens}");
