@@ -446,6 +446,33 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// Not in the fork: `f` and the faces within two edges of it, across its edges and then across
+/// theirs: after a move with its rounds following, the face, its rounds, and the faces that
+/// grew to meet them.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn reaching_faces(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
+    let mut out = vec![f];
+    let mut ring = vec![f];
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for &g in &ring {
+            for e in face_edges(b, g)? {
+                if let Some(h) = face_across(b, e, g)? {
+                    if !out.contains(&h) {
+                        out.push(h);
+                        next.push(h);
+                    }
+                }
+            }
+        }
+        ring = next;
+    }
+    Ok(out)
+}
+
 /// Not in the fork: the trims of the faces across the edges of `faces` (outside `faces`)
 /// made again where they are missing. Clearing a face's trims
 /// ([`crate::topology::trimming_tools::clear_uv_trim_curves`]) clears every use of its
@@ -637,6 +664,15 @@ enum Recognised {
     NoEdge,
     /// A blend that cannot be taken off and put back, and why.
     Unsupported(&'static str),
+}
+
+/// Whether `e` stops the work itself (a cancel, or the work limit spent), so no other
+/// construction may be tried after it.
+const fn stopped(e: &SolidError) -> bool {
+    matches!(
+        e,
+        SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }
+    )
 }
 
 impl OffsetFacesExecutive {
@@ -4339,13 +4375,15 @@ impl OffsetFacesExecutive {
     /// face round the piece hanging on it is the same surface after the translation) moves with
     /// the rounds and corners on it as one rigid piece ([`stretch`]): the face and those rounds
     /// only translate, which is the body the ordinary edit gives where it builds, and the one a
-    /// block's side under a top rim rounded all round needs, whose rounds cannot come off. Any
-    /// other move is [`Self::offset_faces_editing`]. Not in the fork.
+    /// block's side under a top rim rounded all round needs, whose rounds cannot come off.
+    /// Where the plan cannot be made, or the stretch leaves no valid solid or crosses another
+    /// face (it reaches a hole, a slot or a boss on a face round it), and for any other move,
+    /// the move is [`Self::offset_faces_editing`], as before. Not in the fork.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::offset_faces_editing`] and of the stretch's plan;
-    /// [`OffsetFacesRefusal::Unsupported`] for a classified stretch that left no valid solid.
+    /// Those of [`Self::offset_faces_editing`]; a cancel or the work limit spent while the
+    /// stretch is planned or built.
     fn offset_faces_or_stretch(
         &mut self,
         k: &mut Kernel,
@@ -4365,13 +4403,27 @@ impl OffsetFacesExecutive {
             _ => None,
         };
         let plan = match along {
-            Some((face, t)) => stretch::plan(k, b, face, t, tol)?,
+            Some((face, t)) => match stretch::plan(k, b, face, t, tol) {
+                Err(e) if stopped(&e) => return Err(e),
+                // (a move that cannot be planned is the ordinary edit's)
+                Err(_) => None,
+                Ok(plan) => plan,
+            },
             None => None,
         };
-        match plan {
-            Some(plan) => self.stretch(k, b, &plan),
-            None => self.offset_faces_editing(k, b, faces, distance),
+        if let Some(plan) = plan {
+            match self.stretch(k, b, &plan) {
+                // The plan reads the faces round the piece, not what else stands on them: where
+                // the piece reaches a hole, a slot or a boss the topology changes, which a
+                // stretch cannot make and the ordinary edit can. The body is as it came in.
+                Err(e) if !stopped(&e) => {
+                    self.refusal = OffsetFacesRefusal::None;
+                    self.reason.clear();
+                }
+                r => return r,
+            }
         }
+        self.offset_faces_editing(k, b, faces, distance)
     }
 
     /// The classified stretch `plan` built, under a rollback: the body as it came in where it
@@ -4396,6 +4448,9 @@ impl OffsetFacesExecutive {
     /// (its surface moved so), the construction chosen from the geometry before any is built
     /// (`solidcore/AGENTS.md` §4b):
     ///
+    /// - the face alone by the local operation, wherever that builds a closed solid: what
+    ///   Transform Face has always made, so a saved design keeps its part. The rest is for
+    ///   a move it refuses;
     /// - a face that is itself a round moves alone by the local operation, as it always has:
     ///   rounds hang on the faces they round, so a round never carries the round beside it
     ///   (a convex step round tangent to a concave one);
@@ -4424,6 +4479,21 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         let tol = b.tolerance();
+        // the face alone, wherever that builds a closed solid: what Transform Face has always
+        // made, so a saved design keeps its part. Its rounds follow only where it is refused.
+        let alone = b.with_rollback(
+            |b| {
+                local_operation_simple(k, b, &[face], vec![surface.clone()])?;
+                crate::topology::brep::p2::is_manifold_solid(b)
+            },
+            |r| matches!(r, Ok(true)),
+        );
+        let refused = match alone {
+            Ok(true) => return Ok(()),
+            Ok(false) => None,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(e) => Some(e),
+        };
         let options = IdentifyFilletOptions {
             tol_3d: tol,
             tangency_tol_deg: TANGENCY_TOL_DEG,
@@ -4438,7 +4508,10 @@ impl OffsetFacesExecutive {
             Err(_) => false,
         };
         if round {
-            return local_operation_simple(k, b, &[face], vec![surface]);
+            return match refused {
+                Some(e) => Err(e),
+                None => local_operation_simple(k, b, &[face], vec![surface]),
+            };
         }
         if let Some(t) = motion.translation() {
             if let Some(plan) = stretch::plan(k, b, face, t, tol)? {
@@ -4460,10 +4533,35 @@ impl OffsetFacesExecutive {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
-        if follows {
-            self.move_onto(k, b, &[face], vec![surface])
-        } else {
-            local_operation_simple(k, b, &[face], vec![surface])
+        match refused {
+            _ if follows => {
+                self.move_onto(k, b, &[face], vec![surface])?;
+                // (solidcraft#34093) the rounds come off and go back on, and the faces beside
+                // them grow to meet the moved face: a pocket floor moved or turned out through
+                // the bottom grows its walls through the bottom face, which no check above
+                // sees. The faces within two edges of the moved face (its rounds, and the faces
+                // that met them) are tested as a stretch's are; where the moved face is no
+                // longer one of the body's, every face is.
+                let reaching = match reaching_faces(b, face) {
+                    Ok(faces) => faces,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => crate::topology::brep::p1::faces(b, None)?,
+                };
+                if crate::offset::offset_executive::breakthrough::faces_break_through(
+                    k, b, &reaching,
+                )? {
+                    // nothing followed: the body is refused as it came in
+                    self.followed = 0;
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "the moved face or the faces that grow to meet it would pass through another face of the body",
+                        None,
+                    ));
+                }
+                Ok(())
+            }
+            Some(e) => Err(e),
+            None => local_operation_simple(k, b, &[face], vec![surface]),
         }
     }
 
@@ -8226,6 +8324,117 @@ mod tests {
             let r = ex.transform_following(&mut k, &mut b, side, &motion, surface);
             assert!(r.is_ok(), "d {d}: {r:?}, {:?}: {}", ex.refusal(), ex.reason);
             let want = v0 + d * side_section(5.0);
+            let got = volume(&k, &mut b);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "d {d}: volume {got}, expected {want}"
+            );
+        }
+    }
+
+    /// A 40 x 30 x `height` box with its top edge at y = 0 rounded 3.
+    fn box_one_top_round(k: &mut Kernel, height: f64) -> Brep {
+        let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, height).unwrap();
+        let e = edge_where(&b, |p| p.y.abs() < 1e-6 && (p.z - height).abs() < 1e-6);
+        fillet_edges(k, &mut b, &[e], 3.0, 1, 1, 1.0).unwrap();
+        b
+    }
+
+    /// Not in the fork: the top of the box 40 x 30 x 20 with one top edge rounded 3 and a hole
+    /// r 1.5 along y at x = 20, z = 15, moved down 2. The round comes down onto the hole (z 15
+    /// to 18 on the front, the hole up to 16.5), so the hole's rim runs onto it: no stretch, but
+    /// the ordinary edit builds it. The result is the box modelled 18 high with the same round
+    /// and hole.
+    #[test]
+    fn a_round_moved_onto_a_hole_is_the_ordinary_edit() {
+        use crate::boolean::api_brep::boolean_difference;
+        let drilled = |k: &mut Kernel, height: f64| {
+            let b = box_one_top_round(k, height);
+            let along_y = crate::geom::axis2_placement::Axis2Placement::new(
+                Point3::new(20.0, -10.0, 15.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            );
+            let drill =
+                crate::primitive::api_primitives::create_cylinder_on(k, &along_y, 1.5, 60.0)
+                    .unwrap();
+            boolean_difference(k, b, drill).unwrap()
+        };
+        let mut k = Kernel::default();
+        let mut want = drilled(&mut k, 18.0);
+        let mut b = drilled(&mut k, 20.0);
+        let top = face_where(&b, |p| (p.z - 20.0).abs() < 1e-6);
+        let mut ex = OffsetFacesExecutive::new();
+        let r = ex.offset_faces(&mut k, &mut b, &[top], -2.0);
+        assert!(r.is_ok(), "{r:?}, {:?}: {}", ex.refusal(), ex.reason());
+        assert_eq!(b.face_list().len(), want.face_list().len());
+        let (got, want) = (volume(&k, &mut b), volume(&k, &mut want));
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "volume {got}, expected {want}"
+        );
+    }
+
+    /// Not in the fork: the floor of a pocket 14 x 10 at z = 5 in a box 60 x 50 x 20, two of
+    /// its edges rounded 1.5. Moved down by 4 it stays in the box and the rounds move with it:
+    /// V = V0 - 4 * 14 * 10. Moved down by 5.5 it would leave through the bottom, where the
+    /// pocket's walls cross the bottom face: refused, and the body stays as it was.
+    #[test]
+    fn a_pocket_floor_never_leaves_through_the_bottom() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        for (d, builds) in [(-4.0, true), (-5.5, false)] {
+            let mut k = Kernel::default();
+            let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 50.0, 20.0).unwrap();
+            let tool = create_box(&mut k, Point3::new(17.0, 20.0, 5.0), 14.0, 10.0, 30.0).unwrap();
+            let mut b = boolean_difference(&mut k, b, tool).unwrap();
+            let on_floor = |p: Point3| (p.z - 5.0).abs() < 1e-6;
+            let front = edge_where(&b, |p| on_floor(p) && (p.y - 20.0).abs() < 1e-6);
+            let right = edge_where(&b, |p| on_floor(p) && (p.x - 31.0).abs() < 1e-6);
+            fillet_edges(&mut k, &mut b, &[front, right], 1.5, 1, 1, 1.0).unwrap();
+            let v0 = volume(&k, &mut b);
+            let floor = face_where(&b, on_floor);
+            let motion = FaceMotion::new(Vec3::new(0.0, 0.0, d), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+            let surface = transformed_face_surface(&k, &b, floor, &motion)
+                .unwrap()
+                .unwrap();
+            let mut ex = OffsetFacesExecutive::new();
+            let r = ex.transform_following(&mut k, &mut b, floor, &motion, surface);
+            let got = volume(&k, &mut b);
+            assert_eq!(r.is_ok(), builds, "d {d}: {r:?}, volume {got}, {v0} before");
+            let want = if builds { v0 + 140.0 * d } else { v0 };
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "d {d}: volume {got}, expected {want}"
+            );
+        }
+    }
+
+    /// Not in the fork: Transform Face moves the top of the box 40 x 30 x 20 with one top edge
+    /// rounded 3 by 5 and by -6 alone, as it always has where that builds: the round stays, and
+    /// the flat top, 40 x 27, moves. V = V0 + 40 * 27 * d. With the round following it would be
+    /// V0 + 40 * 30 * d, another part for a saved design.
+    #[test]
+    fn a_top_that_moves_alone_leaves_its_round() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        for d in [5.0, -6.0] {
+            let mut k = Kernel::default();
+            let mut b = box_one_top_round(&mut k, 20.0);
+            let v0 = volume(&k, &mut b);
+            let top = face_where(&b, |p| (p.z - 20.0).abs() < 1e-6);
+            let motion = FaceMotion::new(Vec3::new(0.0, 0.0, d), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+            let surface = transformed_face_surface(&k, &b, top, &motion)
+                .unwrap()
+                .unwrap();
+            let mut ex = OffsetFacesExecutive::new();
+            let r = ex.transform_following(&mut k, &mut b, top, &motion, surface);
+            assert!(
+                r.is_ok(),
+                "d {d}: {r:?}, {:?}: {}",
+                ex.refusal(),
+                ex.reason()
+            );
+            let want = v0 + 40.0 * 27.0 * d;
             let got = volume(&k, &mut b);
             assert!(
                 (got - want).abs() <= 1e-9 * want,

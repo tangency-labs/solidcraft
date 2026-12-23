@@ -439,7 +439,19 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
     {
         return Ok(false);
     }
-    Ok(valid && crate::topology::brep::p2::is_manifold_solid(b)?)
+    if !(valid && crate::topology::brep::p2::is_manifold_solid(b)?) {
+        return Ok(false);
+    }
+    // The check above does not see a wall of a pocket that has grown out through the far side
+    // of the body, so the faces that moved or grew are tested against every face they share
+    // no edge with.
+    let reaching: Vec<FaceId> = stretch
+        .cap
+        .iter()
+        .chain(&stretch.growing)
+        .copied()
+        .collect();
+    Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
 }
 
 /// The ring face `f`'s surface extended by its reach across each side of its parameter box
