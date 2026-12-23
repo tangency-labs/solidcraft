@@ -143,6 +143,12 @@ pub enum ContactReading {
     Coincident,
     /// Each such contact is a line along which the surfaces touch.
     Touching,
+    /// As [`ContactReading::Measured`], and a screw-swept wall that only touches a cylinder on its
+    /// axis meets it along the one exact helix (`surface::procedural_sweep::cylinder_section`,
+    /// tangency-labs/solidcraft#36481), where the general intersection traces hundreds of short
+    /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
+    /// result is refused.
+    Exact,
 }
 
 /// The [`ContactReading`] an operation's intersections use, and which readings
@@ -157,6 +163,7 @@ pub struct ContactReadings {
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
+    const EXACT: u8 = 4;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -181,6 +188,22 @@ impl ContactReadings {
             Self::COINCIDENT
         };
         self.given.fetch_or(given, Ordering::Relaxed);
+    }
+
+    /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
+    pub(crate) fn takes_exact(&self) -> bool {
+        self.reading == ContactReading::Exact
+    }
+
+    /// Notes that a contact was given its exact helix ([`ContactReading::Exact`]).
+    pub(crate) fn note_exact(&self) {
+        self.given.fetch_or(Self::EXACT, Ordering::Relaxed);
+    }
+
+    /// Whether some contact was given its exact helix ([`ContactReading::Exact`]).
+    #[must_use]
+    pub fn gave_exact(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::EXACT != 0
     }
 
     /// The readings that would have read some contact otherwise than it was measured: none where
@@ -2366,7 +2389,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
