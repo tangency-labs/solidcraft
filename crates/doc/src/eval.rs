@@ -26171,11 +26171,15 @@ fn grown_cut_tools(
             (false, true) => Ok(t),
             (all, _) => {
                 let faces = if all { None } else { Some(at.as_slice()) };
-                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| match e {
-                    kernel::KernelError::Failed(detail) => {
-                        DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
-                    }
-                    other => DocError::Kernel(other),
+                // A failure and a refusal passed on whole from the kernel's wrapper (a grown
+                // body that does not contain the tool) both say which offset of which tool.
+                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| {
+                    let detail = match e {
+                        kernel::KernelError::Failed(detail) => detail,
+                        e @ kernel::KernelError::Wrapper { .. } => e.to_string(),
+                        other => return DocError::Kernel(other),
+                    };
+                    DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
                 })?;
                 // Under `EachFeature` validation, `offset_tool` defers SMLib's check on the grown
                 // copy. Because the grown copy is a temporary cutter and never enters
