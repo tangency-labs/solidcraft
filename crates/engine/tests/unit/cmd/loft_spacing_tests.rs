@@ -251,13 +251,15 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
     assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
 }
 
-/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the solid
-/// `Gaping`'s walls gape at their edges, and those of `Sharp`, which meet at a shallow angle, that of `Kinked` has a kink, `Inside out` has no volume
-/// (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each is then
-/// made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
+/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the walls of
+/// the solids `Gaping` and `Sharp` gape at their edges, `Kinked` has a kink, `Inside out` has no
+/// volume (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each
+/// is then made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
 /// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
 /// points is an arc through them at its height, closed by its chord in the solids; of two, a
-/// line. `Kinked` and `Inside out` go through circles.
+/// line. `Kinked` and `Inside out` go through circles. The walls of `Sharp` meet at a shallow
+/// angle, where their meshes cross by as much as both are off: it is still not taken for a solid
+/// that passes through itself.
 #[test]
 fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     type Section = (f64, &'static [[f64; 2]]);
