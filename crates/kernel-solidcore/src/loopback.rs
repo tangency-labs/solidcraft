@@ -157,7 +157,9 @@ impl LoopbackKernel {
         Some(match *tool {
             HeldSplitTool::Plane(p) => crate::SplitTool::Plane(p),
             HeldSplitTool::Face { body, face } => crate::SplitTool::Face { body: Self::own(body)?, face: usize::try_from(face).ok()? },
-            HeldSplitTool::Curves { plane, curves, along } => crate::SplitTool::Curves { plane, curves: curves.to_vec(), along },
+            HeldSplitTool::Curves { plane, curves, along, one_curve } => {
+                crate::SplitTool::Curves { plane, curves: curves.to_vec(), along, one_curve: one_curve.to_vec() }
+            }
             HeldSplitTool::Curves3d { wires } => crate::SplitTool::Curves3d { wires: wires.to_vec() },
         })
     }

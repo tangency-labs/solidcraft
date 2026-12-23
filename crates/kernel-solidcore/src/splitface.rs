@@ -28,8 +28,10 @@ use solidcore_record::brep::{self, Frame, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::bspline::HPoint;
+use solidcraft_smlib::sweeps::Curve;
 
 use crate::body::Body;
+use crate::build::free_form_degree;
 use crate::history::{EdgeOrigin, FaceOrigin, History};
 use crate::{KernelError, PathSeg, Result, guard, record};
 
@@ -355,12 +357,12 @@ fn cutters_reaching(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result
             Ok(vec![vec![Patch { surface, domain: [ALL, ALL], flip: false }]])
         }
         SplitTool::Face { body, face } => Ok(vec![vec![face_patch(body, *face)?]]),
-        SplitTool::Curves { plane, curves, along } => {
+        SplitTool::Curves { plane, curves, along, one_curve } => {
             let sweep = sweep_of(plane, *along)?;
             if curves.iter().map(Vec::len).sum::<usize>() > MAX_SEGMENTS {
                 return Err(invalid("too many split curves"));
             }
-            curves.iter().map(|c| curve_patches(plane, c, sweep, reach)).collect()
+            curves.iter().enumerate().map(|(i, c)| curve_patches(plane, c, one_curve.get(i).map_or(&[], Vec::as_slice), sweep, reach)).collect()
         }
         SplitTool::Curves3d { wires } => {
             if wires.iter().map(|w| w.segs.len()).sum::<usize>() > MAX_SEGMENTS {
@@ -542,10 +544,59 @@ fn sweep_of(plane: &Plane, along: Option<Vec3>) -> Result<Vec3> {
     Ok(if d.dot(n) < 0.0 { -d } else { d })
 }
 
-/// One sketch curve swept along `sweep`: a patch for each segment, unbounded along the sweep,
-/// and an open curve's ends continued along their tangents past `reach`. Each patch's normal
-/// points to the curve's left.
-fn curve_patches(plane: &Plane, segs: &[Seg2], sweep: Vec3, reach: &Aabb3) -> Result<Vec<Patch>> {
+/// Whether `t` carries on `s` as one smooth curve: free-form pieces of one degree with no corner
+/// between them.
+fn carries_on(s: &Seg2, t: &Seg2) -> bool {
+    free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && cad_geom::numbered::continues_smoothly(s, t)
+}
+
+/// `segs` in runs that each cut as one curve: a segment joins the run before it where `one_curve`
+/// says it is a span of the same curve and it [`carries_on`] smoothly. A closed chain starts
+/// where a run starts, so no run wraps round its end (a chain that is all one run stays as it
+/// is).
+fn curve_runs(segs: &[Seg2], one_curve: &[bool], closed: bool) -> Vec<Vec<Seg2>> {
+    let n = segs.len();
+    let joined = |i: usize| {
+        let before = if i == 0 { if closed { n.checked_sub(1) } else { None } } else { Some(i - 1) };
+        one_curve.get(i) == Some(&true) && matches!((before.and_then(|j| segs.get(j)), segs.get(i)), (Some(s), Some(t)) if carries_on(s, t))
+    };
+    let start = if closed { (0..n).find(|i| !joined(*i)).unwrap_or(0) } else { 0 };
+    let mut runs: Vec<Vec<Seg2>> = Vec::new();
+    for k in 0..n {
+        let i = (start + k) % n;
+        let Some(&s) = segs.get(i) else { continue };
+        match runs.last_mut() {
+            Some(run) if k > 0 && joined(i) => run.push(s),
+            _ => runs.push(vec![s]),
+        }
+    }
+    runs
+}
+
+/// The free-form segments of `run`, spans of one curve, as the one B-spline they are (solidcore's
+/// join, as a sheet sweeps them into one wall), swept as [`extruded`] sweeps a piece: one patch,
+/// so the cut along it is one edge.
+fn extruded_run(plane: &Plane, run: &[Seg2], sweep: Vec3, reach: &Aabb3) -> Result<Patch> {
+    let mut pieces = Vec::new();
+    for s in run {
+        for (pts, w) in beziers(s)? {
+            let points = pts.iter().zip(&w).map(|(p, wt)| [p.x, p.y, 0.0, *wt]).collect();
+            pieces.push(Curve::Nurbs { degree: pts.len().saturating_sub(1), points, knots: Vec::new() });
+        }
+    }
+    let not_one = || invalid("the spans of a split curve do not join as one curve");
+    let Curve::Nurbs { points, knots, .. } = solidcore_ops::sweep::join_profile_pieces(&pieces).map_err(|_| not_one())? else {
+        return Err(not_one());
+    };
+    let (pts, w): (Vec<Vec2>, Vec<f64>) = points.iter().map(|q| (Vec2::new(q[0], q[1]), q[3])).unzip();
+    extruded(plane, &pts, &w, knots, sweep, reach)
+}
+
+/// One sketch curve swept along `sweep`: a patch for each segment (one for each run of spans
+/// `one_curve` marks as one curve, [`curve_runs`]), unbounded along the sweep, and an open
+/// curve's ends continued along their tangents past `reach`. Each patch's normal points to the
+/// curve's left.
+fn curve_patches(plane: &Plane, segs: &[Seg2], one_curve: &[bool], sweep: Vec3, reach: &Aabb3) -> Result<Vec<Patch>> {
     let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(invalid("an empty split curve")) };
     let ok = |p: Vec2| p.x.is_finite() && p.y.is_finite();
     if !segs.iter().all(|s| ok(s.start()) && ok(s.end())) {
@@ -584,20 +635,31 @@ fn curve_patches(plane: &Plane, segs: &[Seg2], sweep: Vec3, reach: &Aabb3) -> Re
         line(a, b, &mut out)?;
     }
     let square = sweep.cross(plane.normal()).len() <= 1e-12;
-    for s in &segs {
-        match *s {
-            Seg2::Line { a, b } => line(a, b, &mut out)?,
-            Seg2::Arc { center, radius, start, sweep: turn } if square && radius.is_finite() && radius > 0.0 && turn.abs() <= TAU => {
-                // Angles about the sketch normal from the sketch's x; a counter-clockwise arc has
-                // its left inside, against the cylinder's outward normal.
-                let n = plane.normal().normalized().ok_or_else(|| invalid("a sketch plane with no normal"))?;
-                let surface = Surface::Cylinder { frame: Patch::frame(plane.to_world(center), plane.x, n.cross(plane.x)), radius };
-                let (lo, hi) = if turn >= 0.0 { (start, start + turn) } else { (start + turn, start) };
-                out.push(Patch { surface, domain: [[lo, hi], ALL], flip: turn > 0.0 });
-            }
-            ref s => {
-                for (pts, w) in beziers(s)? {
-                    out.push(extruded(plane, &pts, &w, sweep, reach)?);
+    for run in curve_runs(&segs, one_curve, closed) {
+        // (a run that does not join after all cuts span by span)
+        if run.len() > 1
+            && let Ok(patch) = extruded_run(plane, &run, sweep, reach)
+        {
+            out.push(patch);
+            continue;
+        }
+        for s in &run {
+            match *s {
+                Seg2::Line { a, b } => line(a, b, &mut out)?,
+                Seg2::Arc { center, radius, start, sweep: turn } if square && radius.is_finite() && radius > 0.0 && turn.abs() <= TAU => {
+                    // Angles about the sketch normal from the sketch's x; a counter-clockwise arc has
+                    // its left inside, against the cylinder's outward normal.
+                    let n = plane.normal().normalized().ok_or_else(|| invalid("a sketch plane with no normal"))?;
+                    let surface = Surface::Cylinder { frame: Patch::frame(plane.to_world(center), plane.x, n.cross(plane.x)), radius };
+                    let (lo, hi) = if turn >= 0.0 { (start, start + turn) } else { (start + turn, start) };
+                    out.push(Patch { surface, domain: [[lo, hi], ALL], flip: turn > 0.0 });
+                }
+                ref s => {
+                    for (pts, w) in beziers(s)? {
+                        let degree = pts.len().saturating_sub(1);
+                        let knots = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
+                        out.push(extruded(plane, &pts, &w, knots, sweep, reach)?);
+                    }
                 }
             }
         }
@@ -638,10 +700,10 @@ fn beziers(s: &Seg2) -> Result<Vec<(Vec<Vec2>, Vec<f64>)>> {
     })
 }
 
-/// A rational Bézier piece in `plane` swept along `sweep` across `reach`, exactly: a spline of
-/// degree one along the sweep (u) and the piece's along the curve (v), so its normal is the
-/// curve's left.
-fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], sweep: Vec3, reach: &Aabb3) -> Result<Patch> {
+/// A rational B-spline curve in `plane` (a Bézier piece, or several joined, on `v_knots`) swept
+/// along `sweep` across `reach`, exactly: a spline of degree one along the sweep (u) and the
+/// curve's along the curve (v), so its normal is the curve's left.
+fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], v_knots: Vec<f64>, sweep: Vec3, reach: &Aabb3) -> Result<Patch> {
     let n = plane.normal().normalized().ok_or_else(|| invalid("a sketch plane with no normal"))?;
     // The sweep heights that take the sketch plane through the whole box.
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -651,8 +713,7 @@ fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], sweep: Vec3, reach: &Aabb3) 
         let h = (c - plane.origin).dot(n) / sweep.dot(n);
         (lo, hi) = (lo.min(h), hi.max(h));
     }
-    let degree = pts.len().saturating_sub(1);
-    let knots = |d: usize| std::iter::repeat_n(0.0, d + 1).chain(std::iter::repeat_n(1.0, d + 1)).collect::<Vec<f64>>();
+    let (Some(&first), Some(&last)) = (v_knots.first(), v_knots.last()) else { return Err(invalid("a split curve with no knots")) };
     let homogeneous: Vec<Vec<[f64; 4]>> = [lo, hi]
         .iter()
         .map(|h| {
@@ -665,8 +726,8 @@ fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], sweep: Vec3, reach: &Aabb3) 
                 .collect()
         })
         .collect();
-    let surface = Surface::RationalSpline { u_knots: knots(1), v_knots: knots(degree), homogeneous };
-    Ok(Patch { surface, domain: [[0.0, 1.0], [0.0, 1.0]], flip: false })
+    let surface = Surface::RationalSpline { u_knots: vec![0.0, 0.0, 1.0, 1.0], v_knots, homogeneous };
+    Ok(Patch { surface, domain: [[0.0, 1.0], [first, last]], flip: false })
 }
 
 /// One patch ready to measure points against: its surface prepared once.
@@ -1628,7 +1689,12 @@ mod tests {
         let side = c.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
         // A horizontal line seen from the front (XZ sketch) at z = 5, swept along y.
         let xz = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: xz, curves: vec![vec![Seg2::Line { a: Vec2::new(-20.0, 5.0), b: Vec2::new(20.0, 5.0) }]], along: None };
+        let tool = SplitTool::Curves {
+            plane: xz,
+            curves: vec![vec![Seg2::Line { a: Vec2::new(-20.0, 5.0), b: Vec2::new(20.0, 5.0) }]],
+            along: None,
+            one_curve: Vec::new(),
+        };
         let s = split_faces(&c, &[side], &tool).unwrap();
         let m = measure(&s).unwrap();
         // (Measured on meshes: curved faces agree to about 1e-4.)
@@ -2226,7 +2292,7 @@ mod tests {
         let t = top(&b, 30.0);
         let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 6.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
-        let tool = SplitTool::Curves { plane, curves: vec![vec![arc]], along: None };
+        let tool = SplitTool::Curves { plane, curves: vec![vec![arc]], along: None, one_curve: Vec::new() };
         let (s, map) = split_faces_with_map(&b, &[t], &tool).unwrap();
         assert_eq!(map.len(), s.face_count());
         assert_eq!(map.iter().filter(|o| **o == t).count(), 2);
@@ -2387,7 +2453,8 @@ mod tests {
         let picks = [Vec3::new(91.464074, 37.88566, 10.0), Vec3::new(91.464074, -37.88566, 10.0)];
 
         let run_case = |segs: Vec<Seg2>| {
-            let split = split_faces(&tube, &[target], &SplitTool::Curves { plane: sk_plane, curves: vec![segs], along: None }).unwrap();
+            let split = split_faces(&tube, &[target], &SplitTool::Curves { plane: sk_plane, curves: vec![segs], along: None, one_curve: Vec::new() })
+                .unwrap();
             // Even a second heal after degree-2 vertex merging must keep the pocket separate.
             let healed_once = crate::boolean_record::healed(&split).unwrap().with_split_lines(split.splits.clone());
             let healed_twice = crate::boolean_record::healed(&healed_once).unwrap().with_split_lines(split.splits.clone());

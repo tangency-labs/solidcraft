@@ -57,7 +57,7 @@ fn split_a_face_by_sketch_curves() {
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
 }
 
-/// A spline splits the top along its exact shape, one edge per span, not along the polyline it is
+/// A spline splits the top along its exact shape, in one edge, not along the polyline it is
 /// drawn with. A split saved before that (`drawn_polylines`) rebuilds along the polyline still.
 #[test]
 fn split_a_face_by_a_spline_along_its_exact_shape() {
@@ -70,9 +70,9 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let (f, v) = faces_volume(&mut s, "B");
     assert_eq!(f, 7, "one spline makes two pieces of the top");
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
-    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for each of
-    // the spline's 4 spans across the top.
-    assert_eq!(edges(&mut s), 18);
+    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for the
+    // spline across the top, its 4 spans being one smooth curve: 12 + 2 + 1.
+    assert_eq!(edges(&mut s), 15);
     // The same design with the split as one saved before: it splits along the drawn polyline's
     // many short lines, as it was saved.
     let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
@@ -81,6 +81,44 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     assert!(edges(&mut old) > 40, "{}", edges(&mut old));
     assert_eq!(faces_volume(&mut old, "B").0, 7);
+}
+
+/// The document the 0.69.0 release CLI saved for the split above, which it built with one edge per
+/// span of the spline (`…~1` to `…~4`, 18 edges in all). Opened here the cut is one edge, and the
+/// name and point a later feature holds for a span's edge (the second's, at its middle) find it.
+#[test]
+fn a_span_edge_picked_on_a_split_saved_by_0_69_0_finds_the_whole_edge() {
+    const SAVED: &str = r#"{"features":[{"body_names":["B"],"corner":[0.0,0.0,0.0],"height":"20","id":1,"length":"40","name":"Box1","operation":"new_body","param_names":["d1","d2","d3"],"requested_body_names":["B"],"suppressed":false,"type":"box","width":"30"},{"id":2,"name":"Wave","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[],"counters":{"p":5,"s":1},"curves":[{"construction":false,"degree":3,"id":"s1","pts":[1,2,3,4,5],"type":"spline"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"p1","pos":[-5.0,10.0]},{"fixed":false,"id":"p2","pos":[10.0,20.0]},{"fixed":false,"id":"p3","pos":[20.0,8.0]},{"fixed":false,"id":"p4","pos":[30.0,22.0]},{"fixed":false,"id":"p5","pos":[45.0,15.0]}]},"suppressed":false,"type":"sketch"},{"body":"B","face_names":["F1:+z"],"faces":[[20.0,2.0,20.0]],"id":3,"name":"SplitFace1","plane":{"name":"XY","type":"origin"},"sketch":2,"suppressed":false,"type":"split_face"}],"format":"solidcraft/98","name":"split","next_component_color_index":0,"next_id":4,"params":[],"units":"mm"}"#;
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(SAVED).unwrap());
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    // 12 box edges, two of them cut in two, and the spline's one edge.
+    assert_eq!(run(&mut s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len), 15);
+    let st = s.model.state();
+    let body = st.body("B").unwrap();
+    let near = solidcraft_kernel::api::record::Vec3::new(14.925431679043005, 13.845744704265002, 20.0);
+    let name = "F1:+z#[F3:split:left]|F1:+z#[F3:split:right]~2";
+    let hit = solidcraft_doc::naming::locate_edge(body, name, near).unwrap();
+    assert!(hit.on_point);
+}
+
+/// A sheet trimmed by a spline of many spans has one edge along the cut, so it thickens to the
+/// six faces of a slab. The sheet is 100 × 100 in XY (x from 0 to 100, y from -50 to 50) and
+/// the spline crosses both its x sides; the piece kept below it has four edges, and thickening
+/// it makes two caps and a wall for each: 6.
+#[test]
+fn a_sheet_trimmed_by_a_spline_thickens_to_six_faces() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sheet"}));
+    run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Sheet", "curves": ["l1"], "distance": 100, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [15, 5], [45, 8], [80, 6], [110, 1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "K"}, "keep": [50, -30, 0]}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 3, "body_name": "P"}));
+    assert_eq!(faces_volume(&mut s, "P").0, 6);
 }
 
 /// A triangle of three lines on the top: by default each side is extended across the face; with
