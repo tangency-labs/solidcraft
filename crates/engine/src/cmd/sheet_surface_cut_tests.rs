@@ -2749,16 +2749,20 @@ fn a_drill_down_a_flange_through_its_bend_leaves_the_bend_beside_it() {
 }
 
 /// Drills at a slant through a bend, whose outline read off a panel's face and off the drill's own
-/// wall run a millionth of a millimeter apart: they are cut as in 0.70.0, whose volumes these are.
+/// wall run a millionth of a millimeter apart. The volumes are worked out apart from the kernel: each
+/// point of the flat goes where the drill meets the sheet's thickness anywhere over it, summed over
+/// squares of 0.004 mm (0.70.0's are within 0.03 mm³ of them).
 /// The planar booleans that tell whether the bend's cut took a panel's gap took those two lines
 /// for neither one nor two, and the whole cut was refused.
 #[test]
 fn a_slanted_drill_through_a_bend_is_cut_as_before() {
     let drills = [
-        (6.0, 90.0, 0.44, 2.25, 44.0, [71.7905, -8.9579, 8.532], [0.36, 0.937, -0.408], 16838.7701),
-        (6.0, 90.0, 0.33, 1.45, 44.0, [56.2929, 4.6161, -8.1718], [-0.995, 0.265, 0.812], 16964.1732),
-        (1.0, 60.0, 0.5, 1.64, 34.0, [37.3997, -10.06, -10.0107], [0.55, 0.932, 0.881], 17691.5948),
-        (1.5, 60.0, 0.33, 3.99, 35.0, [5.8299, 14.2298, 14.8919], [0.285, -0.739, -0.935], 17571.2835),
+        (6.0, 90.0, 0.44, 2.25, 44.0, [71.7905, -8.9579, 8.532], [0.36, 0.937, -0.408], 16838.7639),
+        (6.0, 90.0, 0.33, 1.45, 44.0, [56.2929, 4.6161, -8.1718], [-0.995, 0.265, 0.812], 16964.1650),
+        (1.0, 60.0, 0.5, 1.64, 34.0, [37.3997, -10.06, -10.0107], [0.55, 0.932, 0.881], 17691.6017),
+        (1.5, 60.0, 0.33, 3.99, 35.0, [5.8299, 14.2298, 14.8919], [0.285, -0.739, -0.935], 17571.2560),
+        // Its fold crosses the line where the bend starts, and turns there.
+        (6.0, 60.0, 0.33, 4.98, 44.0, [13.0993, -3.4537, -7.716], [0.479, 0.449, 0.894], 17402.1675),
     ];
     for (bend, turn, k, r, height, base, axis, volume) in drills {
         let mut s = session();
@@ -2767,8 +2771,24 @@ fn a_slanted_drill_through_a_bend_is_cut_as_before() {
         run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
         run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30, "angle": format!("{turn} deg")}));
         run(&mut s, "solid.cylinder", json!({"radius": r, "height": height, "base": base, "axis": axis, "operation": "cut"}));
-        assert!((exact_volume(&s) - volume).abs() < 0.02, "R {bend}, a drill of {r}: {} vs {volume}", exact_volume(&s));
+        assert!((exact_volume(&s) - volume).abs() < 0.03, "R {bend}, a drill of {r}: {} vs {volume}", exact_volume(&s));
     }
+}
+
+/// A cone through a bend of 45 degrees, whose wall turns from widening the hole to narrowing it
+/// along two folds 2 mm long: it is cut, to the volume worked out as the slanted drills' above. A
+/// curve through the three points such a fold was followed at ran wide of the cone's own edge, and
+/// the cut was refused.
+#[test]
+fn a_cone_through_a_bend_is_cut_along_its_short_folds() {
+    let mut s = session();
+    rule(&mut s, "Wide", T, 0.5, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30, "angle": "45 deg"}));
+    let cone = json!({"radius": 3.42, "top_radius": 1.14, "height": 14, "base": [72.2, 1.213, -3], "axis": "Z", "operation": "cut"});
+    run(&mut s, "solid.cone", cone);
+    assert!((exact_volume(&s) - 17749.3001).abs() < 0.02, "{}", exact_volume(&s));
 }
 
 /// Where two edges of one face of the folded plate leave a corner less than 60 degrees apart: a

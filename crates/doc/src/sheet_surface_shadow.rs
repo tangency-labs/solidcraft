@@ -489,6 +489,16 @@ enum End {
     Found(usize, f64),
 }
 
+impl End {
+    /// Whether both are the same corner, or corners found on one edge.
+    fn same_place(&self, other: &End) -> bool {
+        match (self, other) {
+            (End::Known(a), End::Known(b)) | (End::Found(a, _), End::Found(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// A wall's surface as its producer names it (a sphere's own, in closed form, not its NURBS
 /// form, whose pole a projection can't settle near), and whether its natural normal turns
 /// against the wall's out of the material.
@@ -656,8 +666,37 @@ impl Reader<'_> {
     /// Wall `f`'s fold from `from`, a corner on its edge `at` (an edge of `edges`, and its
     /// parameter there), to where it leaves the wall: at one of `ends`, or at a corner it finds on
     /// one of `edges`. A fold round the wall from a point inside it (no edge; `ends` that point
-    /// alone) ends where it started.
-    fn fold(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge]) -> Result<(Vec<Vec3>, End), String> {
+    /// alone) ends where it started. One of so few steps that a curve through them would only be
+    /// near it (a fold 2 mm long in two steps left the drilled edge outside its outline, #37189) is
+    /// followed again in shorter ones.
+    fn fold_closely(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge]) -> Result<(Vec<Vec3>, End), String> {
+        const STEPS: usize = 4;
+        let (path, end) = self.fold(f, from, at, ends, edges, self.step)?;
+        // One that runs straight in the flat is on its curve however few its points are.
+        let laid: Vec<Vec2> = path.iter().filter_map(|p| self.slab.depth(*p).map(|d| d.at)).collect();
+        let straight = laid.first().zip(laid.last()).is_some_and(|(a, b)| {
+            let chord = Seg2::Line { a: *a, b: *b };
+            laid.iter().all(|p| chord.distance_to(*p) <= self.tol * 10.0)
+        });
+        if path.len() > STEPS || straight {
+            return Ok((path, end));
+        }
+        let run: f64 = path.iter().zip(path.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+        let step = (run / STEPS as f64).max(self.tol * 100.0);
+        Ok(match self.fold(f, from, at, ends, edges, step) {
+            // Where the fold turns at once (over the line a bend starts at) it is only followed in
+            // steps too short to be an outline's edges.
+            Ok((finer, there))
+                if there.same_place(&end) && finer.windows(2).rev().skip(1).all(|w| matches!(w, [a, b] if a.dist(*b) > step * 0.25)) =>
+            {
+                (finer, there)
+            }
+            _ => (path, end),
+        })
+    }
+
+    /// [`Reader::fold_closely`] once, in steps of at most `most`.
+    fn fold(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge], most: f64) -> Result<(Vec<Vec3>, End), String> {
         let lost = || format!("a fold of a wall of the cut on {} can't be followed", self.name);
         let way = |p: Vec3, prev: Option<Vec3>| -> Option<Vec3> {
             let (n, g) = self.slope(f, p)?;
@@ -682,7 +721,7 @@ impl Reader<'_> {
         } else {
             return Err(lost());
         };
-        let (mut path, mut p, mut step) = (vec![from], from, self.step);
+        let (mut path, mut p, mut step) = (vec![from], from, most);
         while path.len() < MAX_FOLD_POINTS {
             // A corner it was looking for, close ahead (not the one it started at, at the start).
             let away = path.len() > 3;
@@ -719,7 +758,7 @@ impl Reader<'_> {
             }
             path.push(x);
             if w.dot(dir) > (TAU / 160.0).det_cos() {
-                step = (step * 1.5).min(self.step);
+                step = (step * 1.5).min(most);
             }
             (p, dir) = (x, w);
         }
@@ -901,7 +940,7 @@ pub(crate) fn shadow(
             .collect();
         while let Some((from, i, t)) = open.pop() {
             let ends: Vec<Vec3> = open.iter().map(|o| o.0).collect();
-            let (path, end) = r.fold(f, from, Some((i, t)), &ends, &edges)?;
+            let (path, end) = r.fold_closely(f, from, Some((i, t)), &ends, &edges)?;
             match end {
                 End::Known(i) => {
                     nth(&open, i, "fold corner")?;
@@ -936,7 +975,7 @@ pub(crate) fn shadow(
         let pair = wide.iter().flat_map(|a| narrow.iter().map(move |b| (*a, *b))).min_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1)));
         if let Some((a, b)) = pair {
             let from = r.seed(f, a, b)?;
-            let (path, _) = r.fold(f, from, None, &[from], &edges)?;
+            let (path, _) = r.fold_closely(f, from, None, &[from], &edges)?;
             folds.push(Piece::fold(path, f));
         }
     }
