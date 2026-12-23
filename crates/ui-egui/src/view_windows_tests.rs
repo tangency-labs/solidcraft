@@ -52,6 +52,10 @@ fn install_renderer() {
 }
 
 fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::PlatformOutput) + 'static) {
+    install_renderer_at(|| None, observe);
+}
+
+fn install_renderer_at(position: impl Fn() -> Option<egui::Pos2> + 'static, observe: impl Fn(egui::ViewportId, &egui::PlatformOutput) + 'static) {
     egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
         let id = viewport.ids.this;
         assert_eq!(viewport.builder.native_owner, Some(egui::ViewportId::ROOT), "immediate view has the main window as its owner");
@@ -69,7 +73,9 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
             events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
             ..Default::default()
         };
-        raw.viewports.insert(id, info(focused));
+        let mut view = info(focused);
+        view.outer_rect = position().map(|pos| egui::Rect::from_min_size(pos, SIZES.get().1));
+        raw.viewports.insert(id, view);
         let mut cb = viewport.viewport_ui_cb;
         let mut out = ctx.run_ui(raw, |ui| {
             cb(ui);
@@ -448,7 +454,11 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
     type Buttons = Vec<(String, egui::Pos2)>;
     let buttons: Rc<RefCell<HashMap<egui::ViewportId, Buttons>>> = Rc::default();
     let capture = buttons.clone();
-    install_renderer_with_output(move |id, output| {
+    let grid_origin = egui::pos2(40.0, 60.0);
+    let origin = Rc::new(Cell::new(grid_origin));
+    let observed = origin.clone();
+    let position = move || Some(observed.get());
+    install_renderer_at(position, move |id, output| {
         if let Some(update) = &output.accesskit_update {
             let named = update.nodes.iter().filter(|(_, node)| node.role() == Role::Button);
             let mut controls: Buttons = named
@@ -496,6 +506,15 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
     assert!(!timeline_tall(&h.app), "which lowers the row to the strip");
 
     pop_out(&mut h, "history");
+    h.app.refresh_panel_monitors(|| {
+        vec![crate::panel_runtime::NativeMonitor {
+            name: None,
+            bounds: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+            scale: 1.0,
+            primary: true,
+        }]
+    });
+    settle(&mut h);
     assert_eq!(zone(&h), Zone::Window);
     let windows = SEEN.with(|seen| seen.borrow().clone());
     let [window] = windows[..] else { panic!("History has exactly one window: {windows:?}") };
@@ -526,21 +545,34 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
                 _ => None,
             })
             .expect("click resizes the native window");
+        let position = viewport
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::ViewportCommand::OuterPosition(pos) => Some(*pos),
+                _ => None,
+            })
+            .expect("the monitor is known");
         // A window manager can report the old dimensions for several frames.
         let before = targets();
         frame(h, vec![]);
         let delayed = frame_output(h, vec![]);
         assert_eq!(targets(), before);
         assert!(delayed.viewport_output[&window].builder.min_inner_size.unwrap().y <= size.y);
+        // An intermediate size can already select the destination layout.
+        SIZES.set((WINDOW_SIZES.0, size + egui::vec2(0.0, 8.0)));
+        frame(h, vec![]);
+        assert_eq!(targets(), before);
+        origin.set(position);
         SIZES.set((WINDOW_SIZES.0, size));
         settle(h);
-        size
+        (size, position)
     };
     assert_eq!(targets(), [strip, column, list]);
     assert!(controls().iter().all(|(_, at)| at.x > WINDOW_SIZES.1.x - 110.0 && at.y < 30.0));
     let minimum = frame_output(&mut h, vec![]).viewport_output[&window].builder.min_inner_size.unwrap();
     assert!(minimum.y >= crate::panel_runtime::native_window_chrome(&h.ctx, true) + 40.0);
-    assert_eq!(change(&mut h, 0).y, minimum.y);
+    assert_eq!(change(&mut h, 0).0.y, minimum.y);
     assert_eq!(targets(), [grid, column, list]);
     // A fractional width must not wrap the last action onto another row.
     SIZES.set((WINDOW_SIZES.0, egui::vec2(870.02, minimum.y)));
@@ -548,17 +580,19 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
     assert!(controls().iter().all(|(_, at)| at.y < 30.0));
     // Drag the strip taller, then visit the remaining eleven transitions.
     let custom = egui::vec2(870.0, minimum.y + 12.0);
+    let strip_origin = egui::pos2(320.0, 840.0);
+    origin.set(strip_origin);
     SIZES.set((WINDOW_SIZES.0, custom));
     settle(&mut h);
     let mut current = strip;
     let mut expected = [grid, column, list];
-    let mut sizes = HashMap::from([(grid, WINDOW_SIZES.1), (strip, custom)]);
+    let mut placements = HashMap::from([(grid, (WINDOW_SIZES.1, grid_origin)), (strip, (custom, strip_origin))]);
     for target in [list, grid, list, column, strip, column, list, strip, grid, column, grid] {
         let slot = expected.iter().position(|&s| s == target).unwrap();
-        let size = change(&mut h, slot);
+        let (size, position) = change(&mut h, slot);
         expected[slot] = current;
         assert_eq!(targets(), expected, "from {current} to {target} at {size:?}");
-        assert_eq!(*sizes.entry(target).or_insert(size), size, "restored {target}");
+        assert_eq!(*placements.entry(target).or_insert((size, position)), (size, position), "restored {target}");
         if target == column {
             assert!(size.y > size.x && !crate::timeline_left::names_fit(size.x));
             let wrapped = frame_output(&mut h, vec![]).viewport_output[&window].builder.min_inner_size.unwrap();
@@ -566,6 +600,21 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
         }
         current = target;
     }
+
+    // Sketch Options remains the selected tab after editing ends. History is
+    // presented in its place and must keep the return button in the same slot.
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    settle(&mut h);
+    let sketch = json!({"type": "instance", "id": "sketch-options"});
+    h.app.run("panel.move", json!({"target": sketch, "destination": {"type": "join_tab", "section": "history-window", "index": 1}})).unwrap();
+    h.app.run("panel.activate", json!({"target": sketch})).unwrap();
+    settle(&mut h);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().containing(&history).unwrap().active.0, "sketch-options");
+    assert_eq!(targets(), [strip, column, list]);
+    change(&mut h, 2);
+    assert_eq!(targets(), [strip, column, grid]);
 
     // Closing the window docks History at the side `pop_out` names; a side list has no 2D view either.
     h.app.run("panel.native_close", json!({"target": {"type": "native_host", "id": "history-window"}})).unwrap();

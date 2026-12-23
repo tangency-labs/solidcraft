@@ -152,9 +152,17 @@ impl DesktopNativeAdapter {
     }
 
     /// Restore a view with the same monitor and bounds checks as a newly opened window.
-    pub fn resize(&self, ctx: &egui::Context, instance: &InstanceId, saved: Option<&Placement>, default: egui::Vec2, bounds: (Size, Size)) {
+    /// Return the actual size requested after fitting it to the monitor.
+    pub fn resize(
+        &self,
+        ctx: &egui::Context,
+        instance: &InstanceId,
+        saved: Option<&Placement>,
+        default: egui::Vec2,
+        bounds: (Size, Size),
+    ) -> Option<egui::Vec2> {
         if !default.is_finite() || bounds.0.validate().is_err() || bounds.1.validate().is_err() || !bounds.0.within(bounds.0, bounds.1) {
-            return;
+            return None;
         }
         let min = egui::vec2(bounds.0.width, bounds.0.height);
         let max = egui::vec2(bounds.1.width, bounds.1.height);
@@ -170,6 +178,7 @@ impl DesktopNativeAdapter {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        Some(size)
     }
 
     /// Ask the integration to create the OS window first. Immediate viewports

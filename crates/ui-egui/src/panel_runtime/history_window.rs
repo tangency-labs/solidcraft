@@ -46,7 +46,7 @@ pub(super) struct HistoryWindow {
     order: Option<(View, [View; 3])>,
     placements: [Option<NativePlacement>; 4],
     requested: Option<View>,
-    waiting: Option<(View, f64)>,
+    waiting: Option<(egui::Vec2, f64)>,
     header_height: f32,
 }
 
@@ -65,7 +65,9 @@ impl HistoryWindow {
         let current = View::current(outer);
         // Ignore the old or intermediate shape until the OS completes a resize.
         // If a window manager refuses the request, use the actual shape again.
-        let waiting = self.waiting.is_some_and(|(target, until)| target != current && ui.input(|i| i.time) < until);
+        // The layout can change before the final size arrives. Allow for pixel rounding.
+        let size = egui::vec2(outer.width, outer.height);
+        let waiting = self.waiting.is_some_and(|(target, until)| (target - size).abs().max_elem() > 1.0 && ui.input(|i| i.time) < until);
         if !waiting {
             self.waiting = None;
         }
@@ -151,9 +153,11 @@ impl HistoryWindow {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(bounds.0.width, bounds.0.height)));
             self.header_height = 0.0;
         }
-        self.waiting = Some((target, ctx.input(|i| i.time) + 0.5));
+        let Some(size) = desktop.resize(ctx, active, self.placements[target as usize].as_ref(), default, bounds) else {
+            return false;
+        };
+        self.waiting = Some((size, ctx.input(|i| i.time) + 0.5));
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        desktop.resize(ctx, active, self.placements[target as usize].as_ref(), default, bounds);
         true
     }
 }

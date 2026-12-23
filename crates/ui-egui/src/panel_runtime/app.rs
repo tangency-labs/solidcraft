@@ -668,11 +668,8 @@ impl AppPanelRuntime {
 
         let (Some(desktop), Some(state)) = (self.desktop.clone(), self.production.clone()) else { return Ok(()) };
         self.show_drop_window(ctx, &desktop);
-        let sections = &self.runtime.layout().layout().sections;
-        if !sections.iter().any(|s| s.location.zone() == Zone::Window && s.active.0 == production::Product::History.id()) {
+        if !self.runtime.layout().layout().sections.iter().any(|section| section.location.zone() == Zone::Window) {
             self.history_window.closed();
-        }
-        if !sections.iter().any(|section| section.location.zone() == Zone::Window) {
             return Ok(());
         }
         self.reconcile(&app.session)?;
@@ -689,6 +686,7 @@ impl AppPanelRuntime {
             })
             .collect();
         let mut failure = None;
+        let mut history_presented = false;
         for (host, section) in windows {
             let drawn = &mut *drawn;
             let paint = (|| -> PanelResult<()> {
@@ -703,6 +701,8 @@ impl AppPanelRuntime {
                 let (mut min, max) = tab_bounds(layout.layout(), layout.registry(), &section)?;
                 let history = active.0 == production::Product::History.id();
                 if history {
+                    // An unavailable active tab can leave History visible as the fallback.
+                    history_presented = true;
                     history_window::constrain(ctx, &mut min, max);
                 }
                 let parent_width = ctx.content_rect().width();
@@ -754,7 +754,7 @@ impl AppPanelRuntime {
                             if let Some(window) = &mut content.history_window
                                 && window.apply(ui.ctx(), &desktop, active, parent_width, (min, max))
                             {
-                                self.fit_window = None;
+                                self.fit_window.take_if(|(fit, _)| fit == active);
                             }
                             // A window dropped before its panel measured its content fits
                             // it once measured, as the app's side cards do.
@@ -820,6 +820,9 @@ impl AppPanelRuntime {
             if let Err(reason) = paint {
                 failure.get_or_insert(reason);
             }
+        }
+        if !history_presented {
+            self.history_window.closed();
         }
         failure.map_or(Ok(()), Err)
     }
