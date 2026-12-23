@@ -645,6 +645,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
     );
 }
 
+/// `shelled-cylinder-inner-steps-0.69.0.sc`, saved by SolidCraft 0.69.0: a cylinder r 10, 40 high,
+/// shelled 2 with its top open, a boss r 3, 5 high on the inner floor, and the inner wall offset 1
+/// into the cavity (#33075, which names a shell's moved faces anew on open). Both later steps pick
+/// a face by the name the shell gave it. It opens and rebuilds as saved, and still finds both
+/// faces when the cylinder grows.
+///
+/// By hand: the cylinder less a cavity of radius r = 10 - 2 - 1 = 7 over the h - 2 above the floor,
+/// plus the boss: `pi (100 h - 49 (h - 2) + 9 5)`. That is `2183 pi` at h = 40 and `2438 pi` at 45.
+#[test]
+fn steps_on_a_shelled_cylinders_inner_faces_saved_by_0_69_0_still_find_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shelled-cylinder-inner-steps-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let near = |s: &mut Session, when: &str, want: f64| {
+        let got = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{when}: {got} against {want}");
+    };
+    let clean = |s: &Session| {
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{:?}", s.model.results);
+    };
+    near(&mut s, "shown as saved", 2183.0 * PI);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same shape: {said:?}");
+    clean(&s);
+    near(&mut s, "rebuilt on open", 2183.0 * PI);
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"45"}}));
+    s.refresh();
+    clean(&s);
+    near(&mut s, "taller", 2438.0 * PI);
+}
+
 /// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
 /// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
 /// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the
@@ -2108,6 +2139,47 @@ fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
         assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6);
         assert!(s.model.state().body(name).unwrap().body.validity().is_empty());
     }
+}
+
+#[test]
+fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"body_name":"Pin"}));
+    s.refresh();
+    // The old wall piece was bounded by a blend that is absent from the rebuilt
+    // whole cylinder. F1:top still bounds it and would give an exact piece match.
+    let saved = "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]";
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let original = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side", Vec3::new(5., 0., 0.)).unwrap();
+    let recovered = solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 0.)).unwrap();
+    assert_eq!(original.edge, recovered.edge);
+    // A surviving qualifier still identifies the edge even when the pick moved.
+    let supported = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F1:top]", Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
+    // The bottom qualifier survives while the blend does not: context must take
+    // priority over whole-round recovery. The bottom rim is at z = 0, so the
+    // saved pick at z = 5 is off that edge on this radius-5, height-10 cylinder.
+    let partial = "F1:bottom|F1:side#[F1:bottom,F2:blend(F1:side|F1:top)]";
+    let supported = solidcraft_doc::naming::locate_edge(body, partial, Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
+    // With the qualifying blend gone, the saved point must lie on the exact curve.
+    assert!(solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 5.)).is_err());
+    assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]@F9.1", Vec3::new(5., 0., 0.)).is_err());
+    run(&mut s, "solid.chamfer", json!({"edges":[[5,0,0]],"distance":1}));
+    let mut stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    stored["features"][1]["edge_names"][0] = json!(saved);
+    let mut reopened = Session::new(Document::from_json(&stored.to_string()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let state = reopened.model.state();
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+    // Cylinder: pi*5^2*10. A 1 mm bottom chamfer removes the rotated
+    // triangle: integral_0^1 pi*(25 - (4+z)^2) dz = 14*pi/3.
+    let expected = (250. - 14. / 3.) * PI;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
