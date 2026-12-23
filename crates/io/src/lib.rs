@@ -3266,6 +3266,11 @@ pub(crate) fn is_dwg(bytes: &[u8]) -> bool {
     bytes.starts_with(b"AC1")
 }
 
+/// The bytes of a UTF-8 text file without the byte order mark an editor may have put in front.
+pub(crate) fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Read a design file's bytes.
 pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let _span = solidcraft_profile::span("io", "read_design");
@@ -3278,6 +3283,9 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
             "this is a DWG file, which SolidCraft can't read: export the model as STEP and open that, or the drawing as DXF and use Insert DXF in a sketch".into(),
         ));
     }
+    // A .json design saved by an editor that writes a byte order mark (Windows Notepad) opens as it
+    // would without it; the mark is not part of the JSON.
+    let bytes = without_byte_order_mark(bytes);
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
