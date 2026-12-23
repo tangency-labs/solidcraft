@@ -24,6 +24,9 @@ pub fn relation_values(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec
     let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
     let fa = mat_mul(&world(j.a.occurrence), &j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?));
     let fb = mat_mul(&world(j.b.occurrence), &resolve_origin(doc, st, &j.b).ok()?);
+    if j.kind == JointKind::Angle {
+        return angle_values(j, &mat_mul(&mat_inverse(&fa)?, &fb));
+    }
     // A turn weighs as far as it moves a point B's size away.
     let size = component_of(doc, j.b.part()).map(|c| component_bodies(doc, st, c).iter().map(|b| b.body.size()).fold(0.0, f64::max));
     values_between(j, &fa, &fb, size.unwrap_or(0.0))
@@ -35,9 +38,6 @@ pub fn relation_values(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec
 pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option<Vec<f64>> {
     // B's joint frame in A's as it is.
     let now = mat_mul(&mat_inverse(fa)?, fb);
-    if j.kind == JointKind::Angle {
-        return angle_values(j, &now);
-    }
     let scale = size.clamp(1.0, 1e5);
     let n = j.kind.dofs().len();
     let angles: Vec<usize> = (0..n).filter(|i| j.kind.is_angle(*i)).collect();
@@ -95,10 +95,12 @@ pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option
     Some(q)
 }
 
-/// [`values_between`] of an Angle relation, in closed form: B's origin stays, and B tilts the
-/// least it can. Parts that sit square on each other can tilt about any line in the plane, each as
-/// near as the others. Comparing solved values let rounding pick one, so a small change of the
-/// angle could take the part to a mirrored position (#37133).
+/// [`relation_values`] of an Angle relation, in closed form, for B's joint frame in A's as it is
+/// (`now`): B's origin stays, and B tilts the least it can. Parts that sit square on each other can
+/// tilt about any line in the plane, each as near as the others. Comparing solved values let
+/// rounding pick one, so a small change of the angle could take the part to a mirrored position
+/// (#37133). A Combine's placement keeps [`values_between`]: it is worked out again on every
+/// rebuild, so another line there would turn the tool in a saved design.
 fn angle_values(j: &Joint, now: &Mat) -> Option<Vec<f64>> {
     let [[xx, xy, xz, _], [yx, yy, yz, _], [zx, zy, zz, _], [x, y, z, _]] = *now;
     // What the joint has before its own values: its offset, and z against A's when mated.
@@ -208,7 +210,7 @@ mod tests {
                         j.flip = flip;
                         j.offset = 4.0;
                         j.angle = f64::from(deg).to_radians();
-                        let q = values_between(&j, &IDENTITY, &fb, 37.4).unwrap();
+                        let q = angle_values(&j, &fb).unwrap();
                         assert!(nearest(&j, &link_of(&j, &q), &fb), "flip {flip}, tilt {tilt}, {turn} {spin}, {deg} deg: {q:?}");
                     }
                 }
@@ -234,7 +236,7 @@ mod tests {
                         let mut j = joint(JointKind::Angle);
                         j.flip = flip;
                         j.angle = f64::from(deg).to_radians();
-                        let q = values_between(&j, &IDENTITY, &fb, 37.4).unwrap();
+                        let q = angle_values(&j, &fb).unwrap();
                         let m = link_of(&j, &q);
                         assert!(nearest(&j, &m, &fb), "flip {flip}, turned {turned}, facing {facing}, {deg} deg: {q:?}");
                         if let Some(l) = last {
