@@ -6219,6 +6219,22 @@ fn a_converted_mesh_keeps_its_picks_when_another_build_reduced_the_mesh_differen
     let sketch = doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap();
     let (model, _) = converted_cube(&doc, convert);
     assert!((model.state().sketch(sketch).unwrap().plane.origin.z - 20.).abs() < 1e-9);
+    // An attached sketch or plane saves the origin of its face's plane, a corner where three faces
+    // meet: the plane it was saved in tells which of them it is on.
+    for face in 0..names.len() {
+        let on_face = body.body.planar_face(face).unwrap();
+        let picked = Plane { origin: on_face.origin + on_face.x * 3. + on_face.y * 2., ..on_face };
+        let mut anchor = doc.capture_face_anchor(&body, face, &picked, &[], 0, &[]).unwrap();
+        let corner = |v: usize| body.body.vertex_point(v).unwrap().dist(anchor.target.point) < 1e-9;
+        assert!((0..vertices.names.len()).any(corner), "{:?}", anchor.target.point);
+        for with_inputs in [true, false] {
+            anchor.target.name = named_by_another_build(&names[face], with_inputs);
+            let (plane, _) = doc.resolve_face_anchor_saved(&anchor, 0, &st, Some(&picked)).unwrap();
+            assert!(plane.origin.dist(picked.origin) + plane.x.dist(picked.x) + plane.y.dist(picked.y) < 1e-9, "{plane:?} {picked:?}");
+            let away = Plane { x: picked.y, y: picked.x, ..picked };
+            assert!(doc.resolve_face_anchor_saved(&anchor, 0, &st, Some(&away)).is_err(), "no face there faces that way");
+        }
+    }
 }
 
 /// An edit of the design, unlike another build, makes other faces: a changed reduction or

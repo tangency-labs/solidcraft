@@ -1165,10 +1165,7 @@ impl Document {
             Err(error) => error,
         };
         // A converted mesh's face that another build named: the one its saved point lies on.
-        if matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
-            && body.definition_name() == target.body
-            && let Some(face) = crate::name_lookup::reconverted_face_on(body, &target.name, target.point)
-        {
+        if let Some(face) = crate::name_lookup::reconverted_face_on(body, target, None) {
             return Ok((vec![face], None));
         }
         let Some(crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }) = &target.certificate else { return Err(error) };
@@ -1287,21 +1284,35 @@ impl Document {
         self.resolve_face_anchor_saved(anchor, author, state, None).map(|(plane, _)| plane)
     }
 
+    /// [`Document::anchored_face_indices`] for an attachment the design saved in the plane `saved`,
+    /// in the author's frame, which tells the face where its name no longer does
+    /// ([`Document::attached_faces_facing`]).
+    pub(crate) fn attachment_face_indices(
+        &self,
+        anchor: &FaceAnchor,
+        author: u64,
+        state: &ModelState,
+        body: &ModelBody,
+        saved: &Plane,
+    ) -> Result<(Vec<usize>, Option<String>)> {
+        self.anchored_face_indices(state, body, &anchor.target).or_else(|error| {
+            let in_body = || {
+                self.certify_config_face(&anchor.target).ok()?;
+                let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+                self.attached_faces_facing(body, &anchor.target, &crate::map_plane(&to_body, saved)?)
+            };
+            Ok((in_body().ok_or(error)?, None))
+        })
+    }
+
     /// The middle of the face an attachment holds, as `state` has it, in the author's frame: the
     /// area centroid of its pieces together. The pieces are the ones the attachment resolves to
-    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the cap that faces the way
+    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the face that faces the way
     /// the `saved` plane does. `None` when the face or its area can't be found, so the plane keeps
     /// the origin the attachment gives it.
     pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, saved: &Plane) -> Option<Vec3> {
         let body = self.anchored_body(state, &anchor.target)?;
-        let indices = match self.anchored_face_indices(state, body, &anchor.target) {
-            Ok((indices, _)) => indices,
-            Err(_) => {
-                self.certify_config_face(&anchor.target).ok()?;
-                let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
-                self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)?
-            }
-        };
+        let (indices, _) = self.attachment_face_indices(anchor, author, state, body, saved).ok()?;
         let centre = face_centroid(body, &indices)?;
         Some(crate::apply_point(&anchor.source_to_author(self, author, body).ok()?, centre))
     }
@@ -1336,7 +1347,7 @@ impl Document {
     /// ([`Document::anchored_face_indices`]); its face's frame takes the body's in-place Moves
     /// when `moved`. With `facing`, the sketch's saved plane in the author's frame, a history name
     /// that now finds pieces of both caps of an offset extrude keeps the cap that faces the way the
-    /// sketch does ([`Document::lineage_cap_end_at`]).
+    /// sketch does ([`Document::attached_faces_facing`]).
     fn resolve_face_anchor_noted(
         &self,
         anchor: &FaceAnchor,
@@ -1349,17 +1360,9 @@ impl Document {
         let body = self
             .anchored_body(state, &anchor.target)
             .ok_or_else(|| DocError::Unknown(format!("attached body `{}` no longer exists", anchor.target.body)))?;
-        let (indices, note) = match (self.anchored_face_indices(state, body, &anchor.target), facing) {
-            (Ok(found), _) => found,
-            (Err(error), Some(saved)) => {
-                let in_body = || {
-                    self.certify_config_face(&anchor.target).ok()?;
-                    let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
-                    self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)
-                };
-                (in_body().ok_or(error)?, None)
-            }
-            (Err(error), None) => return Err(error),
+        let (indices, note) = match facing {
+            Some(saved) => self.attachment_face_indices(anchor, author, state, body, saved)?,
+            None => self.anchored_face_indices(state, body, &anchor.target)?,
         };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
@@ -1384,7 +1387,7 @@ impl Document {
 
     /// [`Document::anchored_face_indices`] for the face a sketch in `plane` (in `state`'s frame) is
     /// attached to: when its history name now finds pieces of both caps of an offset extrude, the
-    /// cap that faces the way the sketch does ([`Document::lineage_cap_end_at`]).
+    /// cap that faces the way the sketch does ([`Document::attached_faces_facing`]).
     pub(crate) fn anchored_face_indices_in(
         &self,
         state: &ModelState,
@@ -1394,8 +1397,17 @@ impl Document {
     ) -> Result<(Vec<usize>, Option<String>)> {
         match self.anchored_face_indices(state, body, target) {
             Ok(found) => Ok(found),
-            Err(error) => self.lineage_cap_end_at(body, target, plane).map(|indices| (indices, None)).ok_or(error),
+            Err(error) => self.attached_faces_facing(body, target, plane).map(|indices| (indices, None)).ok_or(error),
         }
+    }
+
+    /// The faces of `body` (as built) an attachment whose name no longer tells them alone holds,
+    /// told by the plane `facing` it was saved in: one cap of an offset extrude
+    /// ([`Document::lineage_cap_end_at`]), or a converted mesh's face that another build named
+    /// ([`crate::name_lookup::reconverted_face_on`]).
+    fn attached_faces_facing(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
+        self.lineage_cap_end_at(body, target, facing)
+            .or_else(|| crate::name_lookup::reconverted_face_on(body, target, Some(facing.normal())).map(|face| vec![face]))
     }
 
     /// The pieces of a face attached by a history name (`Lineage`) on `body` (as built) when the
@@ -1408,7 +1420,7 @@ impl Document {
     /// along `facing` are the face that was picked, wherever an edit has moved its level. Any other
     /// name or attachment, no end or both ends facing that way, or an end whose pieces are not on
     /// one plane finds nothing.
-    pub(crate) fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
+    fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
         if !matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
             || body.body.is_mesh()
             || body.definition_name() != target.body

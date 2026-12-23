@@ -3357,9 +3357,13 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found)
-            .map_or_else(|| recover_numbered_sphere_face(bodies.clone(), name, pick), Ok)
-            .or_else(|miss| pick.zip(wanted.as_ref()).and_then(|(p, wanted)| reconverted_face(bodies, wanted, p)).ok_or(miss));
+        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies.clone(), name, pick), Ok).or_else(
+            |miss| {
+                pick.zip(wanted.as_ref())
+                    .and_then(|(p, wanted)| reconverted_face(bodies, wanted, p, None, &[saved_point_tolerance, loose_point_tolerance]))
+                    .ok_or(miss)
+            },
+        );
     };
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
@@ -3992,25 +3996,39 @@ fn reconverted_faces(names: &Names, wanted: &FaceName) -> Vec<usize> {
     names.faces.iter().enumerate().filter(|(face, own)| same(own) || known(*face)).map(|(face, _)| face).collect()
 }
 
+/// How far a pick a display mesh put just off its face can lie from it.
+fn loose_point_tolerance(b: &ModelBody) -> f64 {
+    (b.body.size() * 1e-3).max(1e-3)
+}
+
 /// The one face the saved pick `p` lies on among those of the conversion that made the face named
-/// `wanted` (see [`same_conversion`]). A pick on none of them, or on several, finds nothing.
-fn reconverted_face<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, wanted: &FaceName, p: Vec3) -> Option<FaceHit> {
+/// `wanted` (see [`same_conversion`]), and that faces along `facing` when given. The first of
+/// `reaches` at which the pick lies on any of them decides: on several, it finds nothing.
+fn reconverted_face<'a>(
+    bodies: impl Iterator<Item = (usize, &'a ModelBody)>,
+    wanted: &FaceName,
+    p: Vec3,
+    facing: Option<Vec3>,
+    reaches: &[fn(&ModelBody) -> f64],
+) -> Option<FaceHit> {
     if conversion_of(wanted).is_none() || !p.is_finite() {
         return None;
     }
     let candidates: Vec<(usize, &ModelBody, Vec<usize>)> =
         bodies.filter(|(_, b)| !b.body.is_mesh()).map(|(bi, b)| (bi, b, reconverted_faces(&naming::names(b), wanted))).collect();
-    // A pick on the face itself, else one a display mesh put just off it.
-    let reaches: [fn(&ModelBody) -> f64; 2] = [saved_point_tolerance, |b| (b.body.size() * 1e-3).max(1e-3)];
     for reach in reaches {
         let mut found = None;
         for (body, b, faces) in &candidates {
             let reach = reach(b);
             for &face in faces {
                 // A mesh can convert to thousands of flat faces: most are ruled out by their plane.
-                if let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, face)
-                    && (p - point).dot(normal).abs() > reach
-                {
+                // `facing` is met within about a degree: other triangles can tilt a face a little.
+                let may_hold = match (b.body.planar_face(face), facing) {
+                    (Some(plane), Some(way)) => plane.matches_oriented_face(p, way, 0.9998, reach),
+                    (Some(plane), None) => plane.height(p).abs() <= reach,
+                    (None, facing) => facing.is_none(),
+                };
+                if !may_hold {
                     continue;
                 }
                 let Some(point) = b.body.point_lies_on_face(face, p, reach).ok()? else { continue };
@@ -4079,10 +4097,19 @@ fn reconverted_vertex(b: &ModelBody, incident: &[Vec<u32>], names: &Names, wante
     parts.iter().all(bounds).then_some(VertexHit { vertex, point, verified: false, on_point: true })
 }
 
-/// The face of `body` an attachment to `name` with the saved point `p` stands on now, when another
-/// build named the converted mesh's faces (see [`same_conversion`]).
-pub(crate) fn reconverted_face_on(body: &ModelBody, name: &str, p: Vec3) -> Option<usize> {
-    reconverted_face(std::iter::once((0, body)), &FaceName::parse(name).ok()?, p).map(|hit| hit.face)
+/// The face of `body` an attachment to `target` stands on now, when another build named the
+/// converted mesh's faces (see [`same_conversion`]). The point an attachment saves is the origin
+/// of its face's plane, often a corner where several faces meet: `facing`, the normal of the plane
+/// the attachment was saved in (in the body's coordinates), tells which of them it is. Without it
+/// only a point well inside one face finds that face.
+pub(crate) fn reconverted_face_on(body: &ModelBody, target: &crate::config::ConfigFaceTarget, facing: Option<Vec3>) -> Option<usize> {
+    let lineage = matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage));
+    if !lineage || body.definition_name() != target.body {
+        return None;
+    }
+    let point = crate::apply_point(&body.source_transform, target.point);
+    let reaches: &[fn(&ModelBody) -> f64] = if facing.is_some() { &[saved_point_tolerance, loose_point_tolerance] } else { &[loose_point_tolerance] };
+    reconverted_face(std::iter::once((0, body)), &FaceName::parse(&target.name).ok()?, point, facing, reaches).map(|hit| hit.face)
 }
 
 /// Whether a stored face name that finds nothing may be found again at its saved point
