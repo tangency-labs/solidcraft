@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use crate::DocError;
 
+pub const EACH_FEATURE: &[&str] = &["connectors"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());
