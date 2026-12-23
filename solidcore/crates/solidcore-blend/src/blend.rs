@@ -52,6 +52,7 @@ pub mod rim_cone;
 pub mod round_chain;
 pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
+pub mod rounds_run_into;
 pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;

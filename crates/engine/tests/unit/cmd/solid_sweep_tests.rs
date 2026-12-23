@@ -257,3 +257,32 @@ fn a_torus_carried_along_a_line_keeps_its_holes_track() {
         assert!((v - expected).abs() < 1e-6 * expected, "{name}: {v} (closed form {expected})");
     }
 }
+
+/// A mill made the usual way, a cylinder with its rim filleted, is carried along a line and an arc
+/// and slid. R 3, 6 high, the bottom rim rounded by 1: its volume is `54π` less the corner the
+/// round takes off, turned about the axis (Pappus), and each millimetre of the way adds its
+/// silhouette, `36 - 2(1 - π/4)`.
+#[test]
+fn a_mill_with_a_filleted_rim_is_swept() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 3, "height": 6, "body_name": "Mill"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 0]], "radius": 1, "body": "Mill"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [9, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 12], "start": [0, 0], "end": [12, 12], "id": "b"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "path", "path_sketch": "Line", "path": ["a"], "body_name": "Along"}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "path", "path_sketch": "Arc", "path": ["b"], "body_name": "Round"}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "slide", "direction": [1, 0, 0], "distance": 9, "body_name": "Slid"}));
+    let pi = std::f64::consts::PI;
+    // the corner's moment about the axis: a unit square at 2.5 less a quarter disc at 2 + 4/3π
+    let corner = 2.5 - pi / 4.0 * (2.0 + 4.0 / (3.0 * pi));
+    let mill = 54.0 * pi - 2.0 * pi * corner;
+    let side = 36.0 - 2.0 * (1.0 - pi / 4.0);
+    for (name, way) in [("Along", 9.0), ("Round", 6.0 * pi), ("Slid", 9.0)] {
+        let (v, expected) = (volume_of(&s, name), mill + way * side);
+        assert!((v - expected).abs() < 1e-6 * expected, "{name}: {v} (closed form {expected})");
+    }
+}
