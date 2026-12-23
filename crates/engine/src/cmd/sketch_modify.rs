@@ -3680,18 +3680,17 @@ fn what_meets(sk: &Sketch, q: usize, at: &[usize], what: &str) -> String {
     let Some((pq, corner)) = sk.point(q).zip(sk.points.get(q).map(|p| p.id.as_str())) else { return String::new() };
     if at.len() > 2 {
         let mut out = format!("; {} {what} meet at `{corner}`: {}", at.len(), names(at));
-        // Two lines from the corner the same way: the shorter lies on the longer.
-        let along = |i: usize| match sk.curves.get(i)?.kind {
-            CurveKind::Line { a, b } => sk.point(if a == q { b } else { a }).map(|far| (i, far - pq)),
-            _ => None,
-        };
-        let lines: Vec<(usize, Vec2)> = at.iter().take(50).filter_map(|i| along(*i)).collect();
-        let hidden = lines.iter().enumerate().find_map(|(k, &(i, u))| {
-            lines.iter().skip(k + 1).find_map(|&(j, v)| {
-                let (long, short, on, under) = if v.len() > u.len() { (v, u, i, j) } else { (u, v, j, i) };
-                (u.dot(v) > 0.0 && long.cross(short).abs() <= END_TOL * long.len()).then_some((on, under))
+        // A line from the corner whose far end is on another line there lies on it.
+        let lines: Vec<(usize, usize)> = at
+            .iter()
+            .take(50)
+            .filter_map(|&i| match sk.curves.get(i)?.kind {
+                CurveKind::Line { a, b } => Some((i, if a == q { b } else { a })),
+                _ => None,
             })
-        });
+            .collect();
+        let reaches = |far: usize, j: usize| sk.point(far).is_some_and(|p| sk.exact_pieces(j).iter().any(|s| s.distance_to(p) <= END_TOL));
+        let hidden = lines.iter().find_map(|&(i, far)| lines.iter().find(|&&(j, _)| j != i && reaches(far, j)).map(|&(j, _)| (i, j)));
         if let Some((on, under)) = hidden {
             out += &format!("; {} lies on {}", id(on), id(under));
         }
