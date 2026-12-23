@@ -1859,6 +1859,9 @@ pub fn to_local(s: &Session, id: &str, params: &Value) -> crate::Result<Option<V
     {
         return Err(crate::params::bad(id, "_copy_frames is internal placement data, not a command parameter"));
     }
+    if id == "timeline.redefine" && params.get("params").and_then(|p| p.get(KEPT_VECTORS)).is_some() {
+        return Err(crate::params::bad(id, "_kept_vectors is internal placement data, not a command parameter"));
+    }
     REFUSAL.with(|r| r.borrow_mut().take());
     let mapped = to_local_unchecked(s, id, params);
     match REFUSAL.with(|r| r.borrow_mut().take()) {
@@ -1882,6 +1885,10 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
+        if placed(s) {
+            let kept = kept_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
+            keep_vectors(&mut out["params"], kept);
+        }
         return Ok(Some(out));
     }
     // A command with no world picks has nothing to map, and may not need the bodies placed.
@@ -2159,12 +2166,15 @@ fn map_local_with_input(
             "solid.box" => BOX_EDIT,
             _ => cmd,
         };
+        // The vectors sent back as `timeline.inspect` prints them, in the component's coordinates,
+        // keep what is saved (#37460). Only a placed design tells the two readings apart.
+        let kept = if placed(s) { kept_vectors(s, cmd, &feature.kind, params, &context.active_component_frame()) } else { Vec::new() };
         let copies = edited_copy_frames(s, params);
         let mapped =
             if placed(s) || copies.is_some() { map_local_with_input(&context, world, edited, params.get("params")?, input, copies) } else { None };
         let mut inner = match mapped {
             Some(inner) => inner,
-            None if stored_axis.is_some() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
+            None if stored_axis.is_some() || !kept.is_empty() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
             None => return None,
         };
         // An untouched explicit axis is displayed in world coordinates by Edit
@@ -2248,6 +2258,7 @@ fn map_local_with_input(
         {
             inner["offset_faces"] = Value::Array(given.clone());
         }
+        keep_vectors(&mut inner, kept);
         let mut out = params.clone();
         out["params"] = inner;
         return Some(out);
@@ -2734,6 +2745,93 @@ fn map_local_with_input(
         }
     }
     m.changed.then_some(Value::Object(out))
+}
+
+/// The key under which `timeline.redefine`'s mapped params name the saved values to keep.
+pub(crate) const KEPT_VECTORS: &str = "_kept_vectors";
+
+/// The axes, directions, origins and translations of command `cmd` that `timeline.redefine` reads
+/// in the world while the feature saves them in its component: where each is in the parameters,
+/// where in the saved definition (as `timeline.inspect` prints it), and whether it is a point.
+fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
+    match cmd {
+        "solid.revolve" | "surface.revolve" => &[("/axis/origin", "/axis/origin", true), ("/axis/dir", "/axis/dir", false)],
+        "solid.coil" => &[("/axis/origin", "/axis_ref/origin", true), ("/axis/dir", "/axis_ref/dir", false)],
+        "solid.move" | TRANSFORM_FACE => &[("/translate", "/translate", false), ("/axis", "/rotate_axis", false), ("/origin", "/origin", true)],
+        "solid.pattern.circular" => &[("/axis/origin", "/pattern/origin", true), ("/axis/dir", "/pattern/axis", false)],
+        "solid.pattern.rectangular" => &[("/dir1", "/pattern/dir1", false), ("/dir2", "/pattern/dir2", false)],
+        "solid.hole" | "sheet.hardware" | "solid.split_face" | "surface.ruled" => &[("/direction", "/direction", false)],
+        "surface.morph" => &[("/direction", "/projection/dir", false)],
+        "solid.sweep" | "surface.sweep" => {
+            &[("/orientation", "/orientation/direction", false), ("/orientation/direction", "/orientation/direction", false)]
+        }
+        "solid.draft" => &[("/pull", "/pull", false)],
+        "solid.dogbone" => &[("/along", "/along", false)],
+        "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
+            &[("/direction", "/direction", false), ("/hook", "/hook", false), ("/along", "/along", false)]
+        }
+        _ => &[],
+    }
+}
+
+/// A saved value to keep through a redefine: where the parameter is, what the command is given for
+/// it, and where the saved definition has it.
+struct KeptVector {
+    param: &'static str,
+    value: Value,
+    saved: &'static str,
+}
+
+/// The vectors of `params` (`timeline.redefine`'s own, unmapped) equal to what `kind` saves, each
+/// decided on its own. `world: true` says every value is a world one (the Edit Feature windows).
+fn kept_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, params: &Value, frame: &Mat) -> Vec<KeptVector> {
+    let rows = world_vectors(cmd);
+    if rows.is_empty() || params.get("world").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let (Ok(saved), Some(inner)) = (serde_json::to_value(kind), params.get("params")) else { return Vec::new() };
+    // The pattern, the sweeps and these surfaces take their vectors from the world into the
+    // component themselves, after this mapping.
+    let constructor_maps = matches!(cmd, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.sweep") || picks_stay_world(cmd);
+    rows.iter()
+        .filter_map(|&(param, at, point)| {
+            let given = inner.pointer(param)?;
+            let given = xyz_array(given).unwrap_or_else(|| given.clone());
+            let stored = saved.pointer(at)?;
+            if !same_coordinates(&given, stored) {
+                return None;
+            }
+            let value = if !constructor_maps {
+                given
+            } else if point {
+                let expr: solidcraft_doc::PointExpr = serde_json::from_value::<[Value; 3]>(stored.clone())
+                    .ok()?
+                    .map(|c| solidcraft_doc::Expr::new(c.as_str().map_or_else(|| c.to_string(), str::to_string)));
+                pt(apply_point(frame, s.doc.eval_point(&expr).ok()?))
+            } else {
+                pt(apply_vector(frame, vec3(stored)?))
+            };
+            Some(KeptVector { param, value, saved: at })
+        })
+        .collect()
+}
+
+/// Put the kept values into the mapped `inner` params, and name them for `timeline.redefine`,
+/// which keeps the saved definition of each exactly.
+fn keep_vectors(inner: &mut Value, kept: Vec<KeptVector>) {
+    if kept.is_empty() {
+        return;
+    }
+    let mut names = Vec::new();
+    for k in kept {
+        if let Some(slot) = inner.pointer_mut(k.param) {
+            *slot = k.value;
+            names.push(Value::from(k.saved));
+        }
+    }
+    if let Some(o) = inner.as_object_mut() {
+        o.insert(KEPT_VECTORS.into(), Value::Array(names));
+    }
 }
 
 /// A placement point as saved: a plain number stays a number, an expression is its text.

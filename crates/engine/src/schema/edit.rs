@@ -1915,6 +1915,11 @@ pub struct TimelineRedefineParams {
     /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
+    /// Read every axis, direction, origin and translation in `params` in the world, also one
+    /// with the same numbers as the saved one. Default: false, which keeps a value sent back as
+    /// `timeline.inspect` prints it (in the component's coordinates) as saved.
+    #[serde(default)]
+    pub world: Option<bool>,
 }
 
 /// What `timeline.redefine` returns.
@@ -2098,7 +2103,7 @@ mod tests {
         );
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "after", "allow_errors", "before", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "after", "allow_errors", "before", "features", "position"]);
-        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
+        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params", "world"]);
         assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
 
