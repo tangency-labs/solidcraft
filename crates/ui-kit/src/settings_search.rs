@@ -204,6 +204,20 @@ pub fn place_search_child(ui: &mut Ui, child: &Ui) {
     }
 }
 
+/// Draw a group of settings, and give it no room while a search hides all of it. An empty group
+/// still takes the gap between two items, so a run of hidden ones left a hole in the results
+/// (#37116).
+pub fn fold_empty<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !suppress_chrome(ui) {
+        return add(ui);
+    }
+    let before = hits(ui);
+    let mut child = ui.new_child(UiBuilder::new());
+    let result = add(&mut child);
+    commit_search_child(ui, &child, before);
+    result
+}
+
 pub struct SearchLayoutMark {
     page_shown: bool,
     page_has_section: bool,

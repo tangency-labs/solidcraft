@@ -17932,6 +17932,25 @@ mod settings_search_tests {
         assert!(after.y < next.y - 100.0, "the wheel still scrolls after Down ({} -> {})", next.y, after.y);
     }
 
+    /// Settings a search hides leave no hole between the ones it shows, and a section's heading
+    /// stands nearer to its own settings than to the section before (#37116).
+    #[test]
+    fn hidden_settings_leave_no_hole_in_the_results() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        h.app.prefs_window.shell.filter = "view".into();
+        h.frames(20);
+        let y = |name: &str| h.widget(name).unwrap_or_else(|| panic!("{name} is a result"))[1];
+        // Most of Layout's Window section does not match: only this row of it is left.
+        let (heading, row, next) = (y("WINDOW"), y("Show operations in the view"), y("DESIGN TABS"));
+        assert!(row - heading < 45.0, "the row is under its heading, not {} points below", row - heading);
+        assert!(next - row < 65.0, "the next section follows the row, not {} points below", next - row);
+        assert!(next - row > row - heading, "the heading is nearer to its own row: {heading}, {row}, {next}");
+    }
+
     /// A page's heading stays at the top of the results while its settings scroll under it (#37116).
     #[test]
     fn a_page_heading_stays_in_view_while_its_results_scroll() {
