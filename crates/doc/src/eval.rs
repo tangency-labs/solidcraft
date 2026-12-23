@@ -30026,9 +30026,10 @@ fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
 /// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
 /// (#6478), as the kernel judges it ([`kernel::Body::blends_kept_apart_from`]): every group of
 /// faces the blends changed lies near the picks of exactly one copy, `copies` holding each copy's
-/// pick points.
-fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
-    after.blends_kept_apart_from(before, copies)
+/// pick points. `reach` is the size of a blend whose copies may be told apart more closely than by
+/// their loose face boxes (an equal-distance chamfer's distance), `None` for any other blend.
+fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>], reach: Option<f64>) -> bool {
+    after.blends_kept_apart_from(before, copies, reach)
 }
 
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
@@ -30056,6 +30057,7 @@ fn fillet_copies_together(
     found: &[Vec3],
     mats: &[PatternPlacement],
     preferred_body: Option<&str>,
+    reach: Option<f64>,
     blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
     let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
@@ -30112,7 +30114,7 @@ fn fillet_copies_together(
         PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
         let together = blend(&one, &pts).ok()??;
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
-        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
+        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies, reach)))
             .then(|| one.remade(together))
     };
     let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
@@ -31183,22 +31185,24 @@ fn replay_planned(
             // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
             // since (`blend_copies_together`). Its copies' rounds are named after the edges they
             // round on either path, so a switch between them renames nothing. An older pattern
-            // keeps its positional naming policy. Fillets still run one by one; chamfers can
-            // compose their edge-origin history through a joint blend without opting saved
-            // patterns into edge-derived names. The regression compares both naming policies
-            // against sequential replay.
+            // blends them one by one and names them as before: by their place in the body, which
+            // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
-            // Chamfers retain edge-origin history even with positional copy names.
-            // Keep the naming policy above independent of the execution policy:
-            // batching must not opt a saved pattern into edge-derived names.
-            let together = (copies_together || matches!(src.kind, FeatureKind::Chamfer { .. }))
+            // Copies are told apart by their loose face boxes, so rounds that nearly touch go one
+            // by one. An equal-distance chamfer's reach is its distance: its copies may also be
+            // told apart by tight boxes that stay that far clear of each other.
+            let reach = match &src.kind {
+                FeatureKind::Chamfer { distance2: None, angle: None, .. } => Some(r),
+                _ => None,
+            };
+            let together = copies_together
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), None, |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -31207,7 +31211,7 @@ fn replay_planned(
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), None, |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -31217,7 +31221,7 @@ fn replay_planned(
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), reach, |mb, pts| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })

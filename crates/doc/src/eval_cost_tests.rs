@@ -21585,8 +21585,10 @@ fn circular_hole_chamfer_replay_work_and_result() {
             let body = &model.state().bodies[0].body;
             assert!(body.topology().open_face_shells().is_empty(), "{count}, radius {radius}: open shell");
             assert!(body.validity().is_empty(), "{count}, radius {radius}: {:?}", body.validity());
-            let mut names = (*crate::naming::face_names(&model.state().bodies[0])).clone();
-            names.sort();
+            // Each face's name with its centre: the same name must sit on the same face.
+            let centres = crate::naming::face_centres(&model.state().bodies[0]).unwrap();
+            let mut names: Vec<(String, Vec3)> = crate::naming::face_names(&model.state().bodies[0]).iter().cloned().zip(centres).collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)).then(a.1.y.total_cmp(&b.1.y)).then(a.1.z.total_cmp(&b.1.z)));
             (
                 body.face_count(),
                 body.volume_at(1e-3).unwrap(),
@@ -21596,14 +21598,19 @@ fn circular_hole_chamfer_replay_work_and_result() {
                 super::PATTERN_COPY_BLENDS.with(Cell::get),
             )
         };
+        let same_faces = |a: &[(String, Vec3)], b: &[(String, Vec3)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).length() < 1e-6)
+        };
         let sequential = run(false, usize::MAX);
         let named_sequential = run(true, usize::MAX);
-        let saved_joint = run(false, super::FILLET_COPIES_TOGETHER);
-        assert_eq!(saved_joint.4, sequential.4, "saved positional names survive batching");
-        assert_eq!(saved_joint.0, sequential.0);
-        assert!((saved_joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+        // A pattern saved without the field stays one by one, chamfers too.
+        let saved = run(false, super::FILLET_COPIES_TOGETHER);
+        assert!(same_faces(&saved.4, &sequential.4), "{:?} against {:?}", saved.4, sequential.4);
+        assert_eq!(saved.0, sequential.0);
+        assert!((saved.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+        assert_eq!((saved.2, saved.3, saved.5), (0, 0, count - 1));
         let joint = run(true, super::FILLET_COPIES_TOGETHER);
-        assert_eq!(joint.4, named_sequential.4, "edge-derived names survive batching");
+        assert!(same_faces(&joint.4, &named_sequential.4), "{:?} against {:?}", joint.4, named_sequential.4);
         // For eight disjoint holes: cylinder radius 3, depth 10, and two
         // 1 mm deep conical annuli per hole. Each annulus removes
         // pi * ((4^2 + 4*3 + 3^2)/3 - 3^2) = 10*pi/3 mm^3.
@@ -21622,9 +21629,7 @@ fn circular_hole_chamfer_replay_work_and_result() {
         // 80*sin(pi/17) > 8. The second call then holds count-2 copies.
         let disjoint = count == 8 || radius == 40.0;
         assert_eq!(joint.2, if disjoint { count - 2 } else { 0 });
-        assert_eq!(saved_joint.2, joint.2);
         assert_eq!(joint.3, usize::from(!disjoint));
-        assert_eq!(saved_joint.3, joint.3);
         // Blends asked of the kernel. The pattern has count-1 copies (the
         // source is not one), each with both rims on the one plate, so one
         // by one they take count-1 blends: 7 of 8 holes, 16 of 17.
@@ -21636,7 +21641,6 @@ fn circular_hole_chamfer_replay_work_and_result() {
         assert_eq!(sequential.5, one_by_one);
         assert_eq!(named_sequential.5, one_by_one);
         assert_eq!(joint.5, if disjoint { 2 } else { 2 + one_by_one });
-        assert_eq!(saved_joint.5, joint.5);
         assert_eq!(joint.0, sequential.0);
         assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
     }
