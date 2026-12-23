@@ -3276,6 +3276,49 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// PR #37975: a disc square to the axis, as wide as a groove screwed through a ring sector and
+/// ramped along the groove's roof or floor, touches the groove's corners. Half of what it sweeps
+/// in the sector is material: `pi r^2` times half its rise over the sector's angle. Built with
+/// that volume or refused, never the sector as it was or another volume.
+#[test]
+fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
+    // the sector's first angle and its angle (degrees), radii and half height; the groove's middle radius, half width
+    // and half height; the lead; where the ramp starts (degrees) and its turns; the disc's height
+    // on the groove, and how far past the walls it sits
+    for (from, angle, inner, outer, half, middle, width, high, lead, start, turns, wall, past) in [
+        (-30.0, 60.0, 6.24, 10.56, 6.574262, 8.4, 1.16, 0.67, 3.162, 161.64, 1.102, 0.67, 0.0),
+        (0.0, 60.0, 7.35, 12.35, 2.0, 9.85, 1.0, 0.514, 0.853, 220.0, 280.0 / 360.0, -0.514, 1e-6),
+    ] {
+        let case = format!("lead {lead}");
+        let a0 = f64::to_radians(start - 360.0);
+        let lift = lead * a0 / (2.0 * PI);
+        let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
+        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: Vec::new(),
+        };
+        let angle = f64::to_radians(angle);
+        let from = f64::to_radians(from);
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
+        let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), angle).unwrap().pop().unwrap();
+        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+        let groove = sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
+        let before = measure(&grooved).unwrap().volume;
+        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift - past), x: turned(Vec3::X), y: turned(Vec3::Y) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width), holes: Vec::new() };
+        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let taken = PI * width * width * lead * angle / (4.0 * PI);
+        match boolean(&grooved, &ramp, BoolOp::Cut) {
+            Err(e) => assert!(e.to_string().contains("screw-swept wall"), "{case}: {e}"),
+            Ok(made) => {
+                let left = made.map_or(0.0, |b| measure(&b).unwrap().volume);
+                assert!((before - left - taken).abs() < 0.02 * taken, "{case}: {before} to {left}, {taken} to take");
+            }
+        }
+    }
+}
+
 /// Issue #37611: a round wire, sketched square to the axis, coiled 1e-7 to 4e-6 past touching a
 /// rod or a bore on its axis. These sizes were refused as a screw wall lying along the other
 /// body's ("the two bodies meet along an edge of a screw-swept wall"). What the wire shares with
