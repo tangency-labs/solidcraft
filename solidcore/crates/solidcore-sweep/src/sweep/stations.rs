@@ -1555,14 +1555,14 @@ mod tests {
         assert!((turn - want).abs() < 2e-6, "{turn} vs {want}");
     }
 
-    /// A flat cubic in a tilted plane, bending both ways: turning its frame in the plane gives the
-    /// frame the integration gives, and carries the first tangent to the last. One that leaves its
-    /// plane has no such turn.
+    /// A flat cubic in a tilted plane, bending both ways, whose last tangent is square to its first:
+    /// turning its frame in the plane gives the frame the integration gives, and carries the first
+    /// tangent to the last. One that leaves its plane has no such turn.
     #[test]
     fn a_flat_spline_s_frame_is_turned_in_its_plane() {
         let (x, y) = (Vec3::new(0.6, 0.0, 0.8), Vec3::new(0.0, 1.0, 0.0));
         let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let flat = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, 0.0)];
+        let flat = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, -2.0)];
         let curve = |lift: f64| {
             let mut net = flat.map(|(a, b)| x * a + y * b);
             net[3] += x.cross(y) * lift;
@@ -1575,6 +1575,7 @@ mod tests {
             assert!((*a - b).length() < 1e-10, "{turned:?} != {integrated:?}");
         }
         let first = spline_derivatives(&c, 0.0).unwrap().0.unitize().unwrap();
+        assert!(first.dot(last).abs() < 1e-14);
         assert!((apply(&turned, first) - last).length() < 1e-14);
         assert!(flat_transport(&curve(0.1), 1.0, 1e-12).unwrap().is_none());
     }
