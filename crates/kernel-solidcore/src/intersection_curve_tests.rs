@@ -164,6 +164,54 @@ fn crossing_sheets_give_the_trimmed_line_at_its_two_ends() {
     assert_eq!(point_counts, [2, 2, 2, 2], "only curve ends, for each chord and orientation");
 }
 
+/// The sheet over the straight line from `a` to `b` in `plane`, from `start` to `end` along its
+/// normal.
+fn flat_sheet(plane: &solidcore_record::Plane, a: [f64; 2], b: [f64; 2], start: f64, end: f64) -> crate::Body {
+    use solidcore_record::{Seg2, Vec2};
+    let line = Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    crate::extrude_sheet(plane, &[vec![line]], start, end).unwrap()
+}
+
+/// #37151: a web standing on a base sheet meets it in one line whichever is given first. The base
+/// is z = 0 over x and y from -50 to 50, the web y = 0 over x from -40 to 40, so they share the
+/// points (x, 0, 0) with x from -40 to 40. Where the web ends on the base (z from 0) that line is
+/// the web's own edge; where it crosses the base (z from -30) it is an edge of neither.
+#[test]
+fn a_sheet_that_ends_on_another_meets_it_in_either_order() {
+    use solidcore_record::{Plane, Vec3};
+    let base = flat_sheet(&Plane::XZ, [-50.0, 0.0], [50.0, 0.0], -50.0, 50.0);
+    let ends = [Vec3::new(-40.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)];
+    for foot in [0.0, -30.0] {
+        let web = flat_sheet(&Plane::XY, [-40.0, 0.0], [40.0, 0.0], foot, 30.0);
+        for (order, a, b) in [("web first", &web, &base), ("base first", &base, &web)] {
+            for face in [None, Some(&[0][..])] {
+                let edges = crate::intersection::meeting_edges(a, face, b, face, 1e-2).unwrap();
+                assert_eq!(edges.len(), 1, "foot {foot}, {order}, face {face:?}");
+                let (p, q) = (*edges[0].points.first().unwrap(), *edges[0].points.last().unwrap());
+                let off = p.dist(ends[0]).max(q.dist(ends[1])).min(p.dist(ends[1]).max(q.dist(ends[0])));
+                assert!(off < 1e-8, "foot {foot}, {order}, face {face:?}: {p:?} to {q:?}");
+            }
+        }
+    }
+}
+
+/// Imprinting each by the other (#37151) finds no curve where there is none: a web 1 mm above the
+/// base, and a web whose foot is the base's own side (that base runs over y from 0 to 50, both
+/// over x from -40 to 40), an edge of each, so a new edge of neither.
+#[test]
+fn sheets_apart_or_touching_edge_to_edge_have_no_meeting_curve() {
+    use solidcore_record::Plane;
+    let whole = flat_sheet(&Plane::XZ, [-50.0, 0.0], [50.0, 0.0], -50.0, 50.0);
+    let half = flat_sheet(&Plane::XZ, [-40.0, 0.0], [40.0, 0.0], 0.0, 50.0);
+    for (what, base, foot) in [("apart", &whole, 1.0), ("edge to edge", &half, 0.0)] {
+        let web = flat_sheet(&Plane::XY, [-40.0, 0.0], [40.0, 0.0], foot, 30.0);
+        for (order, a, b) in [("web first", &web, base), ("base first", base, &web)] {
+            let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+            assert!(edges.is_empty(), "{what}, {order}: {edges:?}");
+        }
+    }
+}
+
 /// #29324: an edge solved off a sparse leader can bow far out of the leader's box. A plane
 /// z = 0.5 cut by a cylinder about (0.5, 0.25) of radius sqrt(0.3125) through the first two
 /// corners, its leader the straight line between them: the edge sags to y = 0.25 - sqrt(0.3125)

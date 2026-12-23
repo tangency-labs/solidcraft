@@ -72,9 +72,16 @@ pub(crate) fn imprinted_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_fa
 
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): every edge SMLib's imprint
 /// makes, with a polyline for drawing it at the requested `chord` tolerance. Empty where they
-/// do not meet.
+/// do not meet, or only along edges both already have.
+///
+/// Where `a` ends on `b` they meet along `a`'s own edge, so the imprint of `a` makes no edge, while
+/// in `b`'s face the same line is new: `b` is imprinted by `a` where the first makes none (#37151).
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
-    let Some((body, indices)) = imprinted_edges(a, a_face, b, b_face)? else { return Ok(Vec::new()) };
+    let met = match imprinted_edges(a, a_face, b, b_face)? {
+        Some(met) => Some(met),
+        None => imprinted_edges(b, b_face, a, a_face)?,
+    };
+    let Some((body, indices)) = met else { return Ok(Vec::new()) };
     let record = body.record();
     let tolerance = MeshTolerance::chord(chord);
     let size = body.size();
