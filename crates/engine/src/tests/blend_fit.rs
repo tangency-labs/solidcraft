@@ -2350,23 +2350,23 @@ fn thin_shells_after_a_chamfer_into_a_leaning_rounded_end_build() {
 }
 
 /// The bar with its end at -5 degrees and a 0.2 mm shell, saved by SolidCraft 0.69.0: it opens as
-/// saved, and built anew (as "Certify geometry" turned on and off does, on this thread) it still
-/// has its shell, on the chamfer of the right size.
+/// saved, and its chamfer can still be edited: the shell builds on the new one, of the right size.
 #[test]
 fn a_thin_shell_after_that_chamfer_saved_by_0_69_0_rebuilds() {
     solidcraft_kernel::rigor::following_designs(|| {
+        let shelled = |s: &mut Session| {
+            run(s, "timeline.edit", json!({"feature": "Chamfer1", "set": {"distance": "0.41 mm"}}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+            volume(s)
+        };
         let mut two = slanted_rounded_bar(-5.0, true);
         run(&mut two, "solid.shell", json!({"faces": [[-10, 0, 0]], "thickness": 0.2}));
-        let want = volume(&mut two);
+        let want = shelled(&mut two);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-then-thin-shell-0.69.0.sc");
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         assert!(rel(volume(&mut s), 187.13072936646157) < 1e-9, "shown as 0.69.0 saved it");
-        for on in [true, false] {
-            run(&mut s, "document.certify_geometry", json!({"on": on}));
-        }
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        let got = volume(&mut s);
+        let got = shelled(&mut s);
         assert!((got - want).abs() < 1e-3, "rebuilt {got}, not {want}");
     });
 }
