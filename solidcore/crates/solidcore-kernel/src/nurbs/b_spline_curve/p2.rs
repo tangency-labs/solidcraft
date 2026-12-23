@@ -2481,6 +2481,11 @@ mod tests {
                 assert!(linear(h, 0.67 * h, deviation), "{h}");
             }
         }
+        // (the samples alone still take it for one that may be a line)
+        for h in [0.0, 0.3, 1e-3] {
+            let c = crate::curve::curve::p2::Curve::from(curve(h));
+            assert!(c.may_be_linear(&k, 1e-9).unwrap(), "{h}");
+        }
     }
 
     #[test]

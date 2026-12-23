@@ -1476,7 +1476,7 @@ fn line_span(
                 let got = part.natural_interval();
                 let covers = got.min() <= own.min() && got.max() >= own.max();
                 ((covers || obstacle) && straight_along(&part, origin, along, tol)?)
-                    || (obstacle && part.is_linear(k, tol, false)?.linear)
+                    || (obstacle && part.may_be_linear(k, tol)?)
             }
             // With no part to read, only a point off the line rules it out.
             None => {
@@ -1486,7 +1486,7 @@ fn line_span(
             }
         }
     } else {
-        obstacle && curve.is_linear(k, tol, false)?.linear
+        obstacle && curve.may_be_linear(k, tol)?
     };
     if !on_line {
         return Ok(None);
