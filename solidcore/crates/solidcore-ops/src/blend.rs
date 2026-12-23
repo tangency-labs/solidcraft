@@ -86,7 +86,7 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
+    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -1370,6 +1370,8 @@ struct ConcaveTrim {
     limit: std::cell::Cell<PolygonLimit>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
+    pieces: PieceLength,
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
@@ -1419,6 +1421,7 @@ impl ConcaveTrim {
             met_a_turn: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: true,
+            pieces: PieceLength::Short,
             split_ends_at_notches: false,
         }
     }
@@ -1426,6 +1429,12 @@ impl ConcaveTrim {
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
         self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self
+    }
+
+    /// This trim, its blend's concave edges each one edge across the seams that split them.
+    fn off_seams(mut self) -> Self {
+        self.pieces = PieceLength::AnyConcave;
         self
     }
 
@@ -6561,9 +6570,34 @@ fn blend_session(
     }
     let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
     let tried = crate::attempts::begin("ops.session.run");
-    let first = run(crossing, &trim);
-    tried.end(&first);
-    match first {
+    let built = run(crossing, &trim);
+    tried.end(&built);
+    // A blend whose rail leaves its face where a seam splits its concave edge: built once more
+    // with the edge whole, since the walls past the face trim one blend, not two joined there
+    // (solidcraft#32172). Refused too, the larger of the two sizes is named.
+    let mut whole = None;
+    if let Err(Error::TooLarge {
+        why: Some(RoomReason::RailLeavesFace),
+        ..
+    }) = &built
+    {
+        if split_by_seams(body, order, edges, each)? {
+            let mut crossed = Vec::new();
+            let trim = ConcaveTrim::on()
+                .overflowing(overflow)
+                .splitting(split)
+                .off_seams();
+            match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(e) => whole = Some(e),
+                made => {
+                    *crossing = crossed;
+                    return made;
+                }
+            }
+        }
+    }
+    let made = match built {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
         // trim on the untouched `body`, so it is refused as before the trim, never worse (a
@@ -6580,6 +6614,50 @@ fn blend_session(
             })
         }
         other => other,
+    };
+    match (made, whole) {
+        (Err(e), Some(whole)) => Err(larger_fit(e, whole)),
+        (made, _) => made,
+    }
+}
+
+/// Whether a seam splits a concave edge of the chain `edges` of `body` (blended at `sizes`, one
+/// an edge) into pieces that [`off_short_seam_pieces`] leaves apart for their length
+/// ([`PieceLength::AnyConcave`]). `false` where the question cannot be asked: asked only of a
+/// blend that has been refused, it decides whether that is built once more.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn split_by_seams(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<bool> {
+    if edges.len() < 2 || sizes.len() != edges.len() {
+        return Ok(false);
+    }
+    let read = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
+        if picked.len() != edges.len() {
+            return Ok(false);
+        }
+        let short = short_seam_piece_faces(k, b, &picked, sizes, PieceLength::Short)?;
+        let any = short_seam_piece_faces(k, b, &picked, sizes, PieceLength::AnyConcave)?;
+        Ok(any.len() > short.len())
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("split_by_seams", &copy, |k, b| read(k, b, &mapped.edges))
+        }),
+        None => measure_body("split_by_seams", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            read(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
     }
 }
 
@@ -6916,7 +6994,8 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            let (picked, each) = match off_short_seam_pieces(k, b, &picked, &picked, each)? {
+            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces)?;
+            let (picked, each) = match off {
                 Some(off) => {
                     *b = off.body;
                     let each: Vec<f64> = off
@@ -7033,7 +7112,7 @@ fn blend_on_body_inner(
     // off no longer than the blend reaches, or a seam that touches the chain: the seam moved off
     // the chain first, on a copy, the pieces joined (#19691, #23648, #19689, solidcore#3474)
     let (picked, sizes, asked, places, remapped_turns) =
-        match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces)? {
             Some(off) => {
                 *b = off.body;
                 let sizes = off
@@ -7434,7 +7513,8 @@ struct OffSeamPieces {
 }
 
 /// A copy of `b` with the chain `picked` (blended at `sizes`, one an edge) taken off the seams
-/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size, or
+/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size (or, for
+/// [`PieceLength::AnyConcave`], a concave piece of any length), or
 /// where a seam touches it at a vertex ([`chain_off_short_seam_pieces`]; a size is how far a
 /// round reaches from its edge at a right wedge), with each pick as it is on the copy and its
 /// place in `picked`, and `asked` as the copy's edges.
@@ -7450,11 +7530,12 @@ fn off_short_seam_pieces(
     picked: &[EdgeId],
     asked: &[EdgeId],
     sizes: &[f64],
+    length: PieceLength,
 ) -> solidcore::Result<Option<OffSeamPieces>> {
     if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
         return Ok(None);
     }
-    if short_seam_piece_faces(k, b, picked, sizes)?.is_empty() {
+    if short_seam_piece_faces(k, b, picked, sizes, length)?.is_empty() {
         return Ok(None);
     }
     // a copy's ids are its own: the picks are mapped through the copy
@@ -7476,7 +7557,7 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[]) {
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[], length) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -9957,6 +10038,37 @@ fn chamfer_sides_once(
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
+    let sized = (distance, second, size);
+    let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
+    let reaches = vec![size.right_wedge_reach(); edges.len()];
+    let refused = match run(PieceLength::Short) {
+        // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
+        Err(
+            e @ Error::TooLarge {
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            },
+        ) if split_by_seams(body, order, edges, &reaches)? => e,
+        made => return made,
+    };
+    match run(PieceLength::AnyConcave) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e) => Err(larger_fit(refused, e)),
+        made => made,
+    }
+}
+
+/// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams
+/// that split the chain.
+fn chamfer_sides_session(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    (distance, second, size): (f64, ChamferSecond, ChamferSize),
+    contract: Contract,
+    length: PieceLength,
+) -> Result<()> {
     ConcaveTrim::run_or_retry(|trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
@@ -9985,7 +10097,14 @@ fn chamfer_sides_once(
             // pieces chamfered along different sides stay apart: joined, one edge runs along one
             // face
             let off = if across.iter().all(Option::is_some) {
-                chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
+                chain_off_short_seam_pieces(
+                    k,
+                    b,
+                    &picked,
+                    std::slice::from_ref(&reach),
+                    &faces,
+                    length,
+                )
             } else {
                 Ok(None)
             };
