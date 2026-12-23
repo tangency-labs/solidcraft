@@ -2251,6 +2251,11 @@ fn draws_instanced_edges(app: &SolveApp) -> bool {
     matches!(app.ui.visual_style, 0 | 3 | 4)
 }
 
+/// The face shader draws silhouettes even when each placement draws its own faint tangents.
+fn draws_silhouettes(app: &SolveApp) -> bool {
+    matches!(app.ui.visual_style, 0 | 3 | 4 | 5)
+}
+
 /// Which lines a shaded body draws. The choice follows the edge buffers through
 /// background preparation, caching and highlighting. Picking always sees the full mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -13483,7 +13488,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             analysis: analysis_uniform(app),
             analysis_colors: crate::gpu::analysis_colors(&t.analysis),
             access: crate::access::map(app),
-            outline: draws_instanced_edges(app),
+            outline: draws_silhouettes(app),
             ao_radius: ao_radius(app),
             eye: {
                 let e = proj.cam.eye().to_f32();
@@ -26328,6 +26333,17 @@ mod tests {
         dialog_pick(&mut app, &hit, sel);
         assert!(app.highlighted().contains(&Sel::Body { name: body.name.clone() }));
         assert_eq!(build_highlight(&app).merged().tris.len(), expected, "hover must not duplicate the selected body's faces");
+    }
+
+    #[test]
+    fn faint_tangents_keep_silhouettes_without_instanced_edges() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        for (style, (name, _)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            app.ui.visual_style = style as u8;
+            let outlined = !matches!(name, "shaded" | "wireframe");
+            assert_eq!(draws_silhouettes(&app), outlined, "{name}");
+            assert_eq!(draws_instanced_edges(&app), outlined && name != "shaded_with_faint_tangents", "{name}");
+        }
     }
 
     #[test]
