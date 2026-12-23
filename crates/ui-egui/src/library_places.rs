@@ -258,8 +258,10 @@ pub fn command(app: &mut SolveApp, id: &str, v: &Value) -> Result<Value, String>
 }
 
 /// Whether `id` writes a library: its command leaves the libraries it read again in the session.
+/// Listed by name: the other `library.entry.*` commands read the libraries the session holds, and
+/// `library.entry.update` changes only the design.
 pub fn writes(id: &str) -> bool {
-    id == "library.create" || (id.starts_with("library.entry.") && id != "library.entry.list")
+    matches!(id, "library.create" | "library.entry.add" | "library.entry.edit" | "library.entry.copy" | "library.entry.remove")
 }
 
 /// What a library write changes, for the question the Assistant asks before it: the place and the
