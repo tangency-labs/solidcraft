@@ -35181,9 +35181,11 @@ fn two_pin_rims_chamfered_together_match_each_alone() {
     let added = |pins: [f64; 2], at: &[f64]| {
         let body = part(pins);
         let before = volume(&body);
+        // the rim's point at a quarter turn: at `y = 0` the pin's seam runs through it too
+        let side = (big * big - r * r).sqrt();
         let rims: Vec<usize> = at
             .iter()
-            .map(|x| nearest_edge(&body, [x + r, 0.0, big]))
+            .map(|&x| nearest_edge(&body, [x, r, side]))
             .collect();
         blend(&body, Blend::Chamfer, &rims, &[d], &[], Corners::Filled).unwrap();
         let report = body.check(CheckLevel::All).unwrap();
