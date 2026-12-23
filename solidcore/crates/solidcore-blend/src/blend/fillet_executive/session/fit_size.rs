@@ -1437,13 +1437,52 @@ fn splits_one_surface(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<bool> 
     }
 }
 
+/// Whether edge `next`, the only other edge at vertex `at`, runs on from edge `e` there: between
+/// the same two faces, in the same direction. The two are one curve where the faces meet, cut only
+/// where that curve happens to start (the ellipse a plane cuts a cylinder in, #37468).
+///
+/// # Errors
+/// Those of the topology lookups; a cancellation from the tangent test.
+fn continues_between_its_faces(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    next: EdgeId,
+    at: VertexId,
+) -> Result<bool> {
+    let (own, others) = (
+        edge::faces(target, e, None)?,
+        edge::faces(target, next, None)?,
+    );
+    let (&[f, g], &[_, _]) = (own.as_slice(), others.as_slice()) else {
+        return Ok(false);
+    };
+    if !(others.contains(&f) && others.contains(&g)) {
+        return Ok(false);
+    }
+    // (a tangent that cannot be read shows no continuation: the edge ends there, as before)
+    match crate::blend::fillet_corner::p1::test_g1_continuity(
+        k,
+        target,
+        Some(at),
+        Some(e),
+        Some(next),
+        crate::geom::tol::ANG_TOL_DEG,
+    ) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+        Ok((smooth, _)) => Ok(smooth),
+    }
+}
+
 /// The pieces of edge `e`'s curve from `e` on past its end `at`, `e` first, and the vertex the
 /// last one ends at: at a vertex whose only other edges are one that splits a surface
 /// ([`splits_one_surface`]) and one other, that other edge is `e`'s own curve run on, split only
-/// by the surface's parameterisation.
+/// by the surface's parameterisation. So is the only other edge there, where it runs on between
+/// `e`'s faces ([`continues_between_its_faces`]).
 ///
 /// # Errors
-/// Those of the topology lookups and the seam test.
+/// Those of the topology lookups, the seam test and the tangent test.
 fn run_across_splits(
     k: &Kernel,
     target: &mut Brep,
@@ -1456,15 +1495,16 @@ fn run_across_splits(
         let last = pieces.last().copied().unwrap_or(e);
         let mut others = crate::topology::vertex::edges(target, at, None)?;
         others.retain(|&x| x != last);
-        let &[a, b] = others.as_slice() else {
-            break;
-        };
-        let next = match (
-            splits_one_surface(k, target, a)?,
-            splits_one_surface(k, target, b)?,
-        ) {
-            (true, false) => b,
-            (false, true) => a,
+        let next = match *others.as_slice() {
+            [a] if continues_between_its_faces(k, target, last, a, at)? => a,
+            [a, b] => match (
+                splits_one_surface(k, target, a)?,
+                splits_one_surface(k, target, b)?,
+            ) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => break,
+            },
             _ => break,
         };
         let (start, end) = edge::start_end_vertices(target, next)?;

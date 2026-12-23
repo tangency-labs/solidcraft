@@ -1,0 +1,1 @@
+blend: a chamfer round a slanted rim with a notch in it has its set size (#37468)
