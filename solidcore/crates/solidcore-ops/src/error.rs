@@ -928,7 +928,6 @@ impl Error {
                     resize(*size, kind.measure(), Bound::AtMost, true, None)
                 }
             }
-            Error::StripEdgeLeftSharp { .. } => SOME_SIZE,
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
             Error::TooFar { largest, .. } => at_most(*largest, Distance),
@@ -947,7 +946,8 @@ impl Error {
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
             // names no measure yet
-            Error::WallLeavesNoRoom { .. }
+            Error::StripEdgeLeftSharp { .. }
+            | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
             | Error::DraftCornerRefused {
