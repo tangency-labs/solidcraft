@@ -2247,3 +2247,40 @@ fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
         assert!((v - want).abs() < 0.02, "{d}: {v} vs {want}");
     }
 }
+
+/// #36371: the profile above turned by other angles, its top moved out 1, in 1 and out 0.01. The end
+/// faces hold the axis, so each volume is 25 times the angle times the area under the moved arc, as
+/// above: `15 sqrt(r² - 15²) + r² asin(15 / r)` out, and in, with `a = 0.6 r` and `b = 15 - a`,
+/// `a 0.8 r + r² asin(0.6) + 2 b (0.8 r - 3/8 b)`, for `r = 25 + d`.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
+    for d in [1.0_f64, -1.0, 0.01] {
+        let r = 25.0 + d;
+        let area = if d > 0.0 {
+            15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
+        } else {
+            let (a, b) = (0.6 * r, 15.0 - 0.6 * r);
+            a * 0.8 * r + r * r * 0.6_f64.det_asin() + 2.0 * b * (0.8 * r - 0.375 * b)
+        };
+        for degrees in [30.0_f64, 155.0, 180.0, 270.0, 360.0] {
+            let angle = degrees.to_radians();
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+            // a point of the top 35.5 from the axis, within the turn
+            let (at, high) = (if degrees < 360.0 { angle / 2.0 } else { PI / 2.0 }, (625.0_f64 - 110.25).sqrt());
+            let top = [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high];
+            run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [top], "distance": d}));
+            s.refresh();
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+            let state = s.model.state();
+            let body = &state.body("Body1").unwrap().body;
+            assert_eq!(body.face_count(), if degrees < 360.0 { 6 } else { 4 }, "{degrees}, {d}");
+            let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * area);
+            assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+        }
+    }
+}

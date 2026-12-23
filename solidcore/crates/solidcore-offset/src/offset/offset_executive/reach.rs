@@ -9633,8 +9633,9 @@ mod tests {
     /// the moved net meets it `|d|` from the edge point, along the whole edge. The root moves
     /// along the edge as fast as the edge point, so a box about the still root was as wide as
     /// that motion; on these doubly curved nets it certified only pieces so short that the edge
-    /// ran past [`MAX_INTERVALS`] and had no bound. With the motion taken out it is bounded in a
-    /// small part of them. The tops: the arc of radius 25 about (25, 0) from (40, 20) to
+    /// ran past [`MAX_INTERVALS`] and had no bound. With the motion taken out, and each
+    /// piece's meeting looked for from its own edge point where the start carried from a distant
+    /// piece leads nowhere, it is bounded in a small part of them. The tops: the arc of radius 25 about (25, 0) from (40, 20) to
     /// (10, 20), whose turn is the horn torus with no label, and a wavy cubic of two spans.
     #[test]
     fn a_revolved_tops_meridian_on_its_end_plane_is_bounded_in_few_pieces() {
@@ -9722,7 +9723,6 @@ mod tests {
                 let by = d.abs();
                 let within = reach >= by - 1e-12 && reach <= 2.0 * by + tolerance;
                 assert!(within, "{name} {d}: {reach}");
-                println!("{name} {d}: {pieces} pieces");
                 assert!(pieces < MAX_INTERVALS / 16, "{name} {d}: {pieces} pieces");
             }
         }
