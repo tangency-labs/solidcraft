@@ -1018,6 +1018,38 @@ impl Surface {
         }
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36787): whether two cones (a cylinder is a cone of
+    /// semi-angle 0) are one wall inside `region`: their axes are one line within `tol_3d` over
+    /// the heights of `region`, and the surfaces stay within `tol_3d` of each other there
+    /// (`revolved_within`, an enclosed bound). The distance from a point of one line to another
+    /// line is convex along the first, so the two end heights bound every height between.
+    ///
+    /// Unlike [`Surface::same_analytic_surface`], two cylinders that touch along a line from
+    /// outside, or one inside the other, are never one wall here, however thin `region` is:
+    /// their axes stand apart. `false` for any other pair of surfaces.
+    #[must_use]
+    pub fn is_one_wall_inside(&self, other: &Self, tol_3d: f64, region: &Extent3d) -> bool {
+        let (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) = (self.kind(), other.kind()) else {
+            return false;
+        };
+        if !region.is_defined() || region.has_negative_volume() {
+            return false;
+        }
+        let tol = tol_3d.abs();
+        let (a, b) = (Revolved::cone(a), Revolved::cone(b));
+        let Some(axis) = a.axis else { return false };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in region.corners() {
+            let h = (p - a.origin).dot(axis);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        let axes_are_one = [lo, hi]
+            .iter()
+            .all(|&h| b.across(a.origin + axis * h - b.origin).length() <= tol);
+        axes_are_one && revolved_within(a, b, tol, region)
+    }
+
     /// Not upstream: whether `other` is of another kind than this surface among plane, cone
     /// (a cylinder is a cone of semi-angle 0), sphere and torus. Two such surfaces share no
     /// region: where they touch tangentially they part as the square of the distance from
@@ -5598,6 +5630,45 @@ mod tests {
             let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
             assert!(!c.are_coincident);
         }
+    }
+
+    /// #36787: a pocket's round wall that leans 1e-5 rad and the straight wall raised from its
+    /// floor part by 1e-3 over 100 mm, and are one wall over the millimetre both reach. Two
+    /// walls that touch from outside, or that stand apart by more than the tolerance, are not.
+    #[test]
+    fn walls_leaning_by_a_hair_are_one_only_where_both_reach() {
+        use crate::surface::cone::Cone;
+
+        let wall = |centre: Vec3, axis: Vec3| {
+            Surface::from(Cone::new_cylinder_bounded(
+                centre,
+                axis,
+                Vec3::X,
+                2.0,
+                0.0,
+                360.0,
+                100.0,
+                false,
+                false,
+                true,
+            ))
+        };
+        let part = |height: f64| {
+            Extent3d::from_points(Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, height))
+        };
+        let upright = wall(Vec3::ZERO, Vec3::Z);
+        let leaning = wall(Vec3::ZERO, Vec3::new(0.0, 1e-5, 1.0));
+        for (a, b) in [(&upright, &leaning), (&leaning, &upright)] {
+            assert!(a.is_one_wall_inside(b, 2e-5, &part(1.0)));
+            assert!(!a.is_one_wall_inside(b, 2e-5, &part(100.0)));
+        }
+        // the point (2, 0, z) is on both, and near it they part as the square of the distance
+        let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Z);
+        let contact = Extent3d::from_points(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));
+        assert!(!upright.is_one_wall_inside(&outside, 2e-5, &contact));
+        let beside = wall(Vec3::new(1e-4, 0.0, 0.0), Vec3::Z);
+        assert!(!upright.is_one_wall_inside(&beside, 2e-5, &part(1.0)));
+        assert!(!upright.is_one_wall_inside(&leaning, 2e-5, &Extent3d::new()));
     }
 
     #[test]

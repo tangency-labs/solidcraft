@@ -142,6 +142,39 @@ pub fn surface_comparison_extent(
     Ok((tol, region))
 }
 
+/// Not upstream (#36787): whether two faces lie on round walls that are one where the faces
+/// meet: [`Surface::is_one_wall_inside`] over the box both faces reach, within the tolerance
+/// the intersector meets the two faces with. Two walls whose axes lean apart by a hair part
+/// beyond any tolerance far along them, where only one of the faces goes.
+///
+/// # Errors
+///
+/// Those of the face tolerances and bounding boxes.
+pub fn faces_share_one_wall(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    let (Some(a), Some(b)) = (fp2::surface(brep, face)?, fp2::surface(other, other_face)?) else {
+        return Ok(false);
+    };
+    let reach = xsect_tol_3d_from_zones(
+        k,
+        fp2::tolerance(brep, face)?,
+        fp2::tolerance(other, other_face)?,
+    );
+    let (box_a, box_b) = (
+        calculate_bounding_box(k, brep, face, false)?,
+        calculate_bounding_box(k, other, other_face, false)?,
+    );
+    // (disjoint boxes share nothing)
+    Ok(box_a
+        .intersect(&box_b)
+        .is_ok_and(|both| a.is_one_wall_inside(b, reach, &both)))
+}
+
 /// Not upstream: whether the definitions show the surfaces of two faces to be different
 /// surfaces: two different analytic kinds ([`Surface::is_other_analytic_kind`]), two planes
 /// whose faces part by more than their tolerance band ([`planes_part`]), or two quadrics of
@@ -183,7 +216,8 @@ pub fn faces_on_other_surfaces(
         return Ok(false);
     }
     let (tol, region) = surface_comparison_extent(k, brep, face, other, other_face)?;
-    Ok(a.same_analytic_surface(b, tol, &region) == Some(false))
+    Ok(a.same_analytic_surface(b, tol, &region) == Some(false)
+        && !faces_share_one_wall(k, brep, face, other, other_face)?)
 }
 
 /// The most halvings of Bézier pieces while one edge's gap to a plane is enclosed

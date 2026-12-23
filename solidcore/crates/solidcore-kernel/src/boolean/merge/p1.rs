@@ -304,7 +304,10 @@ pub fn faces_coincide(
     // (offset, B-spline, extrusion, revolution), where the sampled check is not exact enough
     // to overrule it (offset against offset reads the faces of the golden case
     // `round_merge_deleted_surface_user_problemShell15_face8_inset` as apart and moves it).
-    Ok(a.same_analytic_surface(b, tol, &region).unwrap_or(true))
+    // Two walls that lean apart by a hair are one where both faces reach (#36787), as the
+    // intersector paired them.
+    Ok(a.same_analytic_surface(b, tol, &region).unwrap_or(true)
+        || crate::query::face::p1::faces_share_one_wall(k, brep, face, other, other_face)?)
 }
 
 /// Classify an other-operand face use into a primary region. A single primary

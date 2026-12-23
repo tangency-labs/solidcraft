@@ -1,0 +1,54 @@
+{
+  "area": "booleans",
+  "case": "36787-raise-floor-of-two-holes-leaning-apart",
+  "sources": [
+    "tangency-labs/solidcraft#36787"
+  ],
+  "what": "a 30 x 30 x 9 plate with a pocket 1 deep made of two holes of radius 2, centres 2 apart, whose axes lean 1.5e-5 rad to opposite sides; the pocket's floor is extruded 10 up and joined",
+  "calls": [
+    {
+      "op": "boolean_tagged",
+      "inputs": [
+        "b16",
+        "b20"
+      ],
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "bodies": {
+    "b16": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b20": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "36787-raise-floor-of-two-holes-leaning-apart.bodies.json.gz",
+  "params": {},
+  "result": [
+    {
+      "body": "Base",
+      "made": "b99"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "faces": 9,
+    "volume_mm3": 8281.97336190855,
+    "source": "analytic",
+    "method": "the union of two circles r = 2 at a distance 2: 2*pi*4 - (2*4*acos(1/2) - 1*sqrt(16 - 4)) = 8 pi - (8 pi/3 - 2 sqrt 3) = 20.21926; V = 30*30*9 + 9*20.21926 = 8281.9734. Faces: 6 of the plate, 2 walls and 1 top = 9",
+    "sources": [
+      "tangency-labs/solidcraft#36787"
+    ],
+    "what": "a 30 x 30 x 9 plate with a pocket 1 deep made of two holes of radius 2, centres 2 apart, whose axes lean 1.5e-5 rad to opposite sides; the pocket's floor is extruded 10 up and joined"
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

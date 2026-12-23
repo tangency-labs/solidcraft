@@ -27,7 +27,9 @@
 //! - a coincident pair of the intersection pairs E's other face B (B is not F) with T on
 //!   the same sides, and has a curve whose interval on B is E whole and whose interval on T
 //!   is classified as the run's middle on T (so that pair imprints the same edge on T);
-//! - B and T are the same analytic surface over E's box;
+//! - B and T are the same analytic surface over E's box, or round walls whose axes lean apart
+//!   by a hair and that are one there within the reach of the two faces' tolerances, which
+//!   made them a coincident pair (#36787);
 //! - every end of the run classified on T to an edge or vertex G of T is also an end of an
 //!   interval of that coincident pair classified to G on T and to E or one of its vertices
 //!   on B, at the same point within the larger zone tolerance of G and E (the copy of G that
@@ -45,6 +47,7 @@
 
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::kernel::Kernel;
@@ -273,7 +276,16 @@ fn copied_by_coincident_pair<O: ClassObject>(
         let Some(b_surface) = face::p2::surface(bb, bf)? else {
             continue;
         };
-        if b_surface.same_analytic_surface(t_surface, tol, &region) != Some(true) {
+        // (two walls whose axes lean apart by a hair are a pair within the reach of the two
+        // faces' tolerances, the tolerance that made them coincident: #36787)
+        let reach = xsect_tol_3d_from_zones(
+            k,
+            face::p2::tolerance(bb, bf)?,
+            face::p2::tolerance(tb, tf)?,
+        );
+        if b_surface.same_analytic_surface(t_surface, tol, &region) != Some(true)
+            && !b_surface.is_one_wall_inside(t_surface, reach, &region)
+        {
             continue;
         }
         if pair.keeps_ends(k, g, ends, run_cc, ll, on_t)? {
