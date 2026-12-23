@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
@@ -888,21 +888,23 @@ fn problems_now(s: &Session) -> RowProblems {
 }
 
 /// The designs a configuration row's last build answers for, with the cells it was built from:
-/// the design it was built on, and the ones switching rows or saving made of it since.
+/// the design it was built on, and the ones switching rows or saving made of it since. Held
+/// weakly: a design counts while the session or its history still holds it, so a check keeps
+/// no design alive.
 #[derive(Clone)]
 pub(crate) struct RowCheck {
     cells: Vec<String>,
-    designs: Vec<Arc<Document>>,
+    designs: Vec<Weak<Document>>,
 }
 
-/// How many designs one row's check keeps: enough to undo a few switches.
-const CHECKED_DESIGNS: usize = 4;
+/// How many designs one row's check keeps, the newest: each may be compared with the design.
+const CHECKED_DESIGNS: usize = 32;
 
 impl RowCheck {
     pub(crate) fn hash_into(&self, hasher: &mut impl Hasher) {
         self.cells.hash(hasher);
         for design in &self.designs {
-            Arc::as_ptr(design).hash(hasher);
+            design.as_ptr().hash(hasher);
         }
     }
 }
@@ -926,8 +928,8 @@ fn builds_rows_alike(then: &Arc<Document>, now: &Arc<Document>) -> bool {
 impl Session {
     /// A design just opened: nothing has changed it, so no row is marked until something does.
     pub(crate) fn assume_rows_checked(&mut self) {
-        let design = &self.doc;
-        self.row_checks = design.configs.rows.iter().map(|r| (r.id, RowCheck { cells: r.cells.clone(), designs: vec![design.clone()] })).collect();
+        let design = Arc::downgrade(&self.doc);
+        self.row_checks = self.doc.configs.rows.iter().map(|r| (r.id, RowCheck { cells: r.cells.clone(), designs: vec![design.clone()] })).collect();
     }
 
     /// The rows not built since the design or their cells last changed. The active row is built
@@ -937,12 +939,12 @@ impl Session {
         let active = table.active_row().map(|r| r.id).filter(|_| self.doc.configuration_matches());
         // Rows mostly share a design: compare each once.
         let mut compared: Vec<(*const Document, bool)> = Vec::new();
-        let mut alike = |then: &Arc<Document>| {
-            let key = Arc::as_ptr(then);
+        let mut alike = |then: &Weak<Document>| {
+            let key = then.as_ptr();
             if let Some((_, same)) = compared.iter().find(|(at, _)| *at == key) {
                 return *same;
             }
-            let same = builds_rows_alike(then, &self.doc);
+            let same = then.upgrade().is_some_and(|then| builds_rows_alike(&then, &self.doc));
             compared.push((key, same));
             same
         };
@@ -950,7 +952,7 @@ impl Session {
             .rows
             .iter()
             .filter(|r| Some(r.id) != active)
-            .filter(|r| !self.row_checks.get(&r.id).is_some_and(|check| check.cells == r.cells && check.designs.iter().any(&mut alike)))
+            .filter(|r| !self.row_checks.get(&r.id).is_some_and(|check| check.cells == r.cells && check.designs.iter().rev().any(&mut alike)))
             .map(|r| r.id)
             .collect()
     }
@@ -963,12 +965,16 @@ impl Session {
             check.cells.clone_from(&row.cells);
             check.designs.clear();
         }
-        if !check.designs.iter().any(|design| builds_rows_alike(design, &self.doc)) {
-            check.designs.push(self.doc.clone());
-            if check.designs.len() > CHECKED_DESIGNS {
-                check.designs.remove(0);
-            }
-        }
+        let now = Arc::as_ptr(&self.doc);
+        check.designs.retain(|design| design.as_ptr() != now);
+        check.designs.push(Arc::downgrade(&self.doc));
+        // Designs gone from the history can't come back, nor can a row none is left for.
+        self.row_checks.retain(|_, check| {
+            check.designs.retain(|design| design.strong_count() > 0);
+            let excess = check.designs.len().saturating_sub(CHECKED_DESIGNS);
+            check.designs.drain(..excess);
+            !check.designs.is_empty()
+        });
     }
 
     /// Run `change`, which leaves every row building as it did (a switch of rows, a save): the
@@ -1034,7 +1040,12 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.activate";
     let short = reply_kind(p, cmd)? == RowReplyKind::Short;
     let before = short.then(|| s.model.state());
-    let out = activation(s, p, failures_asked(p))?;
+    let mut out = s.keeping_row_checks(true, |s| activation(s, p, failures_asked(p)))?;
+    // The reply's table was made before the other rows' checks were carried over.
+    let unchecked = s.unchecked_rows();
+    for row in &mut out.table.rows {
+        row.unchecked = unchecked.contains(&row.id);
+    }
     let Some(before) = before else {
         return to_reply(cmd, out);
     };
@@ -2463,6 +2474,65 @@ mod tests {
         assert_eq!(unchecked(&mut opened), Vec::<String>::new());
         run(&mut opened, "solid.fillet", json!({"body": "tab", "edges": [[35, 0, 10]], "radius": 1}));
         assert_eq!(unchecked(&mut opened), ["Default", "without-tab", "new"]);
+    }
+
+    /// Undo goes back past any few switches to designs the rows were checked on (#37784).
+    #[test]
+    fn rows_stay_checked_after_undoing_many_switches() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["width"]}));
+        let rows: Vec<String> = (11..17).map(|w| format!("w{w}")).collect();
+        for (row, w) in rows.iter().zip(11..17) {
+            run(&mut s, "config.row", json!({"name": row, "values": {"width": format!("{w} mm")}}));
+        }
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "config.rebuild_all", json!({}));
+        for row in &rows {
+            run(&mut s, "config.activate", json!({"row": row}));
+        }
+        for row in &rows {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(unchecked(&mut s), Vec::<String>::new(), "{row}");
+        }
+    }
+
+    /// The reply to a switch says what the table then says (#37784).
+    #[test]
+    fn a_switch_replies_with_the_checks_it_carried_over() {
+        let mut s = two_boxes();
+        let reply = run(&mut s, "config.activate", json!({"row": "without-tab"}));
+        let rows = reply["rows"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 3, "{reply}");
+        assert!(rows.iter().all(|r| r["unchecked"] != true), "{reply}");
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+    }
+
+    /// A cancelled command checks no row (#37784).
+    #[test]
+    fn a_cancelled_rebuild_leaves_rows_unchecked() {
+        let mut s = two_boxes();
+        run(&mut s, "config.row", json!({"name": "new"}));
+        let commands = [("config.rebuild_all", json!({})), ("config.preview", json!({"row": "new"})), ("config.activate", json!({"row": "new"}))];
+        for (command, params) in commands {
+            let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+            progress.cancel();
+            let out = solidcraft_doc::progress::watch(progress, || s.execute(command, &params));
+            assert!(matches!(out, Err(crate::EngineError::Cancelled(_))), "{command}: {out:?}");
+            assert_eq!(unchecked(&mut s), ["new"], "{command}");
+        }
+    }
+
+    /// Designs the history no longer holds are dropped from the checks, and with them the entries
+    /// of rows that are gone (#37784).
+    #[test]
+    fn checks_of_designs_that_are_gone_are_dropped() {
+        let mut s = two_boxes();
+        let gone = super::RowCheck { cells: Vec::new(), designs: vec![std::sync::Weak::new()] };
+        s.row_checks.insert(u64::MAX, gone);
+        run(&mut s, "config.preview", json!({"row": "without-tab"}));
+        assert!(!s.row_checks.contains_key(&u64::MAX));
+        assert_eq!(s.row_checks.len(), 3);
     }
 
     /// A row put on a copy of the session ([`super::put_row`]) is what activating it makes: a row that

@@ -5990,7 +5990,14 @@ impl Session {
         let switches = spec.id == "config.activate";
         let keeps = switches || matches!(spec.id, "file.save" | "file.save_as");
         let run = |session: &mut Self| session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params));
-        if keeps { self.keeping_row_checks(switches, run) } else { run(self) }
+        // A command refused or cancelled applies nothing: not what it found in rows either.
+        let found = (self.row_checks.clone(), self.row_failures.clone());
+        let replacements = self.replacements;
+        let out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
+        if out.is_err() && self.replacements == replacements {
+            (self.row_checks, self.row_failures) = found;
+        }
+        out
     }
 
     fn execute_registered_inner(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
