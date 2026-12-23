@@ -15373,6 +15373,112 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
     assert_eq!(actions.last().unwrap().1.value, Some(UiValue::Text("b".into())), "the next edit starts from the newer empty draft");
 }
 
+/// A number keeps its own newest value while the plugin still works on an older one (#33497): the
+/// next step or digit goes on from what the field shows. Leaving the field shows the plugin's value.
+#[test]
+fn plugin_panels_number_draft_steps_and_types_on_while_an_older_ack_is_pending() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/settings".into(),
+            fields: vec![Field {
+                key: "depth".into(),
+                label: "Depth".into(),
+                kind: FieldKind::Length,
+                choices: Vec::new(),
+                on_change: Some("set-depth".into()),
+            }],
+        }),
+    }];
+    enum Step {
+        Key(egui::Key),
+        Type(&'static str),
+        /// The plugin sets the value it was sent in this edit (from 0).
+        Echo(usize),
+        /// The plugin sets a value of its own (mm).
+        Answer(f64),
+        Units(&'static str),
+    }
+    use Step::*;
+    // Edits from 25.4 mm; returns the lengths sent (mm) and the field's text once it is left.
+    let mut edit = |steps: &[Step]| {
+        let mut answer = |mm: f64| {
+            panel.data.set_data(&[Datum { path: "/settings/depth".into(), value: UiValue::Number(mm) }]).unwrap();
+            panel.data.merge_frame();
+            panel.clone()
+        };
+        let mut panel = answer(25.4);
+        let mut units = "in";
+        let ctx = crate::fonts::test_context();
+        let mut sent: Vec<f64> = Vec::new();
+        let mut frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, units: &str, events| {
+            let mut actions = Vec::new();
+            let output = crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, panel, 0, &mut actions, units, 0)
+            });
+            sent.extend(actions.iter().map(|(_, event)| match event.value {
+                Some(UiValue::Number(value)) => value,
+                _ => panic!("a number field sends numbers"),
+            }));
+            (output, sent.clone())
+        };
+        frame(&panel, units, Vec::new());
+        let at = crate::scenario::rect_of("dialog:widget:Depth").unwrap().center();
+        frame(&panel, units, crate::test_support::pointer(at, true));
+        frame(&panel, units, crate::test_support::pointer(at, false));
+        let mut so_far = frame(&panel, units, Vec::new()).1;
+        assert!(ctx.memory(|memory| memory.focused().is_some()), "the click puts the keyboard in the field");
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        for step in steps {
+            let events = match step {
+                Key(name) => vec![key(*name)],
+                Type(text) => vec![egui::Event::Text((*text).into())],
+                Echo(index) => {
+                    panel = answer(so_far[*index]);
+                    Vec::new()
+                }
+                Answer(mm) => {
+                    panel = answer(*mm);
+                    Vec::new()
+                }
+                Units(next) => {
+                    units = next;
+                    Vec::new()
+                }
+            };
+            so_far = frame(&panel, units, events).1;
+        }
+        frame(&panel, units, vec![key(egui::Key::Enter)]);
+        for _ in 0..3 {
+            frame(&panel, units, Vec::new());
+        }
+        let (output, sent) = frame(&panel, units, Vec::new());
+        assert!(ctx.memory(|memory| memory.focused().is_none()), "Enter leaves the field");
+        let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+        (sent, shown)
+    };
+    let inches = |sent: Vec<f64>| sent.into_iter().map(|mm| (mm / 25.4 * 1e6).round() / 1e6).collect::<Vec<_>>();
+    let (up, down) = (|| Key(egui::Key::ArrowUp), || Key(egui::Key::ArrowDown));
+    assert_eq!(inches(edit(&[up(), up(), up()]).0), [1.1, 1.2, 1.3], "steps add up while nothing is answered");
+    assert_eq!(inches(edit(&[up(), Echo(0), up(), up()]).0), [1.1, 1.2, 1.3], "and after the first answer");
+    assert_eq!(
+        inches(edit(&[up(), up(), down(), Echo(0), Echo(1), down()]).0),
+        [1.1, 1.2, 1.1, 1.0],
+        "an older answer equal to the newest edit does not end its wait"
+    );
+    let typed = [0.0, 0.3, 0.305];
+    assert_eq!(inches(edit(&[Type("0"), Type("."), Type("3"), Type("0"), Type("5")]).0), typed, "typing goes on from the typed text");
+    assert_eq!(inches(edit(&[Type("0"), Type("."), Type("3"), Echo(1), Type("0"), Type("5")]).0), typed, "and after each answer");
+    let (sent, shown) = edit(&[Type("9"), Answer(127.0), Type("9")]);
+    assert_eq!(inches(sent), [9.0, 99.0]);
+    assert!(shown.iter().any(|text| text.starts_with('5')), "a field left shows the value the plugin set: {shown:?}");
+    let sent = edit(&[Type("2"), Units("mm"), up()]).0;
+    assert!((sent[1] - 25.5).abs() < 1e-9, "in another unit the next step starts from the panel's 25.4 mm: {sent:?}");
+    let sent = edit(&[Type("2"), Units("mm"), Units("in"), up()]).0;
+    assert_eq!(inches(sent), [2.0, 1.1], "and back in inches, from the panel's 1 in, not the 2 typed before");
+}
+
 #[test]
 fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
     use solidcraft_engine::plugin::ui::*;
@@ -15578,6 +15684,93 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     h.frames(2);
     assert_eq!(super::preferences::preferences_value(&h.app).unwrap(), current);
     assert!(super::preferences::preferences_enabled(&h.app));
+}
+
+/// A saved layout that waits to be restored, as one that found too little room does (#32618):
+/// every layout change is refused until Reset Layout.
+fn hold_a_pending_restore(h: &mut crate::scenario::Harness) {
+    let runtime = h.app.panel_runtime.as_mut().unwrap();
+    let waiting = runtime.preference_record().unwrap();
+    runtime.preferences.as_mut().unwrap().pending = Some(waiting);
+}
+
+/// #31020: the Assistant button refused while a saved layout waits. The status line names the
+/// Assistant and the Reset Layout command in the interface language, not the error's JSON.
+#[test]
+fn assistant_refusal_names_the_panel_and_reset_layout_in_the_app_language() {
+    let mut h = production_content_harness(false, true);
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    assert!(!h.app.agent_chat.open);
+
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "ja".into();
+    crate::agent_chat::toggle(&mut h.app);
+
+    assert!(!h.app.agent_chat.open);
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("ui.assistant")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains("detail") && !message.contains("rule") && !message.contains('{'), "{message}");
+}
+
+/// #31020: the workspace menu's Apply Layout fails. The command still answers with the structured
+/// error a script reads; the status line says the command and the rule in the interface language.
+#[test]
+fn workspace_menu_reports_the_localized_layout_failure_and_preserves_the_command_reply() {
+    let mut h = production_content_harness(false, false);
+    h.app.preferences.language = "fr".into();
+    let params = serde_json::json!({"name":"Absent"});
+    let err = h.app.run("layout.apply", params.clone()).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    crate::workspace::run_option(&mut h.app, "layout.apply", params);
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.layout.apply")), "{message}");
+    assert!(message.contains(h.app.tr_by_id(rule_key(reason.rule))), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a panel command started by its key or from the command search (`start`) reports its
+/// refusal as the menus do, and the command itself still answers with the structured error.
+#[test]
+fn started_panel_command_reports_its_refusal_in_the_app_language() {
+    let mut h = production_content_harness(false, false);
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "fr".into();
+    let err = h.app.run("panel.focus.next", serde_json::json!({})).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    assert_eq!(reason.rule, Rule::Availability);
+    h.app.status = None;
+    h.app.start("panel.focus.next");
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.panel.focus.next")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a place refused to History names the panel and offers Reset Layout, since the panel
+/// stays out of reach. A panel command refused a place says only that: the layout is as it was.
+/// The error of any other command is never read as a layout error.
+#[test]
+fn history_placement_error_names_the_panel_and_the_way_to_restore_the_layout() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("fr");
+    let refusal = commands::error_text(error(Rule::Placement, "remembered zone forbidden"));
+    let reset = solidcraft_ui_text::tr_by_id("cmd.layout.reset");
+    let message = crate::friendly_error("view.history_layout", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("ui.history_title")), "{message}");
+    assert!(message.contains(reset), "{message}");
+    assert!(!message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("panel.move", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("cmd.panel.move")), "{message}");
+    assert!(message.contains(solidcraft_ui_text::tr_by_id(rule_key(Rule::Placement))), "{message}");
+    assert!(!message.contains(reset) && !message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("solid.box", &refusal);
+    assert!(message.contains("remembered zone forbidden"), "{message}");
 }
 
 /// #31020: the Assistant was closed while it shared a tab group with History. History then moved

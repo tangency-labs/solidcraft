@@ -857,7 +857,7 @@ pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(soli
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg]) -> Result<Body> {
+pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
     refused("loft along centerline")
 }
 
@@ -1477,6 +1477,7 @@ pub fn loft_sheet_square_ends(
     _faced: bool,
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
+    _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -1552,6 +1553,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
+/// [`shell`], with each place where it left the wall thicker than asked.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
     refused("shell")
 }
 
@@ -1961,7 +1970,13 @@ pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sheet_space_with_rails_joined(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _homogeneous_spacing: bool,
+) -> Result<Body> {
     refused("loft sheet space with rails joined")
 }
 
@@ -1974,6 +1989,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     _joins: &[Vec<bool>],
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
+    _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails legacy sides")
 }
@@ -2419,6 +2435,30 @@ pub fn half_planes_about(_origin: Vec3, _axis: Vec3, _plane: &Plane) -> Result<[
     refused("the half planes about an axis")
 }
 
+/// A sewn body with the faces that run on past a seam's ends set apart, as the solidcore build
+/// names it; the stub build makes none.
+#[derive(Clone, Debug)]
+pub struct SeamEndsSetApart {
+    /// The pieces along the seams.
+    pub kept: Body,
+}
+
+/// A sewn body's faces that run on past a seam's ends split there and set apart.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn seam_ends_set_apart(_sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
+    refused("setting a seam's ends apart")
+}
+
+/// What [`seam_ends_set_apart`] kept, blended, sewn back to the pieces set aside.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn seam_ends_rejoined(_apart: &SeamEndsSetApart, _blended: &Body) -> Result<Body> {
+    refused("rejoining a seam's ends")
+}
+
 /// Whether two surface bodies sewn into `sewn` were sewn along whole edges.
 ///
 /// # Errors
@@ -2431,7 +2471,7 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
     refused("the faces a seam crosses")
 }
 
@@ -2450,4 +2490,9 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every blend.
+pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
