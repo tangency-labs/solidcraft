@@ -640,8 +640,9 @@ fn freecad_spin(app: &mut SolveApp, ui: &egui::Ui, turning: bool, delta: egui::V
     if turning && delta != egui::Vec2::ZERO {
         // Ignore small movements on release and cap the speed of a fast flick.
         let at = app.viewport.nav_pointer.filter(|p| p.is_finite());
-        app.viewport.freecad_throw = at.filter(|_| velocity.is_finite() && velocity.length() > 40.0).map(|at| OrbitThrow {
-            velocity: velocity.normalized() * velocity.length().min(900.0),
+        let speed = velocity.length();
+        app.viewport.freecad_throw = at.filter(|_| speed.is_finite() && speed > 40.0).map(|at| OrbitThrow {
+            velocity: if speed > 900.0 { velocity * (900.0 / speed) } else { velocity },
             at,
             time,
             free: mouse_free_orbit(app),
