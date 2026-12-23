@@ -113,7 +113,7 @@ fn ways(points: &[Vec3], rails: &[SlideRail]) -> Result<Vec<Way>> {
             .ok_or_else(|| bad("invalid sliding point"))
     };
     let mut listed = BTreeSet::new();
-    let mut ways = Vec::with_capacity(rails.len());
+    let mut ways = Vec::new();
     for rail in rails {
         if !listed.insert(rail.point) {
             return Err(bad("give each point to slide once, and at least one"));
@@ -196,7 +196,7 @@ pub fn slide_points(
             }
         }
     }
-    let mut moved = Vec::with_capacity(ways.len());
+    let mut moved = Vec::new();
     for (rail, way) in rails.iter().zip(&ways) {
         let along = match amount {
             SlideAmount::Fraction(fraction) => fraction * way.length,
