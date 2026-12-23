@@ -465,6 +465,25 @@ fn a_shell_of_a_wall_with_very_close_breaks_builds() {
     assert!((got - 2_794.751_476).abs() < 1e-5, "shell volume {got}");
 }
 
+/// #24206: a 40 × 20 × 10 block with one quadratic spline wall whose two double breaks are
+/// 1.67e-9 apart, just before its end: closer than the knot clean-up can spread them.
+///
+/// The block is 40 × 20 × 10 = 8000 mm³. The wall bulges from y = 20 as the quadratic with
+/// points (40, 20), (22, 26), (0, 20), whose height is 3 mm at its middle; the area under a
+/// parabola's arc over its 40 mm chord is 2/3 × 40 × 3 = 80 mm², times 10 = 800 mm³.
+#[test]
+fn a_wall_with_close_breaks_before_its_end_imports() {
+    let step = include_str!("../src/tests/fixtures/shell-close-knot-quadratic-wall.step");
+    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "wall.step").expect("the STEP reads");
+    let mut doc = solidcraft_doc::Document::new("Close breaks at the end");
+    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
+    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
+    let s = crate::session_new(doc);
+    sound(&s);
+    let solid = volume(&s);
+    assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
+}
+
 /// A cylinder cut through the wall of a closed shell into its void (#20766).
 /// SMLib boolean difference creates cellular decomposition in void space outside
 /// the solid; the export must omit void-void partition faces rather than failing.
