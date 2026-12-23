@@ -28,14 +28,14 @@
 use std::f64::consts::PI;
 
 use solidcore::blend::fillet_executive::api::fillet_edges;
-use solidcore::boolean::api_brep::boolean_union;
+use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, face_area, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore::query::api_queries::brep_is_manifold_solid;
 use solidcore::surface::plane::Plane;
 use solidcore::topology::api_files::read_brep_from_file;
@@ -835,4 +835,165 @@ fn a_bottom_moved_in_with_one_touching_pins_side_parts_the_pins() {
     assert_eq!(loops, 3, "the moved bottom's loops");
     let got = volume(&k, &mut b);
     assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// The area of the disc of radius `r` about the origin that has y < `f`: the disc less the
+/// circle's segment past the chord at `f`.
+fn disc_behind(r: f64, f: f64) -> f64 {
+    if f >= r {
+        return PI * r * r;
+    }
+    r * r * (PI - det::acos(f / r)) + f * (r * r - f * f).sqrt()
+}
+
+/// The integral of `area` from `lo` to `hi`, by Simpson's rule in `t` with
+/// `z = lo + (hi - lo) (1 - cos t) / 2`, which takes a square root's end smoothly.
+fn swept_area(lo: f64, hi: f64, area: impl Fn(f64) -> f64) -> f64 {
+    let n = 2000_u32;
+    let step = PI / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) * step;
+            let z = lo + (hi - lo) * (1.0 - det::cos(t)) / 2.0;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            weight * area(z) * det::sin(t)
+        })
+        .sum();
+    sum * step / 3.0 * (hi - lo) / 2.0
+}
+
+/// A cone of radius 25 to 10, 50 high, less the boxes `cuts` (corner and size).
+fn cut_cone(k: &mut Kernel, cuts: &[[f64; 6]]) -> Brep {
+    let mut b = create_cone(k, Point3::new(0.0, 0.0, 0.0), 25.0, 10.0, 50.0).unwrap();
+    for &[x, y, z, l, w, h] in cuts {
+        let tool = create_box(k, Point3::new(x, y, z), l, w, h).unwrap();
+        b = boolean_difference(k, b, tool).unwrap();
+    }
+    b
+}
+
+/// The plane face of `b` at height `z` moved by `d`: the volume and the number of faces.
+fn plane_moved(k: &mut Kernel, b: &mut Brep, z: f64, d: f64) -> (f64, usize) {
+    let f = top_at(b, z);
+    let mut ex = OffsetFacesExecutive::new();
+    let done = ex.offset_faces(k, b, &[f], d);
+    assert!(done.is_ok(), "by {d}: {done:?}: {}", ex.reason());
+    assert!(brep_is_manifold_solid(b).unwrap(), "by {d}");
+    (volume(k, b), b.face_list().len())
+}
+
+/// tangency-labs/solidcraft#38156: the cone of [`cut_cone`] with a flat at y = f, x = f or
+/// x = -f (the seam lies at +x), its top moved up by d. The radius at z is 25 - 0.3 z, so the
+/// top leaves the flat at z = (25 - f) / 0.3 and the flat ends there in a tip. The part is the
+/// cone 50 + d high cut by the same box: the disc behind the flat, over the height. Past the tip
+/// it has four faces: the cone, the top, the bottom and the flat. (Short of it the move is the
+/// local operation's, which keeps the cone in two faces at its seam.)
+#[test]
+fn a_cones_top_moved_past_a_flat_leaves_the_flat_in_a_tip() {
+    for (f, d) in [
+        (8.0, 5.0),
+        (8.0, 12.0),
+        (8.0, 16.0),
+        (8.0, 20.0),
+        (6.64, 12.0),
+        (5.0, 20.0),
+    ] {
+        let tip: f64 = (25.0 - f) / 0.3;
+        let end = 50.0 + d;
+        let area = |z: f64| disc_behind(25.0 - 0.3 * z, f);
+        let want = swept_area(0.0, tip.min(end), area) + swept_area(tip.min(end), end, area);
+        for (side, cut) in [
+            ("y", [-40.0, f, -5.0, 80.0, 80.0, 80.0]),
+            ("-x", [-80.0 - f, -40.0, -5.0, 80.0, 80.0, 80.0]),
+            ("x", [f, -40.0, -5.0, 80.0, 80.0, 80.0]),
+        ] {
+            // (a top that still reaches the flat beside the seam is another case)
+            if side == "x" && tip > end {
+                continue;
+            }
+            let mut k = Kernel::default();
+            let mut b = cut_cone(&mut k, &[cut]);
+            let (got, faces) = plane_moved(&mut k, &mut b, 50.0, d);
+            assert!(
+                near(got, want, 1e-8),
+                "{side} {f} by {d}: {got}, want {want}"
+            );
+            if tip < end {
+                assert_eq!(faces, 4, "{side} {f} by {d}");
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#38156, the parts beside it, each top moved from 50 to 66:
+/// - a flat that starts at z = 20 on a shelf: the whole disc up to 20, then as above;
+/// - two flats, at y = 8 and y = -8: twice the disc behind one, less the whole disc;
+/// - a hole of radius 2 down the axis: as above less 4 pi 66.
+#[test]
+fn a_cones_top_moved_past_a_shelf_two_flats_or_beside_a_hole() {
+    let radius = |z: f64| 25.0 - 0.3 * z;
+    let tip = 17.0 / 0.3;
+    let whole = |z: f64| PI * radius(z) * radius(z);
+    let one = |z: f64| disc_behind(radius(z), 8.0);
+    let two = |z: f64| 2.0 * one(z) - whole(z);
+    let flat = [-40.0, 8.0, -5.0, 80.0, 80.0, 80.0];
+
+    let mut k = Kernel::default();
+    let mut b = cut_cone(&mut k, &[[-40.0, 8.0, 20.0, 80.0, 80.0, 80.0]]);
+    let (got, faces) = plane_moved(&mut k, &mut b, 50.0, 16.0);
+    let above = swept_area(tip, 66.0, whole);
+    let want = swept_area(0.0, 20.0, whole) + swept_area(20.0, tip, one) + above;
+    assert!(near(got, want, 1e-8), "a shelf: {got}, want {want}");
+    assert_eq!(faces, 5, "a shelf");
+
+    let mut b = cut_cone(&mut k, &[flat, [-40.0, -88.0, -5.0, 80.0, 80.0, 80.0]]);
+    let (got, _) = plane_moved(&mut k, &mut b, 50.0, 16.0);
+    let want = swept_area(0.0, tip, two) + above;
+    assert!(near(got, want, 1e-8), "two flats: {got}, want {want}");
+
+    let b = cut_cone(&mut k, &[flat]);
+    let drill = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 2.0, 60.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, drill).unwrap();
+    let (got, faces) = plane_moved(&mut k, &mut b, 50.0, 16.0);
+    let want = swept_area(0.0, tip, one) + above - PI * 4.0 * 66.0;
+    assert!(near(got, want, 1e-8), "a hole: {got}, want {want}");
+    assert_eq!(faces, 5, "a hole");
+}
+
+/// tangency-labs/solidcraft#38156, inward: a block of 80 x 80 from z = -20 to 50 with a pocket
+/// of radius 10 at z = 0 to 25 at z = 50, flat at y = 8, its floor sunk by 10. The radius at z
+/// is 10 + 0.3 z, so the floor leaves the flat at z = -2 / 0.3.
+#[test]
+fn a_tapered_pockets_floor_sunk_past_a_flat_leaves_the_flat_in_a_tip() {
+    let mut k = Kernel::default();
+    let block = create_box(&mut k, Point3::new(-40.0, -40.0, -20.0), 80.0, 80.0, 70.0).unwrap();
+    let plug = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 25.0, 50.0).unwrap();
+    let beyond = create_box(&mut k, Point3::new(-40.0, 8.0, -5.0), 80.0, 80.0, 80.0).unwrap();
+    let plug = boolean_difference(&mut k, plug, beyond).unwrap();
+    let mut b = boolean_difference(&mut k, block, plug).unwrap();
+    let (got, faces) = plane_moved(&mut k, &mut b, 0.0, -10.0);
+    let area = |z: f64| disc_behind(10.0 + 0.3 * z, 8.0);
+    let tip = -2.0 / 0.3;
+    let want = 448_000.0 - swept_area(-10.0, tip, area) - swept_area(tip, 50.0, area);
+    assert!(near(got, want, 1e-8), "{got}, want {want}");
+    assert_eq!(faces, 9);
+}
+
+/// tangency-labs/solidcraft#38156: past the cone's own tip (at 25 / 0.3 = 83.33, 33.33 above
+/// the top) there is no top to make, and the refusal names how far the top still reaches the
+/// flat: 17 / 0.3 - 50 = 6.666.
+#[test]
+fn a_cones_top_moved_past_its_tip_is_refused_naming_the_reach_of_its_flat() {
+    let mut k = Kernel::default();
+    let mut b = cut_cone(&mut k, &[[-40.0, 8.0, -5.0, 80.0, 80.0, 80.0]]);
+    let f = top_at(&b, 50.0);
+    let mut ex = OffsetFacesExecutive::new();
+    assert!(ex.offset_faces(&mut k, &mut b, &[f], 40.0).is_err());
+    assert!(ex.reason().contains("after 6.666 mm"), "{}", ex.reason());
 }

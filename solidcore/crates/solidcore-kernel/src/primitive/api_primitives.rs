@@ -17,6 +17,8 @@
 //! | [`create_sphere`]                  | `SmApiCreateSphere`                                   |
 //! | [`create_cylinder`]                | `SmApiCreateCylinder` (`SmBrep*&` overload)           |
 //! | [`create_cylinder_on`]             | (none: `CreateCylinder` on a given frame)             |
+//! | [`create_box_on`]                  | (none: `CreateBox` on a given frame)                  |
+//! | [`create_cone_on`]                 | (none: `CreateCone` on a given frame)                 |
 //! | [`create_cylinder_surface`]        | `SmApiCreateCylinder` (`SmSurface*&` overload)        |
 //! | [`create_cone`]                    | `SmApiCreateCone` (`SmBrep*&` overload)               |
 //! | [`create_cone_surface`]            | `SmApiCreateCone` (`SmSurface*&` overload)            |
@@ -329,6 +331,58 @@ pub fn create_cylinder_on(
     }
     let (mut pc, mut brep) = new_primitive(k)?;
     pc.create_cylinder(k, &mut brep, height, radius, frame)?;
+    // (not upstream: the port's cached topology fields, true for the caller)
+    brep.refresh_cached_topology();
+    Ok(brep)
+}
+
+/// Not upstream: the solid box of `length`, `width` and `height` along the x, y and z axes of
+/// `frame`, its lower left corner at the frame's origin ([`create_box`] with the frame given).
+///
+/// # Errors
+///
+/// As [`create_box`].
+pub fn create_box_on(
+    k: &mut Kernel,
+    frame: &Axis2Placement,
+    length: f64,
+    width: f64,
+    height: f64,
+) -> Result<Brep> {
+    if !is_positive_dim(length) || !is_positive_dim(width) || !is_positive_dim(height) {
+        return Err(SolidError::invalid_input(OP_BOX, "non-positive size"));
+    }
+    let (mut pc, mut brep) = new_primitive(k)?;
+    pc.create_box(k, &mut brep, length, width, height, frame)?;
+    // (not upstream: the port's cached topology fields, true for the caller)
+    brep.refresh_cached_topology();
+    Ok(brep)
+}
+
+/// Not upstream: the solid cone from the base circle of `radius_base` about the origin of
+/// `frame`, in its x-y plane, to the circle of `radius_top` at `height` along its z axis, its
+/// seam at the frame's x axis ([`create_cone`] with the frame given).
+///
+/// # Errors
+///
+/// As [`create_cone`].
+pub fn create_cone_on(
+    k: &mut Kernel,
+    frame: &Axis2Placement,
+    radius_base: f64,
+    radius_top: f64,
+    height: f64,
+) -> Result<Brep> {
+    if !cone_dims_valid(radius_base, radius_top, height) {
+        return Err(SolidError::invalid_input(
+            OP_CONE,
+            "invalid cone dimensions",
+        ));
+    }
+    let (mut pc, mut brep) = new_primitive(k)?;
+    pc.create_cone(k, &mut brep, height, radius_base, radius_top, frame)?;
+    // CreateCone leaves edit mode on, in which face caches ignore the trim loops
+    brep.set_editing_enabled(false);
     // (not upstream: the port's cached topology fields, true for the caller)
     brep.refresh_cached_topology();
     Ok(brep)

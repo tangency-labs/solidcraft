@@ -79,6 +79,12 @@
 //!   again from its floor up past the plane's new place (`holes`). A plain hole is one
 //!   cylinder wall about an axis along the plane's normal and one flat floor. That failing
 //!   too, the first refusal stands.
+//! - **Planes moved past a flat side** (not in the fork, solidcraft#38156): where the edge
+//!   between a moved plane and a flat side ends on a cone at both ends and closes to a point
+//!   on the way (a cone's top raised until its circle no longer reaches a flat in the cone's
+//!   side), the piece of the cone between the plane's old and new places is joined to the body
+//!   or cut from it (`past_flat`): the flat then ends in the tip of its curve on the cone. A
+//!   piece that cannot be made refuses the move, naming how far the face can go.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -182,6 +188,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 
 mod holes;
 pub mod lumps;
+mod past_flat;
 mod pockets;
 
 pub use crate::error::offset::OffsetFacesRefusal;
@@ -260,6 +267,13 @@ const MARK_STANDS: i64 = -4;
 /// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
 /// faces are off.
 const MARK_PICKED: i64 = -5;
+/// Not in the fork (solidcraft#38156): the moved plane where it was, on the body and on the
+/// piece a move past a flat side adds or cuts away (`past_flat`).
+const MARK_NEAR: i64 = -7;
+/// Not in the fork (solidcraft#38156): the moved plane's new place, on that piece.
+const MARK_FAR: i64 = -8;
+/// Not in the fork (solidcraft#38156): a side of that piece.
+const MARK_PIECE: i64 = -9;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -3774,6 +3788,10 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
+        // (not in the fork, solidcraft#38156) a plane moved past where it leaves a flat side
+        if self.move_past_flat(k, b, &moved, distance, tol)? {
+            return Ok(());
+        }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
             return Ok(());

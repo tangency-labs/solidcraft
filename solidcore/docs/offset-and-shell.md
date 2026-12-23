@@ -839,6 +839,19 @@ past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cyl
 an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
 that failing too, the first refusal stands.
 
+**A plane moved past a flat side** (solidcraft#38156). A cone's top raised with a flat down the
+cone's side: the edge between the top and the flat is a chord of the cone, which shortens as the
+cone narrows and closes to a point where the top's circle leaves the flat. Past it the top, the
+flat and the cone have no common point, so the local operation finds no end for the edges at the
+chord's two corners. Where that happens is read from the definitions: the line of the moved plane
+on the flat, put into the cone's equation, has a discriminant quadratic in the distance moved, and
+its first zero is the distance. A longer move is made as the space the plane sweeps: the cone
+between its two places, cut by the planes of its flat sides and drilled by the round holes through
+it, joined to the body moving out and cut from it moving in, the joins on the sides taken out
+(`offset_faces/past_flat.rs`). The flat then ends in the tip of its curve on the cone. A plane that
+leans against the cone's axis, one with a side of another kind, several faces moved together, and a
+move past the cone's own tip are refused, naming that distance.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
 pull moves each control point radially, keeping its parameters. The hinge, the lean and a cone's

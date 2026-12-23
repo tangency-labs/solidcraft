@@ -112,3 +112,44 @@ fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
         }
     }
 }
+
+/// #38156: `offset-cone-top-past-flat-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): a cone of radius 25 to 10, 50 high, cut flat at y = 8, its top moved up by 16. The
+/// radius at z is 25 - 0.3 z, so the top leaves the flat at z = 56.667. 0.69.0 walled the gap off
+/// and saved 42130.656100 with no error.
+///
+/// The part is the cone 66 high cut the same way: the disc behind the chord at 8, of area
+/// `r^2 (pi - acos(8 / r)) + 8 sqrt(r^2 - 64)`, over the height to 56.667 (Simpson's rule, the
+/// height as `h (1 - cos t) / 2` so that the root at the end is smooth), and the frustum of radius
+/// 8 to 5.2 above it, 28 / 3 high. Opened, the design is shown as saved; the rebuild says that it
+/// came out differently, and Undo shows the right part, the flat and the top under their names.
+#[test]
+fn a_cone_top_0_69_0_walled_off_past_a_flat_is_right_when_opened() {
+    let tip = 17.0 / 0.3;
+    let n = 2000_u32;
+    let step = PI / f64::from(n);
+    let cut: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) * step;
+            let r: f64 = (25.0 - 0.15 * tip * (1.0 - t.det_cos())).max(8.0);
+            let area = r * r * (PI - (8.0 / r).det_acos()) + 8.0 * (r * r - 64.0).sqrt();
+            let weight = if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+            weight * area * t.det_sin()
+        })
+        .sum();
+    let right = cut * step / 3.0 * tip / 2.0 + PI * (28.0 / 3.0) / 3.0 * (64.0 + 8.0 * 5.2 + 5.2 * 5.2);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-cone-top-past-flat-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 42_130.656_099_750_88) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), right) < 1e-8, "the rebuild: {} against {right}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let faces = run(&mut s, "model.faces", json!({"body": "A"}))["faces"].to_string();
+    for name in ["F1:side", "F1:top", "F1:bottom", "F2:-y"] {
+        assert!(faces.contains(name), "{name}: {faces}");
+    }
+}
