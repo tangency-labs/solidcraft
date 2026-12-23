@@ -19,7 +19,7 @@
 //! sheet narrower or lower than the other, two sheets that only lie near each other. Nor is a
 //! window: where `F` is reached at both ends of the waiting edge, or of the run of edges that go
 //! on from it in line, `F` meets `G` on either side of the opening, which is a hole or a notch
-//! cut in `F` ([`waiting_run`]). A side that bows away from `G` between two ends that reach it
+//! cut in `F` ([`Runs::waiting`]). A side that bows away from `G` between two ends that reach it
 //! looks the same, and is passed over with them.
 //!
 //! **No length is assumed.** A point is on a surface or a face within the tolerance of the pair:
@@ -145,6 +145,8 @@ struct Rims {
     edges_of: BTreeMap<FaceId, Vec<EdgeId>>,
     /// The rims at each vertex, by position, each with whether that is its end.
     at: BTreeMap<VertexId, Vec<(usize, bool)>>,
+    /// The members' faces at each vertex, each after its member.
+    faces_at: BTreeMap<VertexId, BTreeSet<(usize, FaceId)>>,
 }
 
 /// The point of an edge nearest a point.
@@ -243,12 +245,16 @@ fn rims(k: &Kernel, brep: &Brep, member: &BTreeMap<FaceId, usize>) -> Result<Rim
     let mut list: Vec<Rim> = Vec::new();
     let mut edges_of: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
     let mut at: BTreeMap<VertexId, Vec<(usize, bool)>> = BTreeMap::new();
+    let mut faces_at: BTreeMap<VertexId, BTreeSet<(usize, FaceId)>> = BTreeMap::new();
     // A body without edges has no side to stop short: no answer, not a failure.
     for id in known(get_edges(brep))?.unwrap_or_default() {
         let faces = edge::faces(brep, id, None)?;
         for f in &faces {
-            if member.contains_key(f) {
-                edges_of.entry(*f).or_default().push(id);
+            let Some(&of) = member.get(f) else { continue };
+            let (start, end) = edge::start_end_vertices(brep, id)?;
+            edges_of.entry(*f).or_default().push(id);
+            for v in start.into_iter().chain(end) {
+                faces_at.entry(v).or_default().insert((of, *f));
             }
         }
         let [face] = faces.as_slice() else { continue };
@@ -268,7 +274,12 @@ fn rims(k: &Kernel, brep: &Brep, member: &BTreeMap<FaceId, usize>) -> Result<Rim
         }
         list.push(made);
     }
-    Ok(Rims { list, edges_of, at })
+    Ok(Rims {
+        list,
+        edges_of,
+        at,
+        faces_at,
+    })
 }
 
 /// One free edge sampled; `None` for one with no curve of its own to evaluate, or no length.
@@ -394,70 +405,143 @@ fn leaves(height: &SurfaceHeight, gap: f64, tolerance: f64) -> bool {
     height.distance > tolerance.max(LEAVES_SURFACE * gap)
 }
 
-/// Whether the whole of rim `r` lies on face `f`'s surface continued.
-fn lies_on(k: &Kernel, brep: &Brep, r: &Rim, f: FaceId, reach: f64) -> Result<bool> {
-    let points: Vec<Point3> = r.stations.iter().map(|s| s.0).collect();
-    let over = heights(k, brep, f, &points)?;
-    let tolerance = reach.max(2.0 * r.tolerance);
-    Ok(!over.is_empty()
-        && over
-            .iter()
-            .all(|h| h.is_some_and(|h| h.height <= tolerance)))
+/// The runs of waiting rims, with what was already asked of them.
+struct Runs<'a> {
+    k: &'a Kernel,
+    brep: &'a Brep,
+    rims: &'a Rims,
+    reach: f64,
+    /// Whether a rim, by position, lies on a face's surface: asked once.
+    on: BTreeMap<(usize, FaceId), bool>,
+    /// Whether the first face goes on in the second's surface: asked once.
+    goes_on: BTreeMap<(FaceId, FaceId), bool>,
 }
 
-/// The waiting rim `g` with the free edges of its own member that go on from it in line, both
-/// ways, on face `f`'s surface, as far as `f` itself: their length together, and whether `f` is
-/// reached at both ends, at two different vertices. Then the run closes off an opening cut in
-/// `f`. A run that turns off the line, as at the corner of a floor and a wall, ends there: a side
-/// short of such a corner is what [`open_slots`] looks for.
-fn waiting_run(
-    k: &Kernel,
-    brep: &Brep,
-    rims: &Rims,
-    g: usize,
-    f: FaceId,
-    reach: f64,
-) -> Result<(f64, bool)> {
-    let Some(first) = rims.list.get(g) else {
-        return Ok((0.0, false));
-    };
-    let mut length = first.length;
-    if !lies_on(k, brep, first, f, reach)? {
-        return Ok((length, false));
-    }
-    let mut own = BTreeSet::new();
-    for &e in rims.edges_of.get(&f).into_iter().flatten() {
-        let (start, end) = edge::start_end_vertices(brep, e)?;
-        own.extend(start.into_iter().chain(end));
-    }
-    let mut seen = BTreeSet::from([g]);
-    let mut reached = Vec::new();
-    for end in [false, true] {
-        let (mut rim, mut side) = (first, end);
-        while let Some(v) = rim.tip(side).vertex {
-            if own.contains(&v) {
-                reached.push(v);
-                break;
-            }
-            let mut next = None;
-            for &(i, at_end) in rims.at.get(&v).into_iter().flatten() {
-                let Some(r) = rims.list.get(i) else { continue };
-                if next.is_none()
-                    && !seen.contains(&i)
-                    && r.member == rim.member
-                    && along(rim.tip(side).tangent, r.tip(at_end).tangent)
-                    && lies_on(k, brep, r, f, reach)?
-                {
-                    next = Some((i, r, !at_end));
-                }
-            }
-            let Some((i, on, far)) = next else { break };
-            seen.insert(i);
-            length += on.length;
-            (rim, side) = (on, far);
+impl<'a> Runs<'a> {
+    fn new(k: &'a Kernel, brep: &'a Brep, rims: &'a Rims, reach: f64) -> Self {
+        Self {
+            k,
+            brep,
+            rims,
+            reach,
+            on: BTreeMap::new(),
+            goes_on: BTreeMap::new(),
         }
     }
-    Ok((length, matches!(reached.as_slice(), [a, b] if a != b)))
+
+    /// Whether the whole of rim `i` lies on face `f`'s surface continued.
+    fn lies_on(&mut self, i: usize, f: FaceId) -> Result<bool> {
+        if let Some(&known) = self.on.get(&(i, f)) {
+            return Ok(known);
+        }
+        let Some(r) = self.rims.list.get(i) else {
+            return Ok(false);
+        };
+        let points: Vec<Point3> = r.stations.iter().map(|s| s.0).collect();
+        let over = heights(self.k, self.brep, f, &points)?;
+        let tolerance = self.reach.max(2.0 * r.tolerance);
+        let on = !over.is_empty()
+            && over
+                .iter()
+                .all(|h| h.is_some_and(|h| h.height <= tolerance));
+        self.on.insert((i, f), on);
+        Ok(on)
+    }
+
+    /// Whether face `h` goes on in face `f`'s surface: the ends and the middle of each of its
+    /// edges lie on it.
+    fn goes_on(&mut self, h: FaceId, f: FaceId) -> Result<bool> {
+        if let Some(&known) = self.goes_on.get(&(h, f)) {
+            return Ok(known);
+        }
+        let mut points = Vec::new();
+        let mut tolerance = self.reach;
+        let mut whole = true;
+        for &e in self.rims.edges_of.get(&h).into_iter().flatten() {
+            tolerance = tolerance.max(2.0 * edge::tolerance(self.brep, e)?);
+            let interval = edge::interval(self.brep, e)?;
+            for t in [interval.min(), interval.evaluate(0.5), interval.max()] {
+                match known(point_and_tangent(self.k, self.brep, e, t))? {
+                    Some((at, _)) => points.push(at),
+                    None => whole = false,
+                }
+            }
+        }
+        let on = whole && !points.is_empty() && {
+            let over = heights(self.k, self.brep, f, &points)?;
+            !over.is_empty()
+                && over
+                    .iter()
+                    .all(|h| h.is_some_and(|h| h.height <= tolerance))
+        };
+        self.goes_on.insert((h, f), on);
+        Ok(on)
+    }
+
+    /// Whether the short rim's face `f`, or a face of its member `m` that goes on in the same
+    /// surface, has the vertex `v`.
+    fn reaches(&mut self, v: VertexId, f: FaceId, m: usize) -> Result<bool> {
+        let rims = self.rims;
+        let Some(at) = rims.faces_at.get(&v) else {
+            return Ok(false);
+        };
+        if at.contains(&(m, f)) {
+            return Ok(true);
+        }
+        for &(_, h) in at.iter().filter(|(of, _)| *of == m) {
+            if self.goes_on(h, f)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The waiting rim `g` with the free edges that go on from it in line, both ways, on the
+    /// surface of the face `f` of the rim `short`, as far as `f` itself: their length together,
+    /// and whether `f` is reached at both ends, at two different vertices. Then the run closes
+    /// off an opening cut in `f`. The run may go on in another sheet than `g`'s, and the opening
+    /// in another face of `f`'s sheet that goes on in its surface. A run that turns off the line,
+    /// as at the corner of a floor and a wall, ends there: a side short of such a corner is what
+    /// [`open_slots`] looks for.
+    fn waiting(&mut self, g: usize, short: usize) -> Result<(f64, bool)> {
+        let rims = self.rims;
+        let (Some(first), Some(e)) = (rims.list.get(g), rims.list.get(short)) else {
+            return Ok((0.0, false));
+        };
+        let (f, own) = (e.face, e.member);
+        let mut length = first.length;
+        if !self.lies_on(g, f)? {
+            return Ok((length, false));
+        }
+        let mut seen = BTreeSet::from([g]);
+        let mut reached = Vec::new();
+        for end in [false, true] {
+            let (mut rim, mut side) = (first, end);
+            while let Some(v) = rim.tip(side).vertex {
+                if self.reaches(v, f, own)? {
+                    reached.push(v);
+                    break;
+                }
+                let mut next = None;
+                for &(i, at_end) in rims.at.get(&v).into_iter().flatten() {
+                    let Some(r) = rims.list.get(i) else { continue };
+                    if next.is_none()
+                        && !seen.contains(&i)
+                        && r.member != own
+                        && along(rim.tip(side).tangent, r.tip(at_end).tangent)
+                        && self.lies_on(i, f)?
+                    {
+                        next = Some((i, r, !at_end));
+                    }
+                }
+                let Some((i, on, far)) = next else { break };
+                seen.insert(i);
+                length += on.length;
+                (rim, side) = (on, far);
+            }
+        }
+        Ok((length, matches!(reached.as_slice(), [a, b] if a != b)))
+    }
 }
 
 /// The pairs of rims, the short one first, of different members, where the second comes near
@@ -516,6 +600,7 @@ fn on_the_same_surface(
 /// narrow gap between.
 fn waiting_edges(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec<Waiting>> {
     let mut out = Vec::new();
+    let mut runs = Runs::new(k, brep, rims, reach);
     for (short, waits) in on_the_same_surface(k, brep, &rims.list, reach)? {
         k.check_cancelled(OP)?;
         let (Some(e), Some(g)) = (rims.list.get(short), rims.list.get(waits)) else {
@@ -568,7 +653,7 @@ fn waiting_edges(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec
             }
         }
         // One place too wide and the two edges part: no slot, however near they come elsewhere.
-        let (length, window) = waiting_run(k, brep, rims, waits, e.face, reach)?;
+        let (length, window) = runs.waiting(waits, short)?;
         if window || widest > e.length.min(length) * NARROW {
             continue;
         }
@@ -731,6 +816,7 @@ fn corner_slots(
     member: &BTreeMap<FaceId, usize>,
     found: &mut Vec<OpenSlot>,
 ) -> Result<()> {
+    let mut runs = Runs::new(k, brep, rims, reach);
     for c in corners {
         let Some(e) = rims.list.get(c.rim) else {
             continue;
@@ -746,7 +832,7 @@ fn corner_slots(
         for &(i, _) in rims.at.get(&c.vertex).into_iter().flatten() {
             opening = opening
                 || (rims.list.get(i).is_some_and(|g| g.member != e.member)
-                    && waiting_run(k, brep, rims, i, e.face, reach)?.1);
+                    && runs.waiting(i, c.rim)?.1);
         }
         if opening {
             continue;
@@ -868,16 +954,23 @@ fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
             .then(a.short.edge.cmp(&b.short.edge))
             .then(a.other.cmp(&b.other))
     });
-    // Each group with its widest first. A slot that meets several makes them one, in the place of
-    // the first of them, whose widest is the widest of all.
+    // Each group begins with its widest, as the slots come widest first. A slot that meets several
+    // makes them one, whose widest is that of the first of them: they stay in that order.
     let mut gaps: Vec<Vec<Found>> = Vec::new();
     for s in found {
-        let (meeting, mut apart): (Vec<_>, Vec<_>) = std::mem::take(&mut gaps)
-            .into_iter()
-            .partition(|g: &Vec<Found>| g.iter().any(|f| f.meets(&s)));
-        let mut one: Vec<Found> = meeting.into_iter().flatten().collect();
+        let mut one = Vec::new();
+        let mut place = None;
+        let mut apart = Vec::new();
+        for g in gaps {
+            if g.iter().any(|f| f.meets(&s)) {
+                place.get_or_insert(apart.len());
+                one.extend(g);
+            } else {
+                apart.push(g);
+            }
+        }
         one.push(s);
-        apart.push(one);
+        apart.insert(place.unwrap_or(apart.len()), one);
         gaps = apart;
     }
     let mut out: Vec<OpenSlot> = gaps
@@ -921,6 +1014,10 @@ mod tests {
         let mut joined = ends();
         joined.push(slot(2, a, [2, 3], 1.0));
         assert_eq!(widths(joined), [3.0]);
+        // Joined one after another, from both ends: the widest, 5, is still the one told.
+        let chain = [(1, 5.0), (2, 2.0), (3, 1.0), (4, 4.0)];
+        let chain = chain.map(|(at, gap)| slot(at, a, [at, at + 1], gap));
+        assert_eq!(widths(chain.into()), [5.0]);
         let mut others = ends();
         others.push(slot(2, b, [2, 3], 1.0));
         assert_eq!(widths(others), [2.0, 1.0, 3.0]);

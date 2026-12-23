@@ -4414,6 +4414,53 @@ mod tests {
         trimmed(&mut s, "a disc", [0.0; 3], 625.0 * pi - segment + 1200.0);
     }
 
+    /// A notch 20 wide in the side of a base 50 wide, under a wall 20 high, is no gap where the base
+    /// is two faces that meet across it (the notch 2 deep), nor where two walls meet over it (3
+    /// deep). Free are, of the base, 10 edges less the 2 sewn and 8 less 2, and of the walls 4
+    /// (its foot over the notch, two sides, the top) and 3 each. The same two faces without a notch,
+    /// 2 short of the wall all along, leave a gap of 2: free are all 6 of the base and 4 of the wall.
+    #[test]
+    fn a_notch_across_a_joint_is_no_gap_and_a_side_short_across_one_is() {
+        let sheet = |s: &mut Session, name: &str, points: Value| {
+            let sk = format!("{name} sketch");
+            run(s, "sketch.create", json!({"name": sk, "plane": "XY"}));
+            run(s, "sketch.line", json!({"points": points, "closed": true}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+        };
+        let stitched = |s: &mut Session, bodies: Value| {
+            let reply = run(s, "surface.stitch", json!({"bodies": bodies}));
+            reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string()
+        };
+        let two_faces = |s: &mut Session, left: Value, right: Value| {
+            sheet(s, "Base", left);
+            sheet(s, "Right", right);
+            stitched(s, json!(["Base", "Right"]));
+            rectangle(s, "Wall", [[0.0, 20.0, 0.0], X, Z], 50.0, 20.0);
+        };
+
+        let mut s = Session::default();
+        let left = json!([[0, 0], [25, 0], [25, 18], [15, 18], [15, 20], [0, 20]]);
+        let right = json!([[25, 0], [50, 0], [50, 20], [35, 20], [35, 18], [25, 18]]);
+        two_faces(&mut s, left, right);
+        let said = stitched(&mut s, json!(["Base", "Wall"]));
+        assert_eq!(said, "Stitch result `Base` remains open (boundary edges: 12).");
+
+        let mut s = Session::default();
+        sheet(&mut s, "Base", json!([[0, 0], [50, 0], [50, 20], [35, 20], [35, 17], [15, 17], [15, 20], [0, 20]]));
+        rectangle(&mut s, "WallA", [[0.0, 20.0, 0.0], X, Z], 25.0, 20.0);
+        rectangle(&mut s, "WallB", [[25.0, 20.0, 0.0], X, Z], 25.0, 20.0);
+        let said = stitched(&mut s, json!(["Base", "WallA", "WallB"]));
+        assert_eq!(said, "Stitch result `Base` remains open (boundary edges: 12).");
+
+        let mut s = Session::default();
+        two_faces(&mut s, json!([[0, 0], [25, 0], [25, 18], [0, 18]]), json!([[25, 0], [50, 0], [50, 18], [25, 18]]));
+        let said = stitched(&mut s, json!(["Base", "Wall"]));
+        assert!(said.starts_with("Stitch result `Base` remains open (boundary edges: 10). The side of `Base` near "), "{said}");
+        let (sides, width) = gap_named(&said);
+        assert!(sides.len() == 1 && sides[0].1[1] == 18.0 && width == 2.0, "{said}");
+    }
+
     /// The same three sheets drawn on the base and stitched: free are the base's far two sides and the
     /// 3 of each near one the sheets leave, and three of each sheet, 10. The Stitch names the gap
     /// after them, where SheetB is shown from a part moved 7 along x too, and one told to stay open

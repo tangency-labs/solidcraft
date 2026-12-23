@@ -1032,8 +1032,9 @@ pub fn sewn_beside_shared_edge(sewn: &Body, tol: f64) -> Result<Option<usize>> {
 }
 
 /// The narrow gaps a body sewn from several (by [`stitch`] or [`stitch_at_requested_tolerance`],
-/// whose history it carries, at the distance `tol`: [`stitch_distance`] of them) leaves open between two of them, where a side of one stops
-/// short of the other along the line they were to meet on
+/// whose history it carries, at the distance `tol`: [`stitch_distance`] of them) leaves open
+/// between two of them, where a side of one stops short of the other along the line they were to
+/// meet on
 /// ([`solidcore_ops::stitch::open_slots`], which says what counts as one: an ordinary rim, a
 /// sheet narrower or lower than its neighbour, or two that lie near each other are none). A gap
 /// inside one of the bodies is that body's own and is not listed, nor is one at a face whose
