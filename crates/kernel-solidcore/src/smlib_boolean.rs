@@ -7,6 +7,8 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
+#[cfg(test)]
+pub(crate) use smlib::tries;
 pub(crate) use smlib::{boolean as smlib_boolean, union_all as smlib_union_all};
 
 mod smlib {
@@ -20,6 +22,18 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// For tests: the count of [`TRIES`].
+    #[cfg(test)]
+    pub(crate) fn tries() -> usize {
+        TRIES.get()
+    }
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib boolean: {what}"), e)
@@ -42,7 +56,7 @@ mod smlib {
     /// ([`settled`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let contacts = || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)));
-        settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref)))
+        settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]))
     }
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
@@ -55,15 +69,16 @@ mod smlib {
         if operands.iter().any(ball) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
     }
 
-    /// Whether the answer of a boolean passes the full check, as [`stands`]. The check of a step
-    /// that leaves it to the end of the feature is made here and kept with the body, so the
-    /// feature's end takes this verdict and does not check the body again.
-    fn passes(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+    /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
+    /// accepts or that fails only what `operands` already fail
+    /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
+    /// check of a step that leaves it to the end of the feature is made here and kept with the
+    /// body, so the feature's end does not check the body again.
+    fn passes(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
         match r {
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_imported("SMLib boolean", body) {
-                Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
-                Err(e) => stopped(&e),
-            },
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => {
+                crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e))
+            }
             Ok(_) => true,
             Err(e) => stopped(e),
         }
@@ -91,6 +106,8 @@ mod smlib {
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        #[cfg(test)]
+        TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
         let shaft = if op == BoolOp::Cut
@@ -218,7 +235,7 @@ mod smlib {
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)));
-        settled(bodies, contacts, |r| passes(r.as_ref().map(Some)))
+        settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies))
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
