@@ -681,11 +681,15 @@ fn face_loops(
         }
         loops.push(chain);
     }
+    // Measured from the loop's first corner, so its place in the model costs no digits.
     let signed = |lp: &Vec<Vec3>| {
+        let origin = lp.first().copied().unwrap_or_default();
         lp.iter()
             .zip(lp.iter().cycle().skip(1))
             .take(lp.len())
-            .fold(Vec3::ZERO, |v, (&a, &b)| v + a.cross(b))
+            .fold(Vec3::ZERO, |v, (&a, &b)| {
+                v + (a - origin).cross(b - origin)
+            })
             .dot(normal)
     };
     let outer = loops
