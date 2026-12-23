@@ -1,1 +1,1 @@
-offset: preserve the tangent of a short shell trim where flattening would create a cusp
+offset: a short shell trim near a face boundary is flattened as in 0.70.0; the tangent-keeping rule is taken out (#35013)
