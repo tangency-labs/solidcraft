@@ -4421,8 +4421,8 @@ fn horizontal_and_vertical_take_the_selection_without_a_mode() {
 }
 
 /// Two points and an origin axis, selected in any order, take Symmetry about the axis: the
-/// sketch's own `x` / `y` it lies along. An axis that isn't one of them, or an `x` / `y` id that a
-/// curve of the sketch has, gives nothing, as the tool doesn't take that axis either.
+/// sketch's own `x` / `y` it lies along. An axis that isn't one of them, or whose `x` / `y` id a
+/// curve of the sketch has, goes in as its reference, which the command projects (#24314).
 #[test]
 fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     use crate::Sel;
@@ -4448,7 +4448,7 @@ fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?}");
     // The Z axis runs through an XY sketch, not along it.
     s.selection = vec![point("p"), point("q"), axis("Z")];
-    assert_eq!(spec.for_selection(&s), None);
+    assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": {"axis": "Z"}})));
 
     // In an XZ sketch the Z axis is the sketch's own y.
     let mut s = Session::default();
@@ -4464,15 +4464,21 @@ fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
     run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
     s.selection = vec![point("p"), point("q"), axis("Y")];
-    assert_eq!(spec.for_selection(&s), None);
+    assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": {"axis": "Y"}})));
 
-    // A line with the id `y`: the command would read that line, not the axis.
+    // A line with the id `y`: the command would read `y` as that line, so the axis goes in as its
+    // reference. q goes to p mirrored in the axis (-10, 5), not in the line at x = 30 (50, 5).
     let mut s = new_sketch();
     run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
     run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
     run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["y"]}));
     s.selection = vec![point("p"), point("q"), axis("Y")];
-    assert_eq!(spec.for_selection(&s), None);
+    let params = spec.for_selection(&s).unwrap();
+    assert_eq!(params, json!({"a": "p", "b": "q", "line": {"axis": "Y"}}));
+    run(&mut s, "sketch.constraint.symmetry", params);
+    let sk = sketch(&s);
+    let q = sk.point(sk.resolve_point("q").unwrap()).unwrap();
+    assert!((q.x + 10.0).abs() < 1e-6 && (q.y - 5.0).abs() < 1e-6, "mirrored in the Y axis: {q:?}");
 }
 
 /// Pre-selecting an external model edge/vertex or another sketch's curve/point alongside active

@@ -121,8 +121,8 @@ fn point_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
 }
 
 /// The parameters `command` takes from `selection` in `sketch` (the sketch being edited), or
-/// `None` when the selection is not exactly what it takes. An origin axis is taken only where
-/// [`params_for`] knows the sketch's plane.
+/// `None` when the selection is not exactly what it takes. An origin axis is always given as its
+/// reference, `{axis}`: only [`params_for`] knows the sketch's plane, to name its own `x` / `y`.
 pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketch>) -> Option<Value> {
     params_with_axes(command, selection, sketch, None, &|_| None)
 }
@@ -238,8 +238,11 @@ fn params_with_axes(
                 .into_iter()
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
-                    // An origin axis along the sketch's own x or y: the symmetry line (#24334).
-                    Sel::Axis { name, .. } => axis_of(name).map(|axis| json!(axis)),
+                    // An origin axis: the sketch's own x or y (#24334), else its reference, which
+                    // the command projects into the sketch (#24314).
+                    Sel::Axis { name, .. } => {
+                        axis_of(name).map(|axis| json!(axis)).or_else(|| matches!(name.as_str(), "X" | "Y" | "Z").then(|| json!({"axis": name})))
+                    }
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -321,8 +324,8 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
-        // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
-        // other constraints' own rules take no axis from a selection yet.
+        // with a point, and Symmetry as what the other two mirror about. The other constraints'
+        // own rules take no axis from a selection yet.
         Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }

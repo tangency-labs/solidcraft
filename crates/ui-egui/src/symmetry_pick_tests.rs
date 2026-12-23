@@ -706,6 +706,31 @@ fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
     }
 }
 
+/// #24314: the same in a sketch away from the axis, as on a face: the points are mirrored in the
+/// axis's projection at once. Before, the tool started empty and the selection was lost. The Y axis
+/// is x = -`x` in a sketch whose origin is over (`x`, 0), so the points' x add up to -2 `x`.
+#[test]
+fn two_points_and_a_selected_origin_axis_outside_the_sketch_plane_apply_symmetry_at_once() {
+    use solidcraft_engine::Sel;
+    for x in [0.0, 20.0] {
+        for order in ORDERS {
+            let mut h = two_points_above_the_origin(x);
+            // p, q, and the Y axis away from the origin point.
+            let at = [json!({"sketch":[10, 5]}), json!({"sketch":[-12, -3]}), json!({"world":[0, 6, 0]})];
+            for (n, i) in order.iter().enumerate() {
+                let spot = h.call("ui.at", at[*i].clone())["result"].clone();
+                h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
+            }
+            let selection = &h.app.session.selection;
+            assert!(selection.len() == 3 && selection.contains(&Sel::Axis { name: "Y".into(), feature: None }), "{x} {order:?}: {selection:?}");
+            h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+            let (p, q) = (point(&h, "p"), point(&h, "q"));
+            assert!((p.x + q.x + 2.0 * x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{x} {order:?}: {p:?} {q:?} ({:?})", h.app.status);
+            assert!(h.app.tool.is_none(), "{x} {order:?}: no tool is left waiting for picks");
+        }
+    }
+}
+
 /// A point, another sketch's line and a line of this sketch: the point is the centre the two
 /// lines mirror through, as with two lines of this sketch. The other sketch's line goes to the
 /// command as a reference (#28355), and its kind still takes part in choosing the roles; read as
