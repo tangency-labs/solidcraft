@@ -6925,6 +6925,282 @@ fn orient_body(
     })
 }
 
+// ---- sheets sewn across a joint ------------------------------------------------------------------
+
+/// How far from straight two faces may turn across an edge and still continue each other.
+const SMOOTH_JOINT: f64 = crate::math::PI / 180.0;
+
+/// The face use normal of a face at a parameter of one of its edges.
+#[derive(Clone, Copy)]
+struct FaceSide {
+    edge: EdgeId,
+    parameter: f64,
+    normal: Vec3,
+}
+
+/// The binormal (into the face) and the face use normal at `parameter` of the edge use, `None`
+/// where either has no direction there.
+fn joint_directions(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    parameter: f64,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let options = eu3::BinormalOptions::default();
+    let at = crate::error::ignored(eu3::evaluate_binormal(k, b, eu, parameter, true, &options))?;
+    Ok(at
+        .map(|r| (r.binormal, r.face_normal))
+        .filter(|(u, n)| u.length_squared() > 0.25 && n.length_squared() > 0.25))
+}
+
+/// The edge uses of `face`'s upward face use.
+fn upward_edgeuses(b: &Brep, face: FaceId) -> Result<Vec<EdgeuseId>> {
+    let up = face2::upward_faceuse(b, face)?.ok_or(null_deref("face without face use"))?;
+    eu1::faceuse_edgeuses(b, up, false, None)
+}
+
+/// Which way `face` faces at the middle of one of its edges.
+fn face_side(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Option<FaceSide>> {
+    for eu in upward_edgeuses(b, face)? {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            continue;
+        };
+        let parameter = b.edge(edge)?.interval.mid();
+        if let Some((_, normal)) = joint_directions(k, b, eu, parameter)? {
+            return Ok(Some(FaceSide {
+                edge,
+                parameter,
+                normal,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `face` now faces the other way from `before`.
+fn turned_over(k: &Kernel, b: &mut Brep, face: FaceId, before: FaceSide) -> Result<bool> {
+    for eu in upward_edgeuses(b, face)? {
+        if eu1::edge(b, eu)? == Some(before.edge) {
+            let now = joint_directions(k, b, eu, before.parameter)?;
+            return Ok(now.is_some_and(|(_, n)| n.dot(before.normal) < 0.0));
+        }
+    }
+    Ok(false)
+}
+
+/// Where the faces of two edge uses of one edge run on into each other (flat or tangent across
+/// it), whether they face opposite ways; `None` where they meet at an angle.
+fn smooth_joint(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    first: EdgeuseId,
+    second: EdgeuseId,
+) -> Result<Option<bool>> {
+    let interval = b.edge(edge)?.interval;
+    let mut opposed = false;
+    for along in [0.25, 0.5, 0.75] {
+        let parameter = interval.min() + along * interval.length();
+        let (Some((u, m)), Some((v, n))) = (
+            joint_directions(k, b, first, parameter)?,
+            joint_directions(k, b, second, parameter)?,
+        ) else {
+            return Ok(None);
+        };
+        let turn = crate::error::ignored(u.angle_between(-v))?;
+        if turn.is_none_or(|angle| angle > SMOOTH_JOINT) {
+            return Ok(None);
+        }
+        opposed = m.dot(n) < 0.0;
+    }
+    Ok(Some(opposed))
+}
+
+/// Whether the region on either side of `face` is material, or may be.
+fn bounds_material(b: &Brep, face: FaceId) -> Result<bool> {
+    for region in face2::face_side_regions(b, face)?.into_iter().flatten() {
+        if crate::mass::integrator::properties::region_material(b, region).unwrap_or(true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The faces to turn over after [`orient_trimmed_surfaces`] so that faces which run on into each
+/// other across an edge face the same way. `before` is each face's side before that call.
+///
+/// Faces are linked where they continue each other smoothly (at an edge of any number of faces),
+/// where an edge has just the two of them (the way it is oriented now), and where both bound
+/// material (as they are now). An edge of three or more faces at an angle links nothing. Only a
+/// linked set with a smooth pair facing opposite ways changes, and one whose links contradict each
+/// other is left alone. A set keeps the side of its first face that bounds material, else of its
+/// first face as it came in.
+#[allow(clippy::too_many_lines)]
+fn joint_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    before: &[Option<FaceSide>],
+) -> Result<Vec<FaceId>> {
+    let mut edges: std::collections::BTreeMap<EdgeId, Vec<(usize, EdgeuseId)>> =
+        std::collections::BTreeMap::new();
+    for (i, &face) in faces.iter().enumerate() {
+        for eu in upward_edgeuses(b, face)? {
+            if let Some(edge) = eu1::edge(b, eu)? {
+                edges.entry(edge).or_default().push((i, eu));
+            }
+        }
+    }
+    // (face, face, whether one of them must turn relative to the other)
+    let mut links: Vec<(usize, usize, bool)> = Vec::new();
+    let mut opposed: Vec<usize> = Vec::new();
+    for (&edge, uses) in &edges {
+        let spine = edge::is_spine(b, edge)?;
+        for (at, &(i, first)) in uses.iter().enumerate() {
+            for &(j, second) in uses.iter().skip(at + 1) {
+                if i == j {
+                    continue;
+                }
+                if let Some(turn) = smooth_joint(k, b, edge, first, second)? {
+                    links.push((i, j, turn));
+                    if turn {
+                        opposed.push(i);
+                    }
+                } else if !spine {
+                    let partner = eu1::radial(b, first)?
+                        .ok_or(null_deref("edge use without radial partner"))?;
+                    let side =
+                        eu1::faceuse(b, partner)?.ok_or(null_deref("edge use without face use"))?;
+                    let turn = eu1::faceuse_orientation(b, side)? == OrientType::Opposite;
+                    links.push((i, j, turn));
+                }
+            }
+        }
+    }
+    if opposed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut material = Vec::new();
+    for &face in faces {
+        material.push(bounds_material(b, face)?);
+    }
+    let solid: Vec<usize> = material
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &m)| m.then_some(i))
+        .collect();
+    links.extend(
+        solid
+            .iter()
+            .zip(solid.iter().skip(1))
+            .map(|(&i, &j)| (i, j, false)),
+    );
+    let mut linked: Vec<Vec<(usize, bool)>> = faces.iter().map(|_| Vec::new()).collect();
+    for (i, j, turn) in links {
+        for (from, to) in [(i, j), (j, i)] {
+            if let Some(list) = linked.get_mut(from) {
+                list.push((to, turn));
+            }
+        }
+    }
+    opposed.sort_unstable();
+    let mut turns: Vec<Option<bool>> = faces.iter().map(|_| None).collect();
+    let mut swap = Vec::new();
+    for start in opposed {
+        if turns.get(start).copied().flatten().is_some() {
+            continue;
+        }
+        if let Some(t) = turns.get_mut(start) {
+            *t = Some(false);
+        }
+        let mut set = vec![(start, false)];
+        let mut stack = vec![(start, false)];
+        let mut contradicts = false;
+        while let Some((i, turn)) = stack.pop() {
+            for &(j, across) in linked.get(i).into_iter().flatten() {
+                let want = turn != across;
+                match turns.get_mut(j) {
+                    Some(t @ None) => {
+                        *t = Some(want);
+                        set.push((j, want));
+                        stack.push((j, want));
+                    }
+                    Some(&mut Some(has)) => contradicts |= has != want,
+                    None => {}
+                }
+            }
+        }
+        if contradicts {
+            continue;
+        }
+        let is_solid = |i: usize| material.get(i).copied().unwrap_or(false);
+        let Some(&(first, turn)) = set.iter().min_by_key(|&&(i, _)| (!is_solid(i), i)) else {
+            continue;
+        };
+        // Whether the first face must turn: back to the side it came in on, unless it bounds
+        // material, which keeps the side it has.
+        let first_turns = match (faces.get(first), before.get(first).copied().flatten()) {
+            (Some(&face), Some(side)) if !is_solid(first) => turned_over(k, b, face, side)?,
+            _ => false,
+        };
+        let base = turn != first_turns;
+        swap.extend(
+            set.iter()
+                .filter(|&&(_, t)| t != base)
+                .filter_map(|&(i, _)| faces.get(i).copied()),
+        );
+    }
+    Ok(swap)
+}
+
+/// Orients the faces of an open sewn B-rep so that they agree across their shared edges:
+/// [`orient_trimmed_surfaces`] unifying the normals only. That walk goes round an edge of three
+/// or more faces by the radial order, which says nothing about sheets: it can turn over one of
+/// two flat sheets that a third stands between. Where it has, the faces are turned so that those
+/// running on into each other smoothly face the same way, the earliest face keeping the side it
+/// came in on. A B-rep without such an edge, or already agreeing, is left as the walk leaves it.
+///
+/// # Errors
+///
+/// Those of [`orient_trimmed_surfaces`].
+pub fn orient_sewn_sheets(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    marks: &mut Marks,
+) -> Result<OrientResult> {
+    let mut joint = false;
+    for edge in p1::edges(b, None)? {
+        joint |= edge::is_spine(b, edge)?;
+    }
+    if !joint {
+        return orient_trimmed_surfaces(k, b, env, marks, true, true, None);
+    }
+    let faces = p1::faces(b, None)?;
+    let mut before = Vec::new();
+    for &face in &faces {
+        before.push(face_side(k, b, face)?);
+    }
+    let result = orient_trimmed_surfaces(k, b, env, marks, true, true, None)?;
+    with_caller_identities(k, b, env, None, |k, b, env| {
+        let turns = joint_turns(k, b, &faces, &before)?;
+        if turns.is_empty() {
+            return Ok(());
+        }
+        ignore_soft(brep_notify(
+            b,
+            env,
+            NotifyOperation::PreEdit,
+            [brep_arg(b), None, None],
+        ))?;
+        for face in turns {
+            face1::swap_uv_with_notifications(k, b, face, env)?;
+        }
+        Ok(())
+    })?;
+    Ok(result)
+}
+
 /// The ray vote of one face in [`orient_trimmed_surfaces`].
 enum RayVotes {
     /// The face separates two regions: it is done (swapped unless its upward face use

@@ -1176,3 +1176,31 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
 }
+
+/// #38412: a 100 x 100 x 4 plate with two 4 thick walls 22 high crossing on it. The floor's sheet
+/// at z = 2 comes out in four quarters, each parted from the next by a wall's sheet standing on
+/// their seam; stitched, one quarter was turned over. All four face up, as their sheets were made:
+/// offset by 1, each is at z = 3.
+#[test]
+fn the_floor_quarters_between_crossing_walls_face_one_way() {
+    let wall = |name: &str, x_dir: [i32; 3], y_dir: [i32; 3], origin: [i32; 3], p0: [i32; 2], p1: [i32; 2]| {
+        [
+            ("sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}})),
+            ("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": format!("S{name}"), "distance": 100, "operation": "new", "body_name": name})),
+        ]
+    };
+    let mut commands = vec![("solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 4, "body_name": "Part"}))];
+    commands.extend(wall("RX", [0, 1, 0], [0, 0, 1], [-50, 0, 0], [-2, 2], [2, 24]));
+    commands.extend(wall("RY", [0, 0, 1], [1, 0, 0], [0, -50, 0], [2, -2], [24, 2]));
+    commands.push(("solid.combine", json!({"target": "Part", "tools": ["RX", "RY"], "operation": "join"})));
+    commands.push(("surface.midsurface", json!({"body": "Part", "body_name": "Mid"})));
+    let mut s = design(&commands);
+    for at in [[-25, -25, 2], [25, -25, 2], [-25, 25, 2], [25, 25, 2]] {
+        s.execute("surface.offset", &json!({"body": "Mid", "faces": [at], "distance": 1, "body_name": "Up"})).unwrap_or_else(|e| panic!("{e}"));
+        let bounds = s.model.state().body("Up").unwrap_or_else(|| panic!("no body Up")).body.outline_bounds();
+        assert!((bounds.min.z - 3.0).abs() < 1e-6 && (bounds.max.z - 3.0).abs() < 1e-6, "{at:?}: {} to {}", bounds.min.z, bounds.max.z);
+        s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    }
+}

@@ -1,0 +1,1 @@
+make: Stitch and Midsurface keep sheets that run on into each other across a shared edge facing the same way (#38412)

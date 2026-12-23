@@ -5,7 +5,8 @@
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
-//! agree across their shared edges. `StitchAndOrient` is not used: it caps the tolerance and
+//! agree across their shared edges, sheets that run on smoothly into each other first
+//! ([`orient_sewn_sheets`]). `StitchAndOrient` is not used: it caps the tolerance and
 //! stitches a second time, so the caller's tolerance would not be the one that decides.
 //!
 //! `StitchFaces` glues an edge only to an edge one face uses: a sheet laid on edges two faces of
@@ -40,8 +41,8 @@ use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{
-    brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
-    with_kernel_callbacks, DeleteFaceOptions,
+    brep_copy, delete_face, merge_brep, notify_serial, orient_sewn_sheets, orient_trimmed_surfaces,
+    topology_ref, with_kernel_callbacks, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
@@ -133,7 +134,11 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
         }
         let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
             let mut marks = Marks::default();
-            orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
+            if lamina != 0 {
+                orient_sewn_sheets(k, b, env, &mut marks)
+            } else {
+                orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)
+            }
         });
         if let Err(e) = oriented {
             return Ok(Err(status(e)));

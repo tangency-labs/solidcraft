@@ -12347,4 +12347,65 @@ mod tests {
         let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
         run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
     }
+
+    /// Two flat 50 x 50 sheets side by side in z = 0, `A` (x -50..0) and `B` (x 0..50), both facing
+    /// up, with 20 high walls on `A`'s back edge (`W1`, y = 0) and on the seam (`W2`, x = 0).
+    fn seam_with_walls(order: &[&str]) -> Session {
+        let mut s = Session::default();
+        for (name, origin, x_dir, y_dir, size) in [
+            ("A", [-50, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("B", [0, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("W1", [-50, 0, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+            ("W2", [0, -50, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+        ] {
+            let sketch = format!("{name}s");
+            run(&mut s, "sketch.create", json!({"name": sketch, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": order}));
+        s
+    }
+
+    /// The z range of body `Up`: the two floor faces offset 1 are both at z = 1 where both face
+    /// up; one facing down goes to z = -1.
+    fn up_heights(s: &Session) -> (f64, f64) {
+        let bounds = s.model.state().body("Up").unwrap().body.outline_bounds();
+        (bounds.min.z, bounds.max.z)
+    }
+
+    /// #38412: at the seam three sheets meet, and the walk round that edge turned `A` over when
+    /// `A` was picked before `B` and both walls were there. The floors run on into each other, so
+    /// they face one way, the side the first picked came in on: up, so each offset by 1 is at z = 1.
+    #[test]
+    fn stitch_keeps_flat_sheets_across_a_walled_seam_facing_one_way() {
+        for order in [&["A", "B", "W1", "W2"][..], &["B", "A", "W1", "W2"], &["A", "B", "W1"], &["A", "B", "W2"]] {
+            let mut s = seam_with_walls(order);
+            for (at, side) in [([-25, -25, 0], "A"), ([25, -25, 0], "B")] {
+                run(&mut s, "surface.offset", json!({"body": order[0], "faces": [at], "distance": 1, "body_name": "Up"}));
+                let (low, high) = up_heights(&s);
+                assert!((low - 1.0).abs() < 1e-6 && (high - 1.0).abs() < 1e-6, "{order:?} {side}: {low}..{high}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// `stitch-seam-wall-0.69.0.sc`: the script of #38412 (the sheets above stitched in the order
+    /// A, B, W1, W2, then both floors offset 1), saved by SolidCraft 0.69.0, which turned `A` over:
+    /// `Up` is at z = -1 and z = 1. It opens showing what it saved, the rebuild says `Up` came out
+    /// differently, and Undo shows the rebuilt one, both at z = 1.
+    #[test]
+    fn a_stitch_saved_by_0_69_with_one_floor_turned_over_says_the_offset_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-seam-wall-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let (low, high) = up_heights(&s);
+        assert!((low + 1.0).abs() < 1e-6 && (high - 1.0).abs() < 1e-6, "shown as saved: {low}..{high}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Up"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (low, high) = up_heights(&s);
+        assert!((low - 1.0).abs() < 1e-6 && (high - 1.0).abs() < 1e-6, "rebuilt: {low}..{high}");
+    }
 }
