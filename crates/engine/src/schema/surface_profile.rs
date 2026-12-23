@@ -114,7 +114,9 @@ pub struct SurfaceRevolveParams {
     /// whole drawn profile.
     #[serde(default)]
     pub exact_regions: Option<bool>,
-    /// How far to turn. Default: 360 deg.
+    /// How far to turn. A positive angle turns the curves out of the sketch plane towards the side
+    /// the sketch's normal points, whichever way the axis points; a negative angle turns them the
+    /// other way. Default: 360 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Two Sides: how far to turn the other way.
@@ -123,7 +125,8 @@ pub struct SurfaceRevolveParams {
     /// Split `angle` evenly either side of the sketch. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
-    /// `symmetric` is the same as `symmetric: true`.
+    /// `symmetric` is the same as `symmetric: true`, `positive` the same as leaving it out. The
+    /// command refuses every other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// Each face faces the side Surface Extrude's would: the curve's direction crossed with the

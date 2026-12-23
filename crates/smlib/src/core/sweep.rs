@@ -225,6 +225,28 @@ fn parse(k: &Kernel, curves: &[Profile]) -> Out<Vec<Curve>> {
     Ok(out)
 }
 
+/// A capped sweep `b` of `profile` along `path`, placed at its start and end by `placed`'s first
+/// and last, as it is; refused where an end section's edge passes through a face of the sweep
+/// (solidcore-ops' [`solidcore_ops::sweep::an_end_pierces_its_sweep`]): its walls cross where the path comes back past
+/// an end, as solidcore-ops' sweep refuses it (a disc swept leaning along a path that comes back
+/// behind its start, found by SCX's truth catalogue, tangency-labs/solidcraft#33632). Open walls
+/// (`cap` false) are not tested.
+fn ends_clear(
+    k: &mut Kernel,
+    b: Brep,
+    profile: &[Curve],
+    path: &[Curve],
+    placed: &[Affine; 3],
+    cap: bool,
+) -> std::result::Result<Out<Brep>, SolidError> {
+    let at = |a: &Affine| solidcore_ops::sweep::Affine { m: a.m, t: a.t };
+    let [start, _, end] = placed;
+    if cap && solidcore_ops::sweep::an_end_pierces_its_sweep(k, &b, profile, path, &at(start), &at(end))? {
+        return Ok(Err(Error::Refused(solidcore_ops::Error::Refused { operation: "sweep", reason: solidcore_ops::sweep::RUNS_INTO_ITSELF })));
+    }
+    Ok(Ok(b))
+}
+
 /// `finish`: the result must have faces, and be a closed manifold solid when `solid`.
 fn finish(b: Brep, solid: bool) -> solidcore::Result<Out<Brep>> {
     if b.face_list().is_empty() {
@@ -670,7 +692,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let t = dir * (distance * 0.5 * j as f64);
                 m.t = [t.x, t.y, t.z];
             }
-            return Ok(finish(r, cap)?.map(Some));
+            return Ok(match finish(r, cap)? {
+                Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                Err(e) => Err(e),
+            });
         }
         if frame == SweepFrame::Follow
             && let Some((centre, axis, angle)) = circular(k, path, &along)?
@@ -692,7 +717,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
                 *m = motion(x, y, z, t);
             }
-            return Ok(finish(r, cap)?.map(Some));
+            return Ok(match finish(r, cap)? {
+                Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                Err(e) => Err(e),
+            });
         }
         // Along lines and arcs, turning with the path, the sweep is exact piece by piece.
         if frame == SweepFrame::Follow
@@ -701,7 +729,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
             return Ok(match piecewise(k, &curves, &segs, cap)? {
                 Ok((b, motions)) => {
                     placed = motions;
-                    finish(b, cap)?.map(Some)
+                    match finish(b, cap)? {
+                        Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             });
@@ -747,16 +778,16 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
 }
 
 /// `smlib_loft`: a skin through `sections` (`SmApiCreateSkinPrimitive`), `degree` across them:
-/// solidcore's loft ([`solidcore_ops::sweep::loft`]), which builds two sections of lines whose
+/// solidcore's loft ([`solidcore_ops::sweep::loft_with`]), which builds two sections of lines whose
 /// sides are all flat as planar faces (the skin would make each side a B-spline surface, which
 /// nothing downstream takes for the plane it is, solidcraft#13331), and a side whose two lines
 /// are one (sections sharing an edge on their planes' common line, T-156) as no side.
-pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<Body> {
+pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
     let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
-    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft(&curves, degree, cap))
+    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft_with(&curves, degree, cap, options))
 }
 
 /// `one_loop`: whether the curves, in order, run end to end round one closed loop (within `tol`).

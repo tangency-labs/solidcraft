@@ -1047,26 +1047,27 @@ impl Drawing {
                 && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
         });
         require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
-        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+        let mapped = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
             // Each of these is laid out between its anchors, which the break moves with the
             // geometry; a shaft's length between its end faces and its diameter between its
-            // silhouettes are among them.
+            // silhouettes are among them. An angle is laid out on its two edges' lines, which a
+            // break moves without turning while neither crosses it at a slant: the commands that
+            // add a dimension or a break check that on the model (#34337).
             matches!(
                 dimension.kind,
                 DimensionKind::Linear { .. }
                     | DimensionKind::Length { .. }
+                    | DimensionKind::Angle { .. }
                     | DimensionKind::Faces { .. }
                     | DimensionKind::Silhouettes { .. }
                     | DimensionKind::Cylinder { .. }
             )
         });
-        require(linear, || {
-            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
-        })?;
+        require(mapped, || "not supported yet: a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view".into())?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear dimensions".into())
+        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
@@ -1245,6 +1246,35 @@ impl Drawing {
         self.give_letter(id)?;
         let went = lined.iter().zip(before.into_iter().zip(centres(self))).filter(|(_, (b, a))| b != a).map(|(v, _)| *v);
         Ok(std::iter::once(id).chain(went).collect())
+    }
+
+    /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a note's or
+    /// placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
+    /// on the sheet.
+    pub fn view_under(&self, object: u64) -> Option<u64> {
+        self.dimension(object)
+            .map(|d| d.view)
+            .or_else(|| self.balloons.by_id(object).map(|b| b.view))
+            .or_else(|| self.centre_mark(object).map(|m| m.view))
+            .or_else(|| self.centre_line(object).map(|l| l.view))
+            .or_else(|| self.centre_circle(object).map(|c| c.view))
+            .or_else(|| self.feature_frame(object).map(|f| f.view))
+            .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
+            .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
+            .or_else(|| self.sketches.iter().find(|sketch| sketch.id == object).and_then(|sketch| sketch.owner.view()))
+    }
+
+    /// Whether `object` is one a move never takes by itself, as `drawing.object.move` refuses it: a
+    /// centre mark, line or circle sits on what it marks, and a sketch or a fill moves by editing it.
+    /// One on a view still goes with its view ([`Self::view_under`]).
+    pub fn never_moved_alone(&self, object: u64) -> bool {
+        self.centre_mark(object).is_some()
+            || self.centre_line(object).is_some()
+            || self.centre_circle(object).is_some()
+            || self.sketches.iter().any(|sketch| sketch.id == object)
+            || self.fills.iter().any(|fill| fill.id == object)
     }
 
     /// View `id` placed apart at `to`, and the views lined up with it where they keep their places

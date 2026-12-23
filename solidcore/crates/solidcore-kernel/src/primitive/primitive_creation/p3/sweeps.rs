@@ -515,6 +515,41 @@ fn join_profile_wire_ends(
 }
 
 impl PrimitiveCreation {
+    /// A capped linear sweep between independently placed translated profiles.
+    /// Uses the same continuity preparation as a one-repetition linear sweep.
+    ///
+    /// # Errors
+    /// Those of profile subdivision, surface construction and stitching.
+    pub fn create_linear_sweep_between_profiles(
+        &mut self,
+        a: &mut impl PrimitiveAccess,
+        brep: BrepId,
+        profiles: (Vec<Curve>, Vec<Curve>),
+        direction: Vec3,
+        distance: f64,
+    ) -> Result<()> {
+        self.init_entity_maps();
+        let (start, end) = profiles;
+        let mut start: Vec<_> = start.into_iter().map(Some).collect();
+        let mut end: Vec<_> = end.into_iter().map(Some).collect();
+        a.set_editing(brep, true)?;
+        let previous = a.kernel(brep)?.context.doing_boolean();
+        a.kernel_mut(brep)?.context.set_doing_boolean(true);
+        let result = (|| {
+            split(a, brep, &mut start)?;
+            split(a, brep, &mut end)?;
+            let profiles = (
+                start.into_iter().flatten().collect(),
+                end.into_iter().flatten().collect(),
+            );
+            a.with_primitive_brep(brep, |k, b| {
+                self.create_linear_sweep_to_cap(k, b, profiles, direction, distance)
+            })
+        })();
+        a.kernel_mut(brep)?.context.set_doing_boolean(previous);
+        result
+    }
+
     /// Repeated linear sweep, with the active upstream analytic fast path.
     pub fn create_repeated_linear_sweep(
         &mut self,
