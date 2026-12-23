@@ -223,3 +223,69 @@ fn a_lug_s_tip_follows_its_side_however_it_was_made() {
         }
     }
 }
+
+/// `offset-flanged-plate-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: a 3 mm sheet drawn bent with
+/// 3 mm inside, a 3 mm hole drilled down through the bend where the flat top meets it, and the top
+/// moved in by 2 mm, which was refused ("its contact line in pieces"). It opens as saved, without
+/// the move, and says that it now comes out differently. Undo shows the rebuild: the hole lies
+/// within the 57 mm from the far edge to the flange's inside, so the move takes off
+/// `(50 * 57 - pi 1.5^2) d`. Another distance builds too, and so does a hole drilled sideways
+/// through the bend, as if it were drilled after the move. A fillet on the hole's rim finds it
+/// there, also once the distance is edited.
+#[test]
+fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-flanged-plate-hole-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (saved, faces) = sheet(&mut s);
+    assert_eq!(faces, 11);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("differently"), "{said}");
+    assert!(rel(sheet(&mut s).0, saved) < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let at = |s: &mut Session, d: f64| {
+        let (volume, faces) = sheet(s);
+        let want = saved - (50.0 * 57.0 - std::f64::consts::PI * 2.25) * d;
+        assert!(rel(volume, want) < 1e-6 && faces == 11, "{d}: {volume} with {faces} faces, against {want}");
+    };
+    at(&mut s, 2.0);
+    for d in [0.5, 2.6] {
+        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
+        at(&mut s, d);
+    }
+
+    let sideways = |moved_first: bool| {
+        let mut s = Session::default();
+        let half = 0.5_f64.sqrt();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XZ"}));
+        let through = [54.0 + 6.0 * half, 6.0 - 6.0 * half];
+        run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [54, 0], "end": [60, 6], "through": through}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[60, 6], [60, 21], [57, 21], [57, 6]]}));
+        let through = [54.0 + 3.0 * half, 6.0 - 3.0 * half];
+        run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [57, 6], "end": [54, 3], "through": through}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[54, 3], [0, 3], [0, 0], [54, 0]]}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 50, "body_name": "Sheet"}));
+        let hole = json!({"radius": 1.5, "height": 20, "base": [54, 25, -5.4], "axis": [1, 0, 0], "operation": "cut"});
+        let offset = json!({"faces": [[20, 25, -3]], "distance": -1.5});
+        for (command, params) in if moved_first {
+            [("solid.offset_face", offset), ("solid.cylinder", hole)]
+        } else {
+            [("solid.cylinder", hole), ("solid.offset_face", offset)]
+        } {
+            run(&mut s, command, params);
+        }
+        let drilled = sheet(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 25, -6.9]], "radius": 0.3}));
+        let rounded = sheet(&mut s);
+        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -0.8}}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        [drilled, rounded, sheet(&mut s)]
+    };
+    let (drilled_first, moved_first) = (sideways(false), sideways(true));
+    for ((volume, faces), (want, same)) in drilled_first.into_iter().zip(moved_first) {
+        assert!(rel(volume, want) < 1e-6 && faces == same, "{drilled_first:?} {moved_first:?}");
+    }
+    let [(drilled, _), (rounded, _), (edited, _)] = drilled_first;
+    assert!(drilled - rounded > 0.1 && edited - rounded > 1000.0, "{drilled_first:?}");
+}
