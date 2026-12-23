@@ -6,7 +6,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::{FRAC_PI_4, PI, SQRT_2};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -1018,8 +1018,13 @@ fn a_cut_that_takes_a_whole_bend_leaves_two_pieces_and_an_island_of_a_bend_is_re
 /// A 100 x 60 plate of 2 mm sheet with a 30 high flange on its edge y = 0, bent R 10 (K 0.44):
 /// the bend's axis runs along x at y = z = 12, its metal 10 to 12 from it.
 fn wide_bend() -> Session {
+    bend_of(10.0)
+}
+
+/// [`wide_bend`]'s plate and flange, bent at `radius`: the bend's axis at y = z = `radius` + 2.
+fn bend_of(radius: f64) -> Session {
     let mut s = session();
-    rule(&mut s, "Wide", T, 0.44, 10.0, 0.5);
+    rule(&mut s, "Wide", T, 0.44, radius, 0.5);
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
     run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30}));
@@ -1039,6 +1044,76 @@ fn a_drill_through_a_bend_is_cut_as_its_shadow() {
     let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).det_asin(), -r, r, 20000) * T * (2.0 * inside + T);
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
+}
+
+/// The drill through the middle of the bend (see `a_drill_through_a_bend_is_cut_as_its_shadow`)
+/// is the panels' own, as if they had been drawn so: the sheet keeps no cut of its own, and the
+/// plate and the flange each lose the half of its shadow on their side of the bend's middle,
+/// carried back along the bend's rays onto their surfaces under the bend, a notch in from the
+/// sharp. The panels' surfaces are the bend's inside, 10 from its axis, so the sharp lies 10 past
+/// each tangent line, on the ray 45° round, the drill's axis. At `x` along the drill, its half
+/// chord `c = √(4 − x²)` meets the fibers within asin(c / 10) of that ray, which meet the panel's
+/// surface from 10 tan(45° − asin(c / 10)) past its tangent line on: each panel loses
+/// ∫ 10 (1 − tan(45° − asin(c / 10))) dx over the drill's width, alike.
+#[test]
+fn a_drill_through_a_bend_is_cut_from_the_panels_under_it() {
+    let mut s = wide_bend();
+    let areas = |s: &Session| {
+        let Some(sk) = s.model.state().surface_sheets.first().cloned() else { panic!("the plate is a sheet") };
+        (sk.sheet.panels.iter().map(|p| p.region.area()).collect::<Vec<f64>>(), sk.sheet.cuts.len())
+    };
+    let (before, _) = areas(&s);
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 20, "base": [50, 12, 12], "axis": [0, -d, -d], "operation": "cut"}));
+    let (after, cuts) = areas(&s);
+    assert_eq!(cuts, 0, "the sheet keeps no cut of its own");
+    let notch = simpson(|x: f64| 10.0 * (1.0 - (FRAC_PI_4 - ((4.0 - x * x).max(0.0).sqrt() / 10.0).det_asin()).det_tan()), -2.0, 2.0, 20000);
+    let lost: Vec<f64> = before.iter().zip(&after).map(|(b, a)| b - a).collect();
+    assert!(lost.len() == 2 && lost.iter().all(|l| (l - notch).abs() < 1e-4 * notch), "{lost:?} vs {notch} each");
+}
+
+/// Drills straight down through a bend, each across its middle, so that the panels on both sides
+/// hold a part of it. Each takes the volume it took while the sheet kept such a cut beside its
+/// panels (0.69.1), and the one its shadow worked by hand gives, to 5e-4 of it: at each x, the
+/// fibers from the outside of the bend at the drill's near side to its inside at its far side.
+#[test]
+fn drills_straight_down_through_the_middle_of_a_bend_all_build() {
+    for (bend, r, y, taken) in
+        [(10.0, 1.0, 3.6, 21.1167), (10.0, 1.0, 5.4, 14.3213), (10.0, 2.0, 4.5, 55.3921), (6.0, 0.8, 4.0, 10.0095), (6.0, 2.0, 4.4, 44.6753)]
+    {
+        let mut s = bend_of(bend);
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, y, -10], "axis": "Z", "operation": "cut"}));
+        let (axis, outside) = (bend + T, bend + T);
+        let by_hand = simpson(
+            |turn: f64| {
+                let h = r * turn.det_sin();
+                (((axis - y + h) / bend).det_asin() - ((axis - y - h) / outside).det_asin()) * r * turn.det_sin()
+            },
+            0.0,
+            PI,
+            2000,
+        ) * (outside * outside - bend * bend)
+            / 2.0;
+        let gone = v0 - exact_volume(&s);
+        assert!(
+            (gone - taken).abs() < 5e-4 * taken && (gone - by_hand).abs() < 5e-4 * by_hand,
+            "R {bend}, a drill of {r} at {y}: {gone} mm³, {taken} before, {by_hand} by hand"
+        );
+    }
+}
+
+/// The second of those drills in a design saved by 0.69.1 opens with the drill in it.
+#[test]
+fn a_drill_through_a_bend_saved_by_0_69_1_opens_with_its_hole() {
+    let mut s = session();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-drill-through-bend-0.69.1.sc");
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    let failed: Vec<String> =
+        s.doc.features.iter().filter_map(|f| s.model.result(f.id)?.error.as_ref().map(|e| format!("{}: {e}", f.name))).collect();
+    assert!(failed.is_empty() && !said.contains("came out differently"), "{failed:?} {said:?}");
+    assert!((exact_volume(&s) - 16641.4306).abs() < 2e-3, "{}", exact_volume(&s));
 }
 
 /// A hole drilled square through the plate beside its bend runs on into the bend: one outline

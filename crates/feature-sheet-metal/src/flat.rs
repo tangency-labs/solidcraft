@@ -71,6 +71,8 @@
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
+//! | [`zone_half`]                | `crates/doc`'s `onto_panels`         |
+//! | [`out_of_zone`]              | `crates/doc`'s `onto_panels`         |
 //!
 //! A profile flange's frame and where its profile lands on its edge ([`profile_frame`],
 //! [`edge_fractions`] and the rest of `flange_profile`) are `crates/doc`'s
@@ -113,7 +115,7 @@ pub use corner_tail::{
 pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
 pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
-pub use layout::{crossings, curve_through, develop};
+pub use layout::{crossings, curve_through, develop, out_of_zone, zone_half};
 pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};

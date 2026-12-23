@@ -5,6 +5,7 @@
 //! Deviations: none (no upstream counterpart). No recursion: the pieces are laid out by a
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
+use cad_geom::cylinder::TangentRays;
 use cad_geom::det::DetMath;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -83,10 +84,16 @@ impl JointFrame {
     }
 
     /// Where `q` lies in the frame: how far along the joint from its origin, and how far across
-    /// it toward the `b` panel. The vector from the origin is turned back by the turn that takes
-    /// the x axis along the joint; `toward_b` is that turn's y axis reversed.
+    /// it toward the `b` panel (see [`JointFrame::turned`]).
     fn coords(&self, q: Vec2) -> (f64, f64) {
-        let p = Rigid2::along_unit(self.along, Vec2::ZERO).inverse().vector(q - self.origin);
+        self.turned(q - self.origin)
+    }
+
+    /// How far the vector `v` runs along the joint, and across it toward the `b` panel: it is
+    /// turned back by the turn that takes the x axis along the joint; `toward_b` is that turn's y
+    /// axis reversed.
+    fn turned(&self, v: Vec2) -> (f64, f64) {
+        let p = Rigid2::along_unit(self.along, Vec2::ZERO).inverse().vector(v);
         (p.x, -p.y)
     }
 }
@@ -1660,14 +1667,15 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
 /// the part's surfaces whatever the bend's radius, thickness or K-factor. The ray `φ` round the
 /// bend from a panel's tangent line meets the panel's surface `r tan φ` past it, `r` the radius of
 /// the bend's surface on the panels' side of the sheet; in the flat the neutral arc puts it
-/// `(R + K T) φ` past the tangent line. The sharp, `r tan(θ / 2)` past each tangent line, lands in
-/// the middle of the zone from both sides. Across the joint in the flat, as [`add_zone`] measures
-/// it from the `a` anchor.
+/// `(R + K T) φ` past the tangent line (solidcore's [`TangentRays`], the neutral surface
+/// unrolled). The sharp, `r tan(θ / 2)` past each tangent line, lands in the middle of the zone
+/// from both sides. Back out of the zone (see [`out_of_zone`]), each point of a half of it goes
+/// back along its ray onto that panel's surface. Across the joint in the flat, as [`add_zone`]
+/// measures it from the `a` anchor.
 #[derive(Clone, Copy, Debug)]
 struct BendMap {
     setback: f64,
-    surface_radius: f64,
-    neutral: f64,
+    rays: TangentRays,
     width: f64,
 }
 
@@ -1679,30 +1687,36 @@ impl BendMap {
         let t = sheet.thickness;
         let surface_radius = if bend.toward_material { bend.radius + t } else { bend.radius };
         let setback = bend.setback(t);
-        (bend.datum == Datum::Sharp && setback > 0.0 && surface_radius > 0.0).then(|| BendMap {
-            setback,
-            surface_radius,
-            neutral: bend.neutral(t, sheet.k_factor),
-            width: bend.allowance(t, sheet.k_factor),
-        })
+        if !(bend.datum == Datum::Sharp && setback > 0.0) {
+            return None;
+        }
+        let rays = TangentRays::new(surface_radius, bend.neutral(t, sheet.k_factor))?;
+        Some(BendMap { setback, rays, width: bend.allowance(t, sheet.k_factor) })
     }
 
     /// Where a point of a panel's surface `past` its tangent line toward the sharp lands in the
     /// flat, past the same tangent line.
     fn in_zone(&self, past: f64) -> f64 {
-        self.neutral * (past / self.surface_radius).det_atan()
+        self.rays.unrolled(past)
     }
 
     /// Bounds on the lengths of the map's first four derivatives anywhere under the bend, as
     /// multilinear maps of the flat: along the joint it is the identity, and across it the neutral
-    /// arc `(R + K T) atan(q / r)` of the way `q` past the tangent line, whose `k`th derivative is
-    /// `(R + K T) / r^k` times atan's, which is at most 1, 3√3/8, 2 and, the fourth, 24x(1 − x²)/
-    /// (1 + x²)⁴ at x² = 1 − 2/√5. Rounded out by [`hermite::ROUNDING`].
+    /// arc `(R + K T) atan(q / r)` of the way `q` past the tangent line (see
+    /// [`TangentRays::unrolled_bounds`]). Rounded out by [`hermite::ROUNDING`].
     fn bounds(&self) -> [f64; 4] {
-        let (k, r) = (self.neutral / self.surface_radius, self.surface_radius);
-        let x2 = 1.0 - 2.0 / 5f64.sqrt();
-        let fourth = 24.0 * x2.sqrt() * (1.0 - x2) / (1.0 + x2).det_powi(4);
-        [k.max(1.0), k / r * 3.0 * 3f64.sqrt() / 8.0, k / (r * r) * 2.0, k / (r * r * r) * fourth].map(|g| g * (1.0 + hermite::ROUNDING))
+        let [first, second, third, fourth] = self.rays.unrolled_bounds();
+        [first.max(1.0), second, third, fourth].map(|g| g * (1.0 + hermite::ROUNDING))
+    }
+
+    /// Bounds on the lengths of the map back out of the zone's first four derivatives over either
+    /// half of the zone and a [`TEAR_TOL`] past its middle, as [`BendMap::bounds`]: along the
+    /// joint the identity, and across it `r tan(u / (R + K T))` of the way `u` past the tangent
+    /// line (see [`TangentRays::on_plane_bounds`]). `None` where half the zone is a quarter turn
+    /// round or more.
+    fn out_bounds(&self) -> Option<[f64; 4]> {
+        let [first, second, third, fourth] = self.rays.on_plane_bounds(self.width / 2.0 + TEAR_TOL)?;
+        Some([first.max(1.0), second, third, fourth].map(|g| g * (1.0 + hermite::ROUNDING)))
     }
 
     /// Where the point `q` of a panel laid flat under the bend lands in the zone: the `b` panel's
@@ -1721,9 +1735,27 @@ impl BendMap {
     /// `x` the way past the tangent line over `r`.
     fn carry_rate(&self, frame: &JointFrame, on_b: bool, q: Vec2, d: Vec2) -> (Vec2, Vec2) {
         let (tangent, way) = self.side(on_b);
-        let x = ((q - frame.origin).dot(frame.toward_b) - tangent) * way / self.surface_radius;
-        let stretch = self.neutral / self.surface_radius / (1.0 + x * x);
+        let stretch = self.rays.unrolled_rate(((q - frame.origin).dot(frame.toward_b) - tangent) * way);
         (self.carry(frame, on_b, q), frame.along * d.dot(frame.along) + frame.toward_b * (d.dot(frame.toward_b) * stretch))
+    }
+
+    /// Where the point `q` of the zone, in the `b` panel's half when `on_b`, lies on that panel's
+    /// surface under the bend, laid flat: back along the ray from the bend's axis. `None` a
+    /// quarter turn round or more.
+    fn uncarry(&self, frame: &JointFrame, on_b: bool, q: Vec2) -> Option<Vec2> {
+        let (tangent, way) = self.side(on_b);
+        let (along, across) = frame.coords(q);
+        let past = self.rays.on_plane((across - tangent) * way)?;
+        Some(frame.at(along, tangent + way * past))
+    }
+
+    /// [`BendMap::uncarry`] of the point `q`, and of a curve's rate `d` there: along the joint the
+    /// rate stays, across it it is stretched by [`TangentRays::on_plane_rate`].
+    fn uncarry_rate(&self, frame: &JointFrame, on_b: bool, q: Vec2, d: Vec2) -> Option<(Vec2, Vec2)> {
+        let (tangent, way) = self.side(on_b);
+        let stretch = self.rays.on_plane_rate((frame.coords(q).1 - tangent) * way)?;
+        let (along, across) = frame.turned(d);
+        Some((self.uncarry(frame, on_b, q)?, frame.along * along + frame.toward_b * (across * stretch)))
     }
 
     /// A panel's tangent line across the joint, and the way from it toward the sharp: the `a`
@@ -1866,7 +1898,7 @@ fn carried(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, map:
             Seg2::Line { a, b } if (along(a) - along(b)).abs() <= EDGE_TOL => {
                 out.push(Seg2::Line { a: map.carry(frame, on_b, a), b: map.carry(frame, on_b, b) });
             }
-            _ => match follow(&s, frame, map, on_b) {
+            _ => match follow(&s, frame, map, on_b, Way::Into) {
                 Some(followed) => out.extend(followed),
                 None => return Carried::Unfit,
             },
@@ -1959,18 +1991,30 @@ fn first_meeting(s: &Seg2, frame: &JointFrame, levels: &[f64]) -> Option<(f64, u
     first
 }
 
+/// Which way a curve is followed through a bend's map: from a panel's surface laid flat under the
+/// bend into the zone, or back out of the zone onto the panel's surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Into,
+    Out,
+}
+
 /// Segment `s` of a panel's outline under a bend, carried into the zone by `map` (the `b` panel's
-/// when `on_b`) as cubic pieces proved within three quarters of [`TEAR_TOL`] of its image: the
+/// when `on_b`), or, the `way` [`Way::Out`], a segment in that panel's half of the zone carried
+/// back out of it, as cubic pieces proved within three quarters of [`TEAR_TOL`] of its image: the
 /// segment as its record curve ([`record_curve`]), its proved smooth pieces and their bounds
-/// ([`hermite`]), and the map's bounds ([`BendMap::bounds`]) give each piece's remainder over a
+/// ([`hermite`]), and the map's bounds ([`BendMap::bounds`], [`BendMap::out_bounds`]) give each piece's remainder over a
 /// step (Faà di Bruno, then the Hermite remainder), and steps are halved until every piece is
 /// within half the tolerance, the rounding of reading the curve carried in; the rounding of the
 /// cubics' own control points takes at most a quarter more. The last quarter is
 /// [`outline_end`]'s, for moving the pieces' ends onto the zone's corners. `None` where no such
 /// pieces are had.
-fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec<Seg2>> {
+fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool, way: Way) -> Option<Vec<Seg2>> {
     let (curve, span) = record_curve(s)?;
-    let g = map.bounds();
+    let g = match way {
+        Way::Into => map.bounds(),
+        Way::Out => map.out_bounds()?,
+    };
     // How large the numbers the pieces are made of can be: the furthest of the segment's points
     // and control points from the origin, and the frame's origin.
     let size_of = |s: &Seg2| extremes(s, &[Vec2::X, Vec2::Y]).iter().map(|p| p.len()).fold(0.0, f64::max);
@@ -1982,7 +2026,11 @@ fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec
         let nodes = hermite::nodes(|t0, t1| Some(hermite::remainder(t1 - t0, fourth) + slack), piece.span(), TEAR_TOL / 2.0)?;
         let carried_at = |t: f64| {
             let (p, d) = piece.at(t)?;
-            Some(map.carry_rate(frame, on_b, Vec2::new(p.x, p.y), Vec2::new(d.x, d.y)))
+            let (p, d) = (Vec2::new(p.x, p.y), Vec2::new(d.x, d.y));
+            match way {
+                Way::Into => Some(map.carry_rate(frame, on_b, p, d)),
+                Way::Out => map.uncarry_rate(frame, on_b, p, d),
+            }
         };
         for w in nodes.windows(2) {
             let [t0, t1] = [*w.first()?, *w.get(1)?];
@@ -2159,14 +2207,21 @@ fn laid_under(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> O
                 Seg2::Line { a, b } if (along(a) - along(b)).abs() <= EDGE_TOL || (across(a) - across(b)).abs() <= EDGE_TOL => {
                     out.push(Seg2::Line { a: map.carry(frame, on_b, a), b: map.carry(frame, on_b, b) });
                 }
-                _ => out.extend(follow(&piece, frame, map, on_b)?),
+                _ => out.extend(follow(&piece, frame, map, on_b, Way::Into)?),
             }
         }
     }
-    // Each piece starts where the one before it ends: carried and kept pieces meet at the
-    // tangent line, and carried ones end where the map puts the point they end at, a rounding
-    // off where the next is read to start. Only a line's or a cubic's start moves onto it
-    // ([`with_ends`]); any other piece must already start where the booleans close the loop.
+    // Carried and kept pieces meet at the tangent line.
+    joined(out)
+}
+
+/// The loop `out` of carried and kept pieces, each moved to start where the one before it ends: a
+/// carried piece ends where the map puts the point it ends at, a rounding off where the next is
+/// read to start. Only a line's or a cubic's start moves onto it ([`with_ends`]); any other piece
+/// (an arc kept as the panel has it) must already start within [`CUT_CLOSE`] of it, where the
+/// booleans close the loop. `None` where one starts further off than that, or than a quarter of
+/// [`TEAR_TOL`] for a line or a cubic.
+fn joined(mut out: Vec<Seg2>) -> Option<Vec<Seg2>> {
     let n = out.len();
     for k in 0..n {
         let before = out.get((k + n - 1) % n).map(Seg2::end)?;
@@ -2178,6 +2233,74 @@ fn laid_under(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> O
         *piece = with_ends(piece, Some(before), None);
     }
     Some(out)
+}
+
+/// Zone `z` of the development `dev` of `sheet`, its joint's frame in the flat (from where its
+/// `a` panel lies) and its bend's map. `None` for a zone whose bend has no map (see
+/// [`BendMap::of`]).
+fn zone_map<'a>(sheet: &Sheet, dev: &'a Development, z: usize) -> Option<(&'a Zone, JointFrame, BendMap)> {
+    let zone = dev.zones.get(z)?;
+    let joint = sheet.joints.get(zone.joint)?;
+    let JointKind::Bend(bend) = &joint.kind else {
+        return None;
+    };
+    let place = dev.placements.get(joint.a.panel).copied().flatten()?;
+    Some((zone, JointFrame::from_a(joint, &place)?, BendMap::of(sheet, bend)?))
+}
+
+/// The half of zone `z` of the development `dev` of `sheet` on its `b` panel's side when `b`, else
+/// on its `a` panel's: the band in the flat from that panel's tangent line to the middle of the
+/// zone, where the sharp lands from both sides (see [`BendMap`]), along the zone's span. It runs
+/// on [`TEAR_TOL`] past the tangent line and past each end of the span, never past the middle.
+/// `None` for a zone whose bend has no map (one anchored at its tangent lines, a hem).
+pub fn zone_half(sheet: &Sheet, dev: &Development, z: usize, b: bool) -> Option<Region2> {
+    let (zone, frame, map) = zone_map(sheet, dev, z)?;
+    let (lo, hi) = zone
+        .region
+        .outer
+        .segs
+        .iter()
+        .flat_map(|s| extremes(s, &[frame.along]))
+        .map(|q| frame.coords(q).0)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    let (tangent, way) = map.side(b);
+    let (outside, middle) = (tangent - way * TEAR_TOL, map.width / 2.0 - map.setback);
+    let (lo, hi) = (lo - TEAR_TOL, hi + TEAR_TOL);
+    let corners = [frame.at(lo, outside), frame.at(hi, outside), frame.at(hi, middle), frame.at(lo, middle)];
+    Some(Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() })
+}
+
+/// A region `g` of the flat that lies in half `b` of zone `z` of the development `dev` of `sheet`
+/// (see [`zone_half`]), on that panel's surface under the bend, laid flat where the panel lies in
+/// the flat: each point carried back out of the zone along the ray from the bend's axis, the
+/// inverse of the way [`Zone::cuts`] carries what a panel's outline leaves out under the bend
+/// into the zone (see [`BendMap`]). A stretch square across the joint or along it stays a line;
+/// any other is carried by cubic pieces proved within three quarters of [`TEAR_TOL`] of its image
+/// (see [`follow`]), and each piece's start is moved onto the end of the one before it within the
+/// last quarter. Refused ([`JointRefusal::CutFit`]) where no such pieces are had, or where the
+/// zone's bend has no map.
+pub fn out_of_zone(sheet: &Sheet, dev: &Development, z: usize, b: bool, g: &Region2) -> Result<Region2, JointRefusal> {
+    let (_, frame, map) = zone_map(sheet, dev, z).ok_or(JointRefusal::CutFit)?;
+    let back = |l: &Loop2| laid_back(&l.segs, &frame, &map, b).map(|segs| Loop2 { segs }).ok_or(JointRefusal::CutFit);
+    let holes = g.holes.iter().map(|h| back(h).map(|l| l.ccw().reversed())).collect::<Result<Vec<Loop2>, JointRefusal>>()?;
+    Ok(Region2 { outer: back(&g.outer)?.ccw(), holes })
+}
+
+/// The loop `segs`, lying in the `b` panel's half of a bend's zone when `on_b` (else in the `a`
+/// panel's), carried back out of the zone by `map` (see [`out_of_zone`]).
+fn laid_back(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec<Seg2>> {
+    let along = |q: Vec2| frame.coords(q).0;
+    let across = |q: Vec2| frame.coords(q).1;
+    let mut out: Vec<Seg2> = Vec::new();
+    for s in segs {
+        match *s {
+            Seg2::Line { a, b } if (along(a) - along(b)).abs() <= EDGE_TOL || (across(a) - across(b)).abs() <= EDGE_TOL => {
+                out.push(Seg2::Line { a: map.uncarry(frame, on_b, a)?, b: map.uncarry(frame, on_b, b)? });
+            }
+            _ => out.extend(follow(s, frame, map, on_b, Way::Out)?),
+        }
+    }
+    joined(out)
 }
 
 /// Where along the joint panel `panel`'s side at a bend's end bounds its band, the band running
