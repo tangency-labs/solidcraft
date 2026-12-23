@@ -12096,6 +12096,13 @@ fn near_parallel_outlines_extrude_as_drawn() {
         // Two crossings 0.0013 apart, then 0.0024: pieces as short as the issue's.
         ([-0.0001, -0.0001, -0.0001, 0.0002, -0.0001, 0.0005], 7.259737289),
         ([-0.0002, -0.0002, -0.0004, 0.0002, -0.0002, 0.0004], 7.260529345),
+        // Samples of both sides between two crossings, within the node tolerance of each other:
+        // the overlap was lost.
+        ([0.00075445, -0.0007851, -0.000922, -0.00039665, -0.00090138, -0.00030035], 7.262021126),
+        ([-0.00016583, -0.00057577, 0.00013376, -0.00093639, -0.0001491, -0.0001815], 7.262283859),
+        // A side starting or ending just off the other: a sliver was left open.
+        ([0.00003958, -0.00002082, 0.00000242, 0.00007882, -0.00006187, -0.00006636], 7.260179337),
+        ([0.0000477, -0.0000316, -0.00004911, 0.00007736, -0.00001194, 0.00006272], 7.259869493),
     ] {
         for each in [false, true] {
             let mut s = new_sketch();
