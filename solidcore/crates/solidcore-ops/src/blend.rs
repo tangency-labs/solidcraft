@@ -2840,7 +2840,9 @@ fn chain_as_one(
             untagged(&mut whole)?;
             return Ok(Ok(whole));
         }
-        Err(e @ Error::TooLarge { at: Some(_), .. }) => return Ok(Err(e)),
+        Err(
+            e @ (Error::TooLarge { at: Some(_), .. } | Error::Cancelled | Error::OutOfFuel { .. }),
+        ) => return Ok(Err(e)),
         Err(e) => e,
     };
     let (Some(e), Some(size)) = (edges.get(i), sizes.get(i)) else {
@@ -2858,7 +2860,9 @@ fn chain_as_one(
     let alone = b.with_rollback_untouched(|probe| pass_or_refuse(k, probe, alone), |_| false)?;
     let no_room = |e: &Error| matches!(e, Error::NoRoom | Error::TooLarge { .. });
     let named = match alone {
-        Err(e @ Error::TooLarge { at: Some(_), .. }) => return Ok(Err(e)),
+        Err(
+            e @ (Error::TooLarge { at: Some(_), .. } | Error::Cancelled | Error::OutOfFuel { .. }),
+        ) => return Ok(Err(e)),
         Err(e @ Error::TooLarge { .. }) => e,
         // no size is known to fit, but the pick not built is
         Err(e) if no_room(&e) || no_room(&refused) => Error::TooLarge {
