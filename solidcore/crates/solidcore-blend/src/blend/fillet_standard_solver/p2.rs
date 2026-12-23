@@ -5192,6 +5192,48 @@ mod tests {
         )
     }
 
+    /// #36730: a bar's top drawn as one spline, flat up to y = 0.7925 and bent up from there. Under
+    /// a line on the flat it is the plane z = 8; under one on the bend, or across the joint, it is
+    /// none. Its control points moved by more than their rounding are no plane either.
+    #[test]
+    fn a_spline_face_is_a_plane_only_under_a_line_on_its_flat_part() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::surface::SurfaceKind;
+        let top = |lift: f64| {
+            let rows = [
+                (-8.0, 8.0),
+                (-3.686, 8.0 + lift),
+                (0.7925, 8.0),
+                (5.271, 8.0),
+                (8.0, 11.0),
+            ];
+            let net = rows
+                .iter()
+                .map(|&(y, z)| [-20.0, 20.0].map(|x| CPoint::new(x, y, z, NOW)).to_vec())
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            let net = Nurb::new(net, 2, 1, u, vec![0.0, 0.0, 40.0, 40.0]).unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let line = |u0: f64, u1: f64| {
+            let (a, b) = (Point3::new(u0, 0.0, 0.0), Point3::new(u1, 18.0, 0.0));
+            BSplineCurve::create_line_segment(2, a, b).unwrap()
+        };
+        let flat = flat_under(&top(0.0), &line(0.05, 0.05)).unwrap().unwrap();
+        let SurfaceKind::Plane(plane) = flat.kind() else {
+            panic!("a plane");
+        };
+        assert_eq!(plane.position().origin().z, 8.0);
+        assert!(plane.position().z_axis().cross(Vec3::Z).length() < 1e-15);
+        assert!(flat_under(&top(0.0), &line(0.05, 1.0)).unwrap().is_some());
+        for (u0, u1) in [(1.5, 1.5), (0.05, 1.5)] {
+            assert!(flat_under(&top(0.0), &line(u0, u1)).unwrap().is_none());
+        }
+        assert!(flat_under(&top(1e-9), &line(0.05, 0.05)).unwrap().is_none());
+    }
+
     #[test]
     fn a_mixed_support_round_keeps_the_ordinary_skin_when_refinement_cannot_certify_it() {
         use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;

@@ -2329,19 +2329,46 @@ fn a_fillet_and_a_shell_after_that_chamfer_saved_by_0_69_0_rebuild() {
     }
 }
 
-/// The bar with its end at -5 degrees and a 0.2 mm shell, saved by SolidCraft 0.69.0. On the
-/// chamfer of the right size that shell is refused: the design opens with the body as saved, says
-/// that the shell no longer builds, and keeps that body until it is rebuilt.
+/// Thin shells after the chamfer of #36730 on the bar whose end leans -4.5 degrees, as the
+/// application builds them ("Certify geometry" off): the chamfer turns by a degree where the edge
+/// runs on into the arc, the shell's inner faces come apart there, and the gap is closed only where
+/// the straight chamfer is a plane, as on the bar whose top is a line and a spline. Half of these
+/// were refused on the first bar while its straight chamfer was a spline face.
 #[test]
-fn a_shell_after_that_chamfer_that_is_now_refused_opens_as_0_69_0_saved_it() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-then-refused-shell-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let saved = 187.13072936646157;
-    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(!said.is_empty(), "the refused shell is not passed over in silence");
-    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+fn thin_shells_after_a_chamfer_into_a_leaning_rounded_end_build() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for wall in [0.1, 0.2, 0.3] {
+            let shelled = |two_curves: bool| {
+                let mut s = slanted_rounded_bar(-4.5, two_curves);
+                run(&mut s, "solid.shell", json!({"faces": [[-10, 0, 0]], "thickness": wall}));
+                volume(&mut s)
+            };
+            let (one, two) = (shelled(false), shelled(true));
+            assert!((one - two).abs() < 1e-3, "a wall of {wall}: {one}, not {two}");
+        }
+    });
+}
+
+/// The bar with its end at -5 degrees and a 0.2 mm shell, saved by SolidCraft 0.69.0: it opens as
+/// saved, and built anew (as "Certify geometry" turned on and off does, on this thread) it still
+/// has its shell, on the chamfer of the right size.
+#[test]
+fn a_thin_shell_after_that_chamfer_saved_by_0_69_0_rebuilds() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut two = slanted_rounded_bar(-5.0, true);
+        run(&mut two, "solid.shell", json!({"faces": [[-10, 0, 0]], "thickness": 0.2}));
+        let want = volume(&mut two);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-then-thin-shell-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(rel(volume(&mut s), 187.13072936646157) < 1e-9, "shown as 0.69.0 saved it");
+        for on in [true, false] {
+            run(&mut s, "document.certify_geometry", json!({"on": on}));
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "rebuilt {got}, not {want}");
+    });
 }
 
 /// #12030: exercise the leaning-slot curvature limit through commands, rather than
