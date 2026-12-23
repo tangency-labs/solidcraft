@@ -267,7 +267,7 @@ fn a_lug_saved_with_its_tip_left_behind_keeps_its_shape() {
     run(&mut s, "solid.cylinder", json!({"base": [-10, 0, 0], "axis": [0, 0, 1], "radius": 1, "height": 8, "operation": "cut"}));
     is(&mut s, saved - hole, "drilled");
     let again = std::env::temp_dir().join(format!("offset-lug-tip-{}.sc", std::process::id()));
-    run(&mut s, "doc.save", json!({"path": again}));
+    run(&mut s, "file.save_as", json!({"path": again}));
     let mut s = open(&again);
     is(&mut s, saved - hole, "saved and opened again");
     s.settle_recheck(true);
