@@ -138,7 +138,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         i.items = bodies;
     }
     // A kept turn (`axis`, `angle`, `origin`) is in `chain` now; keeping it would turn twice.
-    for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED, FOLLOW_OFFSET] {
+    for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED, FOLLOW_OFFSET, FOLLOW_POINT] {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
@@ -1346,9 +1346,25 @@ fn pivot(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     if let Some(a) = d.extra.get("pivot").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()) {
         return Some(Vec3::new(a[0], a[1], a[2]));
     }
-    // An edited turn that follows its bodies keeps its place relative to their centre.
+    // An edited turn that follows its bodies keeps its place relative to their centre: for the
+    // bodies it was saved with, the point the step itself turns about.
+    if chain(d).is_none()
+        && let Some((at, bodies)) = d.extra.get(FOLLOW_POINT).and_then(|v| serde_json::from_value::<([f64; 3], Vec<String>)>(v.clone()).ok())
+        && same_bodies(&bodies, &bodies_of(app, d))
+    {
+        return Some(Vec3::from(at));
+    }
     let off = d.extra.get(FOLLOW_OFFSET).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok());
     bodies_center(app, d).map(|c| c + off.map_or(Vec3::ZERO, Vec3::from))
+}
+
+fn same_bodies(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|n| b.contains(n))
+}
+
+/// Whether Pivot X, Y or Z no longer read as an edit filled them.
+fn pivot_typed_over(d: &Dialog) -> bool {
+    d.extra.get(PIVOT_SAVED).is_some_and(|saved| *saved != json!(typed_pivot(&d.extra)))
 }
 
 /// Whether the turn is about the bodies themselves, no point picked, typed or kept: the move then
@@ -1358,7 +1374,7 @@ fn turns_about_bodies(app: &SolveApp, d: &Dialog) -> bool {
     matches!(d.kind, Kind::Move { mode: FREE, .. })
         && items(d, 1).is_empty()
         && chain(d).is_none()
-        && (saved_pivot_cleared(d) || !(d.extra.contains_key("origin") || d.extra.contains_key("pivot")))
+        && (saved_pivot_cleared(d) || !(d.extra.contains_key("origin") || d.extra.contains_key("pivot") || pivot_typed_over(d)))
         && (copies(d) || app.session.doc.welded_to(&bodies_of(app, d)).is_empty())
 }
 
@@ -1397,7 +1413,11 @@ pub(crate) fn rows_of(m: &Mat) -> [[f64; 3]; 3] {
 
 /// A distance worked out from a turn, without its rounding noise.
 fn length(app: &SolveApp, v: f64) -> String {
-    crate::length_input::model(&app.session.doc, (v * 1e6).round() / 1e6 + 0.0)
+    clean_length(&app.session.doc, v)
+}
+
+fn clean_length(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
+    crate::length_input::model(doc, (v * 1e6).round() / 1e6 + 0.0)
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
@@ -1730,6 +1750,9 @@ fn rotate_pivot(app: &SolveApp, d: &Dialog) -> Result<Option<(Vec3, Value)>, Str
                 return Ok(None);
             }
         }
+        // A following turn's fields left as filled are no typed point: they stand for the bodies'
+        // centre and the offset from it, whatever the fields round or convert.
+        FREE if d.extra.contains_key(FOLLOW_OFFSET) && !pivot_typed_over(d) => return Ok(None),
         // Free Move has its own Pivot pick, which comes first.
         FREE if saved.is_some() && items(d, 1).is_empty() => {}
         _ => return Ok(None),
@@ -1796,9 +1819,11 @@ const PIVOT_KEYS: [&str; 3] = ["pivot_x", "pivot_y", "pivot_z"];
 const PIVOT_SAVED: &str = "pivot_saved";
 /// Where an edited turn that follows its bodies goes through, from their centre.
 const FOLLOW_OFFSET: &str = "follow_offset";
+/// Where such a turn goes as the edit opens, in the world, and the bodies that point is for.
+const FOLLOW_POINT: &str = "follow_point";
 
 /// Rotate's typed Pivot X, Y and Z, under its Angle (empty: no pivot typed), and an edited Free
-/// Move turn's. Returns true when Enter was pressed in one.
+/// Move turn's, one that follows its bodies included. Returns true when Enter was pressed in one.
 pub fn pivot_rows(host: &mut impl ToolBody, k: &Kind, inputs: &[SelInput], extra: &mut serde_json::Map<String, Value>) -> bool {
     let shown = match k {
         Kind::Move { mode: ROTATE, .. } => true,
@@ -2176,6 +2201,7 @@ pub fn for_feature(
     d: &mut Dialog,
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
+    followed: Option<(Vec3, Vec<solidcraft_engine::doc::BodyName>)>,
 ) {
     let solidcraft_engine::doc::FeatureKind::Move {
         bodies,
@@ -2222,7 +2248,12 @@ pub fn for_feature(
     // command finds it in the component's own frame, as it saved it.
     let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // The point an edited turn goes through, for Pivot X, Y and Z.
-    let saved_pivot = origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from));
+    // A following turn has no stored point to show: it is the one it turns about now.
+    let followed = followed.filter(|_| follows.is_some()).map(|(at, bodies)| (apply_point(frame, at), bodies));
+    let saved_pivot = match &followed {
+        Some((at, _)) => Some([at.x, at.y, at.z].map(|v| clean_length(doc, v))),
+        None => origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from)),
+    };
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if follows.is_some() {
@@ -2272,6 +2303,10 @@ pub fn for_feature(
         if let Some(off) = follows {
             let off = solidcraft_engine::doc::apply_vector(frame, Vec3::from(off));
             d.extra.insert(FOLLOW_OFFSET.into(), json!(<[f64; 3]>::from(off)));
+            if let Some((at, bodies)) = followed {
+                let bodies: Vec<String> = bodies.iter().map(ToString::to_string).collect();
+                d.extra.insert(FOLLOW_POINT.into(), json!((<[f64; 3]>::from(at), bodies)));
+            }
         } else if angle.is_some() || origin.is_some() {
             let origin = origin.unwrap_or_else(|| solidcraft_engine::doc::point_expr(Vec3::ZERO));
             let pivot = origin.iter().map(|e| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length)).collect::<Result<Vec<_>, _>>();

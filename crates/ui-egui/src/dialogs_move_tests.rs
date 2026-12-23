@@ -4854,8 +4854,11 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
 
 /// #36706: a turn made with no point picked is about the bodies' centre, and follows them. The
 /// box at x 0..40 moved by 250 is at 250..290; turned half round its centre and moved -100, the
-/// copy is at 150..190. With the box at 280..320 it is at 180..220, and so it stays when the turn
-/// is opened and confirmed again.
+/// copy is at 150..190. With the box at 280..320 it is at 180..220: the turn, opened again, shows
+/// the centre (280 + 40/2, 20/2, 10/2) = (300, 10, 5), and so the copy stays when confirmed.
+/// An X typed as 250 fixes the turn there: 2 * 250 - [280, 320] - 100 = 80..120, and with the box
+/// back at 250..290 it is 500 - [250, 290] - 100 = 110..150. A turn still following, 50 short of
+/// the centre 270, would give 440 - [250, 290] - 100 = 50..90.
 #[test]
 fn a_turn_about_the_bodies_centre_is_saved_as_following_them() {
     let mut h = crate::scenario::Harness::new();
@@ -4887,9 +4890,52 @@ fn a_turn_about_the_bodies_centre_is_saved_as_following_them() {
     close(copy_x(&h), 180.0, 220.0);
 
     let d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    for (key, want) in [("pivot_x", "300 mm"), ("pivot_y", "10 mm"), ("pivot_z", "5 mm")] {
+        assert_eq!(d.extra.get(key), Some(&json!(want)), "{key}");
+    }
     let again = crate::dialogs::apply_commands(&h.app, &d).unwrap();
     let [(id, redefine)] = again.as_slice() else { panic!("one command: {again:?}") };
     assert_eq!(redefine["params"]["follow_bodies"], json!(true), "{redefine}");
     h.app.run(id, redefine.clone()).unwrap();
     close(copy_x(&h), 180.0, 220.0);
+
+    let mut d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    d.extra.insert("pivot_x".into(), json!("250 mm"));
+    let typed = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = typed.as_slice() else { panic!("one command: {typed:?}") };
+    assert_eq!(redefine["params"].get("follow_bodies"), None, "{redefine}");
+    assert_eq!(redefine["params"]["origin"], json!(["250 mm", "10 mm", "5 mm"]), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    close(copy_x(&h), 80.0, 120.0);
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["250 mm", "0 mm", "0 mm"]}})).unwrap();
+    close(copy_x(&h), 110.0, 150.0);
+}
+
+/// A following turn through (250, 0, 0), off the centre (270, 10, 5) of the box at 250..290, shows
+/// that point. With all three fields cleared it turns about the centre and follows it: with the box
+/// at 280..320 the copy is at 600 - [280, 320] - 100 = 180..220. With the offset kept it would turn
+/// about x 280, at 140..180.
+#[test]
+fn clearing_a_following_turns_pivot_follows_the_centre() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let first = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [250, 0, 0]})).unwrap()["feature"].as_u64().unwrap();
+    let p = json!({"bodies": ["Body1"], "copy": true, "origin": ["250 mm", "0 mm", "0 mm"], "axis": [0, 0, 1], "angle": "180 deg",
+        "translate": ["-100 mm", "0 mm", "0 mm"], "follow_bodies": true});
+    let turn = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    for (key, want) in [("pivot_x", "250 mm"), ("pivot_y", "0 mm"), ("pivot_z", "0 mm")] {
+        assert_eq!(d.extra.get(key), Some(&json!(want)), "{key}");
+    }
+    for key in ["pivot_x", "pivot_y", "pivot_z"] {
+        d.extra.remove(key);
+    }
+    let cleared = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = cleared.as_slice() else { panic!("one command: {cleared:?}") };
+    assert_eq!(redefine["params"]["follow_bodies"], json!(true), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["280 mm", "0 mm", "0 mm"]}})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
+    assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }

@@ -14594,6 +14594,31 @@ fn fingerprints_digest(results: &[FeatureResult]) -> u64 {
 /// so).
 pub(crate) const DESIGN_LEN: &str = "\u{1}design_len";
 
+/// The bodies a Move turns: those listed, and those of its listed features in `st`.
+fn move_turn_bodies(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], body_features: &[crate::FeatureId]) -> Vec<crate::BodyName> {
+    let mut turn_bodies: Vec<crate::BodyName> = bodies.to_vec();
+    for id in body_features {
+        if doc.feature(id.0).is_some_and(|g| !g.suppressed) {
+            for name in st.feature_body_names(id.0) {
+                let bn = crate::BodyName(name.to_string());
+                if !turn_bodies.contains(&bn) {
+                    turn_bodies.push(bn);
+                }
+            }
+        }
+    }
+    turn_bodies
+}
+
+/// Where a Move that follows its bodies turns: the centre of the exact bounding box of the bodies
+/// it turns as `st`, the model before it, has them, plus its saved offset, in the move's own
+/// frame; and those bodies. None for a move that follows none.
+pub fn followed_turn_point(doc: &Document, st: &ModelState, kind: &FeatureKind) -> Result<Option<(Vec3, Vec<crate::BodyName>)>> {
+    let FeatureKind::Move { bodies, body_features, follows_bodies: Some(off), .. } = kind else { return Ok(None) };
+    let turned = move_turn_bodies(doc, st, bodies, body_features);
+    Ok(Some((bodies_centre(st, &turned)? + Vec3::from(*off), turned)))
+}
+
 /// The Move `f`'s translation, rotation pivot (the origin when unset), axis (Z when unset) and
 /// angle, its expressions read, with a turn picked on an edge or round face put where that
 /// geometry is in `st`, the model just before the Move (#17974). The one reading for the bodies it
@@ -14605,7 +14630,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, follows_bodies, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -14615,27 +14640,11 @@ pub(crate) fn move_motion(
     };
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
-    let turn_bodies = || {
-        let mut turn_bodies: Vec<crate::BodyName> = bodies.clone();
-        for id in body_features {
-            if doc.feature(id.0).is_some_and(|g| !g.suppressed) {
-                for name in st.feature_body_names(id.0) {
-                    let bn = crate::BodyName(name.to_string());
-                    if !turn_bodies.contains(&bn) {
-                        turn_bodies.push(bn);
-                    }
-                }
-            }
-        }
-        turn_bodies
-    };
     let (origin, axis) = match rotate_about {
-        Some(about) => move_turn_line(doc, st, f.component, &turn_bodies(), about, origin, axis, warning)?,
+        Some(about) => move_turn_line(doc, st, f.component, &move_turn_bodies(doc, st, bodies, body_features), about, origin, axis, warning)?,
         // A turn about the bodies' own centre goes where the earlier steps leave them.
-        None => match follows_bodies {
-            Some(off) if angle != 0.0 => (bodies_centre(st, &turn_bodies())? + Vec3::from(*off), axis),
-            _ => (origin, axis),
-        },
+        None if angle != 0.0 => (followed_turn_point(doc, st, &f.kind)?.map_or(origin, |(at, _)| at), axis),
+        None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
 }
