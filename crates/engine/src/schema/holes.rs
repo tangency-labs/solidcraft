@@ -43,6 +43,12 @@ pub struct HolesParams {
     #[serde(default, deserialize_with = "tolerance")]
     #[schemars(schema_with = "tolerance_schema")]
     pub angle_tolerance_deg: Option<f64>,
+    /// Only the holes whose entry point lies in this world-coordinate box (mm), its boundary
+    /// included, as `inspect.measure`'s `within` writes it: `{min: [x, y, z], max: [x, y, z]}`.
+    /// `groups` and `quantity` then count those holes only. Default: every hole.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "super::inspect::MeasureRegion")]
+    pub within: Option<super::inspect::MeasureRegion>,
 }
 
 /// `inspect.holes`'s reply: the holes, and the holes grouped by specification.
@@ -56,6 +62,9 @@ pub struct Holes {
     pub angle_tolerance_deg: f64,
     /// Bodies that could not be inspected, with why (a mesh body, a body the kernel refuses).
     pub unchecked: Vec<Unchecked>,
+    /// With `within`: how many holes lie outside the box, so are not in `holes`. Absent without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_within: Option<usize>,
 }
 
 /// One hole, read from the exact faces of the final body.

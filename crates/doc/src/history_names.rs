@@ -713,7 +713,7 @@ fn pushed_faces(mut named: Vec<Named>, o: &NamingOrigin, h: &History, operands: 
 /// (`Document::strong_face_target`); every cap of that end answers to the name without the loop,
 /// `F<extrude>:cap:high` (`extrude_cap_names`), and the caller takes it only when one face does.
 /// Any other name is a history name already.
-fn cap_end_name(name: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn cap_end_name(name: &str) -> std::borrow::Cow<'_, str> {
     let end = name.split_once(":cap:").and_then(|(made, rest)| {
         let (end, digest) = rest.split_once(':')?;
         let exact = matches!(end, "low" | "high") && !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit());
