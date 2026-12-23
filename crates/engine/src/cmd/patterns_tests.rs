@@ -4032,6 +4032,55 @@ fn new_body_rib_pattern_reconstructs_the_seed_and_names_its_copies() {
     }
 }
 
+/// #37901: a separate rib joined to its plate by a Combine is patterned with that Combine, and a
+/// copy can be skipped. The plate is 40 x 50 x 3 = 6000 mm³. The rib fills the gap from the plate's
+/// top (z = 3) to its sketch (z = 15): 30 x 2 x 12 = 720 mm³. Copies stand at y = 15, 25 and 35.
+/// Without the copy at y = 15 the plate has three walls: 6000 + 3 x 720 = 8160 mm³. The Combine
+/// copies the rib as it found it, so each rib copy also stays as a body of its own, and Keep Tools
+/// keeps the first rib too. Skipping the rib's member alone leaves out only that rib copy's own
+/// body: the Combine's copies still join all four walls, 6000 + 4 x 720 = 8880 mm³.
+#[test]
+fn a_separate_rib_and_its_combine_are_patterned_with_a_copy_skipped() {
+    let wall = 30.0 * 2.0 * 12.0;
+    let member = json!([[2, "Rib", 0]]);
+    let cases: [(&str, Value, f64, usize); 5] = [
+        ("no skip", json!({}), 4.0, 3),
+        ("skip", json!({"skip": [2]}), 3.0, 2),
+        ("skip the last", json!({"skip": [4]}), 3.0, 2),
+        ("skip two", json!({"skip": [2, 3]}), 2.0, 1),
+        ("skip_members", json!({"skip_members": member}), 4.0, 2),
+    ];
+    for keep_tools in [false, true] {
+        for (what, skips, walls, copies) in &cases {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+            run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[5,5],[35,5]],"ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.rib",
+                json!({"sketch":"R","curves":["a"],"direction":"normal","thickness":2,
+                "operation":"new","name":"Rib","body_name":"Divider"}),
+            );
+            run(&mut s, "solid.combine", json!({"target":"Base","tools":["Divider"],"operation":"join","keep_tools":keep_tools,"name":"K"}));
+            let mut params = json!({"features":["Rib","K"],"dir1":[0,1,0],"count1":4,"spacing1":10});
+            for (key, value) in skips.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            let r = run(&mut s, "solid.pattern.rectangular", params);
+            let what = format!("{what}, keep_tools {keep_tools}");
+            assert!(r["error"].is_null(), "{what}: {r}");
+            let base = body_volume(&mut s, "Base");
+            assert!(rel(base, 6000.0 + *walls * wall) < 1e-8, "{what}: {base}");
+            let apart = *copies + usize::from(keep_tools);
+            assert_eq!(body_names(&s).len(), 1 + apart, "{what}: {:?}", body_names(&s));
+            let total = 6000.0 + (*walls + apart as f64) * wall;
+            assert!(rel(volume(&mut s), total) < 1e-8, "{what}: {} against {total}", volume(&mut s));
+        }
+    }
+}
+
 /// #4593: a rib is the source of a pattern or mirror. Each copy is built again where it is, its
 /// walls run until they meet the body there. An 80 × 80 × 5 plate with a 16 × 16 × 30 boss in the
 /// middle; the rib's triangle (8, 5)-(8, 25)-(30, 5) in the XZ plane, 4 thick, is 880 mm³.

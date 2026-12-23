@@ -39,7 +39,13 @@ fn role_curves(lineage: &crate::lineage::Lineage, curves: &mut BTreeSet<String>)
 pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Option<PatternMemberKey>>> {
     match &src.kind {
         FeatureKind::Hole { .. } => Ok(hole_keys(st, src)),
-        FeatureKind::Fillet { .. }
+        // A Combine's tools have no identity of their own. They are not looked up: `st` is the model
+        // after the Combine, which has removed them unless it keeps them.
+        FeatureKind::Combine { tools, tool_features, .. } => Ok(vec![None; tools.len().saturating_add(tool_features.len())]),
+        // A separate rib or web is one fitted tool, however many walls it has. It is not built here:
+        // a Combine may have joined it to the part since, and it would then lie inside the part.
+        FeatureKind::Rib { new_body: true, .. }
+        | FeatureKind::Fillet { .. }
         | FeatureKind::Chamfer { .. }
         | FeatureKind::OffsetFace { .. }
         | FeatureKind::Thread { .. }
