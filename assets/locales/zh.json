@@ -2445,7 +2445,7 @@
   "dialog.no_shown_body_show_one": "没有可更改的显示实体：请显示一个实体",
   "dialog.pattern_sketch_not_object": "请选择实体或特征：草图两者都不是。请用草图自身的阵列或镜像重复其曲线，或先将其拉伸。",
   "dialog.preview_alignment_on_hover": "悬停时预览对齐",
-  "dialog.primitive_point_tip": "填入 X、Y、Z 的点：先单击此处，再单击模型的顶点、边或面、草图中的点，或原点。",
+  "dialog.primitive_point_tip": "填入 X、Y、Z 的点：先单击此处，再单击模型的顶点、边或面、草图中的点或线，或原点。",
   "dialog.reference_edge_tip": "所选面上的一条直边，下方的距离从它量起：先单击此处，再单击该边。",
   "dialog.right_click_pick": "请先选择{input}",
   "dialog.secondary_alignment_origins_required": "请选择面、圆、平面或轴原点以使用辅助对齐。",

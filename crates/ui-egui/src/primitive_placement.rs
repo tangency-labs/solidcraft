@@ -2,7 +2,7 @@
 //! centre, the Cylinder and Cone by the centre of their base, the Sphere and Torus by their
 //! centre, as X, Y and Z fields that take expressions and units like the size fields. A point
 //! picked in the view (a vertex, a point on an edge or face, the origin, a point of a shown
-//! sketch) fills the fields of the Box, Sphere and Torus; one selected before the window opens
+//! sketch or a place on its lines) fills the fields of the Box, Sphere and Torus; one selected before the window opens
 //! places them there (#9403).
 //!
 //! The placement lives in the dialog's extra parameters under the command's own key (`corner`,
@@ -17,7 +17,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{CURVE_PLACES, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
 use crate::tool_form::Field;
 use solidcraft_engine::Sel;
 
@@ -38,12 +38,13 @@ const BOX_PLACEMENTS: [&str; 2] = ["Corner", "Center"];
 /// The selection inputs of a primitive's dialog: the Box and Wedge take a point for their corner
 /// (or centre for Box), the Sphere and Torus for their centre. It takes the points of every shown
 /// sketch, each with its sketch (#9403), and hovering an edge or face wakes its snap points (a
-/// hole's centre, an edge's middle, a face's centre) to pick (#11230).
+/// hole's centre, an edge's middle, a face's centre) to pick (#11230). A click along a sketch line
+/// takes that place on it (#37017).
 pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     match cmd {
         "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" => {
             vec![
-                SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS, false)
+                SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS | CURVE_PLACES, false)
                     .tip("dialog.primitive_point_tip"),
             ]
         }

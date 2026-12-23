@@ -2398,7 +2398,7 @@
   "dialog.no_shown_body_show_one": "Kein sichtbarer Körper zum Ändern vorhanden. Blenden Sie einen Körper ein.",
   "dialog.pattern_sketch_not_object": "Wählen Sie Körper oder Merkmale aus. Eine Skizze gehört zu keiner dieser beiden Auswahlarten. Verwenden Sie zum Vervielfältigen ihrer Kurven die Funktionen „Muster“ oder „Spiegeln“ innerhalb der Skizze oder extrudieren Sie die Skizze zunächst.",
   "dialog.preview_alignment_on_hover": "Vorschau der Ausrichtung bei Hover",
-  "dialog.primitive_point_tip": "Ein Punkt, der X, Y und Z füllt: hier klicken, dann einen Eckpunkt, eine Kante oder Fläche des Modells, einen Punkt einer Skizze oder den Ursprung anklicken.",
+  "dialog.primitive_point_tip": "Ein Punkt, der X, Y und Z füllt: hier klicken, dann einen Eckpunkt, eine Kante oder Fläche des Modells, einen Punkt oder eine Linie einer Skizze oder den Ursprung anklicken.",
   "dialog.reference_edge_tip": "Eine gerade Kante der gewählten Fläche, von der aus der Abstand darunter gemessen wird: hier klicken, dann die Kante anklicken.",
   "dialog.right_click_pick": "Zuerst {input} auswählen",
   "dialog.secondary_alignment_origins_required": "Wählen Sie Flächen-, Kreis-, Ebenen- oder Achsenursprünge für die sekundäre Ausrichtung.",
