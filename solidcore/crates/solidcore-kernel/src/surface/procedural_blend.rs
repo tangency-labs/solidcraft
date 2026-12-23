@@ -3407,18 +3407,24 @@ mod tests {
         );
     }
 
-    /// The curved-strip and tangent-detour certificates take a blend's net only with a
-    /// proved bound: a blend built with "Certify geometry" off states a sampled one.
+    /// A blend built with "Certify geometry" off has its net with the bound it states, as a
+    /// certified one has: the older strip rule (`drop_strip_crossings`) takes it. Its bound does
+    /// not read as proved, which is what the tangent-detour certificate asks for besides the net.
     #[test]
-    fn an_uncertified_blend_has_no_net_for_the_strip_certificates() {
+    fn an_uncertified_blend_gives_its_net_with_an_unproved_bound() {
         use crate::boolean::topology_intersector::curved_strip::net_of;
+        use crate::surface::offset_wall::kept_bound_proved;
         let k = Kernel::default();
         let mut pb = blend(&k, 1, [1.0, -1.0], [2.0, 2.0], 1e-6).unwrap();
         let bound = pb.bound();
-        let certified = net_of(&Surface::from(pb.clone()));
-        assert_eq!(certified.map(|(_, b)| b.to_bits()), Some(bound.to_bits()));
+        let net_bound = |s: &Surface| net_of(s).map(|(_, b)| b.to_bits());
+        let certified = Surface::from(pb.clone());
+        assert_eq!(net_bound(&certified), Some(bound.to_bits()));
+        assert!(kept_bound_proved(&certified));
         pb.mark_uncertified();
-        assert!(net_of(&Surface::from(pb)).is_none());
+        let stated = Surface::from(pb);
+        assert_eq!(net_bound(&stated), Some(bound.to_bits()));
+        assert!(!kept_bound_proved(&stated));
     }
 
     #[test]
