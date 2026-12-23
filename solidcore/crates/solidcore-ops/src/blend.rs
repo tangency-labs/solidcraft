@@ -2583,10 +2583,10 @@ fn mixed_saddle_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`, unless a first round runs on into it, which then does not go first
-/// ([`chain_as_one`]). Two rounds coupled at a mitre or an overflowing end go first together.
-/// Where none goes first, or all do, the edges are rounded together as before. Every pass turns
-/// as `turn`. The result is `fresh`, untagged.
+/// `dropped`. Where a first round took one whole that it runs on into, all are first tried in one
+/// pass, which leaves none sharp ([`chain_as_one`]). Two rounds coupled at a mitre or an
+/// overflowing end go first together. Where none goes first, or all do, the edges are rounded
+/// together as before. Every pass turns as `turn`. The result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
     k: &mut Kernel,
@@ -2600,6 +2600,7 @@ fn overflow_first(
     overflowing: &[EdgeId],
     coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
+    expect: Expect,
     contract: Contract,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
@@ -2731,12 +2732,19 @@ fn overflow_first(
         untagged(&mut fresh)?;
         return Ok(Ok(fresh));
     }
-    // the picks a round of a lead edge runs on into, which going first it must not take whole
-    let run_on = rounds_run_into(k, &mut fresh, &again, sizes, &goes_first)?;
+    // the picks a round of a lead edge runs on into, and the input for them all in one pass where
+    // it takes one of them whole. Failing to tell is none, a cancel aside
+    let run_on = match rounds_run_into(k, &mut fresh, &again, sizes, &goes_first) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        run_on => run_on.unwrap_or_default(),
+    };
     let mut whole = if run_on.is_empty() {
         None
     } else {
-        Some((brep_copy(k, &fresh)?, k.blend_face_log.clone()))
+        match brep_copy(k, &fresh) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
+        }
     };
     let lead_pass = together(
         &lead,
@@ -2771,10 +2779,20 @@ fn overflow_first(
                 None
             };
             if let Some((whole, log)) = taken {
-                // the faces logged so far are the pass's just given up
-                k.blend_face_log = log;
+                // the faces logged so far are the first round's, given up if the one pass builds
+                let first_log = std::mem::replace(&mut k.blend_face_log, log);
+                let note = crate::session::note();
                 let all = (edges, sizes, edge_turns);
-                return chain_as_one(k, b, whole, all, i, section, turn, contract, trim);
+                match chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)? {
+                    Ok(Some(made)) => {
+                        dropped.fill(false);
+                        return Ok(Ok(made));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+                k.blend_face_log = first_log;
+                crate::session::note_back(note);
             }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
@@ -2801,22 +2819,24 @@ fn overflow_first(
 }
 
 /// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
-/// copy in `b`'s order), where the round going first took pick `i` whole that it runs on into
-/// ([`rounds_run_into`]): a ball rolled along both leaves neither sharp. Where that does not
-/// build, a refusal that names the pick it is too large at: the pass's own, else that of pick `i`
-/// alone (#37198).
+/// copy in `b`'s order), where the round going first took a pick whole that it runs on into
+/// ([`rounds_run_into`]): a ball rolled along both leaves neither sharp (#37198). The result is
+/// untagged and has passed the operation's own check. `None` where the pass or that check fails.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
 #[allow(clippy::too_many_arguments)] // as overflow_first
 fn chain_as_one(
     k: &mut Kernel,
-    b: &mut Brep,
+    b: &Brep,
     mut whole: Brep,
     all: (&[EdgeId], &[f64], &[EdgeEndTurns]),
-    i: usize,
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
+    expect: Expect,
     contract: Contract,
     trim: &ConcaveTrim,
-) -> solidcore::Result<Result<Brep>> {
+) -> solidcore::Result<Result<Option<Brep>>> {
     let (edges, sizes, edge_turns) = all;
     let (order, copied) = (b.edge_list(), whole.edge_list());
     let again: Option<Vec<EdgeId>> = edges
@@ -2827,60 +2847,28 @@ fn chain_as_one(
         })
         .collect();
     let Some(again) = again else {
-        return Ok(Err(Error::Exception));
+        return Ok(Ok(None));
     };
     let turns: Vec<(EdgeId, EdgeEndTurns)> = again
         .iter()
         .copied()
         .zip(edge_turns.iter().copied())
         .collect();
-    let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
-    let refused = match pass_or_refuse(k, &mut whole, one)? {
-        Ok(_) => {
-            untagged(&mut whole)?;
-            return Ok(Ok(whole));
+    let build = || {
+        let proved = proved_as_given(k, &whole, expect, contract)?;
+        let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
+        if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
+            return Ok(Err(e));
         }
-        Err(
-            e @ (Error::TooLarge { at: Some(_), .. } | Error::Cancelled | Error::OutOfFuel { .. }),
-        ) => return Ok(Err(e)),
-        Err(e) => e,
+        untagged(&mut whole)?;
+        finish(k, whole, proved)
     };
-    let (Some(e), Some(size)) = (edges.get(i), sizes.get(i)) else {
-        return Ok(Err(refused));
-    };
-    let alone = together(
-        std::slice::from_ref(e),
-        section(std::slice::from_ref(size)),
-        turn,
-        &[],
-        &[],
-        contract,
-        trim,
-    );
-    let alone = b.with_rollback_untouched(|probe| pass_or_refuse(k, probe, alone), |_| false)?;
-    let no_room = |e: &Error| matches!(e, Error::NoRoom | Error::TooLarge { .. });
-    let named = match alone {
-        Err(
-            e @ (Error::TooLarge { at: Some(_), .. } | Error::Cancelled | Error::OutOfFuel { .. }),
-        ) => return Ok(Err(e)),
-        Err(e @ Error::TooLarge { .. }) => e,
-        // no size is known to fit, but the pick not built is
-        Err(e) if no_room(&e) || no_room(&refused) => Error::TooLarge {
-            size: 0.0,
-            kind: match section(sizes) {
-                Section::Chord(_) => FitKind::Chord,
-                Section::Chamfer { .. } | Section::Conic { .. } => FitKind::Distance,
-                _ => FitKind::Radius,
-            },
-            at: None,
-            face: None,
-            why: None,
-            builds: false,
-            below: None,
-        },
-        _ => return Ok(Err(refused)),
-    };
-    Ok(Err(sized_on(k, b, Some(*e), named)?))
+    match build() {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Ok(Err(e)),
+        Ok(Ok(made)) => Ok(Ok(Some(made))),
+        Ok(Err(_)) | Err(_) => Ok(Ok(None)),
+    }
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).
@@ -6905,6 +6893,7 @@ fn blend_on_body_inner(
                 &overflowing,
                 &coupled,
                 &mut first_picks,
+                expect,
                 contract,
                 trim,
             )
