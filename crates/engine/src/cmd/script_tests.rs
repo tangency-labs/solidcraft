@@ -965,7 +965,6 @@ fn an_assembly_with_a_joint_and_a_motion_link_replays() {
 #[test]
 fn a_motion_link_offset_keeps_its_expression_through_the_replay() {
     for (kind, value, zero, changed, typed) in [("slider", "10 mm", "0 mm", "25 mm", 7.0), ("revolute", "10 deg", "0 deg", "25 deg", 7.0)] {
-        let unit = if kind == "slider" { 1.0 } else { 1f64.to_radians() };
         for (offset, now, after) in [(json!("Phase"), 10.0, 25.0), (json!("Rest"), 0.0, 25.0), (json!(typed), typed, typed)] {
             let mut s = Session::default();
             run(&mut s, "parameters.add", json!({"name": "Phase", "expression": value}));
@@ -994,16 +993,20 @@ fn a_motion_link_offset_keeps_its_expression_through_the_replay() {
             }
             let mut t = replay(&script);
             same(&mut s, &mut t);
-            let follower = |t: &Session| {
-                let j = t.doc.assembly.joints.iter().find(|j| j.name == "Follower joint").unwrap();
-                (t.doc.assembly.links[0].offset / unit, j.values[0] / unit)
+            // Where the follower goes when the driver is driven to `at`, in mm or degrees.
+            let follower = |t: &mut Session, at: f64| {
+                run(t, "joint.drive", json!({"joint": "Driver joint", "value": at}));
+                let l = run(t, "joint.list", json!({}));
+                let j = l["joints"].as_array().unwrap().iter().find(|j| j["name"] == "Follower joint").unwrap();
+                j["values"][0]["value"].as_f64().unwrap_or(f64::NAN)
             };
-            let near = |got: (f64, f64), want: f64| (got.0 - want).abs() < 1e-9 && (got.1 - want).abs() < 1e-6;
-            assert!(near(follower(&t), now), "{kind} {offset}: {:?}", follower(&t));
+            let at = follower(&mut t, 5.0);
+            assert!((at - 5.0 - now).abs() < 1e-6, "{kind} {offset}: {at}");
             for name in ["Phase", "Rest"] {
                 run(&mut t, "parameters.change", json!({"name": name, "expression": changed}));
             }
-            assert!(near(follower(&t), after), "{kind} {offset} changed: {:?}", follower(&t));
+            let at = follower(&mut t, 6.0);
+            assert!((at - 6.0 - after).abs() < 1e-6, "{kind} {offset} changed: {at}");
         }
     }
 }
