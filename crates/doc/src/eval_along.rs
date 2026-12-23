@@ -3,7 +3,8 @@
 //!
 //! Every feature asks the same few things of the bodies before it: the digest its result is kept
 //! under, whether a name is taken and where it stands, how deep the bodies' names go, which
-//! components they reach. Each answer took a walk over every body, and each step of a walk went to a
+//! components they reach, and once it has replaced a body, whether the solid it left is still in
+//! use. Each answer took a walk over every body, and each step of a walk went to a
 //! body elsewhere in memory: a design of n bodies paid n such steps, several times over, for each of
 //! its features. Here the answers lie in one row for each body, side by side. The rows are brought
 //! from state to state by the bodies the two do not share, so a feature pays for the bodies it made
@@ -29,6 +30,8 @@ pub(super) struct Along {
     digests: Vec<u64>,
     /// A digest of each body's name.
     names: Vec<u64>,
+    /// The solid of each.
+    solids: Vec<usize>,
     /// The feature that made each.
     makers: Vec<u64>,
     /// How deep each is in the chain of features that named it, 0 for one no feature made.
@@ -44,6 +47,7 @@ pub(super) struct Along {
 struct Row {
     digest: u64,
     name: u64,
+    solid: usize,
     maker: u64,
     depth: u32,
     components: [u64; 2],
@@ -69,6 +73,7 @@ impl Row {
         Row {
             digest: h.finish(),
             name: name_digest(&b.name),
+            solid: b.body.solid_id(),
             maker: b.feature,
             depth: b.names.depth().map_or(0, |d| u32::try_from(d).unwrap_or(u32::MAX)),
             components: [b.component, recorded.copied().unwrap_or(b.component)],
@@ -104,16 +109,33 @@ impl Along {
         *self = Self::default();
     }
 
+    /// The row of the body at `at`.
+    fn row(&self, at: usize) -> Option<Row> {
+        Some(Row {
+            digest: *self.digests.get(at)?,
+            name: *self.names.get(at)?,
+            solid: *self.solids.get(at)?,
+            maker: *self.makers.get(at)?,
+            depth: *self.depths.get(at)?,
+            components: *self.components.get(at)?,
+            marks: *self.marks.get(at)?,
+        })
+    }
+
     /// Bring the rows, which are `before`'s, to `after`: the rows of the bodies between the run the
-    /// two begin with and the run they end with are put in the place of the ones there.
+    /// two begin with and the run they end with are put in the place of the ones there. Of those
+    /// only the bodies `before` does not hold are read: a feature may change a body far from the
+    /// one changed before it, and all between the two stay as they were.
     fn bring(&mut self, before: &BodySlice, after: &BodySlice, records: &BTreeMap<String, u64>) {
         let (was, is) = apart_run(before, after);
         if was.is_empty() && is.is_empty() {
             return;
         }
-        let rows: Vec<Row> = is.clone().filter_map(|i| after.get(i)).map(|b| Row::of(b, records)).collect();
+        let held = |i| after.place_in(i, before).and_then(|at| self.row(at));
+        let rows: Vec<Row> = is.filter_map(|i| held(i).or_else(|| after.get(i).map(|b| Row::of(b, records)))).collect();
         self.digests.splice(was.clone(), rows.iter().map(|r| r.digest));
         self.names.splice(was.clone(), rows.iter().map(|r| r.name));
+        self.solids.splice(was.clone(), rows.iter().map(|r| r.solid));
         self.makers.splice(was.clone(), rows.iter().map(|r| r.maker));
         self.depths.splice(was.clone(), rows.iter().map(|r| r.depth));
         self.components.splice(was.clone(), rows.iter().map(|r| r.components));
@@ -131,6 +153,20 @@ impl Along {
     pub(super) fn only(&self, bodies: &BodySlice, name: &str) -> Option<usize> {
         let mut places = self.places(bodies, name);
         places.next().filter(|_| places.next().is_none())
+    }
+
+    /// Whether a body of the state is solid `id`.
+    pub(super) fn holds(&self, id: usize) -> bool {
+        self.solids.contains(&id)
+    }
+
+    /// Whether one of `after`, the bodies a feature left of `before`, the state's, is solid `id`.
+    pub(super) fn solids_after<'a>(&'a self, before: &BodySlice, after: &BodySlice) -> impl Fn(usize) -> bool + 'a {
+        let made: Vec<usize> = after.apart_from(before).map(|(_, b)| b.body.solid_id()).collect();
+        let gone: Vec<usize> = before.apart_from(after).map(|(i, _)| i).collect();
+        #[cfg(test)]
+        super::cost_tests::count_reads(|r| r.along += made.len());
+        move |id| made.contains(&id) || self.solids.iter().enumerate().any(|(i, solid)| *solid == id && !gone.contains(&i))
     }
 
     /// Whether one of `bodies`, the state's, is called `name`.
@@ -298,7 +334,7 @@ mod tests {
         let without = with(&|s| drop(s.bodies.remove(100)));
         let mut rows = Along::default();
         let mut cost = |state: &Arc<ModelState>| {
-            let read = reads_in(|| drop(rows.at(state, &records).digests().len())).along;
+            let read = reads_in(|| assert_eq!(rows.at(state, &records).digests().len(), state.bodies.len())).along;
             check(&rows, state, &records, "after the count");
             read
         };

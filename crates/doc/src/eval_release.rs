@@ -34,6 +34,10 @@ pub(super) fn apart<'a>(state: &'a ModelState, last: Option<&'a ModelState>) -> 
     state.bodies.apart_from(before).map(|(_, body)| body)
 }
 
+/// A state the bodies of another take their names from, and the state of the timeline, noted
+/// already, that it is read against.
+type Earlier<'a> = (Arc<ModelState>, Option<&'a ModelState>);
+
 /// The bodies of the states evaluated in a cache, to let go of their forms.
 #[derive(Debug, Default)]
 pub(super) struct Noted {
@@ -90,8 +94,10 @@ impl Noted {
 
     /// Notes what `state` holds that `last`, the state before it, does not, and what its feature
     /// left of the bodies it took the place of; whether it was not noted before. The states its
-    /// bodies take their names from are added to `earlier`.
-    fn note_state(&mut self, state: &Arc<ModelState>, last: Option<&ModelState>, earlier: &mut Vec<Arc<ModelState>>) -> bool {
+    /// bodies take their names from are added to `earlier`, each with `last` to read it against:
+    /// one is most often `last` as the feature started from it ([`super::start_from`]), and shares
+    /// all but the bodies of one feature with it.
+    fn note_state<'a>(&mut self, state: &Arc<ModelState>, last: Option<&'a ModelState>, earlier: &mut Vec<Earlier<'a>>) -> bool {
         let Entry::Vacant(new) = self.states.entry(Arc::as_ptr(state) as usize) else { return false };
         new.insert(Arc::downgrade(state));
         self.fresh = true;
@@ -106,7 +112,7 @@ impl Noted {
             }
             let origins = [b.names.origin_before(), copy.and_then(|copy| copy.names.origin_before())];
             let unseen = |before: &&Arc<ModelState>| !self.states.contains_key(&(Arc::as_ptr(before) as usize));
-            earlier.extend(origins.into_iter().flatten().filter(unseen).cloned());
+            earlier.extend(origins.into_iter().flatten().filter(unseen).map(|before| (before.clone(), last)));
         }
         for replaced in last.into_iter().flat_map(|last| apart(last, Some(state))) {
             self.note_left(replaced);
@@ -128,10 +134,8 @@ impl Noted {
         // A section view cuts a body at any time, and so does a feature that then fails: the body
         // stays where it is, and what was left of it is noted with the next state that holds it.
         newest.into_iter().flat_map(|newest| newest.bodies.iter()).for_each(|b| self.note_left(b));
-        let mut last: Option<Arc<ModelState>> = None;
-        while let Some(state) = earlier.pop() {
-            self.note_state(&state, last.as_deref(), &mut earlier);
-            last = Some(state);
+        while let Some((state, last)) = earlier.pop() {
+            self.note_state(&state, last, &mut earlier);
         }
         // Copies evaluate many times between two releases: what is gone since goes here, once
         // what is noted has doubled.
@@ -284,30 +288,6 @@ impl HeldSolids {
     /// A counted state holds solid `id`.
     pub(super) fn holds(&self, id: usize) -> bool {
         self.0.counts.holds(id)
-    }
-}
-
-/// The solids one state holds, brought from state to state by the bodies the two do not share: a
-/// pass over a timeline asks after every feature what the state built so far holds.
-#[derive(Default)]
-pub(super) struct StateSolids {
-    of: Option<Arc<ModelState>>,
-    counts: Counts,
-}
-
-impl StateSolids {
-    /// The solids `state` holds.
-    pub(super) fn at(&mut self, state: &Arc<ModelState>) -> &Counts {
-        let last = self.of.replace(state.clone());
-        for b in apart(state, last.as_deref()) {
-            #[cfg(test)]
-            super::cost_tests::count_reads(|r| r.built += 1);
-            self.counts.add(b.body.solid_id());
-        }
-        for b in last.iter().flat_map(|last| apart(last, Some(state))) {
-            self.counts.take(b.body.solid_id());
-        }
-        &self.counts
     }
 }
 

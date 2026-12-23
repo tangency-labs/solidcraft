@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::shared_list::Together;
+
 /// The most entries in a block, so the most a write to a shared one copies.
 const BLOCK: usize = 32;
 
@@ -133,10 +135,11 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
         Some(Arc::make_mut(entries).remove(at).1)
     }
 
-    /// The values `pred` holds for, to change. Only the blocks they are in are copied.
-    pub fn filter_mut<'a>(&'a mut self, pred: impl Fn(&V) -> bool + Copy + 'a) -> impl Iterator<Item = &'a mut V> {
-        let blocks = self.0.iter_mut().filter(move |b| b.iter().any(|(_, value)| pred(value)));
-        blocks.flat_map(|b| Arc::make_mut(b).iter_mut()).map(|(_, value)| value).filter(move |value| pred(value))
+    /// Change the values `which` holds for with `set`, in this map as in the maps changed before it
+    /// ([`Together`]). Only the blocks they are in are copied, and maps go on sharing them.
+    pub(crate) fn change_together(&mut self, before: &mut Together<Vec<(K, V)>>, which: impl Fn(&V) -> bool, set: impl Fn(&mut V)) {
+        let any = |block: &Vec<(K, V)>| block.iter().any(|(_, value)| which(value));
+        before.change(&mut self.0, any, |block| block.iter_mut().map(|(_, value)| value).filter(|value| which(value)).for_each(&set));
     }
 }
 
@@ -194,7 +197,7 @@ mod tests {
                 assert_eq!(map.remove(&key), plain.remove(&key));
             } else {
                 let ends = |v: &String| v.ends_with('7');
-                map.filter_mut(ends).for_each(|v| v.push('0'));
+                map.change_together(&mut Together::default(), ends, |v| v.push('0'));
                 plain.values_mut().filter(|v| ends(v)).for_each(|v| v.push('0'));
             }
             blocks_hold(&map);
@@ -238,7 +241,7 @@ mod tests {
         assert!(!map.same_but(&other, &50));
         other.remove(&51);
         assert_eq!(map, other, "the same entries in other blocks");
-        other.filter_mut(|v| v == "99").for_each(|v| v.push('!'));
+        other.change_together(&mut Together::default(), |v| v == "99", |v| v.push('!'));
         assert!(map != other && map.same_but(&other, &198));
     }
 

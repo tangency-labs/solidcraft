@@ -27,8 +27,6 @@ use crate::*;
 pub(crate) struct Reads {
     /// Bodies noted in the cache for their kernel forms ([`super::release`]).
     pub noted: usize,
-    /// Bodies read to know what the state built so far holds ([`super::release::StateSolids`]).
-    pub built: usize,
     /// Bodies read for the rows a feature asks about all of them ([`super::along::Along`]).
     pub along: usize,
     /// Solids whose forms [`Model::release_left`] let go.
@@ -39,7 +37,7 @@ pub(crate) struct Reads {
 }
 
 thread_local! {
-    static READS: Cell<Reads> = const { Cell::new(Reads { noted: 0, built: 0, along: 0, let_go: 0, step_states: 0, step_bodies: 0 }) };
+    static READS: Cell<Reads> = const { Cell::new(Reads { noted: 0, along: 0, let_go: 0, step_states: 0, step_bodies: 0 }) };
 }
 
 pub(crate) fn count_reads(f: impl FnOnce(&mut Reads)) {
@@ -17720,7 +17718,7 @@ fn what_a_timeline_holds_is_what_every_state_read_whole_holds() {
     pool.iter().step_by(3).for_each(|b| drop(b.mesh()));
     let units_of = |bodies: &mut dyn Iterator<Item = &Arc<super::ModelBody>>| {
         let mut units = std::collections::BTreeSet::new();
-        bodies.for_each(|b| b.display_held_ids(|id| drop(units.insert(id))));
+        bodies.for_each(|b| b.display_held_ids(|id| units.extend([id])));
         units
     };
     let every_unit = units_of(&mut pool.iter());
@@ -17737,7 +17735,7 @@ fn what_a_timeline_holds_is_what_every_state_read_whole_holds() {
     let mut steps: Vec<(Vec<(Arc<super::ModelState>, bool)>, super::KeptEvaluation)> = Vec::new();
     let mut noted = ReadWhole::default();
     let (mut solids, mut built, mut units) =
-        (super::release::HeldSolids::default(), super::release::StateSolids::default(), super::release::HeldDisplay::default());
+        (super::release::HeldSolids::default(), super::along::Along::default(), super::release::HeldDisplay::default());
     let mut units_before = std::collections::BTreeSet::new();
     let (mut let_go, mut charged) = (0, 0);
     for round in 0..300 {
@@ -17807,7 +17805,11 @@ fn what_a_timeline_holds_is_what_every_state_read_whole_holds() {
         assert!(pool.iter().map(|b| b.body.solid_id()).all(|id| solids.holds(id) == held.contains(&id)), "round {round}: solids held");
         for (k, state) in model.all_states().enumerate() {
             let has: std::collections::BTreeSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
-            let counted = built.at(state);
+            if let Some(last) = model.all_states().nth(k.wrapping_sub(1)) {
+                let after = built.at(last, &BTreeMap::new()).solids_after(&last.bodies, &state.bodies);
+                assert!(pool.iter().map(|b| b.body.solid_id()).all(|id| after(id) == has.contains(&id)), "round {round}: solids left by feature {k}");
+            }
+            let counted = built.at(state, &BTreeMap::new());
             assert!(pool.iter().map(|b| b.body.solid_id()).all(|id| counted.holds(id) == has.contains(&id)), "round {round}: solids of state {k}");
         }
         let units_now = units_of(&mut whole.into_iter());
@@ -22707,12 +22709,13 @@ struct Spent {
 }
 
 /// What a session holds, each thing counted once by its address: the states of the model, of its
-/// cache and of the undo and redo steps, the bodies and the per-feature records in them, and the
-/// features of all these designs.
+/// cache and of the undo and redo steps, the bodies in them, their solids and the records of the
+/// features, and the features of all these designs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Holds {
     states: usize,
     bodies: usize,
+    solids: usize,
     records: usize,
     features: usize,
 }
@@ -22724,9 +22727,11 @@ impl LongDesign {
 
     fn of(kind: &'static str, n: usize) -> Self {
         let mut d = LongDesign { kind, doc: Document::new(kind), model: Model::new(), undo: Vec::new(), redo: Vec::new() };
-        (0..n).for_each(|k| drop(d.add(k)));
-        if ["boxes", "components"].contains(&kind) {
-            (0..n).for_each(|k| drop(d.shift(k)));
+        for k in 0..n {
+            d.add(k);
+        }
+        for k in (0..n).filter(|_| ["boxes", "components"].contains(&kind)) {
+            d.shift(k);
         }
         d
     }
@@ -22743,7 +22748,7 @@ impl LongDesign {
             let part = if kind == "sketches" {
                 let outline = rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0));
                 let sketch = doc.add_feature(outline, None).unwrap();
-                serde_json::json!({"type": "extrude", "sketch": sketch, "extent": {"distance": "5"}, "operation": "new_body"})
+                serde_json::json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "5"}, "operation": "new_body"})
             } else {
                 serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": width, "height": "5", "operation": "new_body"})
             };
@@ -22756,7 +22761,9 @@ impl LongDesign {
     fn shift(&mut self, k: usize) -> Spent {
         let body = self.model.state().bodies[k].name.clone();
         let shift = serde_json::json!({"type": "move", "bodies": [body], "translate": ["0", "0", "1"]});
-        self.command(|doc| drop(doc.add_feature(serde_json::from_value(shift).unwrap(), None).unwrap()))
+        self.command(|doc| {
+            doc.add_feature(serde_json::from_value(shift).unwrap(), None).unwrap();
+        })
     }
 
     /// Makes the first part `size` mm high, or wide where a parameter gives its width.
@@ -22814,7 +22821,7 @@ impl LongDesign {
         }
         let failed: Vec<_> = self.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
         assert!(failed.is_empty(), "{}: {failed:?}", self.kind);
-        Spent { walked: self.model.last_walked, built: self.model.last_recomputed, read: read.noted + read.built + read.along, copied: 0 }
+        Spent { walked: self.model.last_walked, built: self.model.last_recomputed, read: read.noted + read.along, copied: 0 }
     }
 
     fn holds(&self) -> Holds {
@@ -22826,7 +22833,8 @@ impl LongDesign {
         let records = whole.states.values().map(|s| s.moved.entries_beside(&mut blocks) + s.feature_bodies.entries_beside(&mut blocks)).sum();
         let designs = steps().map(|(doc, _)| doc).chain([&self.doc]);
         let features: std::collections::BTreeSet<_> = designs.flat_map(|doc| doc.features.as_slice()).map(|f| Arc::as_ptr(f) as usize).collect();
-        Holds { states: whole.states.len(), bodies: whole.bodies.len(), records, features: features.len() }
+        let solids = whole.solids().len();
+        Holds { states: whole.states.len(), bodies: whole.bodies.len(), solids, records, features: features.len() }
     }
 
     /// The features that make or change a body.
@@ -22836,17 +22844,21 @@ impl LongDesign {
 }
 
 /// A command at the end of a design costs what it adds, however long the design is: it walks its own
-/// feature, its passes read the body it made, and no feature of the design is copied.
+/// feature, its passes read the body it made, and no feature of the design is copied. The first body
+/// is moved after the last one, so what the two commands changed lies the whole design apart.
 #[test]
 fn speed_27041_a_command_at_the_end_costs_what_it_adds() {
     for kind in ["boxes", "components", "parameters"] {
         for n in LONG {
             let mut d = LongDesign::of(kind, n);
-            let spent = if kind == "parameters" { d.add(n) } else { d.shift(0) };
-            let at = format!("{kind}, {n} of each, one command at the end");
-            assert_eq!((spent.walked, spent.built), (1, 1), "Speed #27041 (S1): {at}: features walked and built");
-            assert!(spent.read <= 6, "Speed #27041 (S5, S6): {at}: its passes read {} bodies", spent.read);
-            assert_eq!(spent.copied, 0, "Speed #27041 (S4): {at}: features copied");
+            let first = if kind == "parameters" { d.add(n) } else { d.shift(0) };
+            let then = (kind != "components").then(|| d.add(n + 1));
+            for spent in [Some(first), then].into_iter().flatten() {
+                let at = format!("{kind}, {n} of each, one command at the end");
+                assert_eq!((spent.walked, spent.built), (1, 1), "Speed #27041 (S1): {at}: features walked and built");
+                assert!(spent.read <= 8, "Speed #27041 (S5, S6): {at}: its passes read {} bodies", spent.read);
+                assert_eq!(spent.copied, 0, "Speed #27041 (S4): {at}: features copied");
+            }
         }
     }
 }
@@ -22890,9 +22902,10 @@ fn speed_27041_undo_and_redo_cost_each_feature_a_few_reads() {
     }
 }
 
-/// A session holds each body it made once, and once more as the features after it start from it. The
-/// records of the features lie in blocks the states share, and the undo steps share the features.
-/// Held by every state, `n` bodies come to `n * n / 2`.
+/// A session holds a body as its feature left it and as the later features start from it, and its
+/// cache holds it both ways once more at most: four small records of one solid. The records of the
+/// features lie in blocks the states share, and the undo steps share the features. Held by every
+/// state, `n` bodies come to `n * n / 2`.
 #[test]
 fn memory_27041_a_session_holds_each_body_and_each_feature_once() {
     for kind in LongDesign::KINDS {
@@ -22900,15 +22913,17 @@ fn memory_27041_a_session_holds_each_body_and_each_feature_once() {
             let d = LongDesign::of(kind, n);
             let (holds, features) = (d.holds(), d.doc.features.len());
             let at = format!("{kind}, {n} of each: {holds:?}");
-            assert!(holds.bodies <= 2 * d.makers(), "Speed #27041 (S3): {at}: bodies held for {} features that make one", d.makers());
+            assert!(holds.bodies <= 4 * d.makers(), "Speed #27041 (S3): {at}: bodies held for {} features that make one", d.makers());
+            assert_eq!(holds.solids, d.makers(), "{at}: solids held");
             assert!(holds.records <= 2 * 17 * features, "Speed #27041 (S2): {at}: records held for {features} features");
             assert_eq!(holds.features, features, "Speed #27041 (S4): {at}: features held");
         }
     }
 }
 
-/// Going back and forth holds nothing new, and each edit of the first part holds the bodies it made
-/// and not one body of the rest of the design.
+/// Going back and forth holds nothing new. An edit of the first part holds the solids it made, and
+/// the later features, taken as they were, hold their body and their record again on the new state
+/// before them, not one for each body of the design.
 #[test]
 fn memory_27041_edits_undo_and_redo_hold_only_what_they_make() {
     for kind in LongDesign::KINDS {
@@ -22916,20 +22931,45 @@ fn memory_27041_edits_undo_and_redo_hold_only_what_they_make() {
             let mut d = LongDesign::of(kind, n);
             d.back_and_forth();
             let once = d.holds();
-            (0..3).for_each(|_| drop(d.back_and_forth()));
+            for _ in 0..3 {
+                d.back_and_forth();
+            }
             assert_eq!(d.holds(), once, "Speed #27041 (S3, S4): {kind}, {n} of each: undo and redo again");
             for size in 6..12 {
                 let (before, spent) = (d.holds(), d.edit_first(size));
                 let (after, at) = (d.holds(), format!("{kind}, {n} of each, the first one edited to {size}"));
-                assert!(after.bodies <= before.bodies + 2 * spent.built, "Speed #27041 (S3): {at}: {before:?} to {after:?}");
+                let features = d.doc.features.len();
+                assert!(after.solids <= before.solids + spent.built, "{at}: solids: {before:?} to {after:?}");
+                assert!(after.bodies <= before.bodies + 3 * d.makers(), "Speed #27041 (S3): {at}: {before:?} to {after:?}");
+                assert!(after.records <= before.records + 2 * 17 * features, "Speed #27041 (S2): {at}: {before:?} to {after:?}");
                 assert!(after.features <= before.features + 1, "Speed #27041 (S4): {at}: {before:?} to {after:?}");
             }
         }
     }
 }
 
+/// A renamed body and a renamed sketch stay one thing the states share: the states that hold it are
+/// written again, not the body or the sketch once for each.
+#[test]
+fn memory_27041_a_rename_holds_the_body_and_the_sketch_once() {
+    for n in LONG {
+        let mut d = LongDesign::of("sketches", n);
+        let before = ReadWhole::of(d.model.all_states());
+        let (body, sketch) = (d.model.state().bodies[0].name.clone(), d.doc.features[0].id);
+        assert!(d.model.rename_body_until_evaluated(&d.doc, &body, "Named"));
+        d.doc.feature_mut(sketch).unwrap().name = "Outline".into();
+        assert!(d.model.rename_feature(&d.doc, sketch));
+        let state = d.model.state();
+        assert!(state.body("Named").is_some() && state.sketches.iter().any(|s| s.name == "Outline"));
+        let after = ReadWhole::of(d.model.all_states());
+        let more = (after.bodies.len() - before.bodies.len(), after.sketches.len() - before.sketches.len());
+        assert!(more.0 <= 2 && more.1 <= 1, "Speed #27041 (S3): {n} sketches, each extruded: a rename holds {more:?} more bodies and sketches");
+    }
+}
+
 /// A design saved and opened again, and one whose evaluation was cancelled, hold no more bodies than
-/// the session that built it. With no room in the cache, the bodies held are the model's.
+/// the session that built it. With no room in the cache, the bodies held are the model's and those of
+/// one state, which the cache keeps whatever its room.
 #[test]
 fn memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more() {
     for kind in LongDesign::KINDS {
@@ -22942,7 +22982,7 @@ fn memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more() {
 
             let progress = Arc::new(crate::progress::Progress::default());
             progress.cancel();
-            crate::progress::watch(progress, || drop(d.edit_first(7)));
+            crate::progress::watch(progress, || d.edit_first(7));
             d.step(true);
             let after = d.holds();
             assert!(after.bodies <= built.bodies + 4, "Speed #27041 (S3): {at}: after a cancelled edit {after:?}, before {built:?}");
@@ -22954,8 +22994,11 @@ fn memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more() {
             }
             d.edit_first(9);
             (d.undo, d.redo) = (Vec::new(), Vec::new());
-            let model = ReadWhole::of(d.model.all_states()).bodies.len();
-            assert_eq!(d.holds().bodies, model, "{at}: a cache with no room holds bodies");
+            let (holds, model) = (d.holds(), ReadWhole::of(d.model.all_states()).bodies.len());
+            assert!(
+                holds.bodies <= model + d.model.state().bodies.len(),
+                "Speed #27041 (S8): {at}: with no room in the cache {holds:?}, the model alone {model} bodies"
+            );
         }
     }
 }

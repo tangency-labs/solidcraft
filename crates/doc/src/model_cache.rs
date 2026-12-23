@@ -2170,11 +2170,10 @@ impl Model {
         // stated bounds. A certified design is left as it was saved.
         if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
             kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                let mut together = Together::default();
                 for state in &mut states {
-                    let state = Arc::make_mut(state);
-                    for body in &mut state.bodies {
-                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
-                    }
+                    let named = |body: &mut ModelBody| body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                    Arc::make_mut(state).bodies.change_together(&mut together, |_| true, named);
                 }
             });
         }
@@ -2224,6 +2223,7 @@ impl Model {
         let mut prev = 0;
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
+        let mut constructed = Together::default();
         let mut prepared_states = std::collections::HashSet::new();
         let mut known_feature_bodies = SharedMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
@@ -2306,11 +2306,11 @@ impl Model {
                     let made = current.bodies.iter().filter(|body| body.feature == f.id && before.body(&body.name).is_none());
                     construction.extend(made.map(|body| (key(body), f.id)));
                 }
-                // Only where it differs, so the states keep sharing the bodies they have in common.
-                Arc::make_mut(current).bodies.change(
-                    |body| construction.get(&key(body)).copied(),
-                    |body| body.names.cached_construction,
-                    |body, made_by| body.names.cached_construction = made_by,
+                let made_by = |body: &ModelBody| construction.get(&key(body)).copied();
+                Arc::make_mut(current).bodies.change_together(
+                    &mut constructed,
+                    |body| body.names.cached_construction != made_by(body),
+                    |body| body.names.cached_construction = made_by(body),
                 );
                 if !skipped && !errored && exact {
                     sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, current);

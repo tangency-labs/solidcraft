@@ -15,8 +15,8 @@
 //!
 //! Reading gives `&T`, and a run of items reads as a slice would ([`SharedSlice`]), so callers read
 //! the list as they would a `Vec<T>`. A loop that changes a few items is written with
-//! [`SharedList::filter_mut`] or [`SharedSlice::change`]: [`SharedSlice::iter_mut`] copies every
-//! item that is shared.
+//! [`SharedList::filter_mut`], and one that changes the same items in many lists with `Together`,
+//! so the lists go on sharing them: [`SharedSlice::iter_mut`] copies every item that is shared.
 
 use std::ops::{Bound, Deref, DerefMut, Index, IndexMut, Range, RangeBounds};
 use std::sync::Arc;
@@ -200,11 +200,16 @@ impl<T> SharedSlice<T> {
         matches!((self.0.get(index), other.0.get(other_index)), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
     }
 
-    /// Whether `other` shares the item at `index` at the same place, counted from the start or from
-    /// the end: an item added, removed or changed between the two moves no other out of its place.
+    /// Where `other` shares the item at `index`: at the same place, counted from the start or from
+    /// the end. An item added, removed or changed between the two moves no other out of its place.
+    pub fn place_in(&self, index: usize, other: &Self) -> Option<usize> {
+        let from_end = (index + other.len()).checked_sub(self.len());
+        [Some(index), from_end].into_iter().flatten().find(|&at| self.shares(index, other, at))
+    }
+
+    /// Whether `other` shares the item at `index` at the same place ([`SharedSlice::place_in`]).
     pub fn shares_place(&self, index: usize, other: &Self) -> bool {
-        let from_end = |at: usize| (at + other.len()).checked_sub(self.len());
-        self.shares(index, other, index) || from_end(index).is_some_and(|at| self.shares(index, other, at))
+        self.place_in(index, other).is_some()
     }
 
     /// The items `other` does not share at the same place ([`SharedSlice::shares_place`]), each with
@@ -261,20 +266,14 @@ impl<T> SharedSlice<T> {
 
 impl<T: Clone> SharedSlice<T> {
     /// Each item, copied first where another list still shares it: a loop that changes a few is
-    /// better written with [`SharedList::find_mut`], [`SharedList::filter_mut`] or
-    /// [`SharedSlice::change`].
+    /// better written with [`SharedList::find_mut`] or [`SharedList::filter_mut`].
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut(self.0.iter_mut())
     }
 
     /// Give each item what `want` works out for it, where that is not what it has (`has`): the
-    /// others are only read, so they stay shared.
-    pub fn change<V: PartialEq>(&mut self, want: impl FnMut(&T) -> V, has: impl Fn(&T) -> V, set: impl Fn(&mut T, V)) {
-        self.change_apart(Default::default(), want, has, set);
-    }
-
-    /// [`SharedSlice::change`] of the items `done` does not share at the same place: those it does
-    /// have what `want` gives them.
+    /// others are only read, so they stay shared. The items `done` shares at the same place are
+    /// passed over: they have what `want` gives them.
     pub(crate) fn change_apart<V: PartialEq>(&mut self, done: &Self, mut want: impl FnMut(&T) -> V, has: impl Fn(&T) -> V, set: impl Fn(&mut T, V)) {
         let (run, _) = between(&self.0, &done.0);
         for item in self.0.get_mut(run).unwrap_or_default() {
@@ -283,6 +282,12 @@ impl<T: Clone> SharedSlice<T> {
                 set(Arc::make_mut(item), v);
             }
         }
+    }
+
+    /// Change the items `which` holds for with `set`, in this list as in the lists changed before
+    /// it ([`Together`]).
+    pub(crate) fn change_together(&mut self, before: &mut Together<T>, which: impl Fn(&T) -> bool, set: impl Fn(&mut T)) {
+        before.change(&mut self.0, which, set);
     }
 
     /// As [`SharedSlice::get`], changeable: the items it gives are copied first where shared.
@@ -301,6 +306,41 @@ impl<T: Clone> SharedSlice<T> {
     /// The items as an owned list, each copied out of the shared ones.
     pub fn to_vec(&self) -> Vec<T> {
         self.iter().cloned().collect()
+    }
+}
+
+/// Lists changed one after another so that they go on sharing what they shared: an item a list has
+/// from the list before it is not changed again, it becomes what it became there. Changed each on
+/// its own, the states of a timeline would hold a copy of a changed body each (#27041).
+#[derive(Debug)]
+pub(crate) struct Together<T> {
+    /// The last list, as it was and as it is now.
+    was: Vec<Arc<T>>,
+    is: Vec<Arc<T>>,
+}
+
+// Not derived: a derived `Default` would ask the same of `T`.
+impl<T> Default for Together<T> {
+    fn default() -> Self {
+        Self { was: Vec::new(), is: Vec::new() }
+    }
+}
+
+impl<T: Clone> Together<T> {
+    /// Change the items of `list` that `which` holds for with `set`. Both take an item to the same
+    /// answer in every list.
+    pub(crate) fn change(&mut self, list: &mut [Arc<T>], which: impl Fn(&T) -> bool, set: impl Fn(&mut T)) {
+        let was = list.to_vec();
+        let (run, before) = between(&was, &self.was);
+        for (i, item) in list.iter_mut().enumerate() {
+            let at = if i < run.start { Some(i) } else { i.checked_sub(run.end).map(|past| before.end + past) };
+            match at.and_then(|at| self.is.get(at)) {
+                Some(is) => *item = is.clone(),
+                None if which(item) => set(Arc::make_mut(item)),
+                None => (),
+            }
+        }
+        *self = Self { was, is: list.to_vec() };
     }
 }
 

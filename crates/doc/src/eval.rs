@@ -32,7 +32,7 @@ use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
-use crate::shared_list::{SharedList, SharedSlice};
+use crate::shared_list::{SharedList, SharedSlice, Together};
 use crate::shared_map::SharedMap;
 use crate::{
     AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker, PatternMember,
@@ -12766,11 +12766,9 @@ impl Model {
         let rolled_states: Vec<Arc<ModelState>> = self.rolled().map(|r| r.state.clone()).collect();
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         let mut held_synced = false;
-        // The solids of the state built so far, asked for after each feature that replaces a body.
-        let mut held_now = release::StateSolids::default();
-        // The rows of its bodies, asked for by every feature evaluated, and the bodies of the last
-        // state whose owners were marked in this pass.
-        let mut along = std::mem::take(&mut self.along);
+        // The rows of the bodies of the state built so far, asked for by every feature evaluated,
+        // and the bodies of the last state whose owners were marked in this pass.
+        let mut rows = std::mem::take(&mut self.along);
         let mut marked = BodyList::new();
         self.context = base_ctx;
         // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
@@ -12785,7 +12783,7 @@ impl Model {
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
         // (the rows hold what the last evaluation's design recorded)
         if !stamps.as_recorded() {
-            along.forget();
+            rows.forget();
         }
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -13077,7 +13075,7 @@ impl Model {
                         .filter(|old| {
                             old.error.is_none()
                                 || self.component_keys.get(&f.id)
-                                    == Some(&component_digests.reachable_digest(f, &state, along.at(&state, &eval_doc.body_components)))
+                                    == Some(&component_digests.reachable_digest(f, &state, rows.at(&state, &eval_doc.body_components)))
                         })
                 {
                     let before_reuse = stepper.is_some().then(|| state.clone());
@@ -13192,7 +13190,7 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let along = along.at(&state, &eval_doc.body_components);
+                let along = rows.at(&state, &eval_doc.body_components);
                 let start = Start { state: &state, along, digest: state_digest(&self.cache, &state, along) };
                 let state_digest = start.digest;
                 let mut key = EvalKey::from_start(
@@ -13938,12 +13936,12 @@ impl Model {
                             .map(|(_, old)| old)
                             .collect();
                         if !replaced.is_empty() {
-                            let held_now = held_now.at(&state);
+                            let held_now = along.solids_after(&before.bodies, &state.bodies);
                             for prev in replaced {
                                 let mut cur = Some(&prev.body);
                                 while let Some(body) = cur {
                                     let id = body.solid_id();
-                                    if !held_now.holds(id) {
+                                    if !held_now(id) {
                                         if !held_synced {
                                             held_synced = true;
                                             self.held_solids.sync(self.results.iter().map(|r| &r.state).chain(rolled_states.iter()));
@@ -14105,7 +14103,7 @@ impl Model {
         // with them. Checks left running beside the caller are the session's to settle; its
         // `release_left` lets go of what they keep.
         if !checks.running() && !let_go.is_empty() {
-            let held_now = held_now.at(&state);
+            let held_now = rows.at(&state, &doc.body_components);
             let_go.iter().filter(|(id, _)| !held_now.holds(*id)).for_each(|(_, forms)| forms.release());
         }
         self.feature_checks = checks.running().then(|| overlap::Pending::new(checks));
@@ -14170,7 +14168,7 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
-        self.along = along;
+        self.along = rows;
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
         }
@@ -14799,22 +14797,23 @@ impl Model {
     fn name_body(&mut self, doc: &Document, at: usize, old: &str, new: &str) {
         // States shared between results stay shared.
         let mut renamed: std::collections::HashMap<*const ModelState, Arc<ModelState>> = std::collections::HashMap::new();
+        let (mut bodies, mut moved) = (Together::default(), Together::default());
         for r in self.results.iter_mut().skip(at) {
             let state = renamed
                 .entry(Arc::as_ptr(&r.state))
                 .or_insert_with(|| {
                     let mut st = (*r.state).clone();
-                    for b in st.bodies.filter_mut(|b| b.name == old) {
+                    let named = |b: &mut ModelBody| {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
-                    }
+                    };
+                    st.bodies.change_together(&mut bodies, |b| b.name == old, named);
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
                     }
                     // A Move's record names the bodies it moved (#32379).
-                    for r in st.moved.filter_mut(|r| r.bodies.iter().any(|b| b == old)) {
-                        r.bodies.iter_mut().filter(|b| b.as_str() == old).for_each(|b| *b = new.to_string());
-                    }
+                    let names = |r: &mut MoveRecord| r.bodies.iter_mut().filter(|b| b.as_str() == old).for_each(|b| *b = new.to_string());
+                    st.moved.change_together(&mut moved, |r| r.bodies.iter().any(|b| b == old), names);
                     // The names the design must not use again travel with the state (#4957).
                     st.reserved_body_names = doc.reserved_body_names.clone();
                     Arc::new(st)
@@ -14871,6 +14870,7 @@ impl Model {
             r.name.clone_from(&name);
         }
         let mut renamed: std::collections::HashMap<*const ModelState, Arc<ModelState>> = std::collections::HashMap::new();
+        let mut sketches = Together::default();
         for r in self.results.iter_mut().skip(at) {
             let labels = r.state.sketches.iter().any(|k| k.feature == id) || r.state.construct.iter().any(|c| c.feature == id);
             if !labels {
@@ -14880,9 +14880,7 @@ impl Model {
                 .entry(Arc::as_ptr(&r.state))
                 .or_insert_with(|| {
                     let mut st = (*r.state).clone();
-                    for k in st.sketches.iter_mut().filter(|k| k.feature == id) {
-                        Arc::make_mut(k).name.clone_from(&name);
-                    }
+                    sketches.change(&mut st.sketches, |k| k.feature == id, |k| k.name.clone_from(&name));
                     for c in st.construct.iter_mut().filter(|c| c.feature == id) {
                         c.name.clone_from(&name);
                     }

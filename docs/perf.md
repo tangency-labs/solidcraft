@@ -1216,7 +1216,7 @@ of its commands. Eight measures end that. Each stands in the code under a marker
 |---|---|---|---|---|
 | S1 | An evaluation goes on where the last one ended | `eval.rs`, `Tail` | every command walks every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
 | S2 | The states share their records of the features, in blocks of 32 | `shared_map.rs` | every state holds every record before it | `memory_27041_a_session_holds_each_body_and_each_feature_once` |
-| S3 | The states share the bodies a feature left alone | `eval.rs`, `BodyList` | every state and undo step copies every body | the same |
+| S3 | The states share the bodies a feature left alone, also in a design opened again and after a rename | `eval.rs`, `BodyList`; `shared_list.rs`, `Together` | every state and undo step copies every body | the same, `memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more`, `memory_27041_a_rename_holds_the_body_and_the_sketch_once` |
 | S4 | The undo steps share the features a command left alone | `feature_list.rs` | every command and undo step copies every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
 | S5 | What the states hold is read along the timeline, by what two neighbours do not share | `eval_release.rs`, `apart` | every evaluation looks at every body of every state | `speed_27041_an_early_edit_costs_each_feature_a_few_reads` |
 | S6 | What a feature asks of all the bodies lies in rows, brought from state to state | `eval_along.rs` | every feature evaluated reads every body before it | the same |
