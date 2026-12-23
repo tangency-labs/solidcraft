@@ -1732,10 +1732,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
-    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
-    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
-    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
-    /// router runs solidcore's.
+    /// keeping what `keep_a` says and `b` what `keep_b` says. Each held by this kernel, with its
+    /// history over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`:
+    /// the router runs solidcore's. The router always passes `extend` false: a trim that may extend
+    /// a surface to meet the other is solidcore's, since this can't be told which sides to extend
+    /// ([`crate::ShortSides`]), nor tell what came of them ([`crate::FurtherSide`]).
     fn mutual_trim(
         &self,
         _a: &dyn HeldBody,
