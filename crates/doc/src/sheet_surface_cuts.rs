@@ -2457,9 +2457,13 @@ fn onto_panels(
         // sharp lies farther than the bend is wide (folded past about 150°), that stretch of its
         // chart lies over the next panel's flat material. What the panel's reading sees there,
         // with none of it on the panel's own pieces, is another panel's cut: taken as its own it
-        // would be left out under the bend, and carried into the bend as a slit (#37412).
-        let (own_pieces, other_pieces): (Vec<_>, Vec<_>) =
-            laid.iter().partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
+        // would be left out under the bend, and carried into the bend as a slit (#37412). The
+        // other pieces are the other panels and their tabs only: a bend is no one panel's, and
+        // what lies on it alone is read by the panels beside it.
+        let (own_pieces, other_pieces): (Vec<_>, Vec<_>) = laid
+            .iter()
+            .filter(|(piece, _)| !matches!(piece, Piece::Zone(_)))
+            .partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
         let back = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse());
         let elsewhere = |g: &Region2| -> std::result::Result<bool, String> {
             let Some(back) = back else { return Ok(false) };
