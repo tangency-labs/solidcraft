@@ -1219,6 +1219,48 @@ fn too_many_edges_name_the_count_and_the_limit() {
     assert!(e.contains("select 1…1000 edges"), "{e}");
 }
 
+/// A 5 mm tall prism on a regular polygon of `sides` sides, 100 mm in radius: its top and bottom
+/// faces have `sides` edges each.
+fn many_sided(sides: usize) -> Session {
+    let points: Vec<Value> = (0..sides)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / sides as f64;
+            json!([100.0 * a.cos(), 100.0 * a.sin()])
+        })
+        .collect();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": 1, "profiles": [0], "distance": 5, "operation": "new", "body_name": "Prism"}));
+    s
+}
+
+/// #38247: one picked face can have more edges than a fillet takes. A `faces` pick is counted when
+/// the feature is built, and its refusal names the count, the limit and a way out one face has, for
+/// every type of fillet that takes its edges in one blend, and for two faces that pass it together.
+#[test]
+fn a_picked_face_of_too_many_edges_names_the_count_and_the_limit() {
+    let mut s = many_sided(1001);
+    let top = json!([[0, 0, 5]]);
+    for p in [
+        json!({"faces": top, "radius": 0.5}),
+        json!({"faces": top, "radius": 0.5, "fit": "reduce"}),
+        json!({"faces": top, "radius": 0.5, "type": "chord"}),
+        json!({"faces": top, "radius": 0.5, "type": "curvature"}),
+        json!({"faces": top, "type": "two_distance", "distance": 0.5, "distance2": 0.4}),
+        json!({"faces": top, "type": "two_distance", "distance": 0.5, "distance2": 0.4, "tangent_chain": false}),
+        json!({"faces": top, "radius": 0.5, "type": "chord", "tangent_chain": false}),
+    ] {
+        let e = s.execute("solid.fillet", &p).unwrap_err().to_string();
+        assert!(e.contains("the selection has 1001 edges") && e.contains("at most 1000"), "{p}: {e}");
+        assert!(e.contains("a picked face counts every edge") && e.contains("two or more features"), "{p}: the way out: {e}");
+    }
+    let mut s = many_sided(501);
+    let e = s.execute("solid.fillet", &json!({"faces": [[0, 0, 5], [0, 0, 0]], "radius": 0.5})).unwrap_err().to_string();
+    assert!(e.contains("the selection has 1002 edges") && e.contains("at most 1000"), "two faces: {e}");
+}
+
 #[test]
 fn edge_index_random_picks_give_the_same_points_body_and_errors() {
     let s = two_bodies();

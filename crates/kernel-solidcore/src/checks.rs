@@ -26,6 +26,24 @@ pub(crate) fn blend_size_refusal(x: f64, subject: &str, positive: &str) -> Kerne
     }
 }
 
+/// The most edges one fillet or chamfer takes.
+pub(crate) const BLEND_EDGES_MAX: usize = 1000;
+
+/// Refuses a blend of `count` edges when that is none or more than `most`. Too many are refused
+/// with both numbers and the way out: one picked face stands for every edge around it and its
+/// holes, more than a thousand on a perforated plate (#38247).
+pub(crate) fn blend_edge_count(count: usize, most: usize) -> Result<()> {
+    if count == 0 {
+        return Err(KernelError::Invalid(format!("select 1…{most} edges")));
+    }
+    if count > most {
+        return Err(KernelError::Invalid(format!(
+            "the selection has {count} edges and one feature takes at most {most}: a picked face counts every edge around it and its holes, so pick edges instead and split them over two or more features"
+        )));
+    }
+    Ok(())
+}
+
 /// A G2 fillet of `edges` (points on them) of `radius`: refused unless its inputs are ones solidcore takes.
 ///
 /// # Errors
@@ -34,8 +52,9 @@ pub fn fillet_g2(edges: &[Vec3], radius: f64) -> Result<()> {
     if !blend_size_ok(radius) {
         return Err(blend_size_refusal(radius, "G2 fillet size", "G2 fillet size must be positive and finite"));
     }
-    if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-        return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
+    blend_edge_count(edges.len(), BLEND_EDGES_MAX)?;
+    if edges.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("the edge points must be finite".into()));
     }
     Ok(())
 }
@@ -59,9 +78,7 @@ pub fn fillet_two_distances(edges: &[Vec3], distances: [f64; 2]) -> Result<()> {
     if let Some(bad) = distances.into_iter().find(|d| !blend_size_ok(*d)) {
         return Err(blend_size_refusal(bad, "fillet distances", "fillet distances must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    blend_edge_count(edges.len(), BLEND_EDGES_MAX)?;
     Ok(())
 }
 
@@ -97,9 +114,7 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
     if !blend_size_ok(chord) {
         return Err(blend_size_refusal(chord, "the chord length", "the chord length must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    blend_edge_count(edges.len(), BLEND_EDGES_MAX)?;
     Ok(())
 }
 
@@ -108,9 +123,7 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
 /// # Errors
 /// [`KernelError::Invalid`] naming the input refused.
 pub fn fillet_radii(edges: &[(Vec3, f64)]) -> Result<()> {
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    blend_edge_count(edges.len(), BLEND_EDGES_MAX)?;
     if edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(KernelError::Invalid("the edge points must be finite".into()));
     }
@@ -307,4 +320,31 @@ pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg],
         return Err(KernelError::Invalid("the path needs 1…1000 segments".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fillet that is checked here takes 1 to [`BLEND_EDGES_MAX`] edges, and refuses more
+    /// with how many it was given and how many it takes (#38247).
+    #[test]
+    fn a_blend_of_too_many_edges_names_the_count_and_the_limit() {
+        let checks: [(&str, fn(&[Vec3]) -> Result<()>); 4] = [
+            ("G2", |e| fillet_g2(e, 1.0)),
+            ("two distances", |e| fillet_two_distances(e, [1.0, 2.0])),
+            ("chord", |e| fillet_chord(e, 1.0)),
+            ("own radii", |e| fillet_radii(&e.iter().map(|p| (*p, 1.0)).collect::<Vec<_>>())),
+        ];
+        for (what, check) in checks {
+            let at = |n: usize| check(&vec![Vec3::new(1.0, 2.0, 3.0); n]);
+            assert!(at(1).is_ok() && at(BLEND_EDGES_MAX).is_ok(), "{what}");
+            let none = at(0).unwrap_err().to_string();
+            assert!(none.contains("select 1…1000 edges"), "{what}: {none}");
+            let over = at(1379).unwrap_err().to_string();
+            assert!(over.contains("the selection has 1379 edges") && over.contains("at most 1000"), "{what}: {over}");
+        }
+        let nowhere = fillet_g2(&[Vec3::new(f64::NAN, 0.0, 0.0)], 1.0).unwrap_err().to_string();
+        assert!(nowhere.contains("must be finite"), "{nowhere}");
+    }
 }

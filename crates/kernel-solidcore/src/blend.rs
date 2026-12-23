@@ -1395,9 +1395,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if !crate::checks::blend_size_ok(distance) {
         return Err(crate::checks::blend_size_refusal(distance, "chamfer size", "chamfer size must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    crate::checks::blend_edge_count(edges.len(), crate::checks::BLEND_EDGES_MAX)?;
     crate::blend_smlib::chamfer(body, edges, distance)
 }
 
@@ -1434,9 +1432,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
         }
         _ => {}
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    crate::checks::blend_edge_count(edges.len(), crate::checks::BLEND_EDGES_MAX)?;
     match first_directions(body, edges, flip, false) {
         Some(firsts) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
         None => crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip),
@@ -1899,8 +1895,10 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// checks which of those edges a blend left as they were: a blend may take part of an edge it
 /// runs past the end of, so its middle alone does not tell. Picks that find no edge are
 /// refused; a mesh body has no chain.
+/// Takes as many picks as a blend of exactly those edges does, more than one that follows the
+/// chains, so the check can run after every blend that built.
 pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
-    let (chain, picked) = picked_chain(body, picks)?;
+    let (chain, picked) = picked_chain_up_to(body, picks, solidcraft_smlib::MAX_POINTS)?;
     if chain.len() <= picked {
         // Nothing beyond the picks: no edge to look along, and no form of the body asked for.
         return Ok(Vec::new());
@@ -1924,8 +1922,14 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
+    picked_chain_up_to(body, picks, crate::checks::BLEND_EDGES_MAX)
+}
+
+/// [`picked_chain`] of at most `most` picks.
+fn picked_chain_up_to(body: &Body, picks: &[Vec3], most: usize) -> Result<(Vec<usize>, usize)> {
+    crate::checks::blend_edge_count(picks.len(), most)?;
+    if picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("the edge points must be finite".into()));
     }
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();

@@ -337,9 +337,7 @@ mod imp {
     }
 
     fn sizes_ok(what: &str, sizes: &[f64]) -> Result<()> {
-        if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
-            return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
-        }
+        crate::checks::blend_edge_count(sizes.len(), solidcraft_smlib::MAX_POINTS)?;
         if let Some(bad) = sizes.iter().find(|s| !crate::checks::blend_size_ok(**s)) {
             return Err(crate::checks::blend_size_refusal(
                 *bad,
