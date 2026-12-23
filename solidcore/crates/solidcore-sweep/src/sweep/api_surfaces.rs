@@ -270,12 +270,9 @@ pub fn create_loft_primitive(
     }
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
     let near = skin.brep.tolerance();
-    for &face in &skin.side_faces {
-        if let Some(surface) = crate::topology::face::p2::surface(&skin.brep, face)? {
-            if let SurfaceKind::BSpline(net) = surface.kind() {
-                refuse_crossing_walls(k, net, &nets, near)?;
-            }
-        }
+    // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
+    for net in &nets {
+        refuse_crossing_walls(k, net, &nets, near)?;
     }
     Ok(skin)
 }
@@ -364,12 +361,15 @@ fn leaves_to(
 /// a span of `s`, reverses.
 ///
 /// A span is straight and parallel to an axis when all controls in each row share the other two
-/// coordinates exactly: it is then a line, also between rows. Opposite endpoint orders at two
-/// evaluated stations prove by continuity that its ends meet between them; a control polygon
-/// that merely turns back proves nothing. Where they meet, the walls on either side of it leave
-/// one point. If both leave to the same side of the line, their order along it swaps there, so
-/// they pass through each other. If they leave to opposite sides, as at a step whose corner
-/// moves past the wall below it, the outline stays free of crossings and the skin is kept.
+/// coordinates, within twice the evaluation's error bound (rounding alone separates that far two
+/// coordinates that are equal): it is then a line to within that bound, also between rows, far
+/// under what the neighbours must leave it by. Opposite endpoint orders at two evaluated
+/// stations, each clear of the bound, prove by continuity that its ends meet between them; a
+/// control polygon that merely turns back proves nothing. Where they meet, the walls on either
+/// side of it leave one point. If both leave to the same side of the line, their order along it
+/// swaps there, so they pass through each other. If they leave to opposite sides, as at a step
+/// whose corner moves past the wall below it, the outline stays free of crossings and the skin is
+/// kept.
 fn refuse_crossing_walls(
     k: &Kernel,
     s: &BSplineSurface,
@@ -403,14 +403,17 @@ fn refuse_crossing_walls(
             continue;
         }
         let box_uv = Extent2d::from_bounds(lo.x, v0, hi.x, v1);
-        let Some((rows, _)) = s.piece_points(&box_uv) else {
+        let Some((rows, slack)) = s.piece_points(&box_uv) else {
             continue;
         };
         for axis in 0..3 {
             let straight = rows.iter().all(|row| {
                 row.first().is_some_and(|first| {
-                    let (_, across) = along_and_across(first, axis);
-                    row.iter().all(|p| along_and_across(p, axis).1 == across)
+                    let (_, [b, c]) = along_and_across(first, axis);
+                    row.iter().all(|p| {
+                        let (_, [y, z]) = along_and_across(p, axis);
+                        (y - b).abs().max((z - c).abs()) <= 2.0 * slack
+                    })
                 })
             });
             if !straight {

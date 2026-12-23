@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id; a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Line", crate::checked!("drawing.center_line.edit", edit))
         .icon("edit")
         .in_drawing()
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
     let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {

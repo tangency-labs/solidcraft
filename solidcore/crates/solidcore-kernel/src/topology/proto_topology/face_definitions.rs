@@ -12,8 +12,9 @@
 //! old one's. The caller still locates and decides each of those as it did.
 //!
 //! A UV point here only says which definitions to leave out, so it must never be out of
-//! date. A definition changes only through [`ProtoTopologyManager::vertex_def_mut`] and
-//! [`ProtoTopologyManager::edge_def_mut`], which note it, and listing a proto vertex or edge
+//! date. A definition changes only through [`ProtoTopologyManager::vertex_def_mut`],
+//! [`ProtoTopologyManager::edge_def_mut`] and the two like them that leave the manager's own
+//! index alone (`vd_meta_mut`, `ed_meta_mut`). All four note it, and listing a proto vertex or edge
 //! made before notes the definitions it holds; a noted definition is located again
 //! before the next split asks. An older entry it leaves behind can only make a split look at
 //! it once more. A definition that cannot be located is given to every split of its face.
