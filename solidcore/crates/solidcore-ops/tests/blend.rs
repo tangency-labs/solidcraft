@@ -32805,56 +32805,57 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
 }
 
 /// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
-/// two crossing R = 18 cylinders, 0.3 to 0.21 to 0.5 mm, smooth) is refused before minutes of
-/// proofs, and the body is left as it was. Its error, measured at sample points, does not fall
-/// as its spans are halved, so its proof is given up after a few spans it leaves unproved. The
-/// work is counted in the cancel token's polls: 30,790 before the refusal, and 933,064 when every
-/// proof ran to its budget, so a token cancelled after 100,000 lets only the early one through.
+/// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
+/// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
+/// they are halved, and is given up on that. The work is counted in the cancel token's polls:
+/// 74,623 before the refusal, and 1,448,555 when the proof ran to its end, so a token cancelled
+/// after 200,000 lets only the early one through.
 #[test]
 fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
     use solidcore_ops::cancel::{within, CancelToken};
     use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
     use solidcore_ops::BooleanOp;
     all_fixes();
-    let cylinder = |center: [f64; 3], axis: [f64; 3], reference: [f64; 3]| {
+    let (post, bar) = (13.5_f64, 18.9_f64);
+    let cylinder = |radius: f64, center: [f64; 3], axis: [f64; 3], reference: [f64; 3]| {
         let circle = SweepCurve::Arc {
             center,
             axis,
             reference,
-            radius: 18.0,
+            radius,
             start: 0.0,
             end: std::f64::consts::TAU,
         };
         sweep_extrude(&[circle], axis, 30.0, 0.0, DraftCorner::default(), true).unwrap()
     };
-    let post = cylinder([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let bar = cylinder([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let part = make_box([4.0, 2.0, 1.0], [5.0, 18.0, 12.0]).unwrap();
-    let part = solidcore_ops::boolean::boolean(part, post, BooleanOp::Intersect)
+    let inside = cylinder(post, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cut = cylinder(bar, [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let part = make_box([4.0, 2.0, 1.0], [5.0, 19.0, 18.0]).unwrap();
+    let part = solidcore_ops::boolean::boolean(part, inside, BooleanOp::Intersect)
         .unwrap()
         .unwrap();
-    let part = solidcore_ops::boolean::boolean(part, bar, BooleanOp::Subtract)
+    let part = solidcore_ops::boolean::boolean(part, cut, BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    // the edge is where both cylinders stand 18 off their axes: z = x
-    let on = |x: f64| [x, (18.0_f64 * 18.0 - x * x).sqrt(), x];
-    let edge = edge_at(&part, on(6.3));
+    let on = |x: f64| {
+        let y = (post * post - x * x).sqrt();
+        [x, y, (bar * bar - y * y).sqrt()]
+    };
+    // the edge is a fitted curve, near its points and not on them
+    let edge = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
+        .unwrap()
+        .unwrap()[0];
     let before = part.to_record().unwrap().0;
-    // the cubic through 0.3, 0.21 and 0.5, its slopes at the ends those of the chords
-    let third = 0.5 / 3.0;
-    let radii = [
-        0.3,
-        0.3 - 0.18 * third,
-        0.21 - 0.2 * third,
-        0.21,
-        0.21 + 0.2 * third,
-        0.5 - 0.58 * third,
-        0.5,
-    ];
-    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
-    let token = CancelToken::after_polls(100_000);
+    let token = CancelToken::after_polls(200_000);
     let refused = within(&token, || {
-        fillet_variable_from(&part, edge, on(9.0), 3, &knots, &radii)
+        fillet_variable_from(
+            &part,
+            edge,
+            on(9.0),
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.211, 0.154],
+        )
     });
     let e = refused.unwrap_err();
     assert!(!matches!(e, Error::Cancelled), "{e:?}");

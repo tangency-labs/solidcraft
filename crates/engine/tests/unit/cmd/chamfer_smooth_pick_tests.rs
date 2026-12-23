@@ -2,6 +2,7 @@
 //! that can be chamfered skips that edge with a note. The round here follows a closed spline,
 //! where solidcore's proof of smoothness is undecided, so the pick went to the blend, which
 //! refused the whole chamfer ("the edge has no blend edge use").
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
@@ -95,6 +96,36 @@ fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
     let volume = b["volume_mm3"].as_f64().expect("a volume");
     // 0.69.0's own volume and faces
     assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
+}
+
+/// #32976: a post's rim cut by two notches, one of its arcs rounded 0.073 to 0.084 (at 0.47 of
+/// the way) to 0.05 mm. The proof of that round leaves dozens of its spans open at first and all
+/// closed one halving later, so it must not be given up for how many it starts from. The round
+/// takes off (1 - π/4) r² along the arc, up to 1 % less for the section's centroid lying inside
+/// the rim.
+#[test]
+fn a_notched_rim_with_a_middle_radius_is_rounded() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 15, "height": 20, "body_name": "Part"}));
+    for x in [-26, 9] {
+        run(&mut s, "solid.box", json!({"corner": [x, -1, 17], "length": 17, "width": 2, "height": 5, "operation": "cut", "targets": ["Part"]}));
+    }
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0]["volume_mm3"].as_f64().expect("a volume");
+    let before = volume(&mut s);
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body": "Part", "edges": [[2.726840737290609, -14.750062358968263, 20]], "type": "variable", "radius": 0.073, "radius2": 0.05, "mid": [[0.47, 0.084]], "start": [-14.966629547095765, -1, 20]}),
+    );
+    let took = before - volume(&mut s);
+    // the mean of r² where r runs straight from a to b
+    let mean = |a: f64, b: f64| (a * a + a * b + b * b) / 3.0;
+    let r2 = 0.47 * mean(0.073, 0.084) + 0.53 * mean(0.084, 0.05);
+    let pi = std::f64::consts::PI;
+    // the arc from one notch to the other: a half turn less the notches' 1 mm at each end
+    let arc = 15.0 * (pi - 2.0 * (1.0_f64 / 15.0).det_asin());
+    let along = (1.0 - pi / 4.0) * r2 * arc;
+    assert!(took < along && took > 0.99 * along, "took {took}, {along} along the rim");
 }
 
 /// `variable-fillet-half-bores-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI (0.70.0
