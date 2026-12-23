@@ -20,7 +20,7 @@
 //! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
 //! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
@@ -94,6 +94,12 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?)));
     maker.map_or_else(|| json!(name), |(id, place)| json!([id, place]))
+}
+
+/// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
+/// model saved with the design says it was computed with them ([`crate::SavedModel::reads_own_distances`]).
+pub(crate) fn kinds(features: &[Feature]) -> BTreeSet<&'static str> {
+    features.iter().filter(|f| own(f, &[]).is_some()).map(|f| f.kind.kind_key()).collect()
 }
 
 /// The most distances a message names.

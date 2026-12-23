@@ -8,16 +8,21 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
-// Only caches with drafted or separate walls, or a Thicken whose thickness varies, need a reader
-// that understands them. A reader that sees the old format could turn the difference into
-// permanent base features. A design with several names each, in this order, so a reader that
-// doesn't know one of them evaluates it again.
-const NAMED_RECORDS: [(&str, &str); 3] =
-    [("rib_draft_records", "+rib-draft"), ("rib_new_body_records", "+rib-new-body"), ("thicken_varying_records", "+thicken-varying")];
-
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
+// So does one with distances that an older reader keeps but doesn't build by (`own_distances`
+// lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    NAMED_RECORDS.iter().filter(|(key, _)| has(key)).fold(FORMAT.to_string(), |format, (_, name)| format + name)
+    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
+        (true, false) => "solidcraft-model-cache/10+rib-draft",
+        (false, true) => "solidcraft-model-cache/10+rib-new-body",
+        (false, false) => FORMAT,
+    };
+    let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
+    format!("{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";

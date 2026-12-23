@@ -228,9 +228,10 @@ body's slice and display share, and the model's records. A cache is read back on
 when the format, the producer, the evaluation source, the platform, the kernel and both
 digests match: the same source compiled for the same platform computes the same
 numbers on the same kernel; a design opened on the other kernel is evaluated on it. The application version and the commit are recorded, not compared.
-The model of a design with something an older version would build otherwise (drafted or separate
-ribs, a Thicken whose thickness varies) names it in the format (`solidcraft-model-cache/10+thicken-varying`),
-so a version that doesn't know it evaluates the design again.
+The model of a design with something an older version would build otherwise names it in the format,
+so a version that doesn't know it evaluates the design again: drafted or separate ribs
+(`+rib-draft`, `+rib-new-body`), and distances beside a feature's one distance, such as a thickness
+that varies (`+own-distances`; `own_distances` in the records lists the kinds of features).
 
 The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every

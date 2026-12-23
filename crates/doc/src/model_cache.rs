@@ -1129,8 +1129,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
-            if has_varying_thicken(doc) {
-                records["thicken_varying_records"] = json!(1);
+            let own_distances = crate::pick_distances::kinds(&doc.features);
+            if !own_distances.is_empty() {
+                records["own_distances"] = json!(own_distances);
             }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
@@ -1753,11 +1754,13 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
-    /// Whether the build that computed this model reads the thickness of `doc`'s Thickens that
-    /// varies (#34045). An older one keeps it in the file and builds by the first size alone: that
-    /// slab is not what the design says, and is neither adopted nor kept as saved.
-    pub fn supports_thicken_varying(&self, doc: &Document) -> bool {
-        self.records.get("thicken_varying_records").and_then(Json::as_u64) == Some(1) || !has_varying_thicken(doc)
+    /// Whether the build that computed this model reads the distances `doc`'s features have beside
+    /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
+    /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
+    /// what the design says, and are neither adopted nor kept as saved.
+    pub fn reads_own_distances(&self, doc: &Document) -> bool {
+        let kinds = crate::pick_distances::kinds(&doc.features);
+        self.records.get("own_distances").map_or(kinds.is_empty(), |read| *read == json!(kinds))
     }
 
     /// Whether this model was saved while the checks of its features or imports still ran
@@ -2054,8 +2057,8 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
-        if let Some(version) = self.records.get("thicken_varying_records") {
-            records["thicken_varying_records"] = version.clone();
+        if let Some(kinds) = self.records.get("own_distances") {
+            records["own_distances"] = kinds.clone();
         }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
@@ -2173,8 +2176,8 @@ impl Model {
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
         }
-        if !saved.supports_thicken_varying(doc) {
-            return Err(bad("saved model: a thickness that varies needs reevaluation"));
+        if !saved.reads_own_distances(doc) {
+            return Err(bad("saved model: distances of their own need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
@@ -2910,11 +2913,6 @@ fn cache_adopted_result(
 /// (#32379): only such a design needs the Moves' records in its saved model.
 fn has_move_read_by_copier(doc: &Document) -> bool {
     doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
-}
-
-/// Whether `doc` has a Thicken whose thickness varies across its sheet.
-fn has_varying_thicken(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Thicken { varying: Some(_), .. }))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.

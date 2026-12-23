@@ -11546,28 +11546,36 @@ mod tests {
 
     /// The model saved with a varying thickness says so, also in its format, which an older build
     /// (one that builds the sheet 1 thick everywhere) then doesn't read: it would keep the 800 one
-    /// as a body of its own. Without the mark it is such a build's, and is not adopted. One thickness
-    /// is saved as before.
+    /// as a body of its own. A model with less room keeps the mark. Without it, or with other kinds of
+    /// features in it, it is of a build that reads the design otherwise, and is not adopted. One
+    /// thickness is saved as before.
     #[test]
     fn a_saved_model_says_that_its_thickness_varies() {
-        for (thickness, format) in
-            [(along_x(0.0, 1.0, 20.0, 3.0), "solidcraft-model-cache/10+thicken-varying"), (json!(2), "solidcraft-model-cache/10")]
-        {
+        let whole = "solidcraft-model-cache/10";
+        for (thickness, format) in [(along_x(0.0, 1.0, 20.0, 3.0), format!("{whole}+own-distances")), (json!(2), whole.to_string())] {
             let mut s = Session::default();
             square_sheet_20(&mut s);
             let mut p = rising_1_to_3();
             p["thickness"] = thickness;
             run(&mut s, "surface.thicken", p);
-            let varies = format.ends_with("varying");
-            let mut saved = s.model.saved(&s.doc).unwrap();
+            let varies = format != whole;
+            let saved = s.model.saved(&s.doc).unwrap();
             assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "{format}");
             let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
             let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
             let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
             assert_eq!(manifest["format"], format);
-            assert_eq!(saved.records.as_object_mut().unwrap().remove("thicken_varying_records").is_some(), varies);
-            assert_eq!(saved.supports_thicken_varying(&s.doc), !varies);
-            assert_eq!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err(), varies, "{format}");
+            let (thinned, _, _) = saved.thinned(&vec![Vec::new(); saved.bodies.len()], usize::MAX).unwrap();
+            assert!(thinned.reads_own_distances(&s.doc), "{format}");
+            for other in [None, Some(json!(["surface_extend"])), Some(json!(["surface_extend", "thicken"]))] {
+                let mut read = s.model.saved(&s.doc).unwrap();
+                let records = read.records.as_object_mut().unwrap();
+                assert_eq!(records.remove("own_distances").is_some(), varies);
+                let same = other.is_none() && !varies;
+                records.extend(other.map(|kinds| ("own_distances".to_string(), kinds)));
+                assert_eq!(read.reads_own_distances(&s.doc), same, "{format}: {}", read.records["own_distances"]);
+                assert_eq!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &read).is_ok(), same, "{format}");
+            }
         }
     }
 
