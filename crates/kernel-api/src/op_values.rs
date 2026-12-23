@@ -136,6 +136,28 @@ pub struct RepairOptions {
 /// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
 pub use crate::modelling::UntrimHoles;
 
+/// What Untrim does with a face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrimOuter {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's natural bounds: a free-form surface's own, an analytic surface's the
+    /// face's own span.
+    Span,
+    /// As [`UntrimOuter::Span`], and a surface of revolution (a cylinder, cone, sphere, torus)
+    /// grown past the face's span to its full turn, and to its poles, wherever it closes; a
+    /// direction that doesn't close (a cylinder's height) keeps the span (#34053).
+    Full,
+}
+
+impl From<bool> for UntrimOuter {
+    /// `true`: [`UntrimOuter::Span`] (what `outer` asked before [`UntrimOuter::Full`]); `false`:
+    /// [`UntrimOuter::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer { Self::Span } else { Self::Kept }
+    }
+}
+
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
 pub enum OffsetFrom<'a> {
@@ -307,18 +329,29 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
+    /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            homogeneous_spacing: false,
+        }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
+    /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).
@@ -469,7 +502,10 @@ impl RadiusSpline {
     /// the round's edge within `tolerance` of all of them, and half-way between neighbours: a C¹
     /// cubic with the points' own slopes where that can, else straight between points. `None` where
     /// the 100 control radii a law may have are too few for either. The round's edge moves with the
-    /// radius in proportion to `reach` over it.
+    /// radius in proportion to `reach` over it. Half-way, the radius is the neighbours' middle less
+    /// what the points' bend there takes off it, by the lesser of their bends at the two: none
+    /// beside a corner. (Against the middle alone, a smooth law of points further apart than the
+    /// tolerance's chord missed however many it ran through, and came out as straight pieces.)
     pub fn following(points: &[[f64; 3]], tolerance: f64) -> crate::error::Result<Option<RadiusSpline>> {
         const MOST: usize = 100;
         let ordered = points.windows(2).all(|w| matches!(w, [a, b] if a[0] < b[0]));
@@ -479,6 +515,27 @@ impl RadiusSpline {
         }
         let point = |i: usize| points.get(i).copied().unwrap_or_default();
         let last = points.len() - 1;
+        // The points' second divided difference at each inner one: half the law's second derivative.
+        let bend = |i: usize| -> Option<f64> {
+            let [a, b, c] = points.get(i.checked_sub(1)?..=i + 1)? else { return None };
+            Some(((c[1] - b[1]) / (c[0] - b[0]) - (b[1] - a[1]) / (b[0] - a[0])) / (c[0] - a[0]))
+        };
+        let half_way = |i: usize| -> [f64; 3] {
+            let (a, b) = (point(i), point(i + 1));
+            let bend = match (bend(i), bend(i + 1)) {
+                (Some(p), Some(q)) if p * q <= 0.0 => 0.0,
+                (Some(p), Some(q)) => {
+                    if p.abs() <= q.abs() {
+                        p
+                    } else {
+                        q
+                    }
+                }
+                (p, q) => p.or(q).unwrap_or(0.0),
+            };
+            let h = b[0] - a[0];
+            [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]) - 0.25 * bend * h * h, 0.5 * (a[2] + b[2])]
+        };
         for smooth in [true, false] {
             // A cubic span takes three control radii, a straight one one.
             let most = if smooth { (MOST - 1) / 3 + 1 } else { MOST };
@@ -499,8 +556,7 @@ impl RadiusSpline {
                     let [from, to] = ends else { continue };
                     let mut worst: Option<(f64, usize)> = None;
                     for i in *from..*to {
-                        let (a, b) = (point(i), point(i + 1));
-                        let middle = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+                        let (a, middle) = (point(i), half_way(i));
                         // A miss half-way is mended by the end of its own stretch the law does not run through.
                         for (e, at) in [(off(a), i), (off(middle), if i > *from { i } else { i + 1 })] {
                             if e.is_nan() || e > tolerance {
@@ -1373,6 +1429,43 @@ impl SeamHeal {
     }
 }
 
+/// What `heal_face_loops` did: face loops SMLib's check refuses as running the wrong way or
+/// enclosing no area, fixed without moving any geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopHeal {
+    /// Loops of no area removed: each ran along its edges there and back, edges no other face
+    /// uses.
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl LoopHeal {
+    /// The face-loop heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.dropped_loops > 0 {
+            done.push(format!("{} face loops of no area removed", self.dropped_loops));
+        }
+        if self.reordered_faces > 0 {
+            done.push(format!("{} faces with their outer loop put first", self.reordered_faces));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
 /// A face rebuilt so SMLib takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RebuiltFace {
@@ -1444,6 +1537,9 @@ pub struct RepairReport {
     /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
     /// healed without growing tolerances.
     pub seam_healed: Option<SeamHeal>,
+    /// Face loops running the wrong way or enclosing no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// healed without moving geometry.
+    pub loop_healed: Option<LoopHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -1464,6 +1560,7 @@ impl RepairReport {
             || self.gap_repaired.is_some()
             || self.cusp_healed.is_some()
             || self.seam_healed.is_some()
+            || self.loop_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -1820,6 +1917,26 @@ mod tests {
                 let got = spline.eval(s);
                 assert!((got - r).abs() <= 1e-3 + 1e-12, "{name} at {s}: {got} vs {r}");
             }
+        }
+    }
+
+    /// A smooth law read at points so far apart that it bends off the straight line between two by
+    /// more than the tolerance is still a smooth one, near the law between the points too: the
+    /// arch 5 - 10.4 (s - 1/2)² at 57 points bends 10.4 / 56² / 4 = 8e-4 off, times the 2 its edge
+    /// lies out per radius. A corner stays one of straight pieces, or cubics that keep to it.
+    #[test]
+    fn a_smooth_law_of_points_far_apart_stays_smooth() {
+        let arch = |s: f64| 5.0 - 10.4 * (s - 0.5) * (s - 0.5);
+        let pts: Vec<[f64; 3]> = law(56, arch).into_iter().map(|[s, r, _]| [s, r, 2.0 * r]).collect();
+        let spline = RadiusSpline::following(&pts, 1e-3).unwrap().unwrap();
+        assert_eq!(spline.degree, 3, "{} control radii", spline.radii.len());
+        for s in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+            assert!((spline.eval(s) - arch(s)).abs() <= 5e-4 + 1e-12, "at {s}: {} vs {}", spline.eval(s), arch(s));
+        }
+        let corner = |s: f64| 2.0 + (s - 0.4).abs();
+        let spline = RadiusSpline::following(&law(50, corner), 1e-3).unwrap().unwrap();
+        for s in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+            assert!((spline.eval(s) - corner(s)).abs() <= 2e-3, "at {s}: {} vs {}", spline.eval(s), corner(s));
         }
     }
 

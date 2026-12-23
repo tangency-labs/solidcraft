@@ -142,6 +142,17 @@ impl FilletLaw {
     }
 }
 
+impl FilletLaw {
+    /// This law as one read off its edge (a hold line's, [`FilletLaw::hold_line_radii`]): the
+    /// radius at a point of the edge is the law's at the edge's own parameter there, never at the
+    /// share of its length ([`FilletLaw::along_arc_length`]).
+    #[must_use]
+    pub const fn measured_along_its_edge(mut self) -> Self {
+        self.measured = true;
+        self
+    }
+}
+
 /// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
 /// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
 /// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]). `None`
@@ -162,10 +173,8 @@ pub(super) fn chain_shares(
         let Some(&e) = edges.get(i) else {
             return Ok(None);
         };
-        let curve = b
-            .edge(e)?
-            .curve
-            .as_ref()
+        // with the edge's tolerance, which a B-spline's length is measured to
+        let curve = topo_edge::evaluation_curve(b, e)?
             .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
         let interval = topo_edge::interval(b, e)?;
         let length = curve.length(k, &interval, EFF_ZERO)?;
