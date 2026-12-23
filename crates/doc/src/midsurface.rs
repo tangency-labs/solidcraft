@@ -41,8 +41,8 @@ use solidcraft_kernel::midsurface::{
     plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
-    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, reverse_faces, smooth_picks, split_sheet_where_it_cuts, stitch,
+    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, direction_cosine, extend_surface, face_surface, offset_surface,
+    patch_region, planar_regions_boolean, reverse_faces, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -5822,7 +5822,7 @@ fn sewn_sheets(body: &Body, patches: &[Patch]) -> Result<Option<Vec<SewnSheet>>>
         let mut along: Option<(f64, usize)> = None;
         for (_, face) in q.faces_at(at, close) {
             let Some(normal) = answer(body.face_normal_at(face, at))? else { continue };
-            let cosine = normal.dot(faces);
+            let Some(cosine) = direction_cosine(normal.into(), faces.into()) else { continue };
             if cosine.abs() > 0.999 && along.is_none_or(|(best, _)| cosine.abs() > best.abs()) {
                 along = Some((cosine, face));
             }
