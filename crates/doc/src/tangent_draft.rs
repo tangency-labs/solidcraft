@@ -13,11 +13,8 @@ fn invalid(message: &str) -> DocError {
     DocError::Invalid(message.into())
 }
 
-pub(crate) fn draft(mb: &ModelBody, picks: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64, tangent: bool) -> Result<Traced> {
+pub(crate) fn draft(mb: &ModelBody, picks: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Traced> {
     let body = &mb.body;
-    if !tangent {
-        return Ok(Traced::step(kernel::draft(body, picks, neutral, pull, angle)?, &[&mb.traced()]));
-    }
     let d = section::direction(neutral, pull, angle).map_err(invalid)?;
     let mut faces = std::collections::BTreeSet::new();
     for &p in picks {

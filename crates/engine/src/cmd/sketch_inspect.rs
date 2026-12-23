@@ -566,7 +566,8 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
     }
     let mut out = Vec::new();
-    let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
+    let mut vol = 0.0;
+    let mut weighed = Vec::new();
     let mut skipped = Vec::new();
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
@@ -602,10 +603,8 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        let body_mass = volume * s.doc.density(b.definition_name());
+        weighed.push((volume, s.doc.density(b.definition_name()), centroid));
         vol += volume;
-        mass += body_mass;
-        moment += centroid * body_mass;
         out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
@@ -616,6 +615,16 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 None => "there are no bodies".to_string(),
             },
         ));
+    }
+    // Weights are volume times density over the largest density, so that a density far below 1e-300
+    // (a material accepts any above 0) does not underflow the weights to zero and put the centre
+    // at the origin.
+    let top = weighed.iter().map(|w| w.1).fold(0.0f64, f64::max);
+    let (mut mass, mut moment) = (0.0, Vec3::ZERO);
+    for (volume, density, centroid) in &weighed {
+        let weight = if top > 0.0 { volume * (density / top) } else { *volume };
+        mass += weight;
+        moment += *centroid * weight;
     }
     let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
@@ -1194,5 +1203,39 @@ mod tests {
             let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
             assert!((at(&r, k) - want).abs() < 1e-9, "with copy dim {k}: {r} vs {props}");
         }
+    }
+
+    /// A material's density may be any number above 0, so the weights of a centre of mass must not
+    /// vanish with it: a body of density 1e-310 or 5e-324 g/cm³ has its own centre, not the origin
+    /// (its mass, 6.4e-309 g and 3e-322 g here, is below what the sum used to tell from zero).
+    #[test]
+    fn center_of_mass_of_bodies_of_a_tiny_density_is_where_they_are() {
+        for density in [1e-290, 1e-310, 5e-324] {
+            let mut s = Session::default();
+            s.execute("material.create", &json!({"name": "Tiny", "density_g_cm3": density})).unwrap();
+            s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Cube"})).unwrap();
+            s.execute("material.assign", &json!({"bodies": ["Cube"], "material": "Tiny"})).unwrap();
+            let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+            for (k, want) in [120.0, 20.0, 20.0].into_iter().enumerate() {
+                let got = r["center"][k].as_f64().unwrap();
+                assert!((got - want).abs() < 1e-9, "density {density:e}, axis {k}: {r}");
+            }
+        }
+        // Two bodies of such densities still weigh by them: 1 : 3 puts the centre at 3/4 of the way.
+        let mut s = Session::default();
+        for (c, p) in [
+            ("material.create", json!({"name": "Thin", "density_g_cm3": 1e-310})),
+            ("material.create", json!({"name": "Thick", "density_g_cm3": 3e-310})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "ThinBox"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "ThickBox"})),
+            ("material.assign", json!({"bodies": ["ThinBox"], "material": "Thin"})),
+            ("material.assign", json!({"bodies": ["ThickBox"], "material": "Thick"})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        // (5 * 1 + 105 * 3) / 4 = 80.
+        assert!((r["center"][0].as_f64().unwrap() - 80.0).abs() < 1e-9, "{r}");
+        assert!((r["center"][1].as_f64().unwrap() - 5.0).abs() < 1e-9, "{r}");
     }
 }

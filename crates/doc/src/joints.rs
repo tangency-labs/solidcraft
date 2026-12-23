@@ -1008,6 +1008,12 @@ pub struct Joint {
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
+    /// A mate between two planar faces asked to centre them: the two faces' centres meet, as a
+    /// Planar joint puts them, so the part moves sideways as well as across the gap. Off by
+    /// default: a mate only closes the gap along the faces' normal and keeps the part's in-plane
+    /// position (#14939).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub center_faces: bool,
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
@@ -4836,7 +4842,12 @@ fn build<'a>(
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
-            if !(keep_first && nth == 0) {
+            // A flexible subassembly joined to nothing but its own parts stays where the design
+            // has it, so its joints move those parts as they do in the subassembly's own design:
+            // it is not afloat, whichever joint comes first (#36275). Its parts are the solver's
+            // copies: the subassembly's is the group's one occurrence the design has.
+            let on_its_own = group.len() > 1 && worlds.has(hold) && group.iter().filter(|occ| worlds.has(**occ)).count() == 1;
+            if !(on_its_own || keep_first && nth == 0) {
                 afloat.insert(hold);
             }
         }
@@ -5981,6 +5992,7 @@ mod tests {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
             })
             .collect();
