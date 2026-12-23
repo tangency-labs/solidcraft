@@ -1089,14 +1089,16 @@ mod tests {
         }
     }
 
-    /// A block `[-1, 1] × [0, 3]` with a step 0.5 wide and 7e-6 deep in its top, slid 1 up, sweeps
+    /// A block `[-1, 1] × [0, 3]` with a step 1e-3 wide and 7e-6 deep in its top, slid 1 up, sweeps
     /// `[-1, 1] × [0, 4]` less that step. With a tolerance of 5e-7 the loops may be `20 · 5e-7 =
-    /// 1e-5` off, more than the step is deep, so they can pass over it however wide it is. It is
+    /// 1e-5` off, more than the step is deep, so they can pass over it however wide it is; this
+    /// one is 50 times as wide as the 2e-5 of the widest slit that can close. (Its floor is gone
+    /// over in pieces of 5e-7, so one hundreds of times wider ends the look, with no point.) It is
     /// deeper than the 5e-6 left unsaid, so it is reported, in the step, and with the 1e-5 the
     /// loops may be off, which says nothing of its width.
     #[test]
     fn a_wide_shallow_step_is_reported_by_how_far_the_loops_may_be_off() {
-        let (tolerance, g, deep) = (5e-7, 0.25, 7e-6);
+        let (tolerance, g, deep) = (5e-7, 5e-4, 7e-6);
         let (_, plane, _) = square_turned();
         let block = [
             [-1.0, 0.0],
