@@ -7598,6 +7598,53 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
 }
 
+/// A drilled ball whose holes lie across the line where the sphere's angle starts is written with
+/// a bound for each hole and no edge along that line. Written as one loop out and back along it,
+/// the ball was read by Open CASCADE as the drill's core: 1219 mm³ of the first one's 57,560.
+/// The four were found among 200 random cut balls. Read back, each has the volume it had.
+#[test]
+fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
+    for (r, [x, y], tilt, hole) in [
+        (24.12, [6.03, 2.1708], 0.0, 2.8944),
+        (9.81, [0.8829, -0.3924], 0.16, 1.4715),
+        (12.8, [2.816, -2.176], 0.04, 3.328),
+        (20.51, [2.051, 5.9479], 0.07, 5.9479),
+    ] {
+        let ball = crate::sphere(Vec3::ZERO, r).unwrap();
+        let drill = cylinder(Vec3::new(x, y, -2.0 * r), Vec3::new(tilt, 0.0, 1.0), hole, 4.0 * r).unwrap();
+        let part = boolean(&ball, &drill, BoolOp::Cut).unwrap().unwrap();
+        let text =
+            crate::step_export_bodies(&[crate::ExportBody { name: "Ball".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
+        let entity = |id: &str| {
+            let start = text.find(&format!("\n#{id}=")).unwrap() + id.len() + 3;
+            text[start..].split(';').next().unwrap()
+        };
+        let refs = |e: &str| -> Vec<String> { e.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect()).collect() };
+        // The ball's face: two bounds, no edge of them run both ways.
+        let face = text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1));
+        let of_ball: Vec<Vec<String>> = face.filter(|f| entity(f.last().unwrap()).starts_with("SPHERICAL_SURFACE")).collect();
+        assert_eq!(of_ball.len(), 1, "r {r}");
+        let bounds = &of_ball[0][..of_ball[0].len() - 1];
+        assert_eq!(bounds.len(), 2, "r {r}: a bound for each end of the hole");
+        let mut edges = Vec::new();
+        for b in bounds {
+            for oriented in refs(entity(&refs(entity(b))[0])) {
+                edges.extend(refs(entity(&oriented)));
+            }
+        }
+        let count = edges.len();
+        edges.sort();
+        edges.dedup();
+        assert_eq!(edges.len(), count, "r {r}: an edge along the sphere's seam");
+
+        let back = step_import(&text).unwrap();
+        assert_eq!(back.bodies.len(), 1, "r {r}: {:?}", back.warnings);
+        assert!(back.bodies[0].closed, "r {r}: {:?}", back.warnings);
+        let (was, now) = (measure(&part).unwrap().volume, measure(&back.bodies[0].body).unwrap().volume);
+        assert!(rel(now, was) < 1e-6, "r {r}: {now} vs {was}");
+    }
+}
+
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the
 /// wall's frame: a pie slice of the cylinder, its two sides through the axis.
 fn cylinder_sector(start: f64, sweep: f64) -> String {

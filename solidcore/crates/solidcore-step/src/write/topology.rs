@@ -5,7 +5,8 @@
 //! exact surface, bounded by a FACE_OUTER_BOUND (the loop that runs counter-clockwise in (u, v))
 //! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. A whole sphere's seam is
 //! no edge of the solid: the loop out and back along it, where it is the face's only one, is
-//! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
+//! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]), and a seam that joins the
+//! rims of a ball's holes is left out ([`BrepWriter::sphere_rims`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
-use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
+use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, Shell, Surface as BSurface};
 
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
@@ -448,7 +449,7 @@ pub struct Written {
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
     /// The EDGE_CURVE of each record edge, in the record's edge order (0 for an edge no written
-    /// face uses, or a whole sphere's seam, which is not written).
+    /// face uses, or a sphere's seam, which is not written where the face has no other use of it).
     pub edges: Vec<u64>,
     /// The VERTEX_POINT of each record vertex, in the record's vertex order (0 for a vertex no
     /// written edge ends at).
@@ -864,18 +865,87 @@ impl BrepWriter<'_, '_, '_> {
         } else {
             return None;
         };
-        // A meridian: every point of it in one half plane from the axis.
+        self.along_meridian(edge, position.origin, axis)?.then_some(pole)
+    }
+
+    /// The closed rings the loop `uses` of a face on the sphere `surface` is made of, where its
+    /// seam joins them: the rims of the holes the sphere's angle starts across. `None` for a loop
+    /// with no such seam, which is written as it is, and for one rim with the seam from it to a
+    /// pole (a dome), which readers find.
+    ///
+    /// The seam is no edge of the solid (the face lies on both sides of it, see
+    /// [`BrepWriter::sphere_pole`]), and a loop that runs out along it and back passes its
+    /// vertices twice and may end at a pole, where a point has no one angle. A reader that puts
+    /// the loop on the sphere from its 3D edges alone can lose its way there: Open CASCADE read a
+    /// drilled ball as the drill's core. Other systems write such a face with a bound for each
+    /// hole and no seam, so it is written like that: what the loop runs between a seam's two uses
+    /// is a ring or several, and it goes on after them with the ring the seam left. Only an edge
+    /// of this face alone, that nothing in the file refers to ([`BrepWriter::keep_edge`]), along a
+    /// meridian of the sphere is left out, and only where every ring then closes on its own.
+    fn sphere_rims<'u>(&self, surface: &Surface, uses: &'u [OrientedEdge]) -> Option<Vec<Vec<&'u OrientedEdge>>> {
+        let Surface::Sphere { position, .. } = surface else { return None };
+        let twice = |u: &OrientedEdge| uses.iter().any(|w| w.edge == u.edge && w.forward != u.forward);
+        if !uses.iter().any(twice) {
+            return None;
+        }
+        let axis = unit(position.axis, "sphere").ok()?;
+        let (mut rings, mut ring) = (Vec::new(), Vec::new());
+        // Each seam run once so far, and the ring it left.
+        let mut left: Vec<(u32, Vec<&OrientedEdge>)> = Vec::new();
+        for u in uses {
+            if !twice(u) {
+                ring.push(u);
+            } else if left.last().is_none_or(|(seam, _)| *seam != u.edge) {
+                let edge = self.b.edges.get(u.edge as usize)?;
+                if edge.uses.len() != 2 || (self.keep_edge)(u.edge as usize) || !self.along_meridian(edge, position.origin, axis)? {
+                    return None;
+                }
+                left.push((u.edge, std::mem::take(&mut ring)));
+            } else {
+                let (_, outer) = left.pop()?;
+                rings.push(std::mem::replace(&mut ring, outer));
+            }
+        }
+        rings.push(ring);
+        rings.retain(|r| !r.is_empty());
+        let end = |u: &OrientedEdge, last: bool| {
+            let [a, b] = self.b.edges.get(u.edge as usize)?.vertices;
+            Some(if u.forward == last { b } else { a })
+        };
+        let closes = |r: &Vec<&OrientedEdge>| {
+            let next = r.iter().cycle().skip(1);
+            r.iter().zip(next).all(|(u, n)| matches!((end(u, true), end(n, false)), (Some(a), Some(b)) if a == b))
+        };
+        (left.is_empty() && rings.len() > 1 && rings.iter().all(closes)).then_some(rings)
+    }
+
+    /// Whether every point of `edge` lies in one half plane from the line through `origin` along
+    /// `axis`, within its tolerance: a meridian about it.
+    fn along_meridian(&self, edge: &Edge, origin: P3, axis: P3) -> Option<bool> {
         let curve = CurveEval::new(&edge.curve).ok()?;
         let [t0, t1] = solidcore_ops::label::edge_curve_interval(edge)?;
         let from_axis = |k: usize| {
             let p = curve.point(t0 + (t1 - t0) * k as f64 / MERIDIAN_SAMPLES as f64)?;
-            let d = sub([p.x, p.y, p.z], position.origin);
+            let d = sub([p.x, p.y, p.z], origin);
             Some(sub(d, scale(axis, dot(d, axis))))
         };
         let out = unit(from_axis(MERIDIAN_SAMPLES / 2)?, "meridian").ok()?;
         let tol = edge.tolerance.max(self.b.tolerance);
         let along = |k| from_axis(k).is_some_and(|d| dot(d, out) >= -tol && norm(sub(d, scale(out, dot(d, out)))) <= tol);
-        (0..=MERIDIAN_SAMPLES).all(along).then_some(pole)
+        Some((0..=MERIDIAN_SAMPLES).all(along))
+    }
+
+    /// The EDGE_LOOP of `uses`: counter-clockwise about the side's normal, which is the record's
+    /// order on the natural side, reversed on the other.
+    fn edge_loop<'u>(&mut self, uses: impl DoubleEndedIterator<Item = &'u OrientedEdge>, side: bool) -> R<u64> {
+        let mut oriented = Vec::new();
+        let uses: Box<dyn Iterator<Item = _>> = if side { Box::new(uses) } else { Box::new(uses.rev()) };
+        for u in uses {
+            let e = self.edge(u.edge)?;
+            let along = boolean(u.forward == side);
+            oriented.push(r(self.g.w.add_distinct("ORIENTED_EDGE", &[s(), Param::Derived, Param::Derived, r(e), along])));
+        }
+        Ok(self.g.w.add_distinct("EDGE_LOOP", &[s(), list(oriented)]))
     }
 
     fn vertex_loop(&mut self, vertex: u32) -> R<u64> {
@@ -902,19 +972,18 @@ impl BrepWriter<'_, '_, '_> {
                 bounds.push(r(self.g.w.add_distinct("FACE_BOUND", &[s(), r(lp), boolean(true)])));
                 continue;
             }
-            let lp = match l {
-                Loop::Edges { edges } => {
-                    // Counter-clockwise about the side's normal: the record's order on the natural
-                    // side, reversed on the other.
-                    let mut oriented = Vec::with_capacity(edges.len());
-                    let uses: Box<dyn Iterator<Item = _>> = if side { Box::new(edges.iter()) } else { Box::new(edges.iter().rev()) };
-                    for u in uses {
-                        let e = self.edge(u.edge)?;
-                        let along = boolean(u.forward == side);
-                        oriented.push(r(self.g.w.add_distinct("ORIENTED_EDGE", &[s(), Param::Derived, Param::Derived, r(e), along])));
-                    }
-                    self.g.w.add_distinct("EDGE_LOOP", &[s(), list(oriented)])
+            if let Loop::Edges { edges } = l
+                && let Some(rims) = self.sphere_rims(&step_surface, edges)
+            {
+                // No outer bound among them: on a sphere none of the holes is the outside.
+                for rim in rims {
+                    let lp = self.edge_loop(rim.into_iter(), side)?;
+                    bounds.push(r(self.g.w.add_distinct("FACE_BOUND", &[s(), r(lp), boolean(true)])));
                 }
+                continue;
+            }
+            let lp = match l {
+                Loop::Edges { edges } => self.edge_loop(edges.iter(), side)?,
                 Loop::Vertex { vertex } => self.vertex_loop(*vertex)?,
             };
             let kind = if outer == Some(li) { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
