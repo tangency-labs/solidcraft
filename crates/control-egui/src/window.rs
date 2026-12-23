@@ -37,9 +37,10 @@ mod tests {
                 let mut asked = None;
                 // The scale is taken up at the start of a frame.
                 for _ in 0..2 {
-                    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                         resize(ui.ctx(), &serde_json::json!({"width": width, "height": height}), [320.0, 240.0]).unwrap();
                     });
+                    out.textures_delta.clear();
                     asked = out.viewport_output.get(&egui::ViewportId::ROOT).and_then(|v| {
                         v.commands.iter().rev().find_map(|c| if let egui::ViewportCommand::InnerSize(size) = c { Some(*size) } else { None })
                     });

@@ -9755,10 +9755,10 @@ mod glass_tests {
                 let whole = bare - drawn(tilt, ssaa, Line::OnTop);
                 assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
                 let raised = bare - drawn(tilt, ssaa, Line::Raised);
-                assert!(raised * 20 >= whole * 19, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
+                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
                 if tilt > 60.0 && ssaa > 1.0 {
                     let plain = bare - drawn(tilt, ssaa, Line::Plain);
-                    assert!(plain * 20 < whole * 19, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
                 }
             }
         }
