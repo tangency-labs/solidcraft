@@ -1080,6 +1080,26 @@ impl Surface {
         axes_are_one && revolved_within(a, b, tol, region)
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36787): whether a straight line longer than
+    /// `least`, along this cone's axis, fits in `region`. Two walls standing end to end meet
+    /// in a rim, whose box is no thicker along the axis than the tolerances it was grown by:
+    /// they share a curve and no part of a wall. `false` for any other kind of surface.
+    #[must_use]
+    pub fn axis_runs_farther_than(&self, least: f64, region: &Extent3d) -> bool {
+        let SurfaceKind::Cone(c) = self.kind() else {
+            return false;
+        };
+        let axis = c.rev.position.z_axis();
+        let size = region.size();
+        // the line leaves the box by the side it crosses first (a side it runs level with
+        // gives an infinite length, or NaN where the box is flat there: no limit)
+        [(size.x, axis.x), (size.y, axis.y), (size.z, axis.z)]
+            .iter()
+            .map(|&(side, along)| side / along.abs())
+            .fold(f64::INFINITY, f64::min)
+            > least
+    }
+
     /// Not upstream: whether `other` is of another kind than this surface among plane, cone
     /// (a cylinder is a cone of semi-angle 0), sphere and torus. Two such surfaces share no
     /// region: where they touch tangentially they part as the square of the distance from
@@ -5693,6 +5713,10 @@ mod tests {
             assert!(a.is_one_wall_inside(b, 2e-5, &part(1.0)));
             assert!(!a.is_one_wall_inside(b, 2e-5, &part(100.0)));
         }
+        // end to end, the two walls share a rim: the box holds no more of the axis than the
+        // tolerances it was grown by, and a millimetre of wall is more than that
+        assert!(leaning.axis_runs_farther_than(4e-5, &part(1.0)));
+        assert!(!leaning.axis_runs_farther_than(4e-5, &part(2e-5)));
         // the point (2, 0, z) is on both, and near it they part as the square of the distance
         let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Y);
         let contact = Extent3d::from_points(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));

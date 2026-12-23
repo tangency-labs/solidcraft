@@ -1921,9 +1921,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         brep.surface(surf2),
                     ) {
                         let reach = xsect_tol_3d_from_zones(k, t1, t2);
-                        are_coincident = box1
-                            .intersect(box2)
-                            .is_ok_and(|both| s1.is_one_wall_inside(s2, reach, &both));
+                        // (the boxes are grown by the faces' tolerances, whose sum is
+                        // `reach`: walls end to end share a rim that thick, and no wall)
+                        are_coincident = box1.intersect(box2).is_ok_and(|both| {
+                            s1.axis_runs_farther_than(2.0 * reach, &both)
+                                && s1.is_one_wall_inside(s2, reach, &both)
+                        });
                     }
                 }
 
