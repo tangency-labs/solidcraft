@@ -88,6 +88,10 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
+holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
+printing, export the body as 3MF.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

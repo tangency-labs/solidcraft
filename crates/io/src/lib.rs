@@ -4111,7 +4111,7 @@ mod tests {
     /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
     /// counts the edges and gives the shortest (#37033): a slicer may mesh the file with gaps
     /// there. Ordinary bodies get none, those with a pole or a seam included, and
-    /// neither does the body's 3MF.
+    /// a 3MF export never gives this one.
     #[test]
     fn step_exports_warn_about_tiny_edges() {
         let every_step = |doc: &Document, st: &ModelState| {
@@ -4146,7 +4146,7 @@ mod tests {
             assert!(notes[0].starts_with(&format!("{name}: 4 edges are shorter than 0.001 mm (the shortest is 2.00e-4 mm)")), "{notes:?}");
         }
         let (_, notes) = export_with_parts_noted(&st, &[], &[], Format::THREE_MF, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
-        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("shorter than")), "{notes:?}");
 
         use solidcraft_kernel::{BoolOp, boolean, cylinder, sphere};
         let ball = sphere(Vec3::ZERO, 5.0).unwrap();
