@@ -9352,22 +9352,30 @@ fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
         .iter()
         .map(|f| f.surface.clone())
         .collect();
-    // A rational patch with a crease along it, where its slope jumps inside a cell.
+    // A rational patch with a crease along it, where its slope jumps inside a cell; and the same
+    // patch far from the origin, where a coordinate rounds a hundred thousand times coarser.
     let height = [[0., 9., -4., 2.], [6., -8., 5., 0.], [-3., 7., 8., -6.]];
-    surfaces.push(Surface::RationalSpline {
-        u_knots: vec![0., 0., 0.37, 1., 1.],
-        v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
-        homogeneous: (0..3)
-            .map(|i| {
-                (0..4)
-                    .map(|j| {
-                        let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
-                        [40. * i as f64 * w, 30. * j as f64 * w, height[i][j] * w, w]
-                    })
-                    .collect()
-            })
-            .collect(),
-    });
+    surfaces.extend([0., 1e6].map(|x| {
+        Surface::RationalSpline {
+            u_knots: vec![0., 0., 0.37, 1., 1.],
+            v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
+            homogeneous: (0..3)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
+                            [
+                                (x + 40. * i as f64) * w,
+                                30. * j as f64 * w,
+                                height[i][j] * w,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }));
     let directions = [
         Vec3::new(0., 1., 0.),
         Vec3::new(1., 1., -1.),

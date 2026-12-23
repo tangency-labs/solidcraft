@@ -25,7 +25,7 @@
 
 use super::body::Face;
 use super::curve::{as_circle, frame_axes, v3, C3};
-use super::spline::{project, segment, Hom, NurbsSurface};
+use super::spline::{project, Cut, Hom, NurbsSurface};
 use super::vec::V3;
 use super::HlrError;
 use crate::eval::form;
@@ -33,6 +33,7 @@ use crate::eval::SurfaceEval;
 use crate::eval::{Curve, Frame, Surface};
 use crate::math::det;
 use crate::math::Vec3;
+use crate::nurbs::math::gamma;
 use std::sync::OnceLock;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -85,8 +86,8 @@ struct Cells {
     /// Boxes over blocks of two by two cells, then of two by two of those, up to one over all:
     /// the blocks along each side, and the boxes, u fastest.
     levels: Vec<(usize, Vec<(Vec3, Vec3)>)>,
-    /// The farthest of the samples from the origin: what the bounds' rounding grows with.
-    far: f64,
+    /// No point of the patch is farther from the origin: what a test's rounding grows with.
+    size: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1905,42 +1906,87 @@ impl Nurbs {
         })
     }
 
-    /// How far the patch may lie from the hull of each cell's corners ([`Cells::reach`]).
-    fn reaches(&self) -> Vec<f64> {
+    /// The largest coordinate of a control point of the patch, which bounds the patch's own, and
+    /// the rounding in a cell's reach (docs/definitions-and-certificates.md §4.4), infinite where
+    /// it has no bound.
+    ///
+    /// With `p` the sum of the degrees, `m` and `w` the net's largest homogeneous coordinate and
+    /// weight:
+    /// - a part is cut by at most `2 p` levels of knot insertion, `γ_(12 (2 p + 1))` of twice `m`
+    ///   (as `nurbs::crv_deviation` counts them), and of twice `w` in the weight;
+    /// - a crossing is a point the evaluator computed, `γ_(12 p + 8)` of `m` and of `w`: the
+    ///   `γ_(12 p + 4)` of a curve's point along each direction;
+    /// - errors `e` and `d` of the homogeneous point and weight move the point by
+    ///   `(e + size d) / w'`, `w'` the least weight less `d`, and the division adds `γ_2`;
+    /// - the point of the corners' hull and the distance to it take under 32 operations on
+    ///   differences of at most `2 size`.
+    ///
+    /// A coordinate error moves a point by at most twice that.
+    fn rounding(&self) -> (f64, f64) {
+        let (mut m, mut w, mut least, mut size) = (0f64, 0f64, f64::INFINITY, 0f64);
+        for h in self.s.homogeneous() {
+            let [x, y, z, weight] = *h;
+            let far = x.abs().max(y.abs()).max(z.abs());
+            m = m.max(far);
+            w = w.max(weight);
+            least = least.min(weight);
+            size = size.max(far / weight);
+        }
+        let p: usize = self.s.degree().iter().sum();
+        let k = 2. * gamma(12 * (2 * p + 1)) + gamma(12 * p + 8);
+        let moved = k * (m + size * w) / (least - k * w) + gamma(2) * size;
+        let all = (2. * moved + 2. * gamma(32) * 2. * size) * (1. + gamma(32));
+        let bounded = least > k * w && all.is_finite();
+        (size, if bounded { all } else { f64::INFINITY })
+    }
+
+    /// How far the patch may lie from the hull of each cell's corners ([`Cells::reach`]), with
+    /// `rounding` of computing it.
+    fn reaches(&self, rounding: f64) -> Vec<f64> {
         let g = self.g;
         let mut reach = vec![f64::INFINITY; g * g];
         let [pu, pv] = self.s.degree();
         let [ku, kv] = self.s.knots();
-        let nu = ku.len().saturating_sub(pu + 1).max(1);
-        let rows: Vec<&[Hom]> = self.s.homogeneous().chunks(nu).collect();
+        let count = |knots: &[f64], p: usize| knots.len().saturating_sub(p + 1);
+        let (nu, nv) = (count(ku, pu), count(kv, pv));
+        let net = self.s.homogeneous();
+        // Each spline is copied once, and its parts are cut from that.
+        let rows: Option<Vec<Cut>> = (0..nv)
+            .map(|j| Cut::new(pu, ku, net.get(j * nu..(j + 1) * nu)?))
+            .collect();
+        let Some(rows) = rows else { return reach };
         // A crossing is kept up to 1e-6 of a cell outside it: each part is cut twice that wider.
+        // The other half is for the parameters' rounding; where it is too little for that (a
+        // domain far from 0 for its length), nothing is said of the cell.
         let span = |k: usize, x: usize| {
             let (a, b) = (self.grid_uv(x, x), self.grid_uv(x + 1, x + 1));
             let (a, b) = (super::vec::at(a, k), super::vec::at(b, k));
             let [lo, hi] = super::vec::at(self.dom, k);
             let more = 2e-6 * (b - a);
-            [(a - more).max(lo), (b + more).min(hi)]
+            let enough = 0.5 * more > gamma(16) * lo.abs().max(hi.abs());
+            enough.then_some([(a - more).max(lo), (b + more).min(hi)])
         };
         for i in 0..g {
-            let [a, b] = span(0, i);
+            let Some([a, b]) = span(0, i) else { continue };
             // The strip over the cells `(i, _)`: its control points, v fastest.
-            let cut: Option<Vec<Vec<Hom>>> = rows
-                .iter()
-                .map(|row| segment(pu, ku, row, a, b).map(|(_, c)| c))
-                .collect();
+            let cut: Option<Vec<Vec<Hom>>> = rows.iter().map(|row| row.part(a, b)).collect();
             let Some(cut) = cut else { continue };
             let across = cut.first().map_or(0, Vec::len);
-            let lines: Vec<Vec<Hom>> = (0..across)
-                .map(|k| cut.iter().filter_map(|row| row.get(k).copied()).collect())
+            let lines: Option<Vec<Cut>> = (0..across)
+                .map(|k| {
+                    let line: Option<Vec<Hom>> = cut.iter().map(|r| r.get(k).copied()).collect();
+                    Cut::new(pv, kv, &line?)
+                })
                 .collect();
+            let Some(lines) = lines else { continue };
             for j in 0..g {
-                let [a, b] = span(1, j);
+                let Some([a, b]) = span(1, j) else { continue };
                 let [c00, c10, c11, c01] = self.corners(i, j);
                 let mut far = 0f64;
                 for (k, line) in lines.iter().enumerate() {
                     let s = k as f64 / (across.max(2) - 1) as f64;
                     let (from, to) = (c00.lerp(c10, s), c01.lerp(c11, s));
-                    let Some((_, part)) = segment(pv, kv, line, a, b) else {
+                    let Some(part) = line.part(a, b) else {
                         far = f64::INFINITY;
                         break;
                     };
@@ -1951,7 +1997,7 @@ impl Nurbs {
                     }
                 }
                 if let Some(r) = reach.get_mut(j * g + i).filter(|_| !far.is_nan()) {
-                    *r = far;
+                    *r = far + rounding;
                 }
             }
         }
@@ -1962,7 +2008,8 @@ impl Nurbs {
     fn cells(&self) -> &Cells {
         self.cells.get_or_init(|| {
             let g = self.g;
-            let reach = self.reaches();
+            let (size, rounding) = self.rounding();
+            let reach = self.reaches(rounding);
             let cell = |i: usize, j: usize| {
                 let r = reach.get(j * g + i).copied().unwrap_or(f64::INFINITY);
                 let c = self.corners(i, j);
@@ -1970,29 +2017,42 @@ impl Nurbs {
                 let hi = c.iter().fold(c[0], |a, p| a.max(*p));
                 (lo - Vec3::new(r, r, r), hi + Vec3::new(r, r, r))
             };
-            let mut below: Vec<_> = (0..g * g).map(|k| cell(k % g, k / g)).collect();
+            let each = |n: usize| (0..n).flat_map(move |j| (0..n).map(move |i| (i, j)));
+            let mut below: Vec<_> = each(g).map(|(i, j)| cell(i, j)).collect();
             let (mut n, mut levels) = (g, Vec::new());
             while n > 1 {
-                let half = n.div_ceil(2);
-                let over = |k: usize| {
-                    let (i, j) = (2 * (k % half), 2 * (k / half));
+                let half = n - n / 2;
+                let over = |(i, j): (usize, usize)| {
+                    let (i, j) = (2 * i, 2 * j);
                     [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)]
                         .iter()
                         .filter(|(a, b)| *a < n && *b < n)
                         .filter_map(|(a, b)| below.get(b * n + a).copied())
                         .reduce(|p: (Vec3, Vec3), q| (p.0.min(q.0), p.1.max(q.1)))
                 };
-                let boxes: Vec<_> = (0..half * half).filter_map(over).collect();
+                let boxes: Vec<_> = each(half).filter_map(over).collect();
                 levels.push((half, boxes.clone()));
                 (below, n) = (boxes, half);
             }
-            let far = self.grid.iter().fold(0f64, |m, p| m.max(p.len()));
-            Cells { reach, levels, far }
+            // A point is at most √3 of its largest coordinate from the origin.
+            let size = 2. * size;
+            Cells {
+                reach,
+                levels,
+                size,
+            }
         })
     }
 
     /// The cells, in the grid's order, where the patch may come within `tol` of the line through
     /// `p0` square to the unit vectors `ep` and `eq`. Every other cell is certain not to.
+    ///
+    /// The tests' rounding (docs/definitions-and-certificates.md §4.4): a point's two coordinates
+    /// across the line are each a difference and a product of three terms, `γ_4` of its distance
+    /// from `p0`, for a corner and for the crossing; keeping a hull or a box and the line apart
+    /// takes under 32 more. All are under `γ_64` of `size + |p0|`. `ep` and `eq` are unit and
+    /// square only as far as the ray's direction is (a placement's rotation is accepted up to
+    /// 1e-9 from one), so a reach is taken as much longer as they can stretch it.
     pub(super) fn cells_near(
         &self,
         p0: Vec3,
@@ -2001,7 +2061,8 @@ impl Nurbs {
     ) -> Vec<(usize, usize)> {
         let g = self.g;
         let cells = self.cells();
-        let tol = tol + 1e-12 * (p0.len() + cells.far);
+        let tol = tol + gamma(64) * (p0.len() + cells.size);
+        let stretch = (ep.dot(ep).max(eq.dot(eq)) + ep.dot(eq).abs()).sqrt() * (1. + gamma(16));
         let meets = |(lo, hi): (Vec3, Vec3)| {
             let (mid, half) = ((lo + hi) * 0.5 - p0, (hi - lo) * 0.5);
             [ep, eq].iter().all(|e| {
@@ -2028,7 +2089,7 @@ impl Nurbs {
         blocks.retain(|&(i, j)| {
             let reach = cells.reach.get(j * g + i).copied().unwrap_or(f64::INFINITY);
             let on = |p: Vec3| [(p - p0).dot(ep), (p - p0).dot(eq)];
-            i < g && j < g && !apart(self.corners(i, j).map(on), reach + tol)
+            i < g && j < g && !apart(self.corners(i, j).map(on), reach * stretch + tol)
         });
         blocks.sort_unstable_by_key(|&(i, j)| (j, i));
         blocks
