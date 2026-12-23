@@ -1079,7 +1079,7 @@ fn rib_tool_normal(
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], ..Default::default() };
     if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
@@ -3185,15 +3185,21 @@ struct ExtrudeCut {
     operation: Operation,
 }
 
-/// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
-/// extrude or a missing sketch.
-fn extrude_cut(st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
+/// The sketch plane, regions (as extruded, where a Profile Offset moved them) and text of `f`'s
+/// extrude; None for any other feature, a tapered extrude, a missing sketch or an offset profile
+/// whose extrusion (`constructor`) is not at hand.
+fn extrude_cut(st: &ModelState, f: &Feature, constructor: Option<&ExtrudeConstructor>) -> Result<Option<ExtrudeCut>> {
     let FeatureKind::Extrude { sketch, profiles, operation, extent, .. } = &f.kind else { return Ok(None) };
     if extent.taper.is_some() || extent.taper2.is_some() {
         return Ok(None);
     }
     let Some(ss) = st.sketch(sketch.0) else { return Ok(None) };
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let regions = match constructor.and_then(|c| c.moved.clone()) {
+        Some(moved) => moved,
+        // Only the extrusion itself knows where an offset moved the profile.
+        None if constructor.is_none() && extent.profile_offset.is_some() => return Ok(None),
+        None => solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?),
+    };
     let text: Vec<Seg2> = ss
         .sketch
         .links
@@ -3232,7 +3238,7 @@ pub(super) fn surface_prism_cut(
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let Some(cut) = extrude_cut(st, f)? else { return Ok(Vec::new()) };
+    let Some(cut) = extrude_cut(st, f, constructor)? else { return Ok(Vec::new()) };
     if cut.operation != Operation::Cut || tools.is_empty() || tools.len() > 10_000 {
         return Ok(Vec::new());
     }
@@ -3661,7 +3667,10 @@ pub(super) fn surface_sheet_join(
     if c.plane != ss.plane {
         return Ok(Vec::new());
     }
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let regions = match &c.moved {
+        Some(moved) => moved.clone(),
+        None => solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?),
+    };
     let plane = ss.plane;
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));
@@ -3764,7 +3773,7 @@ pub(super) fn surface_sheet_join(
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane
 /// and the regions of the cut that are letters, with their counters.
 pub(super) fn cut_letters(st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Region2>)> {
-    let cut = extrude_cut(st, f).ok().flatten()?;
+    let cut = extrude_cut(st, f, None).ok().flatten()?;
     if cut.operation != Operation::Cut || cut.text.is_empty() || cut.text.len() > MAX_TEXT_CURVES {
         return None;
     }
@@ -3883,7 +3892,10 @@ pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets
     if c.plane != ss.plane {
         return Ok(());
     }
-    let regions = select_profiles(ss, profiles)?;
+    let regions = match &c.moved {
+        Some(moved) => moved.clone(),
+        None => select_profiles(ss, profiles)?,
+    };
     let plane = ss.plane;
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));

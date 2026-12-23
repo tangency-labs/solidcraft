@@ -1,0 +1,228 @@
+//! What a profile's outline becomes when every side of it moves by one distance: which drawn piece
+//! each moved piece came from, and whether the moved loops still lie clear of each other.
+
+use cad_values::{Loop2, Region2, Seg2, Vec2};
+
+use crate::prelude::*;
+use crate::profile::regions_apart;
+use crate::Aabb2;
+
+/// How far a moved free-form piece may lie from its exact offset (mm): the fits are far closer.
+const FREE_FORM: f64 = 1e-3;
+
+/// How far to the right of `piece`, as it runs, the piece `moved` lies along it: `None` when the
+/// two are not one curve moved sideways. A line's and an arc's answer is exact to rounding and
+/// holds for any part of the moved curve, run on past the piece's ends too; a free-form one is
+/// read at the moved piece's middle.
+fn right_of(piece: &Seg2, moved: &Seg2) -> Option<f64> {
+    match (*piece, *moved) {
+        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => {
+            let along = (b - a).normalized()?;
+            let (at_c, at_d) = ((c - a).cross(along), (d - a).cross(along));
+            let scale = (b - a).len().max((d - c).len()).max(1.0);
+            ((at_c - at_d).abs() <= 1e-9 * scale).then_some(0.5 * (at_c + at_d))
+        }
+        (
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            },
+            Seg2::Arc {
+                center: c,
+                radius: r,
+                ..
+            },
+        ) => (center.dist(c) <= 1e-9 * radius.max(r).max(1.0)).then_some(if sweep > 0.0 {
+            r - radius
+        } else {
+            radius - r
+        }),
+        (Seg2::Line { .. } | Seg2::Arc { .. }, _) | (_, Seg2::Line { .. } | Seg2::Arc { .. }) => {
+            None
+        }
+        _ => {
+            let middle = moved.mid();
+            let at = piece.closest_param(middle);
+            let away = middle - piece.point_at(at);
+            let side = away.cross(piece.derivative(at));
+            Some(away.len().copysign(side))
+        }
+    }
+}
+
+/// How far past its piece's end a side may run on to its corner, in multiples of the distance: a
+/// mitre is cut off past four, and this leaves room beside it.
+const PAST_END: f64 = 5.0;
+
+/// The pieces of a drawn profile, every one moved `distance` to its right (to its left when
+/// negative), ready to tell which of them each piece of the moved profile came from.
+pub struct DrawnPieces<'a> {
+    pieces: &'a [Seg2],
+    /// Where the middle of what each piece became can lie.
+    reach: Vec<Aabb2>,
+    distance: f64,
+}
+
+impl<'a> DrawnPieces<'a> {
+    pub fn new(pieces: &'a [Seg2], distance: f64) -> DrawnPieces<'a> {
+        let by = PAST_END * distance.abs() + FREE_FORM;
+        let reach = pieces.iter().map(|s| s.bounds().inflated(by)).collect();
+        DrawnPieces {
+            pieces,
+            reach,
+            distance,
+        }
+    }
+
+    /// The pieces `moved` was moved from: those it is parallel to at the distance, on its side,
+    /// and lies beside. That is one, or several drawn in one line that became one side; the
+    /// nearest where it lies beside none, run on past its piece's end. Empty for a piece the move
+    /// added, such as a line that cuts off a long corner.
+    pub fn sources(&self, moved: &Seg2) -> Vec<Seg2> {
+        let away = self.distance.abs();
+        let within = match moved {
+            Seg2::Line { .. } | Seg2::Arc { .. } => 1e-7 * away.max(1.0),
+            _ => FREE_FORM,
+        };
+        let (middle, bounds) = (moved.mid(), moved.bounds());
+        let parallel: Vec<(&Seg2, f64)> = self
+            .pieces
+            .iter()
+            .zip(&self.reach)
+            .filter(|(_, reach)| reach.meets(&bounds))
+            .filter(|(piece, _)| {
+                right_of(piece, moved).is_some_and(|by| (by - self.distance).abs() <= within)
+            })
+            .map(|(piece, _)| (piece, piece.distance_to(middle)))
+            .collect();
+        let beside: Vec<Seg2> = parallel
+            .iter()
+            .filter(|(piece, off)| {
+                *off <= away + within || moved.distance_to(piece.mid()) <= away + within
+            })
+            .map(|(piece, _)| **piece)
+            .collect();
+        if !beside.is_empty() {
+            return beside;
+        }
+        let nearest = parallel.iter().min_by(|x, y| x.1.total_cmp(&y.1));
+        nearest.map(|(piece, _)| **piece).into_iter().collect()
+    }
+}
+
+/// Whether the loops `holes` all lie inside `outer`, more than `gap` from it and from each other,
+/// so together they are the outline of one region as they stand. False when unsure.
+pub fn apart_inside(outer: &Loop2, holes: &[Loop2], gap: f64) -> bool {
+    let solid = |l: &Loop2| Region2 {
+        outer: l.ccw(),
+        holes: Vec::new(),
+    };
+    // A frame past every loop with `outer` as its hole: a loop apart from the frame is in that hole.
+    let bounds = holes
+        .iter()
+        .fold(solid(outer).bounds(), |all, h| {
+            all.union(&solid(h).bounds())
+        })
+        .inflated(1.0 + 10.0 * gap);
+    let (lo, hi) = (bounds.min, bounds.max);
+    let frame = Region2 {
+        outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]),
+        holes: vec![outer.ccw().reversed()],
+    };
+    let regions: Vec<Region2> = std::iter::once(frame)
+        .chain(holes.iter().map(solid))
+        .collect();
+    regions_apart(&regions, gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
+        Seg2::Line {
+            a: Vec2::new(a[0], a[1]),
+            b: Vec2::new(b[0], b[1]),
+        }
+    }
+
+    fn arc(radius: f64, sweep: f64) -> Seg2 {
+        Seg2::Arc {
+            center: Vec2::new(3.0, 1.0),
+            radius,
+            start: 0.5,
+            sweep,
+        }
+    }
+
+    /// Each moved piece finds the drawn one it lies beside, on the side the move goes: of two lines
+    /// 4 mm apart, a line half way between them is the upper one's moved 2 mm to the right and the
+    /// lower one's moved 2 mm to the left. Of two sides drawn in one line, the one it lies beside,
+    /// and both when it runs along both. A side run on past its piece's end to a sharp corner is
+    /// still that piece's. A cut-off corner and a line at another distance are nobody's.
+    #[test]
+    fn a_moved_piece_is_told_by_its_side_and_distance() {
+        let drawn = [
+            line([0.0, 0.0], [10.0, 0.0]),
+            line([10.0, 0.0], [20.0, 0.0]),
+            line([0.0, -4.0], [20.0, -4.0]),
+            arc(5.0, 1.0),
+            arc(5.0, -1.0),
+        ];
+        let of = |s: Seg2, d: f64| -> Vec<usize> {
+            let found = DrawnPieces::new(&drawn, d).sources(&s);
+            let at = |s: &Seg2| drawn.iter().position(|x| x == s);
+            found.iter().filter_map(at).collect()
+        };
+        assert_eq!(of(line([1.0, -2.0], [9.0, -2.0]), 2.0), [0]);
+        assert_eq!(of(line([12.0, -2.0], [19.0, -2.0]), 2.0), [1]);
+        assert_eq!(of(line([0.0, -2.0], [20.0, -2.0]), 2.0), [0, 1]);
+        assert_eq!(of(line([12.0, -2.0], [19.0, -2.0]), -2.0), [2]);
+        assert_eq!(of(line([20.0, -6.0], [-7.0, -6.0]), 2.0), [2]);
+        assert_eq!(of(line([-1.0, 2.0], [-7.0, 2.0]), -2.0), [0]);
+        assert!(of(line([1.0, -2.0], [9.0, -2.1]), 2.0).is_empty());
+        assert!(of(line([1.0, -2.5], [9.0, -2.5]), 2.0).is_empty());
+        // Counter-clockwise, an arc's right is away from its centre; clockwise, towards it.
+        assert_eq!(of(arc(5.5, 1.2), 0.5), [3]);
+        assert_eq!(of(arc(4.5, 1.2), 0.5), [4]);
+        assert!(of(arc(5.0, 1.2), 0.5).is_empty());
+    }
+
+    /// A free-form piece is told the same way, at its middle: a cubic whose controls all moved
+    /// 0.3 mm down is an offset only where the curve runs level, as at the middle of this one.
+    #[test]
+    fn a_moved_free_form_piece_is_told_at_its_middle() {
+        let cubic = |y: f64| Seg2::Cubic {
+            p0: Vec2::new(0.0, y),
+            p1: Vec2::new(2.0, y + 1.0),
+            p2: Vec2::new(4.0, y + 1.0),
+            p3: Vec2::new(6.0, y),
+        };
+        let drawn = [cubic(0.0), line([0.0, 0.0], [6.0, 0.0])];
+        let of = |y: f64, d: f64| DrawnPieces::new(&drawn, d).sources(&cubic(y));
+        assert_eq!(of(-0.3, 0.3), [drawn[0]]);
+        assert_eq!(of(0.3, -0.3), [drawn[0]]);
+        assert!(of(-0.3, -0.3).is_empty());
+        assert!(of(-0.4, 0.3).is_empty());
+    }
+
+    /// Holes inside the outline and clear of each other pass; one that crosses the outline, lies
+    /// outside it, holds another or comes within the gap does not.
+    #[test]
+    fn holes_are_clear_only_inside_and_apart() {
+        let outer = Loop2::circle(Vec2::new(0.0, 0.0), 10.0);
+        let hole = |x: f64, r: f64| Loop2::circle(Vec2::new(x, 0.0), r).reversed();
+        let clear = |holes: &[Loop2]| apart_inside(&outer, holes, 1e-3);
+        assert!(clear(&[]));
+        assert!(clear(&[hole(-4.0, 3.0), hole(4.0, 3.0)]));
+        assert!(!clear(&[hole(8.0, 3.0)]), "crosses the outline");
+        assert!(!clear(&[hole(20.0, 3.0)]), "outside");
+        assert!(
+            !clear(&[hole(0.0, 5.0), hole(0.0, 2.0)]),
+            "one in the other"
+        );
+        assert!(!clear(&[hole(-3.0, 3.0), hole(3.0005, 3.0)]), "touching");
+    }
+}
