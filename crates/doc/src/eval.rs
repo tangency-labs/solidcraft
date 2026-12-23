@@ -31486,6 +31486,9 @@ impl<'a> ReplayInputs<'a> {
     }
 }
 
+/// No motion: [`crate::kernel::Body::is_moved_from`] by it reads two records as the same.
+const UNMOVED: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
 /// `before`, the model Combine `src` found, with the lineage of its tools. A state read from a
 /// saved design has none, so a copy cut with such a tool would not know which body it is a copy
 /// of, and the copies of the later features would miss it (#38275). The step before the Combine
@@ -31527,9 +31530,10 @@ fn with_tool_lineage<'s>(
     }
     let mut state = before.clone();
     for b in state.bodies.iter_mut().filter(|b| unknown(b)) {
-        // A lineage names faces by their place in the body, so only a body with as many takes it.
+        // A lineage names faces by their place in the body, so only the same body takes it: the same
+        // faces and edges in the same order, each where it was.
         if let Some(again) = scratch.body(&b.name)
-            && again.body.face_count() == b.body.face_count()
+            && again.body.is_moved_from(&b.body, &UNMOVED)
         {
             b.made = again.made.clone();
         }
