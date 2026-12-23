@@ -30,7 +30,9 @@ use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
-use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
+use solidcore::offset::construction::extract_sheet::{
+    carry_edge_attributes, construct_offset_sheet,
+};
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
@@ -1475,47 +1477,6 @@ fn thicken_back_from_moved(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
     }
-}
-
-/// Gives each edge of `made` that lies on an edge of `source` (its two ends and its middle within
-/// the bodies' tolerance) that edge's lasting attributes, as a kernel edit hands an entity's
-/// attributes to what it keeps of it.
-fn carry_edge_attributes(k: &Kernel, source: &Brep, made: &mut Brep) -> solidcore::Result<()> {
-    use solidcore::query::api_queries::edge_closest_point;
-    use solidcore::topology::{edge, vertex};
-    let tolerance = source.tolerance().max(made.tolerance());
-    let edges = made.edge_list().to_vec();
-    for e in edges {
-        let (Some(curve), Some(start), Some(end)) = (
-            edge::curve(made, e)?,
-            edge::start_vertex(made, e)?,
-            edge::end_vertex(made, e)?,
-        ) else {
-            continue;
-        };
-        let points = [
-            vertex::point(made, start)?,
-            curve.evaluate_point(k, edge::interval(made, e)?.mid())?,
-            vertex::point(made, end)?,
-        ];
-        let Some(&on) = source.edge_list().iter().find(|&&s| {
-            points.iter().all(|&p| {
-                edge_closest_point(k, source, s, p).is_ok_and(|c| c.closest.distance <= tolerance)
-            })
-        }) else {
-            continue;
-        };
-        for (_, a) in source.entity_attributes(EntityRef::Edge(on)) {
-            let has = made
-                .entity_attributes(EntityRef::Edge(e))
-                .iter()
-                .any(|(_, held)| held.attribute_id() == a.attribute_id());
-            if !has && !matches!(a.behavior(), Behavior::Temp) {
-                made.add_attribute(EntityRef::Edge(e), a.make_copy())?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
