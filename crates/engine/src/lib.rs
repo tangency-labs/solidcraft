@@ -4273,6 +4273,22 @@ impl Session {
         self.answers_import_checks && !self.background_checks
     }
 
+    /// Wait for the imports' SMLib checks of their parts still running, where this session
+    /// answers with what they find ([`Session::answers_import_checks`]), for the next command to
+    /// settle. A script's steps follow one another at once: without this, a step after an open of
+    /// a STEP file read the parts as they were before their check healed them, and a later run,
+    /// which takes the kept import with its check ended, read them healed (#38130). A stop or a
+    /// cancel ends the wait and leaves the checks running.
+    fn wait_for_import_checks(&self) {
+        if !self.answers_import_checks() {
+            return;
+        }
+        let stop = self.stop_token();
+        for (_, checks) in self.model.running_import_checks() {
+            let _ = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+        }
+    }
+
     /// Settle the SMLib checks of features the last refresh left running, once they have ended
     /// (or after waiting for them, with `wait`), and when one refused a feature's bodies,
     /// evaluate the design again, which fails that feature with the check's error: except during
@@ -8571,6 +8587,8 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
+            // A step reads the imports as their checks left them, however long the checks take.
+            self.wait_for_import_checks();
             let mut run = || script_step_params(script, c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {

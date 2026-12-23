@@ -4862,6 +4862,41 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// A script's step after an open of a STEP file waits for SMLib's check of the parts, so it
+    /// reads what a later run of the same script reads from the kept import (#38130).
+    #[test]
+    fn a_script_step_after_a_step_open_waits_for_the_imports_check() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-script-checked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("box.step");
+        // 13 × 17 × 19 mm, a size no other test reads, so this open makes its own check.
+        let mut made = Session::default();
+        run(&mut made, "solid.box", json!({"length": 13, "width": 17, "height": 19}));
+        run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+        let script = json!([
+            {"command": "doc.open", "params": {"path": path.to_string_lossy(), "reuse_import": false}},
+            {"command": "inspect.measure", "params": {}},
+        ]);
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || {
+            let mut s = Session::default();
+            let results = s.run_script(&script).unwrap();
+            tx.send((results, s.model.checking_imports())).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "the step after the open waits for the check");
+        drop(open);
+        let (results, checking) = rx.recv().unwrap();
+        running.join().unwrap();
+        assert!(!checking, "measured with the check ended");
+        // 13 × 17 × 19 = 4199 mm³.
+        let volume = results[1]["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 4199.0).abs() < 4199.0 * 1e-9, "{volume}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// Cancelling while `file.insert_step` waits for SMLib's check returns the import with a
     /// warning that waiting was stopped and the check is still running, without cancelling a
     /// check shared with another session.
