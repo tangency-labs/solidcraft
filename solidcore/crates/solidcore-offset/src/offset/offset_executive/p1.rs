@@ -7546,7 +7546,7 @@ mod tests {
         for i in 0..=8 {
             let uv = Vec2::new(f64::from(i) / 8.0, 0.5);
             let p = sheet.evaluate_point(&kernel, uv).unwrap();
-            let moved = (crate::math::det::hypot(p.x, p.y) - 5.0).abs();
+            let moved = (det::hypot(p.x, p.y) - 5.0).abs();
             assert!((moved - 0.25).abs() < 1.0e-6, "{moved} at {uv:?}");
         }
     }

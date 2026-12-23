@@ -445,3 +445,50 @@ fn a_joined_offset_keeps_its_exact_faces_and_its_pieces_fitted_marks() {
     assert!(matches!(h.faces[*f].origins.as_slice(), [FaceOrigin::Offset { face, .. }] if *face == alone), "{:?}", h.faces[*f]);
     assert!(!is_plane(&out.record().faces[*f].surface));
 }
+
+/// A dome, the creased face of [`a_creased_spline_face_builds_as_before_reported_as_fitted`] and an
+/// L of two planes at 45 degrees, all apart, moved by 2 to either side. Leg a is 2 (1 + √2) long, so
+/// inside the L its free end (2 + √2, 2 + √2) goes 2 along (1, -1)/√2 to (2 + 2√2, 2): onto leg
+/// b's moved plane y = 2. One stitch of all the faces welds the legs there, so they are stitched
+/// again in groups and put side by side (#33587); outside the L nothing meets and the one stitch
+/// stands. Either way four sheets of one face, the same marks: the dome's offset keeps its
+/// definition, unchecked exactly where Certify geometry is off, and the creased face's is
+/// fitted (#32919).
+#[test]
+fn faces_stitched_again_in_groups_keep_their_marks() {
+    use crate::history::FaceOrigin;
+    use solidcore_record::brep::Surface;
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let xy = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    let end = 2.0 + std::f64::consts::SQRT_2;
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let l =
+        crate::surfaces::extrude_sheet(&xy, &[vec![line((100.0 + end, end), (100.0, 0.0)), line((100.0, 0.0), (110.0, 0.0))]], 0.0, 30.0).unwrap();
+    let far = crate::transform_matrix(&dome(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 200., 0., 1.]]).unwrap();
+    let base = crate::surfaces::stitch(&[&ridge(12.00002), &far, &l], 0.01).unwrap();
+    assert_eq!(base.face_count(), 4);
+    let splines: Vec<usize> =
+        (0..4).filter(|&f| !matches!(base.record().faces[f].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })).collect();
+    let domed = |f: usize| face_debug(&base, f).unwrap().net.is_some_and(|n| n.points == [4, 4]);
+    let (dome, creased) = match splines.as_slice() {
+        [a, b] if domed(*a) => (*a, *b),
+        [a, b] if domed(*b) => (*b, *a),
+        other => panic!("the dome and the creased face: {other:?}"),
+    };
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        for d in [2.0, -2.0] {
+            let out = with_rigor(rigor, || offset_surface(&base, &[0, 1, 2, 3], d, 0.01)).unwrap();
+            assert_eq!((out.face_count(), out.shell_count()), (4, 4), "{rigor:?} {d}");
+            let h = out.history().expect("a history");
+            let of = |source: usize| {
+                let from = |f: &usize| matches!(h.faces[*f].origins.as_slice(), [FaceOrigin::Offset { face, .. }] if *face == source);
+                (0..4).find(from).unwrap_or_else(|| panic!("{rigor:?} {d}: no offset of face {source}"))
+            };
+            let fitted: Vec<usize> = out.fitted_faces().into_iter().map(|(f, _)| f).collect();
+            assert_eq!(fitted, [of(creased)], "{rigor:?} {d}");
+            let kept = face_debug(&out, of(dome)).unwrap();
+            assert_eq!(kept.offset.map(|o| o.distance.abs()), Some(2.0), "{rigor:?} {d}");
+            assert_eq!(out.unchecked_faces().contains(&of(dome)), rigor == Rigor::Fast, "{rigor:?} {d}: {:?}", out.unchecked_faces());
+        }
+    }
+}

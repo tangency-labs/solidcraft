@@ -1,6 +1,14 @@
 //! Surface Offset's saved `keeps_definition` (#32919): an offset saved before it builds the net it
 //! always had, so what was edited on that net still is; a new one keeps its offset as its
 //! definition, and is read and edited on the certified net that stands for it.
+//!
+//! A net depends on the design's "Certify geometry": proved, an offset's net has other knots than
+//! sampled, in every release (0.69.2 gives the loft's offset by 2 147 x 45 knots with it off; with
+//! it on another count, and there refuses `Edit Side` below as `net_changed`). The fixtures were
+//! saved with it off, a design's default, so they are opened as the application opens them: each
+//! at its own setting ([`solidcraft_kernel::rigor::following_designs`]).
+
+use solidcraft_kernel::rigor::following_designs;
 
 use super::*;
 
@@ -35,6 +43,12 @@ fn rebuilt_the_same(s: &mut Session) {
     let said = s.settle_recheck(true);
     assert!(said.is_empty() && !s.is_dirty(), "the same shapes: {said:?}");
     builds(s);
+}
+
+/// The design was saved with Certify geometry off, and is evaluated so.
+fn sampled(s: &Session) {
+    use solidcraft_kernel::rigor::{Rigor, for_design};
+    assert!(!s.doc.certify_geometry && for_design(s.doc.certify_geometry) == Rigor::Fast);
 }
 
 /// Every feature of the design builds.
@@ -80,27 +94,30 @@ fn keeps_offset(s: &mut Session, body: &str, skin: &Value, distance: f64) {
 /// bodies' tolerance of the face 0.69.0 fitted, so the areas agree.
 #[test]
 fn offsets_0_69_0_saved_keep_their_nets_and_new_ones_keep_their_definition() {
-    let mut s = opened("offset-of-a-lofted-face-twice-0.69.0.sc");
-    let saved = [area(&mut s, "Off"), area(&mut s, "Off2")];
-    for _ in 0..2 {
-        plain_on(&mut s, "Off", [147, 45]);
-        plain_on(&mut s, "Off2", [298, 99]);
-        rebuilt_the_same(&mut s);
-    }
-    for (body, was) in ["Off", "Off2"].into_iter().zip(saved) {
-        let now = area(&mut s, body);
-        assert!(rel(now, was) < 1e-9, "{body}: {was} saved, {now} rebuilt");
-    }
+    following_designs(|| {
+        let mut s = opened("offset-of-a-lofted-face-twice-0.69.0.sc");
+        sampled(&s);
+        let saved = [area(&mut s, "Off"), area(&mut s, "Off2")];
+        for _ in 0..2 {
+            plain_on(&mut s, "Off", [147, 45]);
+            plain_on(&mut s, "Off2", [298, 99]);
+            rebuilt_the_same(&mut s);
+        }
+        for (body, was) in ["Off", "Off2"].into_iter().zip(saved) {
+            let now = area(&mut s, body);
+            assert!(rel(now, was) < 1e-9, "{body}: {was} saved, {now} rebuilt");
+        }
 
-    run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": "New"}));
-    let on_new = [11.399493083101898, 2.3072633405031193, 0.37346494647922795];
-    run(&mut s, "surface.offset", json!({"body": "New", "faces": [on_new], "distance": -1, "body_name": "New2"}));
-    let skin = info(&mut s, "Skin");
-    for (body, distance, was) in [("New", 2.0, saved[0]), ("New2", 1.0, saved[1])] {
-        keeps_offset(&mut s, body, &skin, distance);
-        let now = area(&mut s, body);
-        assert!(rel(now, was) < 1e-5, "{body}: {was} fitted by 0.69.0, {now} kept");
-    }
+        run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": "New"}));
+        let on_new = [11.399493083101898, 2.3072633405031193, 0.37346494647922795];
+        run(&mut s, "surface.offset", json!({"body": "New", "faces": [on_new], "distance": -1, "body_name": "New2"}));
+        let skin = info(&mut s, "Skin");
+        for (body, distance, was) in [("New", 2.0, saved[0]), ("New2", 1.0, saved[1])] {
+            keeps_offset(&mut s, body, &skin, distance);
+            let now = area(&mut s, body);
+            assert!(rel(now, was) < 1e-5, "{body}: {was} fitted by 0.69.0, {now} kept");
+        }
+    });
 }
 
 /// `offset-edit-face-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run --save`): the skin
@@ -115,29 +132,32 @@ fn offsets_0_69_0_saved_keep_their_nets_and_new_ones_keep_their_definition() {
 /// for the same change (1063.8311716913802).
 #[test]
 fn an_edit_face_0_69_2_saved_on_an_offset_still_edits_its_net() {
-    let mut s = opened("offset-edit-face-0.69.2.sc");
-    let saved = [area(&mut s, "Off"), area(&mut s, "Off2")];
-    let same = |s: &mut Session| {
-        for (body, was) in ["Off", "Off2"].into_iter().zip(saved) {
-            plain_on(s, body, [147, 45]);
-            let now = area(s, body);
-            assert!(rel(now, was) < 1e-9, "{body}: {was} saved, {now} now");
-        }
-    };
-    same(&mut s);
-    rebuilt_the_same(&mut s);
-    same(&mut s);
+    following_designs(|| {
+        let mut s = opened("offset-edit-face-0.69.2.sc");
+        sampled(&s);
+        let saved = [area(&mut s, "Off"), area(&mut s, "Off2")];
+        let same = |s: &mut Session| {
+            for (body, was) in ["Off", "Off2"].into_iter().zip(saved) {
+                plain_on(s, body, [147, 45]);
+                let now = area(s, body);
+                assert!(rel(now, was) < 1e-9, "{body}: {was} saved, {now} now");
+            }
+        };
+        same(&mut s);
+        rebuilt_the_same(&mut s);
+        same(&mut s);
 
-    let again = json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": "Off2"});
-    run(&mut s, "timeline.redefine", json!({"feature": "Offset Two", "command": "surface.offset", "params": again}));
-    builds(&s);
-    same(&mut s);
-    assert!(!s.doc.to_json().contains("keeps_definition"), "a redefine keeps what the feature had");
-    run(&mut s, "timeline.edit", json!({"feature": "Offset", "set": {"distance": "1.9"}}));
-    builds(&s);
-    plain_on(&mut s, "Off", [148, 45]);
-    let now = area(&mut s, "Off");
-    assert!(rel(now, 1063.8311716913802) < 1e-9, "0.69.2's shape at 1.9: {now}");
+        let again = json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": "Off2"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Offset Two", "command": "surface.offset", "params": again}));
+        builds(&s);
+        same(&mut s);
+        assert!(!s.doc.to_json().contains("keeps_definition"), "a redefine keeps what the feature had");
+        run(&mut s, "timeline.edit", json!({"feature": "Offset", "set": {"distance": "1.9"}}));
+        builds(&s);
+        plain_on(&mut s, "Off", [148, 45]);
+        let now = area(&mut s, "Off");
+        assert!(rel(now, 1063.8311716913802) < 1e-9, "0.69.2's shape at 1.9: {now}");
+    });
 }
 
 /// `offset-rebuild-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run --save`): the skin
@@ -145,13 +165,16 @@ fn an_edit_face_0_69_2_saved_on_an_offset_still_edits_its_net() {
 /// 15 x 7 points. Opened and rebuilt, it is the shape 0.69.2 saved, on 19 x 11 knots.
 #[test]
 fn a_rebuild_surface_0_69_2_saved_on_an_offset_still_rebuilds_it() {
-    let mut s = opened("offset-rebuild-0.69.2.sc");
-    let was = area(&mut s, "Off");
-    plain_on(&mut s, "Off", [19, 11]);
-    rebuilt_the_same(&mut s);
-    plain_on(&mut s, "Off", [19, 11]);
-    let now = area(&mut s, "Off");
-    assert!(rel(now, was) < 1e-9, "{was} saved, {now} rebuilt");
+    following_designs(|| {
+        let mut s = opened("offset-rebuild-0.69.2.sc");
+        sampled(&s);
+        let was = area(&mut s, "Off");
+        plain_on(&mut s, "Off", [19, 11]);
+        rebuilt_the_same(&mut s);
+        plain_on(&mut s, "Off", [19, 11]);
+        let now = area(&mut s, "Off");
+        assert!(rel(now, was) < 1e-9, "{was} saved, {now} rebuilt");
+    });
 }
 
 /// The skin offset now, by 2 ("Off"), and what edits its net. Its net reads, said to stand for an
@@ -160,12 +183,23 @@ fn a_rebuild_surface_0_69_2_saved_on_an_offset_still_rebuilds_it() {
 /// Form mode gets to the net, too large for its mesh budget, as 0.69.2's fitted net of this offset
 /// is. A Rebuild Surface needs no such choice, and gives the 15 x 7 points it gives the
 /// net 0.69.2 fitted. Saved, opened and rebuilt, the offset before the edit gives bit for bit the
-/// same net, which the saved edit counts on, so the shape is the same.
+/// same net, which the saved edit counts on, so the shape is the same. All of it with Certify
+/// geometry off, a new design's default, as with it on.
 #[test]
 fn a_new_offset_is_read_and_edited_on_its_certified_net() {
+    following_designs(|| new_offset_read_and_edited(false));
+    new_offset_read_and_edited(true);
+}
+
+/// [`a_new_offset_is_read_and_edited_on_its_certified_net`] with the design's Certify geometry
+/// `certify`.
+fn new_offset_read_and_edited(certify: bool) {
     // the fixture's features, all built here: nothing of 0.69.0's saved model
     let design = opened("offset-of-a-lofted-face-twice-0.69.0.sc").doc.to_json();
     let mut s = Session::new(solidcraft_doc::Document::from_json(&design).unwrap());
+    if certify {
+        run(&mut s, "document.certify_geometry", json!({"on": true}));
+    }
     let make = |s: &mut Session, body: &str| {
         run(s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": body}));
         let read = net(s, body);
