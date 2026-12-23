@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcore#3750",
+  "reason": "at r 0.5 the slot rims' rounds run past the rounded foot into the wall. Each end needs a cut across the cylinder and the wall beyond it. The wall foot's round also reaches the openings in the wall",
+  "fails": "call 1 (blend_dropping) refused: a blend corner of this kind is not supported yet at (-2.568, -142.075, 64.326): a convex and a concave round run into each other at a point where their common face narrows to zero width; the corner they need there is not built yet, so neither round is made"
+}
