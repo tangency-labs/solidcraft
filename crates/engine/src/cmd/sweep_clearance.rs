@@ -12,6 +12,7 @@ use cad_geom::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use solidcraft_doc::{Document, Feature, FeatureKind};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::box_gap;
 use solidcraft_kernel::api::record::Vec3;
@@ -61,10 +62,10 @@ const BOX_SLACK: f64 = 1e-6;
 /// copies posed for the boxes are measured rather than posed again, and those within this hold
 /// their placed bodies too. The copies past them are kept without ([`set_aside`]).
 const MAX_KEPT_PLACEMENTS: usize = 64;
-/// Most features, occurrences and joints the copies kept without their placed bodies hold, over
-/// every position (each copy has its own design): 25 positions of a design of 10,000. The
-/// positions past them are posed again.
-const MAX_KEPT_DESIGN_PARTS: usize = 250_000;
+/// Most parts of a design ([`design_parts`]) the copies kept without their placed bodies hold, over
+/// every position (each copy has its own design): 10 positions of a design of 10,000, some 100 MB
+/// at about 1 kB a part. The positions past them are posed again.
+const MAX_KEPT_DESIGN_PARTS: usize = 100_000;
 /// Most per-step world boxes (`positions * bodies`) kept across a joint sweep (~96 MB at 48 B each).
 const MAX_KEPT_BOXES: usize = 2_000_000;
 
@@ -83,8 +84,21 @@ fn kept_design_limit(s: &Session) -> usize {
     if let Some(limit) = pose_counts::kept_design_limit() {
         return limit;
     }
-    let parts = s.doc.features.len() + s.doc.occurrences.len() + s.doc.assembly.joints.len();
-    MAX_KEPT_DESIGN_PARTS / parts.max(1)
+    MAX_KEPT_DESIGN_PARTS / design_parts(&s.doc).max(1)
+}
+
+/// What a copy of `doc` holds of its own: its features, occurrences and joints, and what its
+/// sketches keep besides their points and curves, which copies share.
+fn design_parts(doc: &Document) -> usize {
+    let in_sketch = |f: &Feature| match &f.kind {
+        FeatureKind::Sketch { sketch: k, .. } => {
+            let drawn = k.constraints.len() + k.patterns.len() + k.groups.len() + k.links.len() + k.equations.len();
+            let offsets = k.offsets.len() + k.freeform_offsets.len() + k.freeform_chain_offsets.len();
+            drawn + offsets + k.wires.len() + k.wire_constraints.len()
+        }
+        _ => 0,
+    };
+    doc.occurrences.len() + doc.assembly.joints.len() + doc.features.iter().map(|f| 1 + in_sketch(f)).sum::<usize>()
 }
 
 /// How the occurrence moves.
