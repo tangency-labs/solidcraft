@@ -4476,19 +4476,42 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
 /// for the move. A moved cylinder's meeting with a kept net is only a length to extend by, as a
 /// moved torus's is, and is bounded to within a part of it.
 ///
-/// Only the work is asserted here: this replayed body is refused after the move (check 16011, the
-/// rig's refusal of #34959's case), while the app's own body moves (the engine's test of the
-/// command asserts its volume), so the outcome is not this test's.
+/// The work counts only if the move got past its reach proof, so the outcome is asserted too: this
+/// replayed body is refused after the move, by the check of the moved body (16011, the rig's
+/// refusal of #34959's case), and stays as it was. A refusal before that, as `ReachUncertified`,
+/// would leave the count low without the fix. Should the body move, as the app's own does, its
+/// volume is the closed form of the engine's test of the command: the plate with its hole,
+/// 18703.6790, and the crest's lands 0.1 further in, 5.0381, to within 1e-5 of it. Each of the
+/// eleven pieces has an edge beside either flank (record faces 18 and 19), bounded by one section
+/// at least: 22.
 #[test]
 fn a_tapped_holes_crest_grows_beside_its_flanks_in_few_reach_pieces() {
     use solidcore::kernel::WorkCounters;
     all_fixes();
     let (b, o) = saved_body("issue_34959_tapped_hole");
     let faces: Vec<usize> = (6..=16).collect();
-    let (_, sections) = session::counted(WorkCounters::reach_net_sections, || {
+    let before = volume(&b);
+    let (moved, sections) = session::counted(WorkCounters::reach_net_sections, || {
         offset_faces_with(&b, &o, &faces, 0.1, Contract::Closed)
     });
-    assert!(sections < 65_536, "{sections} sections");
+    let (expected, within) = match moved {
+        Ok(()) => (18_708.717, 1e-5),
+        Err(Error::OffsetRefused {
+            why:
+                crate::OffsetRefusal::Unsound {
+                    what:
+                        crate::Unsoundness::Check {
+                            first: Some((16011, _)),
+                            ..
+                        },
+                },
+            ..
+        }) => (before, 1e-12),
+        other => panic!("{other:?} after {sections} sections"),
+    };
+    let after = volume(&b);
+    assert!(rel(after, expected) < within, "{after} vs {expected}");
+    assert!((22..65_536).contains(&sections), "{sections} sections");
 }
 
 /// The whole cylinder wall through `at` of `b` moved `d` along its outward normal (#27064): a
