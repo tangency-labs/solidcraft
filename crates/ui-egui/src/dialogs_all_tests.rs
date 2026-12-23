@@ -1858,6 +1858,68 @@ fn cell_grid_mode_cut_by_default_and_raised_adds_the_cells() {
     assert_eq!(c.mode, 1);
 }
 
+/// #37557: with the sketch on a face, Cut starts into the part and Raised away from it, on its top
+/// and its bottom alike, until the user sets the direction; a stored direction is left alone.
+#[test]
+fn cell_grid_direction_follows_the_mode_until_it_is_set() {
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let state = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::CellGrid(c)) => (c.mode, c.direction),
+        other => panic!("cell grid dialog: {other:?}"),
+    };
+    let choose = |h: &mut Harness, row: &str, choice: &str| {
+        h.step(&json!({"click": {"handle": format!("dialog:{row}")}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("dialog:{row}:{choice}")}})).unwrap();
+        h.frames(3);
+    };
+    // The sketch's height, and the direction of a cut into the box from there: up from the bottom,
+    // down from the top. Beside the box there is nothing to cut: along the normal, as before.
+    for (z, x, cut, raised) in [(10, 5, 1, 0), (0, 5, 0, 1), (10, 105, 0, 0)] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 5], "p1": [x + 30, 35]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        let start = volume(&mut h);
+        h.step(&json!({"start": "solid.cell_grid"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the profile is picked");
+        assert_eq!(state(&h), (0, cut), "z {z}, x {x}: cut");
+        choose(&mut h, "Mode", "Raised");
+        assert_eq!(state(&h), (1, raised), "z {z}, x {x}: raised");
+        choose(&mut h, "Mode", "Cut");
+        assert_eq!(state(&h), (0, cut), "z {z}, x {x}: cut again");
+        if x > 40 {
+            continue;
+        }
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "z {z}: OK");
+        assert!(volume(&mut h) < start - 1.0, "z {z}: the cells are cut");
+    }
+    // Set by hand, it stays when the mode changes, and Edit Feature shows it as stored.
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [35, 35]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.cell_grid"})).unwrap();
+    h.frames(3);
+    choose(&mut h, "Direction", "Reversed");
+    assert_eq!(state(&h), (0, 1), "chosen by hand");
+    choose(&mut h, "Mode", "Raised");
+    choose(&mut h, "Mode", "Cut");
+    assert_eq!(state(&h), (0, 1), "kept");
+    h.app.dialog = None;
+    h.app.run("solid.cell_grid", json!({"size": "6 mm", "web": "1.5 mm", "depth": "2 mm", "direction": "negative"})).unwrap();
+    let id = h.app.session.doc.find_feature("CellGrid1").unwrap().id.0;
+    h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
+    h.frames(3);
+    assert_eq!(state(&h), (0, 1), "a stored direction is left alone");
+}
+
 /// Cell Grid fills one sketch: a box over two sketches keeps the last sketch's profiles, as
 /// Extrude does, and profiles of two sketches in the input are refused, not dropped.
 #[test]
