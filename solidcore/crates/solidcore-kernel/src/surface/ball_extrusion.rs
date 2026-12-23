@@ -40,6 +40,17 @@ use crate::surface::surface::Surface;
 /// match the configuration: rounding, not a modelling tolerance.
 const EXACT_REL: f64 = 1e-10;
 
+/// What rounding can move a point at coordinates of up to `reach` by, over the few steps taken
+/// here: all a long extrusion may loosen a comparison by.
+fn rounding(reach: f64) -> f64 {
+    64.0 * f64::EPSILON * reach
+}
+
+/// The distance of `p` from the coordinate origin.
+fn reach_of(p: Point3) -> f64 {
+    p.distance(Point3::new(0.0, 0.0, 0.0))
+}
+
 /// A full circle: centre, radius and unit normal.
 struct Circle {
     center: Point3,
@@ -68,6 +79,7 @@ fn conic_chain(knots: &[f64], points: usize) -> bool {
         && end_triple(knots.get(..3))
         && end_triple(knots.get(points..))
         && interior.len() >= 2
+        && interior.len().is_multiple_of(2)
         && interior
             .iter()
             .step_by(2)
@@ -172,11 +184,11 @@ fn extrusion_of(spline: &BSplineSurface, domain: &Extent2d) -> Option<Extrusion>
     let (first, last) = (row(0)?, row(1)?);
     let circle = circle_of(&first)?;
     let vector = last.first()?.0 - first.first()?.0;
-    let zone = EXACT_REL * (1.0 + circle.radius + vector.length());
-    let translated = first
-        .iter()
-        .zip(&last)
-        .all(|(a, b)| (b.0 - a.0 - vector).length() <= zone && (a.1 - b.1).abs() <= EXACT_REL);
+    let zone = EXACT_REL * (1.0 + circle.radius)
+        + rounding(reach_of(circle.center) + circle.radius + vector.length());
+    let translated = first.iter().zip(&last).all(|(a, b)| {
+        (b.0 - a.0 - vector).length() <= zone && (a.1 - b.1).abs() <= EXACT_REL * a.1
+    });
     if !translated {
         return None;
     }
@@ -246,7 +258,9 @@ pub(crate) fn intersect(
     } = tube.circle;
     let length = tube.vector.length();
     let c = ball.base.position.origin();
-    let zone = EXACT_REL * (1.0 + radius + length + c.distance(o));
+    // the length and the place add their rounding only: a long tube is no reason to take a
+    // ball of another radius for one of this
+    let zone = EXACT_REL * (1.0 + radius) + rounding(reach_of(o) + reach_of(c) + radius + length);
     if length <= zone || (ball.radius - radius).abs() > zone {
         return Ok(None);
     }
@@ -274,7 +288,8 @@ pub(crate) fn intersect(
     let e2 = normal.cross(e1);
     let mirrored = e2 - d * (2.0 * e2.dot(d));
     let [lo, hi] = [tube.part[0] * length, tube.part[1] * length];
-    // the centre at an end of the tube, within the tolerance, is at that end
+    // the centre at an end of the tube, within the tolerance, is at that end: the parts of the
+    // second circle this drops or adds lie within the tolerance of the first
     let at = if (t0 - lo).abs() <= tolerance {
         lo
     } else if (t0 - hi).abs() <= tolerance {
@@ -375,6 +390,45 @@ mod tests {
             }
         }
         total
+    }
+
+    /// Doubled interior knots only: an odd one left over is no chain of conics.
+    #[test]
+    fn a_leftover_knot_is_no_chain_of_conics() {
+        let (a, b) = (1.0 / 3.0, 2.0 / 3.0);
+        let paired = [0.0, 0.0, 0.0, a, a, b, b, 1.0, 1.0, 1.0];
+        assert!(conic_chain(&paired, 7));
+        let odd = [0.0, 0.0, 0.0, a, a, b, b, 5.0 / 6.0, 1.0, 1.0, 1.0];
+        assert!(!conic_chain(&odd, 8));
+    }
+
+    /// A tube 1e6 long and a ball 1e-4 larger than it, at its middle: not this configuration,
+    /// however long the tube is. The ball of its own radius is.
+    #[test]
+    fn a_long_tube_does_not_take_a_ball_of_another_radius() {
+        let k = Kernel::default();
+        let (s, c) = det::sin_cos(5.0_f64.to_radians());
+        let section = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-s, c, 0.0),
+        );
+        let mut circle = Ellipse::create_canonical_circle(&k, &section, 1.0, None, None).unwrap();
+        let profile: &mut BSplineCurve = &mut circle.base;
+        let tube = BSplineSurface::create_linear_sweep(profile, Vec3::new(1e6, 0.0, 0.0)).unwrap();
+        let at = Axis2Placement::new(
+            Point3::new(5e5, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        for (radius, met) in [(1.0, true), (1.0001, false)] {
+            let ball = Sphere::create_canonical(&k, &at, radius).unwrap();
+            let whole = Surface::from(Sphere::create_canonical(&k, &at, radius).unwrap());
+            let over = whole.natural_uv_domain_with_nurb(&k).unwrap();
+            let domain = tube.natural_uv_domain();
+            let found = intersect(&k, &tube, &domain, &ball, (&whole, &over), 1e-6).unwrap();
+            assert_eq!(found.is_some(), met, "{radius}");
+        }
     }
 
     #[test]
