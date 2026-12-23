@@ -722,6 +722,166 @@ pub(super) fn rails(
     Ok(None)
 }
 
+/// What the inset does with a plane strip beside an opening that it runs backwards
+/// ([`beside_opening`]).
+pub(super) enum BesideOpening {
+    /// Left out: the inset of the face beside it meets the open face, across these two rails.
+    Mated([EdgeId; 2]),
+    /// No such shape: the two faces beside it, and the largest inset at which it keeps a width.
+    Closes { beside: [FaceId; 2], largest: f64 },
+}
+
+/// Not upstream (solidcraft#37821): the plane strip `p`, one of whose rails is a reflex edge
+/// with an open face of a shell (one of `unmoved`, which stays where it is) and the other a
+/// convex edge with a face that is inset, closed by the inset `d`. `None` where `p` is no such
+/// strip or keeps a width.
+///
+/// In the section across `p`, with `L` its width, `n` its normal, `n1` the inset neighbour's
+/// and `n2` the open face's, the width of P' from N1' to N2 (which does not move) is
+/// `L - d (n·n2 / |n × n2| + |n × n1| / (1 + n·n1))`. Below zero, P' runs backwards: it meets
+/// the open face's plane past N1's inset, and the cavity built from it cuts into the wall of
+/// N1 there. P' is then left out and N1' meets N2, where that line is on the open face
+/// ([`meets_open_face`]). Where N1 closes too, `p` then meets another face, and nothing is
+/// said here.
+pub(super) fn beside_opening(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+    merge_results: bool,
+) -> Result<Option<BesideOpening>> {
+    if unmoved.is_empty() || unmoved.contains(&p) {
+        return Ok(None);
+    }
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    // on the body's outside, where `plane` gives the normal out of the material
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
+        return Ok(None);
+    }
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    let Some(strip) = plane(b, p)? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u2, *u0), (*u1, *u3), (*u3, *u1)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if f1 == f2 || unmoved.contains(&f1) || !unmoved.contains(&f2) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+            continue;
+        };
+        // the three planes parallel to one direction
+        if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64) {
+            continue;
+        }
+        let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
+            continue;
+        };
+        // N1's rail outside N2 (a reflex corner at N2), N2's rail inside N1 (convex at N1)
+        if !(r1 > tolerance && r2 < -tolerance) {
+            continue;
+        }
+        let s1 = strip.normal.cross(n1.normal).length();
+        let s2 = strip.normal.cross(n2.normal).length();
+        let c1 = strip.normal.dot(n1.normal);
+        if s1 <= parallel || s2 <= parallel || 1.0 + c1 <= parallel {
+            continue;
+        }
+        let width = -r2 / s1;
+        let rate = strip.normal.dot(n2.normal) / s2 + s1 / (1.0 + c1);
+        if !(rate > 0.0 && width - d * rate < -tolerance)
+            || rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results)?.is_some()
+        {
+            continue;
+        }
+        let Some(rail) = end_point(b, ub)? else {
+            continue;
+        };
+        return Ok(Some(
+            if meets_open_face(b, p, f2, [n1, n2], rail, d, unmoved)? {
+                BesideOpening::Mated([e1, e2])
+            } else {
+                BesideOpening::Closes {
+                    beside: [f1, f2],
+                    largest: width / rate,
+                }
+            },
+        ));
+    }
+    Ok(None)
+}
+
+/// Whether the line where the inset of `n1` by `d` meets the plane `n2` of the open face `open`
+/// is on that face. `rail` is a point of the edge between `open` and the strip `p`. The line
+/// is on the face's side of that edge where `d` reaches the edge's distance from `n1`, and
+/// short of the face's other side where it lies farther than `d` inside each inset face beside
+/// `open` that runs along it. `false` where that cannot be told.
+fn meets_open_face(
+    b: &Brep,
+    p: FaceId,
+    open: FaceId,
+    [n1, n2]: [Plane; 2],
+    rail: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let along = n1.normal.cross(n2.normal);
+    let square = along.dot(along);
+    let from = n1.normal.dot(rail - n1.origin);
+    if !(square > 0.0 && d + from >= -tolerance) {
+        return Ok(false);
+    }
+    // from the rail, in `n2`, to the distance `d` inside `n1`
+    let across = n1.normal - n2.normal * n1.normal.dot(n2.normal);
+    let x = rail + across * (-(d + from) / square);
+    let Some(fu) = face2::outer_faceuse(b, open)? else {
+        return Ok(false);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let mut bounded = false;
+    for u in eu::loopuse_edgeuses(b, *lu)? {
+        let Some((_, g)) = neighbour(b, open, u)? else {
+            return Ok(false);
+        };
+        if g == p {
+            continue;
+        }
+        let Some(side) = plane(b, g)? else {
+            return Ok(false);
+        };
+        // an end of the section, not a side of it
+        if side.normal.dot(along).abs() > gamma(64) {
+            continue;
+        }
+        if unmoved.contains(&g) || side.normal.dot(x - side.origin) >= -d - tolerance {
+            return Ok(false);
+        }
+        bounded = true;
+    }
+    Ok(bounded)
+}
+
 /// Encloses a stored coordinate by `f64::EPSILON * |x|` so decisions at large absolute
 /// coordinates (where 1 ULP can exceed model tolerance) fail acceptance when straddling.
 fn ivl_stored(x: f64) -> Interval {
