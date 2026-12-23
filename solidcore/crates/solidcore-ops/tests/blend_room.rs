@@ -1733,6 +1733,84 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
     );
 }
 
+/// #35336: a block's uprights rounded a few units in the last place of its coordinates off 5
+/// (as a round's cylinder read back from its NURBS form far from the origin comes back), then
+/// its top edges 5. Each top round's rail on the top closes to the upright's axis to within that
+/// rounding, on either side of it, and builds as a point there, at (30000, -60000, 15000) and
+/// (100000, -200000, 50000), with the crown's volume. A rail past the axis by more than the
+/// rounding (uprights 5 - 1e-6) is still refused, as before.
+#[test]
+fn an_equal_round_whose_rail_closes_within_the_rounding_far_from_the_origin_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    all_fixes();
+    let (a, b, c, r) = (60.0, 40.0, 25.0, 5.0);
+    let crown = (a * b - (4.0 - PI) * r * r) * (c - r)
+        + (a - 2.0 * r) * (b - 2.0 * r) * r
+        + (a + b - 4.0 * r) * 0.5 * PI * r * r
+        + 2.0 * PI / 3.0 * r * r * r;
+    // uprights `upright`, then the eight top edges `r`
+    let round = |[x, y, z]: [f64; 3], upright: f64| -> Result<Body> {
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &u_edges,
+            &[upright; 4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let k = upright * (1.0 - FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled)?;
+        Ok(body)
+    };
+    // two units in the last place of 2.2e5, either side of the ball's radius
+    let ulps = 2.910_383_045_673_370_4e-11; // 2^-35
+    for o in [
+        [30_000.0, -60_000.0, 15_000.0],
+        [100_000.0, -200_000.0, 50_000.0],
+    ] {
+        for upright in [r - ulps, r - 0.5 * ulps, r + 0.5 * ulps, r + ulps] {
+            let body = round(o, upright)
+                .unwrap_or_else(|e| panic!("uprights {upright:.17} at {o:?}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "uprights {upright:.17} at {o:?}: {}",
+                report.text
+            );
+            let got = body.volume(1e-7).unwrap();
+            assert!(
+                (got - crown).abs() < 1e-6 * crown,
+                "uprights {upright:.17} at {o:?}: volume {got}, expected {crown}"
+            );
+        }
+        let upright = r - 1e-6;
+        assert!(
+            round(o, upright).is_err(),
+            "uprights {upright} at {o:?}: a rail past the axis built"
+        );
+    }
+}
+
 /// Issue #33211: rounding the eight top edges of a 0.6 x 0.4 x 0.25 block to a radius larger
 /// than its 0.05 upright corner rounds (`r_top = 0.0505, 0.051, 0.06, 0.1`) builds a valid
 /// tight-corner solid at every translation from the origin out to `(100000, -200000, 50000)`,
@@ -2471,6 +2549,389 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
     }
 }
 
+/// A short diagonal is swallowed by its two neighbours. The first band's
+/// prism passes under the bore. The far span stays sharp or gets its own
+/// smaller radius, including when a neighbouring cut has trimmed its end.
+#[test]
+fn a_swallowed_chain_stops_at_the_bore_in_either_order() {
+    use solidcore_ops::{
+        boolean::boolean,
+        BooleanOp::Subtract,
+        PointClass::{Inside, OnBoundary, Outside},
+    };
+    all_fixes();
+    // A common radius cuts through the bore. Otherwise the upper
+    // span stops at the bore and its flat end contributes a face.
+    for (other, lower, before, faces) in [
+        (None, [Inside, Inside], Inside, 6),
+        (Some(1.0), [OnBoundary, Inside], Inside, 7),
+        (Some(1.5), [Outside, OnBoundary], Outside, 5),
+    ] {
+        for reverse in [false, true] {
+            let block = prism(
+                &[(0., 0.), (60., 0.), (60., 40.), (0.2, 40.), (0., 39.8)],
+                30.,
+            );
+            let bore = make_cylinder([0.; 3], 3., 75.).unwrap();
+            let (s, c) = (0.5, det::sqrt(0.75));
+            let x = 1.35 - 3. / c;
+            bore.transform(&[
+                [-c, 0., -s, 0.],
+                [0., 1., 0., 0.],
+                [s, 0., -c, 0.],
+                [x - 6. * s / c, 20., 36., 1.],
+            ])
+            .unwrap();
+            let b = boolean(block, bore, Subtract).unwrap().unwrap();
+            let mut edges = vec![
+                [0., 34., 30.],
+                [0.1, 39.9, 30.],
+                [30., 40., 30.],
+                [60., 20., 30.],
+                [30., 0., 30.],
+            ];
+            let mut sizes = vec![1.5; edges.len()];
+            if let Some(radius) = other {
+                edges.push([0., 6., 30.]);
+                sizes.push(radius);
+            }
+            if reverse {
+                edges.reverse();
+                sizes.reverse();
+            }
+            let edges = edges
+                .into_iter()
+                .map(|pt| edge_at(&b, pt))
+                .collect::<Vec<_>>();
+            let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap()
+                .made;
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            // On the bisector a quarter round of radius r removes r(1 - cos 45°).
+            let band = |y, r: f64| {
+                let d = r * (1. - std::f64::consts::FRAC_1_SQRT_2);
+                b.classify_point([d, y, 30. - d]).unwrap()
+            };
+            assert_eq!(band(34., 1.5), OnBoundary);
+            assert_eq!([band(6., 1.0), band(6., 1.5)], lower);
+            let at = |y| b.classify_point([0.2, y, 29.8]).unwrap();
+            let offset = 1. - 0.45 * c;
+            let stop = 20. + 3. * det::sqrt(1. - offset * offset);
+            assert_eq!([at(stop - 0.001), at(stop + 0.001)], [before, Outside]);
+            assert_eq!(made.len(), faces);
+        }
+    }
+}
+
+// A shallow notch leaves material below it connecting the two spans.
+// A round wider than the step must still stop at the end of the pick.
+#[test]
+fn a_low_step_split_by_a_notch_keeps_the_unselected_span() {
+    use solidcore_ops::{
+        boolean::boolean,
+        BooleanOp::Subtract,
+        PointClass::{Inside, Outside},
+    };
+    all_fixes();
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        for (pick, island) in [(5., false), (15., false), (5., true), (15., true)] {
+            let step = prism(
+                &[
+                    (0., 0.),
+                    (20., 0.),
+                    (20., 10.),
+                    (10., 10.),
+                    (10., 10.5),
+                    (0., 10.5),
+                ],
+                20.,
+            );
+            let notch = make_box([9.75, 10.25, 8.], [1., 1., 4.]).unwrap();
+            let b = boolean(step, notch, Subtract).unwrap().unwrap();
+            // A loose piece in the notch has the nearest unpicked edge,
+            // but only the farther one belongs to the picked component.
+            let b = if island {
+                let piece = make_box([9.9, 10.4, 9.], [0.1, 0.1, 2.]).unwrap();
+                boolean::union_all_with(vec![b, piece], Contract::Proved).unwrap()
+            } else {
+                b
+            };
+            let edge = edge_at(&b, [10., 10.5, pick]);
+            let at = |z| b.classify_point([9.95, 10.45, z]).unwrap();
+            let before = b.volume(1e-12).unwrap();
+            assert_eq!([at(5.), at(15.)], [Inside; 2]);
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(
+                &b,
+                Blend::Round,
+                &[edge],
+                &[2.],
+                &[],
+                Corners::Filled,
+                options,
+            )
+            .unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(
+                [at(pick), at(20. - pick)],
+                [Outside, Inside],
+                "pick {pick} {overflow:?} island {island}"
+            );
+            assert_eq!(at(10.), if island { Inside } else { Outside });
+            let want = 8. * step_round_taken(2., 0.5, overflow == EdgeOverflow::KeepEdges);
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "pick {pick} {overflow:?} island {island} removed {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// The same strip as `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
+/// with shallow notches across both edges. The strip stays connected by
+/// the material between the notches.
+fn split_strip() -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    let block = prism(
+        &[(0., 0.), (20., 0.), (20., 20.), (0.2, 20.), (0., 19.8)],
+        20.,
+    );
+    let top = make_box([0.16, 19.91, 8.], [0.3, 0.2, 4.]).unwrap();
+    let side = make_box([-0.08, 19.70, 8.], [0.16, 0.2, 4.]).unwrap();
+    let b = boolean(block, top, Subtract).unwrap().unwrap();
+    boolean(b, side, Subtract).unwrap().unwrap()
+}
+
+/// The ball rolls on the two outer faces. The one cut it makes must still
+/// stop at the notches, whichever end or edge is picked first. The removed
+/// volume is exactly eight times the section of the round beyond the strip.
+#[test]
+fn a_round_swallowing_a_split_strip_stops_at_the_picked_spans() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    for (pick, islands) in [(5., false), (15., false), (5., true), (15., true)] {
+        for reverse in [false, true] {
+            let b = split_strip();
+            // Both nearest edges can be on loose pieces, even when the
+            // two limits must be measured along opposite directions.
+            let b = if islands {
+                let top = make_box([0.2, 19.98, 9.], [0.02, 0.02, 2.]).unwrap();
+                let side = make_box([0., 19.78, 9.], [0.02, 0.02, 2.]).unwrap();
+                boolean::union_all_with(vec![b, top, side], Contract::Proved).unwrap()
+            } else {
+                b
+            };
+            let before = b.volume(1e-12).unwrap();
+            let mut edges = [edge_at(&b, [0.2, 20., pick]), edge_at(&b, [0., 19.8, pick])];
+            if reverse {
+                edges.reverse();
+            }
+            let at = |z| b.classify_point([0.2, 19.8, z]).unwrap();
+            assert_eq!([at(5.), at(15.)], [Inside; 2]);
+            blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let label = format!("pick {pick} islands {islands} reversed {reverse}");
+            assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "{label}");
+            let want = 8. * strip_blends_taken(0.2, 1., false);
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label} removed {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// The two notches end at different heights, so one pick is longer. The cut
+/// takes all of the longer one, less what the other notch already took of
+/// its section, and the spans past the notches stay sharp.
+#[test]
+fn a_round_swallowing_a_strip_notched_unevenly_takes_the_longer_pick() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    all_fixes();
+    // The areas of the side and the top notch in the block's section, both
+    // wholly within the part the round takes.
+    let notched = [0.0112, 0.0262];
+    for (longer, pick, reverse) in [
+        (0, 5., false),
+        (0, 5., true),
+        (1, 5., false),
+        (1, 5., true),
+        (0, 15., false),
+        (1, 15., true),
+    ] {
+        let mut z = [[8., 12.]; 2];
+        z[longer][usize::from(pick > 10.)] += if pick > 10. { -0.2 } else { 0.2 };
+        let [top, side] = z;
+        let b = prism(
+            &[(0., 0.), (20., 0.), (20., 20.), (0.2, 20.), (0., 19.8)],
+            20.,
+        );
+        let top = make_box([0.16, 19.91, top[0]], [0.3, 0.2, top[1] - top[0]]).unwrap();
+        let side = make_box([-0.08, 19.70, side[0]], [0.16, 0.2, side[1] - side[0]]).unwrap();
+        let b = boolean(b, top, Subtract).unwrap().unwrap();
+        let b = boolean(b, side, Subtract).unwrap().unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let mut edges = [edge_at(&b, [0.2, 20., pick]), edge_at(&b, [0., 19.8, pick])];
+        if reverse {
+            edges.reverse();
+        }
+        let label = format!("longer {longer} pick {pick} reversed {reverse}");
+        blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        let at = |z| b.classify_point([0.2, 19.8, z]).unwrap();
+        assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "{label}");
+        let section = strip_blends_taken(0.2, 1., false);
+        let want = 8. * section + 0.2 * (section - notched[longer]);
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label} removed {got} vs {want}"
+        );
+    }
+}
+
+/// One cut over opposite picks would also take both unpicked spans, and no
+/// cut can take one pick without the other's strip. The round is refused
+/// and the solid kept.
+#[test]
+fn a_strip_with_opposite_spans_picked_is_refused_whole() {
+    all_fixes();
+    let b = split_strip();
+    let before = b.volume(1e-12).unwrap();
+    let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
+    for _ in 0..2 {
+        let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
+        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.volume(1e-12).unwrap(), before);
+        edges.reverse();
+    }
+}
+
+/// The part of tangency-labs/solidcraft#36506 and #36778: a block 50 x 30 x 10 with a step
+/// 25 x 30 x 4 on it, its top edge at x = 25 blended 6. What stands on the strip that takes off
+/// was left loose in the air. It keeps the material under it. A chamfer keeping the step's foot is
+/// the plane z = 10 + (25 - x) 4 / 6, so at x = 21 it has dropped 4 / 3 on average under a pin of
+/// radius 1, and under a foot 2 x 2, a post's at the strip's end or a bridge's whose other foot
+/// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
+/// the strip changes nothing but the hole's share. A pocket 4 x 4 from x = 19.5, 1 deep, takes
+/// 80 / 3 of the strip and leaves 12 under its floor, 2 / 3 deep on average under a pin at 21.5.
+/// A peg on the step's side cannot be held: the chamfer goes the way of one rolled past, the same
+/// answer and body. Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
+/// leaves the top: 6 from the edge rolled past, `sqrt(36 - 4)` keeping the foot.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let step = || {
+        let block = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
+        union(
+            block,
+            make_box([0.0, 0.0, 10.0], [25.0, 30.0, 4.0]).unwrap(),
+        )
+    };
+    let pin = |x: f64, z: f64| make_cylinder([x, 10.0, z], 1.0, 18.0 - z).unwrap();
+    let bar = |x: f64, y: f64, z: f64, l: f64| make_box([x, y, z], [l, 2.0, 18.0 - z]).unwrap();
+    let blended = |b: &Body, kind: Blend, edge_overflow: EdgeOverflow| {
+        let b = b.copy().unwrap();
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let e = edge_at(&b, [25.0, 15.0, 14.0]);
+        let r = blend_with(&b, kind, &[e], &[6.0], &[], Corners::Filled, options);
+        (r.map(|_| ()).map_err(|e| format!("{e:?}")), b)
+    };
+    let took = |what: &str, b: &Body, kind: Blend, overflow: EdgeOverflow| {
+        let (r, made) = blended(b, kind, overflow);
+        assert_eq!(r, Ok(()), "{what}");
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(made.solid_count().unwrap(), 1, "{what}");
+        b.volume(1e-12).unwrap() - made.volume(1e-12).unwrap()
+    };
+    let bridge = union(
+        union(
+            union(step(), bar(20.0, 9.0, 13.0, 2.0)),
+            bar(10.0, 9.0, 13.0, 2.0),
+        ),
+        bar(10.0, 9.0, 17.0, 12.0),
+    );
+    let hole = make_cylinder([21.0, 10.0, 11.0], 1.0, 5.0).unwrap();
+    let pocket = make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
+    let full = 0.5 * 6.0 * 4.0 * 30.0;
+    for (what, b, want) in [
+        ("plain", step(), full),
+        ("pin", union(step(), pin(21.0, 13.0)), full - PI * 4.0 / 3.0),
+        (
+            "post at the strip's end",
+            union(step(), bar(20.0, 0.0, 13.0, 2.0)),
+            full - 4.0 * 4.0 / 3.0,
+        ),
+        ("bridge", bridge, full - 4.0 * 4.0 / 3.0),
+        ("hole", less(step(), hole), full - PI * 4.0 / 3.0),
+        ("pin beside", union(step(), pin(17.5, 13.0)), full),
+        (
+            "pin in a pocket",
+            union(less(step(), pocket), pin(21.5, 12.5)),
+            full - 80.0 / 3.0 + 12.0 - PI * 2.0 / 3.0,
+        ),
+    ] {
+        let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
+        assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+    }
+    // held by the step's side alone, which the chamfer takes whole
+    let peg = union(
+        step(),
+        make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
+    );
+    let (past, past_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
+    let (kept, kept_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert_eq!(kept, past, "peg");
+    assert!(
+        kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
+        "peg: not the body rolled past gives"
+    );
+    for (overflow, reach) in [
+        (EdgeOverflow::RollPast, 6.0),
+        (EdgeOverflow::KeepEdges, 32.0_f64.sqrt()),
+    ] {
+        // over the pin's disc, x = 21 + sin(a): chords 2 cos(a) long, by the midpoint rule
+        // (exact to rounding here: the integrand is smooth and periodic)
+        let n = 400_u32;
+        let h = PI / f64::from(n);
+        let column: f64 = (0..n)
+            .map(|i| {
+                let a = -0.5 * PI + (f64::from(i) + 0.5) * h;
+                let u = 21.0 + a.sin() - (25.0 - reach);
+                2.0 * a.cos() * a.cos() * (6.0 - (36.0 - u * u).sqrt()) * h
+            })
+            .sum();
+        let what = format!("round, {overflow:?}");
+        let bare = took(&what, &step(), Blend::Round, overflow);
+        let stood = took(
+            &what,
+            &union(step(), pin(21.0, 13.0)),
+            Blend::Round,
+            overflow,
+        );
+        assert!(
+            (bare - stood - column).abs() < 1e-6,
+            "{what}: {bare} less {stood}, not {column}"
+        );
+    }
+}
+
 /// A chamfer of a low step's top edge wider than the step is high, both ways a blend wider than
 /// its wall is asked to go. Keeping edges, it runs from its distance `d` back on the step's top to
 /// the step's foot: the side face is swallowed, the triangle of the edge, that contact and the
@@ -2526,5 +2987,56 @@ fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_p
                 "{label}: volume {got} vs {want}"
             );
         }
+    }
+}
+
+/// The same chamfer keeping the foot of a low step, where a notch splits the
+/// step's top edge. It takes `d h / 2` along the picked span only, and the
+/// span past the notch stays sharp.
+#[test]
+fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    all_fixes();
+    let (h, d) = (0.2, 1.0);
+    for pick in [4., 16.] {
+        let b = prism(
+            &[
+                (0., 0.),
+                (20., 0.),
+                (20., 10.),
+                (10., 10.),
+                (10., 10. + h),
+                (0., 10. + h),
+            ],
+            20.,
+        );
+        let notch = make_box([9.5, 9.5, 8.], [1., 1., 4.]).unwrap();
+        let b = boolean(b, notch, Subtract).unwrap().unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [10., 10. + h, pick]);
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::KeepEdges,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("pick {pick}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "pick {pick}");
+        let at = |z| b.classify_point([9.9, 10.15, z]).unwrap();
+        assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "pick {pick}");
+        let want = 8. * 0.5 * d * h;
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * before,
+            "pick {pick} removed {got} vs {want}"
+        );
     }
 }

@@ -1389,11 +1389,18 @@ fn refine_sag(
     // shared interior edge is evaluated once across both adjacent triangles and across rounds.
     let mut edge_split: crate::hash::BitsMap<(usize, usize), bool> =
         crate::hash::BitsMap::default();
-    // The widest turn between two corner normals.
-    let spread = |n: [Option<Vec3>; 3]| match n {
+    // The widest turn between two corner normals, over the sides that are not the boundary's
+    // (`boundary`, per side a–b, b–c, c–a). The turn along a boundary side is the edge's own
+    // sampling's to keep (a crowded face's edges are sampled at a coarser angle on purpose):
+    // no point inside the face changes it, so a triangle on a boundary side that turns past the
+    // facet angle was split again and again toward that side, up to the face's whole budget,
+    // leaving slivers standing across it (a ball screw's crest, 20 000 points; #33085).
+    let spread = |n: [Option<Vec3>; 3], boundary: [bool; 3]| match n {
         [Some(a), Some(b), Some(c)] => [(a, b), (b, c), (c, a)]
             .iter()
-            .map(|(x, y)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
+            .zip(boundary)
+            .filter(|(_, on)| !on)
+            .map(|((x, y), _)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
             .fold(0.0, f64::max),
         _ => 0.0,
     };
@@ -1461,7 +1468,7 @@ fn refine_sag(
                 || folds
                 || sag
                     .turn
-                    .is_some_and(|t| t.exceeds(spread([na, nb, nd]), middle))
+                    .is_some_and(|t| t.exceeds(spread([na, nb, nd], face.adjacent_edges().map(|e| e.is_constraint_edge())), middle))
             {
                 // A triangle's centroid is inside it, but for a sliver whose corners lie on one line
                 // to rounding: an ear on consecutive boundary nodes of a nearly straight stretch. Its
