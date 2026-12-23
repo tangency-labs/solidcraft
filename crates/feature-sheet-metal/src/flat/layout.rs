@@ -6,6 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
+use cad_geom::sketch::outline_turns;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -2462,22 +2463,7 @@ impl Course {
     const STRAIGHT: f64 = 1e-3;
 
     fn of(outline: &[Seg2], at: impl Fn(Vec2) -> (f64, f64)) -> Self {
-        // The ways a curve sets out and comes in. An arc's are square to its radius; any other
-        // curve's are read a thousandth of it in.
-        let ways = |s: &Seg2| match *s {
-            Seg2::Line { a, b } => (b - a, b - a),
-            Seg2::Arc { center, sweep, .. } => ((s.start() - center).perp() * sweep.signum(), (s.end() - center).perp() * sweep.signum()),
-            _ => (s.point_at(1e-3) - s.start(), s.end() - s.point_at(1.0 - 1e-3)),
-        };
-        let between = |a: Vec2, b: Vec2| a.cross(b).det_atan2(a.dot(b));
-        let area: f64 = outline.iter().map(|s| s.start().cross(s.end())).sum();
-        let before = outline.iter().cycle().skip(outline.len().saturating_sub(1));
-        let turn = outline.iter().zip(before).map(|(s, before)| {
-            let (out, home) = ways(s);
-            let along = if let Seg2::Arc { sweep, .. } = *s { sweep } else { between(out, home) };
-            (between(ways(before).1, out) * area.signum(), along * area.signum())
-        });
-        Self { at: outline.iter().map(|s| at(s.start())).collect(), turn: turn.collect() }
+        Self { at: outline.iter().map(|s| at(s.start())).collect(), turn: outline_turns(outline) }
     }
 
     /// The ways the outline, having run out past the bend's end inside the band (`depth` deep, the

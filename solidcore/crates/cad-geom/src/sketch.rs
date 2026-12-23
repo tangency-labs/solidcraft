@@ -5,7 +5,7 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -250,6 +250,39 @@ pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
     }
 }
 
+/// How far a closed outline turns at each segment's start, and along each segment (radians),
+/// positive towards its inside: at a convex corner or along a boss's arc, whichever way round the
+/// outline runs. An arc turns by its sweep; any other curve by the angle between its end
+/// directions, so one that winds further than half a turn reads short.
+#[must_use]
+pub fn outline_turns(outline: &[Seg2]) -> Vec<(f64, f64)> {
+    let between =
+        |a: Vec2, b: Vec2| crate::det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+    let before = outline.iter().cycle().skip(outline.len().saturating_sub(1));
+    let turns: Vec<(f64, f64)> = outline
+        .iter()
+        .zip(before)
+        .map(|(s, before)| {
+            let along = match *s {
+                Seg2::Line { .. } => 0.0,
+                Seg2::Arc { sweep, .. } => sweep,
+                _ => between(seg_start_tangent(s), seg_end_tangent(s)),
+            };
+            (
+                between(seg_end_tangent(before), seg_start_tangent(s)),
+                along,
+            )
+        })
+        .collect();
+    // Once round is a whole turn, the way the outline runs.
+    let round: f64 = turns.iter().map(|(at, along)| at + along).sum();
+    let way = if round < 0.0 { -1.0 } else { 1.0 };
+    turns
+        .into_iter()
+        .map(|(at, along)| (at * way, along * way))
+        .collect()
+}
+
 /// The segment the other way round.
 pub fn seg_reversed(s: &Seg2) -> Seg2 {
     match *s {
@@ -492,7 +525,11 @@ fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
 
 /// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
 fn sign(x: f64) -> f64 {
-    if x < 0.0 { -1.0 } else { 1.0 }
+    if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
@@ -651,7 +688,11 @@ pub fn loop_ends_onto_line(
                 (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
                 (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
                     let [q0, q1] = line_meets_circle(origin, d, center, radius)?;
-                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                    if q0.dist(p) <= q1.dist(p) {
+                        q0
+                    } else {
+                        q1
+                    }
                 }
                 _ => origin + d * d.dot(p - origin),
             };
@@ -1006,6 +1047,42 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An L of two 1 x 1 legs with a quarter round of radius 0.25 on the corner at the origin:
+    /// five square corners, four of them out and the one inside in, and the round's quarter turn,
+    /// the same from the inside whichever way round the outline runs.
+    #[test]
+    fn an_outlines_turns_are_seen_from_its_inside() {
+        use core::f64::consts::FRAC_PI_2;
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let ell = [
+            line(v(0.25, 0.0), v(2.0, 0.0)),
+            line(v(2.0, 0.0), v(2.0, 1.0)),
+            line(v(2.0, 1.0), v(1.0, 1.0)),
+            line(v(1.0, 1.0), v(1.0, 2.0)),
+            line(v(1.0, 2.0), v(0.0, 2.0)),
+            line(v(0.0, 2.0), v(0.0, 0.25)),
+            Seg2::Arc {
+                center: v(0.25, 0.25),
+                radius: 0.25,
+                start: 2.0 * FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+        ];
+        let back: Vec<Seg2> = ell.iter().rev().map(seg_reversed).collect();
+        for (outline, corners) in [
+            (&ell[..], [0.0, 1.0, 1.0, -1.0, 1.0, 1.0, 0.0]),
+            (&back[..], [0.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0]),
+        ] {
+            let arc = if corners[1] == 0.0 { 0 } else { 6 };
+            for (i, (at, along)) in outline_turns(outline).into_iter().enumerate() {
+                let round = if i == arc { FRAC_PI_2 } else { 0.0 };
+                assert!((at - corners[i] * FRAC_PI_2).abs() < 1e-12, "{i}: {at}");
+                assert!((along - round).abs() < 1e-12, "{i}: {along}");
+            }
+        }
+    }
 
     /// The XY plane's frame planes as seen from a direction: square on from +Z, +X or -Y gives
     /// the plane that direction is normal to, each through the given point and right-handed. The
