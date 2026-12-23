@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_chat_queued_tab_closed": "its tab was closed"
+  },
+  "ar": {
+    "ui.agent_chat_queued_tab_closed": "أُغلقت علامة التبويب الخاصة به"
+  },
+  "de": {
+    "ui.agent_chat_queued_tab_closed": "sein Tab wurde geschlossen"
+  },
+  "fr": {
+    "ui.agent_chat_queued_tab_closed": "son onglet a été fermé"
+  },
+  "he": {
+    "ui.agent_chat_queued_tab_closed": "הלשונית שלו נסגרה"
+  },
+  "ja": {
+    "ui.agent_chat_queued_tab_closed": "タブは閉じられました"
+  },
+  "ko": {
+    "ui.agent_chat_queued_tab_closed": "탭이 닫혔습니다"
+  },
+  "vi": {
+    "ui.agent_chat_queued_tab_closed": "thẻ của nó đã bị đóng"
+  },
+  "zh": {
+    "ui.agent_chat_queued_tab_closed": "其标签页已关闭"
+  }
+}
