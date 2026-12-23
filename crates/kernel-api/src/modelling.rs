@@ -460,7 +460,8 @@ pub enum SplitTool<'a, F> {
         along: Option<Vec3>,
         /// For each chain, for each of its segments, whether it is a span of the same spline or
         /// ellipse as the segment before it (a closed chain's last comes before its first): such
-        /// a run cuts as one curve. A chain or segment with no entry is its own.
+        /// a run cuts flat faces as one curve, where it does not meet itself. A chain or segment
+        /// with no entry is its own.
         one_curve: Vec<Vec<bool>>,
     },
     /// Curves in space (3D sketch curves), each its exact segments end to end swept along its

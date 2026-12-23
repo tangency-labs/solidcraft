@@ -157,8 +157,7 @@ fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
     assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
 }
 
-/// A curved sheet trimmed by a wavy spline: the one wall along the cut is refused, and the
-/// edge is cut where that wall turns sharply. The sheet is a spline extruded straight, so it has
+/// A curved sheet trimmed by a wavy spline is cut span by span, so it thickens. The sheet is a spline extruded straight, so it has
 /// no Gaussian curvature: thickened by `t` to one side, a sheet of area `A` gives `A t` less
 /// `t² / 2` times the integral over it of the sum of its principal curvatures, and to the other
 /// side `A t` plus that. So the symmetric volume is `A t`, and the two sides' volumes add to `2 A t`.
@@ -190,13 +189,115 @@ fn a_wavy_trim_of_a_curved_sheet_thickens() {
         run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [21.25, -22.725, 0]}));
         let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
         run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": thickness, "symmetric": symmetric, "body_name": "P"}));
-        (faces_volume(&mut s, "P").1, area * 0.52)
+        (faces_volume(&mut s, "P").1, area * thickness.abs())
     };
-    let (both, slab) = volume(0.52, true);
-    assert!((both - slab).abs() < 2e-4 * slab, "{both} {slab}");
-    let (one, slab) = volume(0.52, false);
-    let (other, _) = volume(-0.52, false);
-    assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
+    for t in [0.52, 0.13] {
+        let (both, slab) = volume(t, true);
+        assert!((both - slab).abs() < 2e-4 * slab, "{both} {slab}");
+        let (one, slab) = volume(t, false);
+        let (other, _) = volume(-t, false);
+        assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
+    }
+}
+
+/// A control point spline that crosses itself between its two spans, drawn about x = `0` on the
+/// plane through `origin`. It is the cubic x = 5 (s³ − 3s), y = 5 s² for s in −3…3, its spans
+/// meeting at s = 0 (the control points are its blossoms at the knots). x(s) = x(−s) and x = 0
+/// give the crossing at s = ±√3, (0, 15). The loop between has area ∫ x dy =
+/// 50 ∫ (s⁴ − 3s²) ds over −√3…√3, in size 120 √3.
+///
+/// Returns the areas of the loop, of the region below the curve and outside the loop for
+/// x in ±40.625 (where s = ±2.5) and y from −10, and of the rest up to y = 50. Under one arm,
+/// from the crossing to s = 2.5, the area is ∫ (5s² + 10) (15s² − 15) ds = 75 ∫ (s⁴ + s² − 2) ds
+/// = 1480.468_75 − 60 √3; both arms give 2960.9375 − 120 √3, the loop included.
+fn looped_spline(s: &mut Session, origin: [f64; 3]) -> [f64; 3] {
+    run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(s, "sketch.spline.control_point", json!({"points": [[-90, 45], [30, 15], [0, -15], [-30, 15], [90, 45]]}));
+    run(s, "sketch.finish", json!({}));
+    let lp = 120.0 * 3.0_f64.det_sqrt();
+    let below = 2960.9375 - 2.0 * lp;
+    [lp, below, 81.25 * 60.0 - below - lp]
+}
+
+fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().cloned().unwrap_or_default();
+    faces.iter().map(|f| f["area"].as_f64().unwrap_or(f64::NAN)).collect()
+}
+
+#[test]
+fn a_split_by_a_spline_that_crosses_itself_gives_the_loop_its_own_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40.625, -10, 0], "length": 81.25, "width": 60, "height": 5, "body_name": "B"}));
+    let expected = looped_spline(&mut s, [0.0, 0.0, 0.0]);
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -5, 5]], "body": "B", "sketch": "K"}));
+    let areas = face_areas(&mut s, "B");
+    assert_eq!(areas.len(), 8, "{areas:?}");
+    for want in expected {
+        assert!(areas.iter().any(|a| (a - want).abs() < 1e-3 * want), "{want} {areas:?}");
+    }
+}
+
+#[test]
+fn a_trim_by_a_spline_that_crosses_itself_keeps_the_loop_once() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 81.25, "body_name": "B"}));
+    let [lp, below, _] = looped_spline(&mut s, [40.625, 0.0, 8.0]);
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [78.625, 5, 0]}));
+    // The point is right of the arm running up to the right, so the loop, which the curve runs
+    // round the other way, is kept with the region below: two faces.
+    let areas = face_areas(&mut s, "B");
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    let kept: f64 = areas.iter().sum();
+    assert!((kept - below - lp).abs() < 1e-3 * kept, "{below} {lp} {areas:?}");
+}
+
+/// A cylinder's side split by two splines is cut span by span, and the offset of one piece adds
+/// exactly its area × (d + d² / 2R): d = 0.64 out from radius R = 18.2.
+#[test]
+fn a_cylinder_split_by_splines_offsets_a_piece_by_its_exact_volume() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [-13.8, 0, 0], "axis": "X", "radius": 18.2, "height": 27.6, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 23.2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-20.700000000000003, -5.748423290266235], [-17.94, -9.140549381793253],
+            [-15.180000000000003, 1.6021795152851515], [-12.420000000000002, -1.8692385528568307],
+            [-9.660000000000002, -7.095635908616796], [-6.9, -2.876598646016048],
+            [-4.140000000000001, -4.47563048967604], [-1.379999999999999, -10.184297426815172],
+            [1.379999999999999, -9.05143998795131], [4.139999999999997, -7.901410109496323],
+            [6.900000000000002, 3.1560892150970896], [9.660000000000004, 1.3245716618799919],
+            [12.420000000000002, -8.322212495069182], [15.18, 1.2827769805401599],
+            [17.940000000000005, -3.6422301539522928], [20.700000000000003, -4.518483644582165]
+        ]}),
+    );
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-20.700000000000003, 9.393976709733767], [-17.94, 6.001850618206748],
+            [-15.180000000000003, 16.744579515285153], [-12.420000000000002, 13.27316144714317],
+            [-9.660000000000002, 8.046764091383206], [-6.9, 12.265801353983953],
+            [-4.140000000000001, 10.666769510323961], [-1.379999999999999, 4.958102573184829],
+            [1.379999999999999, 6.090960012048692], [4.139999999999997, 7.240989890503678],
+            [6.900000000000002, 18.298489215097092], [9.660000000000004, 16.466971661879995],
+            [12.420000000000002, 6.82018750493082], [15.18, 16.42517698054016],
+            [17.940000000000005, 11.500169846047708], [20.700000000000003, 10.623916355417837]
+        ]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let at = json!([0, -13.104000000000001, 12.630327945069357]);
+    run(&mut s, "solid.split_face", json!({"faces": [at], "body": "B", "sketch": "K"}));
+    let areas = face_areas(&mut s, "B");
+    let before = faces_volume(&mut s, "B").1;
+    run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [at], "distance": 0.64}));
+    let added = faces_volume(&mut s, "B").1 - before;
+    let per_area = 0.64 + 0.64 * 0.64 / 36.4;
+    assert!(areas.iter().any(|a| (a * per_area - added).abs() < 2e-4 * added), "{added} {areas:?}");
 }
 
 /// A triangle of three lines on the top: by default each side is extended across the face; with

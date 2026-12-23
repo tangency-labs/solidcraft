@@ -575,14 +575,20 @@ fn curve_runs(segs: &[Seg2], one_curve: &[bool], closed: bool) -> Vec<Vec<Seg2>>
 
 /// The free-form segments of `run`, spans of one curve, as the one B-spline they are (solidcore's
 /// join, as a sheet sweeps them into one wall), swept as [`extruded`] sweeps a piece: one patch,
-/// so the cut along it is one edge.
+/// so the cut along it is one edge. A curve that may cross or touch itself is refused: it cuts
+/// span by span, which cuts it where it crosses.
 fn extruded_run(plane: &Plane, run: &[Seg2], sweep: Vec3, reach: &Aabb3) -> Result<Patch> {
     let mut pieces = Vec::new();
+    let mut spans = Vec::new();
     for s in run {
         for (pts, w) in beziers(s)? {
+            spans.push(pts.iter().zip(&w).map(|(p, wt)| HPoint { x: p.x * wt, y: p.y * wt, z: 0.0, w: *wt }).collect::<Vec<_>>());
             let points = pts.iter().zip(&w).map(|(p, wt)| [p.x, p.y, 0.0, *wt]).collect();
             pieces.push(Curve::Nurbs { degree: pts.len().saturating_sub(1), points, knots: Vec::new() });
         }
+    }
+    if cad_geom::bezier::chain_meets_itself(&spans, chain_closed(run)) {
+        return Err(invalid("a split curve that meets itself cuts span by span"));
     }
     let not_one = || invalid("the spans of a split curve do not join as one curve");
     let Curve::Nurbs { points, knots, .. } = solidcore_ops::sweep::join_profile_pieces(&pieces).map_err(|_| not_one())? else {
@@ -636,7 +642,7 @@ fn curve_patches(plane: &Plane, segs: &[Seg2], one_curve: &[bool], sweep: Vec3, 
     }
     let square = sweep.cross(plane.normal()).len() <= 1e-12;
     for run in curve_runs(&segs, one_curve, closed) {
-        // (a run that does not join after all cuts span by span)
+        // (a run that meets itself, or does not join after all, cuts span by span)
         if run.len() > 1
             && let Ok(patch) = extruded_run(plane, &run, sweep, reach)
         {
@@ -1058,16 +1064,23 @@ pub(crate) fn misses_the_faces() -> KernelError {
 /// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
 /// would end inside the listed faces when `continued` ([`face_form`]), else as it stands.
 ///
-/// Where the check refuses a cut by sketch curves whose spans were joined into one edge
-/// ([`curve_runs`]), the cut is made span by span instead, if that one builds.
+/// Spans of one sketch curve are joined into one edge ([`curve_runs`]) only where every listed
+/// face is flat; a curved face is cut span by span. Where the check refuses the joined cut, it
+/// is made span by span instead, if that one builds.
 fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    let joined = split_as_given(body, faces, tool, continued);
-    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return joined };
-    let refused = matches!(&joined, Err(e) if crate::validation::is_result_only_check_refusal(e));
-    if !refused || !one_curve.iter().flatten().any(|one| *one) {
-        return joined;
+    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, continued) };
+    if !one_curve.iter().flatten().any(|one| *one) {
+        return split_as_given(body, faces, tool, continued);
     }
     let spans = SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along, one_curve: Vec::new() };
+    if !faces.iter().all(|f| body.planar_face(*f).is_some()) {
+        return split_as_given(body, faces, &spans, continued);
+    }
+    let joined = split_as_given(body, faces, tool, continued);
+    let refused = matches!(&joined, Err(e) if crate::validation::is_result_only_check_refusal(e));
+    if !refused {
+        return joined;
+    }
     match split_as_given(body, faces, &spans, continued) {
         Ok(made) => Ok(made),
         Err(stopped @ KernelError::Stopped(_)) => Err(stopped),

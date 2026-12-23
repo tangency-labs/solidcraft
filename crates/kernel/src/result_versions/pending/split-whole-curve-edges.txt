@@ -1,1 +1,1 @@
-split: a sketch spline or ellipse cuts as one curve in Split Face and Surface Trim, so the cut is one edge, not one per span (#37150)
+split: a sketch spline or ellipse that does not meet itself cuts flat faces as one curve in Split Face and Surface Trim, so that cut is one edge, not one per span (#37150)
