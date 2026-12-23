@@ -30,12 +30,22 @@ pub enum Paint {
     Hatch { pattern: String, pen_width_mm: f64 },
 }
 
+/// A new fill's paint: solid, a saved pattern by id, or a built-in pattern whose snapshot is made
+/// in the fill's own undo step. The fill's reading names the snapshot as any hatch's.
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NewPaint {
+    Solid,
+    Hatch { pattern: String, pen_width_mm: f64 },
+    BuiltinHatch { pattern: Builtin, pen_width_mm: f64 },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
     pub sketch: String,
     pub boundary: Boundary,
-    pub paint: Paint,
+    pub paint: NewPaint,
 }
 
 #[derive(Deserialize, JsonSchema)]

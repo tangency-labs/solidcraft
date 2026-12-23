@@ -18,7 +18,7 @@ use crate::{Result, Session};
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.sketch.fill", "Fill Sheet Sketch", crate::checked!("drawing.sketch.fill", create)).begins_edit()
         .in_drawing().doc_only().icon("sketch").contract(&contract::CREATE).output(output_schema_for::<contract::Readings>)
-        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid} or {kind: hatch, pattern: exact pattern id, pen_width_mm}. Saves one fill in paper millimetres, in one drawing undo step."),
+        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid}, {kind: hatch, pattern: exact pattern id, pen_width_mm} or {kind: builtin_hatch, pattern: lines_45|cross_hatch, pen_width_mm}, which imports that built-in as a new pattern snapshot. Saves one fill in paper millimetres, with its new snapshot, in one drawing undo step."),
     CommandSpec::new("drawing.fill.edit", "Edit Sheet Fill", crate::checked!("drawing.fill.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .in_drawing().doc_only().icon("sketch").contract(&contract::EDIT).output(output_schema_for::<contract::Readings>)
         .params("fill: exact fill id; boundary?, paint?: replacements. A replacement boundary must match one complete current profile. Unchanged edits add no undo step."),
@@ -94,6 +94,14 @@ fn admit_paint(drawing: &Drawing, id: u64, region: Region2, cmd: &str) -> Result
     crate::drawing_scene::fill::paper_group(drawing, &resolved).map(|_| ()).map_err(|error| bad(cmd, error.to_string()))
 }
 
+/// The original built-in pattern `pattern` names.
+fn builtin(pattern: contract::Builtin) -> Pattern {
+    match pattern {
+        contract::Builtin::Lines45 => Pattern::lines_45(),
+        contract::Builtin::CrossHatch => Pattern::cross_hatch(),
+    }
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.sketch.fill";
     let p: contract::Create = crate::schema::read(cmd, p)?;
@@ -101,10 +109,24 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = id(cmd, &p.sketch)?;
     let boundary = p.boundary.into();
     let last_region = drawing.sheet_fill_region(&s.doc, sketch, &boundary).map_err(|error| bad(cmd, error.to_string()))?;
-    let paint = paint(cmd, p.paint)?;
+    let mut taken = BTreeSet::new();
+    // A built-in's snapshot joins the fill's own edit, so one undo takes both back and a refused
+    // fill keeps none.
+    let (paint, snapshot) = match p.paint {
+        contract::NewPaint::Solid => (paint(cmd, contract::Paint::Solid)?, None),
+        contract::NewPaint::Hatch { pattern, pen_width_mm } => (paint(cmd, contract::Paint::Hatch { pattern, pen_width_mm })?, None),
+        contract::NewPaint::BuiltinHatch { pattern, pen_width_mm } => {
+            let snapshot = PatternSnapshot { id: next_id(s, &drawing, &mut taken, cmd)?, pattern: builtin(pattern) };
+            (FillPaint::Hatch { pattern: snapshot.id, pen_width_mm }, Some(Arc::new(snapshot)))
+        }
+    };
     let region = last_region.clone();
-    let fill = next_id(s, &drawing, &mut BTreeSet::new(), cmd)?;
+    let fill = next_id(s, &drawing, &mut taken, cmd)?;
     s.edit_drawing(cmd, |drawing| {
+        if let Some(snapshot) = snapshot {
+            drawing.patterns.push(snapshot);
+            drawing.patterns.sort_by_key(|record| record.id);
+        }
         drawing.fills.push(Arc::new(SketchFill { id: fill, sketch, boundary, paint, last_region }));
         drawing.fills.sort_by_key(|record| record.id);
         admit_paint(drawing, fill, region, cmd)
@@ -246,10 +268,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )
         .map_err(|error| bad(cmd, error.to_string()))?,
-        contract::PatternImport::Builtin { pattern } => vec![match pattern {
-            contract::Builtin::Lines45 => Pattern::lines_45(),
-            contract::Builtin::CrossHatch => Pattern::cross_hatch(),
-        }],
+        contract::PatternImport::Builtin { pattern } => vec![builtin(pattern)],
     };
     let drawing = s.drawing(cmd)?.clone();
     let mut taken = BTreeSet::new();
