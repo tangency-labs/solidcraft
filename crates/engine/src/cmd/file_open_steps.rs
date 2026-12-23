@@ -34,6 +34,8 @@ pub struct OpenSteps {
     checked: OpenChecks,
     /// What reading the bodies of linked designs said, of a design saved without them.
     linked: Vec<String>,
+    /// Which linked design files the open may read.
+    which: super::super::component_link::LinkedRead,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
     linked_bodies: bool,
     /// The design as a model cache another build computed has it, to show while it is
@@ -147,6 +149,7 @@ impl OpenSteps {
             model: adopted.unwrap_or_else(|| under(validation)),
             checked,
             linked,
+            which,
             linked_bodies,
             provisional,
             stale,
@@ -230,9 +233,15 @@ impl OpenSteps {
         if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
-        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
+        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        // Bodies of links whose saved record is refused, read from the linked designs instead: a
+        // model of bodies the file does not hold is not kept for it.
+        let as_saved = opened.doc.clone();
+        self.linked.extend(super::super::component_link::read_refused_bodies_again(&mut opened, self.which));
+        let read_again = !Arc::ptr_eq(&as_saved, &opened.doc);
+        drop(as_saved);
+        let keep = self.kept.filter(|_| evaluated && !read_again).and_then(|kept| kept.prepare(&opened));
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.

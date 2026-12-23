@@ -975,6 +975,117 @@ pub(super) fn read_left_out_bodies_with_repairs(
     repairs: &mut Vec<String>,
 ) -> Vec<String> {
     let links: Vec<(u64, DesignLink)> = doc.links.iter().filter(|(comp, link)| left_out(doc, **comp, link)).map(|(c, l)| (*c, l.clone())).collect();
+    read_bodies_of(doc, from, validation, which, repairs, links)
+}
+
+/// Read the bodies of `s`'s links again whose saved record was refused as the design opened, each
+/// from its linked design when that has not changed since the design was saved: a record an older
+/// version wrote can state a smaller tolerance than its geometry needs, and the body would be
+/// lost though its file is there (#32312). The bodies differ from what the file holds, so the
+/// design has unsaved changes and its next save mends the file. A linked design that changed is
+/// not taken unasked: Update Links takes it. Returns what to tell the user of each such link.
+///
+/// Nothing is read from the disk where no record was refused. A design saved without linked
+/// bodies has just read them from there, so it has nothing better to read.
+pub(super) fn read_refused_bodies_again(s: &mut Session, which: LinkedRead) -> Vec<String> {
+    use solidcraft_kernel::IssueKind;
+    let mut refused: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
+    for r in &s.model.results {
+        for issue in r.import_report.iter().flat_map(|report| &report.issues).filter(|i| i.kind == IssueKind::NotImported) {
+            refused.entry(r.id).or_default().push(issue.detail.clone());
+        }
+    }
+    if refused.is_empty() || !s.linked_bodies {
+        return Vec::new();
+    }
+    let from = s.path.clone();
+    let from = from.as_deref();
+    let mut warnings = Vec::new();
+    let mut again: Vec<(u64, DesignLink)> = Vec::new();
+    let mut files: std::collections::HashMap<PathBuf, std::result::Result<FileDigests, String>> = std::collections::HashMap::new();
+    {
+        let _opening = Opening::enter(from, which);
+        for (comp, link) in s.doc.links.iter().filter(|(_, l)| l.importer.is_none() && l.step_names.is_none()) {
+            let Some(details) = refused.get_mut(&link.feature) else { continue };
+            let Some(f) = s.doc.feature(link.feature).filter(|f| f.component == *comp) else { continue };
+            let FeatureKind::Import { records: Some(records), .. } = &f.kind else { continue };
+            // What the linked design itself could not import is noted in its record, and reading
+            // the design again gives the same.
+            details.retain(|why| !records.warnings.iter().any(|w| w.ends_with(why.as_str())));
+            if details.is_empty() {
+                continue;
+            }
+            let name = &f.name;
+            let file = resolve(from, &link.path);
+            if !may_read(&file) {
+                warnings.push(format!("{name}: its saved bodies cannot be read, and its linked design is in another folder: Update Links reads it"));
+                continue;
+            }
+            let now = files.entry(file.clone()).or_insert_with(|| {
+                link_refused(from, &link.path)
+                    .and_then(|()| read_link(&file, from, false))
+                    .map(|bytes| FileDigests::of_with_whole(&bytes, false, true))
+                    .map_err(|e| e.to_string())
+            });
+            match now {
+                Ok(now) if link.file_sha256.as_deref().is_some_and(|kept| now.matches(kept)) => again.push((*comp, link.clone())),
+                Ok(_) => warnings.push(format!(
+                    "{name}: its saved bodies cannot be read, and its linked design may have changed since this design was saved: run Update Links to take its bodies as they are now"
+                )),
+                Err(e) => warnings.push(format!("{name}: its saved bodies cannot be read, nor its linked design: {e}")),
+            }
+        }
+    }
+    if again.is_empty() {
+        return warnings;
+    }
+    let features: Vec<u64> = again.iter().map(|(_, link)| link.feature).collect();
+    let comps: Vec<u64> = again.iter().map(|(comp, _)| *comp).collect();
+    let mut doc = (*s.doc).clone();
+    // Left out for the read, as in a file saved without linked bodies.
+    let mut stored = Vec::new();
+    for id in &features {
+        if let Some(f) = doc.feature_mut(*id)
+            && let FeatureKind::Import { step, records, .. } = &mut f.kind
+        {
+            stored.push((*id, std::mem::take(step), records.take()));
+        }
+    }
+    warnings.extend(read_bodies_of(&mut doc, from, s.validation(), which, &mut Vec::new(), again));
+    // One that could not be read keeps what the file has.
+    let failed: std::collections::HashSet<u64> =
+        comps.iter().filter_map(|comp| doc.links.get(comp).filter(|link| left_out(&doc, *comp, link)).map(|link| link.feature)).collect();
+    for (id, was_step, was_records) in stored.into_iter().filter(|(id, ..)| failed.contains(id)) {
+        if let Some(FeatureKind::Import { step, records, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) {
+            (*step, *records) = (was_step, was_records);
+        }
+    }
+    let read: Vec<u64> = features.into_iter().filter(|id| !failed.contains(id)).collect();
+    if read.is_empty() {
+        return warnings;
+    }
+    s.set_doc(doc);
+    s.refresh();
+    for id in read {
+        let name = s.doc.feature(id).map_or("", |f| f.name.as_str());
+        let why = refused.get(&id).map_or_else(String::new, |details| details.join("; "));
+        warnings.push(format!(
+            "{name}: its saved bodies cannot be read ({why}); they were read again from its linked design, which has not changed: save this design to keep them"
+        ));
+    }
+    warnings
+}
+
+/// Read the bodies of `links`, each a component of `doc` and its link whose bodies are
+/// [`left_out`], from their linked files ([`read_left_out_bodies`]).
+fn read_bodies_of(
+    doc: &mut Document,
+    from: Option<&str>,
+    validation: solidcraft_kernel::Validation,
+    which: LinkedRead,
+    repairs: &mut Vec<String>,
+    links: Vec<(u64, DesignLink)>,
+) -> Vec<String> {
     if links.is_empty() {
         return Vec::new();
     }
@@ -12478,6 +12589,8 @@ mod tests {
 
         std::fs::write(&native_sc, solidcraft_io::write_design_container(&doc_native).unwrap()).unwrap();
         std::fs::write(&plain_sc, solidcraft_io::write_design_container(&doc_plain).unwrap()).unwrap();
+        // With the linked design there, opening reads the body from it instead (#32312).
+        std::fs::remove_file(&part_file).unwrap();
 
         let mut opened_native = Session::default();
         run(&mut opened_native, "doc.open", json!({"path": &native_sc}));

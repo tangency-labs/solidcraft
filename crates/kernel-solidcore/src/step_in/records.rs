@@ -344,6 +344,55 @@ pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usiz
     Ok(imp)
 }
 
+/// The largest distance (mm) between an edge and its pcurve that [`covering_its_gaps`] covers: the
+/// rounding of approximated curves (gaps of 2e-6 and 3.3e-5 mm were reported), not another curve.
+const MAX_COVERED_GAP: f64 = 1e-3;
+
+/// The most gaps [`covering_its_gaps`] covers in one body: each is found by a check of the record.
+const MAX_COVERED_GAPS: usize = 64;
+/// The most an edge's tolerance is given over its body's: SMLib's check refuses a body with an edge
+/// past it (solidcore's `LARGE_SMALL_SIZE_RATIO`).
+const MAX_EDGE_TOLERANCE_RATIO: f64 = 1000.0;
+
+/// `brep` with the tolerance of every edge that states less than its geometry strays raised to
+/// cover it. SMLib's tolerance of an edge can understate how far its approximated pcurve lies off
+/// it. The body works all the same, but a record of it is refused when it is read from a file
+/// ([`checked_record_brep`]), and the body was lost on reopening the design. The geometry stays as
+/// it is, and so does the check: the record states the gap it has, by the margin a STEP import
+/// covers one with ([`solidcore_ops::pcurve::SURFACE_GAP_MARGIN`]), and an edge's ends cover the
+/// edge, as there. `None`: nothing to cover, or a record that disagrees by more than
+/// [`MAX_COVERED_GAP`], in more than [`MAX_COVERED_GAPS`] places, past what its body's tolerance
+/// allows ([`MAX_EDGE_TOLERANCE_RATIO`]) or in another way, which is kept as it is.
+fn covering_its_gaps(brep: &Brep) -> Option<Brep> {
+    use solidcore_ops::record_check::{Mismatch, Problem, Record, agreement};
+    use solidcore_record::brep::Loop;
+    let mut found = agreement(brep).err()?;
+    let mut covered = brep.clone();
+    for _ in 0..MAX_COVERED_GAPS {
+        let Mismatch { record: Record::Use { face, r#loop, position }, problem: Problem::Off { gap, .. } } = found else { return None };
+        // A gap that is not a number is not covered either.
+        if !(gap <= MAX_COVERED_GAP) {
+            return None;
+        }
+        let Loop::Edges { edges } = brep.faces.get(face as usize)?.loops.get(r#loop as usize)? else { return None };
+        let edge = covered.edges.get_mut(edges.get(position as usize)?.edge as usize)?;
+        edge.tolerance = edge.tolerance.max(solidcore_ops::pcurve::SURFACE_GAP_MARGIN * gap);
+        let (tolerance, ends) = (edge.tolerance, edge.vertices);
+        if tolerance > MAX_EDGE_TOLERANCE_RATIO * brep.tolerance {
+            return None;
+        }
+        for v in ends {
+            let vertex = covered.vertices.get_mut(v as usize)?;
+            vertex.tolerance = vertex.tolerance.max(tolerance);
+        }
+        match agreement(&covered) {
+            Ok(()) => return Some(covered),
+            Err(next) => found = next,
+        }
+    }
+    None
+}
+
 /// Build [`SharedRecords`] and its ready [`StepImport`] directly from SolidCraft's own evaluated
 /// B-rep bodies (e.g. a linked design), registering the import in the recent-reads cache so the
 /// timeline evaluates it without re-parsing or re-importing through SMLib.
@@ -368,6 +417,9 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         // One copy for the record, one for the body: two owners, and the body is checked only where
         // its own record was not ([`crate::Body::own_record_and_body`]).
         let (brep, imported) = entry.body.own_record_and_body()?;
+        // Both from the record the design keeps, so the body is the same once it is read back.
+        let covered = covering_its_gaps(&brep).and_then(|covered| Some((covered.clone(), Body::from_record(covered).ok()?)));
+        let (brep, imported) = covered.unwrap_or((brep, imported));
         let face_count = brep.faces.len();
         let face_origin: Vec<u64> = (0..face_count as u64).collect();
         let sheet = brep.regions.len() <= 1 || entry.body.is_surface();

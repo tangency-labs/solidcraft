@@ -2697,7 +2697,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Some(doc)),
     };
     let rebuild = leapt.is_some();
-    let opened = match (leapt, doc) {
+    let mut opened = match (leapt, doc) {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
@@ -2721,6 +2721,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
     }
     .located_with(Some(path), checked.chain.clone());
+    // Bodies of links whose saved record is refused, read from the linked designs instead.
+    let as_saved = opened.doc.clone();
+    linked.extend(super::component_link::read_refused_bodies_again(&mut opened, which));
+    let read_again = !std::sync::Arc::ptr_eq(&as_saved, &opened.doc);
+    drop(as_saved);
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -2729,7 +2734,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    // Nor is one of bodies the file does not hold.
+    let keep = kept.filter(|_| !rebuild && !read_again).and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).

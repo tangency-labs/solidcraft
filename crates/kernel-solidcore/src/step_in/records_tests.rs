@@ -725,6 +725,89 @@ fn native_records_from_bodies_round_trip_exactly_without_smlib() {
     assert!(imp_disagree_native.warnings.iter().any(|w| w.contains("geometry disagrees")));
 }
 
+/// A linked body whose edges state a smaller tolerance than their pcurves lie off them, as SMLib
+/// can report one, comes back when the design is read again. Its record states the gaps it has, on
+/// those edges and their ends only, and the geometry is the same. The check of a record from a file
+/// stays as it was: the record stored as the body has it is refused, and so is an edge that is
+/// really off.
+#[test]
+fn a_linked_body_whose_edges_understate_their_gaps_comes_back() {
+    use solidcore_ops::record_check::largest_gap;
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::{Curve2, Loop};
+    let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // The box, the pcurve of each edge of one face `off` in (u, v) away at its middle, or at its end.
+    let moved = |off: f64, at_end: bool| {
+        let mut record = bx.record().clone();
+        let Loop::Edges { edges } = &mut record.faces[0].loops[0] else { panic!("an edge loop") };
+        for u in edges.iter_mut() {
+            let [t0, t1] = record.edges[u.edge as usize].interval;
+            let at = |t| solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+            let (a, z) = (at(t0), at(t1));
+            let along = [z[0] - a[0], z[1] - a[1]];
+            let by = off / cad_geom::det::hypot(along[0], along[1]);
+            let away = |p: [f64; 2], by: f64| [p[0] - by * along[1], p[1] + by * along[0]];
+            let (knots, points) = if at_end {
+                (vec![t0, t0, t1, t1], vec![a, away(z, by)])
+            } else {
+                let middle = [0.5 * (a[0] + z[0]), 0.5 * (a[1] + z[1])];
+                (vec![t0, t0, t0, t1, t1, t1], vec![a, away(middle, 2.0 * by), z])
+            };
+            u.pcurve = Curve2::Spline { knots, points };
+        }
+        record
+    };
+    // The face is flat, so the gap in mm follows `off`.
+    let largest = |record: &Brep| largest_gap(record).unwrap().unwrap();
+    let off_by = |mm: f64, at_end: bool| moved(1e-3 * mm / largest(&moved(1e-3, at_end)).gap, at_end);
+    let linked = |record: &Brep| {
+        let body = crate::Body::from_record(record.clone()).unwrap();
+        let inputs = [super::NativeRecordBody { name: "Pin".into(), body: &body, issues: Vec::new() }];
+        super::records_from_bodies("Part", &inputs).unwrap()
+    };
+    let reopened = |records: &ImportRecords| records_import(&serde_json::from_str(&records_text(records).unwrap()).unwrap()).unwrap();
+
+    let tolerance = bx.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    // The two gaps reported, in tolerances: 2.03e-6 mm for 1e-6 mm, and 3.26e-5 mm for 2e-5 mm.
+    let cases = [(2.03, false, "pcurve middle lifts off its edge's curve"), (1.63, true, "pcurve end lifts off its edge's curve")];
+    for (times, at_end, what) in cases {
+        let record = off_by(times * tolerance, at_end);
+        let gap = largest(&record);
+        assert!(gap.gap > gap.tolerance, "{gap:?}");
+        assert_eq!(gap.what, what);
+        let (records, imp) = linked(&record);
+        let again = reopened(&records);
+        assert_eq!(again.bodies.len(), 1, "the body is lost: {:?}", again.warnings);
+        assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+        assert_eq!(again.bodies[0].body.record(), imp.bodies[0].body.record(), "the same body as before it was saved");
+        let mut stored = records.bodies[0].brep.clone().unwrap();
+        let Loop::Edges { edges } = &record.faces[0].loops[0] else { panic!("an edge loop") };
+        // Put the tolerances of those edges and their ends back: nothing else changed.
+        for u in edges {
+            let e = u.edge as usize;
+            let states = stored.edges[e].tolerance;
+            assert!((2.0 * gap.gap..=4.0 * gap.gap).contains(&states), "edge {e} states {states} mm for a gap of {} mm", gap.gap);
+            stored.edges[e].tolerance = record.edges[e].tolerance;
+            for v in record.edges[e].vertices {
+                stored.vertices[v as usize].tolerance = record.vertices[v as usize].tolerance;
+            }
+        }
+        assert_eq!(stored, record);
+
+        let mut as_it_is = (*records).clone();
+        as_it_is.bodies[0].brep = Some(record);
+        let refused = records_import(&as_it_is).unwrap();
+        assert!(refused.bodies.is_empty(), "a record from a file is held to its own tolerances");
+        assert!(refused.warnings.iter().any(|w| w.contains(what)), "{:?}", refused.warnings);
+    }
+
+    // Ten times past what is covered: kept as it is, and refused when it is read.
+    let off = off_by(10.0 * super::MAX_COVERED_GAP, false);
+    let (records, _) = linked(&off);
+    assert_eq!(records.bodies[0].brep.as_ref(), Some(&off));
+    assert!(reopened(&records).bodies.is_empty());
+}
+
 #[test]
 fn parallel_records_import_matches_serial_and_respects_cancellation() {
     use std::sync::Arc;
