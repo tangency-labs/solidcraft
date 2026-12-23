@@ -148,21 +148,21 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
     patch_edges_report(body, at, spec).map(|(b, _)| b)
 }
 
-/// [`patch_edges_with`] on a loop whose picks may lie on several surfaces (each surface of a ring
+/// [`patch_edges_report`] on a loop whose picks may lie on several surfaces (each surface of a ring
 /// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
 /// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
 /// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
-pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
     if spec.edges.is_empty()
         && let Some(owners) = loop_owners(bodies, at)
     {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
-        return patch_edges_with(&joined, at, spec);
+        return patch_edges_report(&joined, at, spec);
     }
-    patch_edges_with(first, at, spec)
+    patch_edges_report(first, at, spec)
 }
 
 /// How far from an edge of `body` a pick may lie and still be that edge's: the features before
@@ -279,9 +279,23 @@ fn general_fill(
     };
     let spec =
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    let mut fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let mut made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
+    if net_folds(&made)? {
+        // A G0 edge that curves otherwise than the face beside its neighbour in the loop leaves
+        // no G2 surface at their corner: ask G1 near such a corner only, and G2 elsewhere.
+        let highest = orders.iter().copied().map(continuity_order).max().unwrap_or(0);
+        if highest < 2 {
+            return Err(folded(highest));
+        }
+        fill = solidcraft_geom::fill_iso::iso_fill_at_edges(&edges, &mut across, &spec).map_err(|_| folded(highest))?;
+        made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+        refuse_flat_corners(&made)?;
+        if net_folds(&made)? {
+            return Err(folded(highest));
+        }
+    }
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
@@ -291,8 +305,31 @@ fn general_fill(
         normal_excess_deg: a.normal_excess.to_degrees(),
         jumps: a.jumps,
         point_gap: a.point_deviation,
+        tangent_corners: a.edge_corners,
     };
     Ok((made, report))
+}
+
+/// Whether a face of a general fill fails the kernel's test of a control net that doubles back on
+/// itself (`SmBSplineSurface Test #5`), which Stitch refuses the sheet for (#38006).
+fn net_folds(made: &Body) -> Result<bool> {
+    let faces: Vec<usize> = (0..made.face_count()).collect();
+    let report =
+        made.smlib()?.check_local(&faces, &[], solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("patch: SMLib's check", e))?;
+    Ok(report.text.lines().any(|line| line.contains("SmBSplineSurface::Test #5 ")))
+}
+
+/// The refusal of a general fill whose control net folds, the highest continuity asked of an edge
+/// `highest` (0 for G0).
+fn folded(highest: usize) -> KernelError {
+    let remedy = match highest {
+        0 => "fill the loop as two or more patches",
+        1 => "use position (G0) on the edges asked for tangency (G1)",
+        _ => "use tangency (G1) on the edges asked for curvature (G2) or higher",
+    };
+    KernelError::Invalid(format!(
+        "patch: with G{highest} continuity on these edges the surface folds back on itself (its control net doubles back), which the kernel's check (and so Stitch) refuses: {remedy}"
+    ))
 }
 
 /// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's
@@ -2281,11 +2318,11 @@ mod tests {
             assert!((area - 100.0).abs() < 1e-9, "the square's area: {area}");
         };
         let moved = [Vec3::new(5.0, 0.3, 5.0), Vec3::new(9.7, 5.0, 5.0), Vec3::new(5.0, 9.7, 5.0), Vec3::new(0.3, 5.0, 5.0)];
-        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap());
+        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap().0);
         // The same loop asked of the other wall first, and picked on the edges themselves.
-        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
+        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap().0);
         let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
-        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap().0);
         // Past the reach of both walls: no edge there.
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();

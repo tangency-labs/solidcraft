@@ -588,6 +588,104 @@ fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
     assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
 }
 
+/// The hole at the blended corner of the crowned plate (#38006): the plate's corner is rounded
+/// R40 about (−110, −110), crowned by the cubic (−150, 25), (−115, 30), (−102, 30), (−90, 30)
+/// in (x, z) swept along both sides. The loop: the round's arc at z = 25 from (−150, −110, 25)
+/// to (−110, −150, 25); up the side on the crown of y's side; the R20 arc at z = 30 from
+/// (−70, −90, 30) to (−90, −70, 30); down the side on the crown of x's side. Each slanted side is
+/// the crown's curve over a straight line of the plan, so it is the cubic itself in all three
+/// coordinates (y = −110 + ⅔·(x + 150)).
+fn crown_corner() -> Vec<IsoEdge> {
+    let side = [[-150.0, -110.0, 25.0], [-115.0, -260.0 / 3.0, 30.0], [-102.0, -78.0, 30.0], [-90.0, -70.0, 30.0]];
+    let cubic = |points: Vec<Vec3>| IsoEdge { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points, weights: None };
+    let turn = [std::f64::consts::PI, 1.5 * std::f64::consts::PI];
+    vec![
+        arc(frame(Vec3::new(-110.0, -110.0, 25.0), Vec3::X, Vec3::Y), 40.0, turn, false),
+        cubic(side.iter().map(|[x, y, z]| Vec3::new(*y, *x, *z)).collect()),
+        arc(frame(Vec3::new(-70.0, -70.0, 30.0), Vec3::X, Vec3::Y), 20.0, turn, true),
+        cubic(side.iter().rev().map(|[x, y, z]| Vec3::new(*x, *y, *z)).collect()),
+    ]
+}
+
+/// The faces round [`crown_corner`], met G2: the crown `z = f(x)` (or `f(y)`) beside the slanted
+/// sides, the flat top beside the R20 arc, and nothing (G0) at the R40 arc. On the cubic at `s`,
+/// with `r = 1 − s`: `x′ = 3(35r² + 26rs + 12s²)`, `z′ = 15r²`, `x″ = −6(22r + s)`,
+/// `z″ = −30r`, so `f′ = z′/x′` and `f″ = (z″x′ − x″z′)/x′³`; the graph's normal is
+/// `(−f′, 0, 1)/L`, `L = |(f′, 0, 1)|`, and its second form `f″/L · vₓ²`.
+fn crown_beside(edges: &[IsoEdge]) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
+    move |k, ts| {
+        ts.iter()
+            .map(|&t| {
+                if k == 0 {
+                    return Ok(None);
+                }
+                let p = eval_edge_h(&edges[k], t).unwrap().project().unwrap();
+                // The axis the crown varies along, and its slope and bend there.
+                let (axis, slope, bend) = if k == 2 {
+                    (Vec3::X, 0.0, 0.0)
+                } else {
+                    let s = if k == 1 { t } else { 1.0 - t };
+                    let r = 1.0 - s;
+                    let (dx, dz) = (3.0 * (35.0 * r * r + 26.0 * r * s + 12.0 * s * s), 15.0 * r * r);
+                    let (ddx, ddz) = (-6.0 * (22.0 * r + s), -30.0 * r);
+                    (if k == 1 { Vec3::Y } else { Vec3::X }, dz / dx, (ddz * dx - ddx * dz) / (dx * dx * dx))
+                };
+                let length = Vec3::new(slope, 0.0, 1.0).len();
+                let normal = (Vec3::Z - axis * slope) * (1.0 / length);
+                let cross = normal.cross(edges[k].tangent(t).unwrap()).normalized().unwrap();
+                let leave = if cross.dot(Vec3::new(-105.0, -105.0, p.z) - p) < 0.0 { cross * -1.0 } else { cross };
+                let (a, b) = (normal.cross(leave).dot(axis), leave.dot(axis));
+                let c = bend / length;
+                let mut forms = [[0.0; MAX_CONTINUITY + 1]; MAX_CONTINUITY - 1];
+                forms[0] = [c * a * a, 2.0 * c * a * b, c * b * b, 0.0, 0.0];
+                Ok(Some(Across { leave, normal, bend: None, jet: Some(crate::linkage::Jet { order: 2, forms }) }))
+            })
+            .collect()
+    }
+}
+
+/// Where the R40 arc leaves (−150, −110, 25) along −y it curves towards +x by 1/40, and the
+/// crown there has the normal `(−1, 0, 7)/√50` (slope 1/7) and no curvature along y: the arc's
+/// normal curvature `−1/(40·√50) = −0.0035` is not the face's 0, so no surface holding the arc is
+/// G2 to the crown there. At (−90, −70, 30) the crown is level and straight, and the level R20 arc
+/// lies on the flat top's plane curving within it: nothing is capped.
+#[test]
+fn a_g0_edge_that_curves_off_the_face_beside_caps_its_corner_at_g1() {
+    let edges = crown_corner();
+    let mut beside = crown_beside(&edges);
+    let angle = 0.05f64.to_radians();
+    let at = beside(3, &[1.0]).unwrap()[0].unwrap();
+    let (_, curvature) = edges[0].bending(edges[0].domain()[0]).unwrap();
+    let want = -1.0 / (40.0 * Vec3::new(1.0, 0.0, 7.0).len());
+    assert!((at.normal.dot(curvature) - want).abs() < 1e-12, "{}", at.normal.dot(curvature));
+    assert_eq!(edge_agreement(&at, &edges[0], edges[0].domain()[0], 100.0, angle), 1);
+    let at = beside(3, &[0.0]).unwrap()[0].unwrap();
+    assert_eq!(edge_agreement(&at, &edges[2], edges[2].domain()[1], 100.0, angle), usize::MAX);
+}
+
+/// Asked G2 up to the R40 arc's corners, the fit folded its control net along that arc and Stitch
+/// refused the patch (#38006). Asked G1 near those corners only, every row and column of the net
+/// goes on the way it was going: no leg turns back past a right angle.
+#[test]
+fn a_patch_capped_at_its_g0_edge_has_a_net_that_does_not_turn_back() {
+    let edges = crown_corner();
+    let fill = iso_fill_at_edges(&edges, &mut crown_beside(&edges), &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 1);
+    assert!(fill.achieved.normal_excess <= spec().angle_tol);
+    // The two corners of the R40 arc.
+    assert_eq!(fill.achieved.edge_corners, 2);
+    let surface = &fill.patches[0].surface;
+    let [nu, nv] = surface.count();
+    let at = |i: usize, j: usize| surface.point(i, j).project().unwrap();
+    let rows = (0..nv).map(|j| (0..nu).map(|i| at(i, j)).collect::<Vec<_>>());
+    let columns = (0..nu).map(|i| (0..nv).map(|j| at(i, j)).collect::<Vec<_>>());
+    for line in rows.chain(columns) {
+        for w in line.windows(3) {
+            assert!((w[1] - w[0]).dot(w[2] - w[1]) > 0.0, "the net turns back at {:?}", w[1]);
+        }
+    }
+}
+
 #[test]
 fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular() {
     let corners = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];

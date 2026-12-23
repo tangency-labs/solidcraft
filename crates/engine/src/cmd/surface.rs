@@ -4021,6 +4021,76 @@ mod tests {
         assert!((area(&s, "Wall") - 60.0).abs() < 60.0 * 1e-6, "{}", area(&s, "Wall"));
     }
 
+    /// A crowned plate's blended corner patched G2 on the crown and the flat top, then stitched
+    /// (#38006): a 60 mm crown over an R40 round, where the patch used to fold its control net and
+    /// Stitch refused it, and a 40 mm crown over an R20 round, which stitched before.
+    #[test]
+    fn a_curvature_patch_on_a_crowned_plates_blended_corner_stitches_into_the_plate() {
+        let wide = r#"[
+            ["solid.box", {"corner": [-150.0, -150.0, 0], "length": 150.0, "width": 150.0, "height": 30.0, "body_name": "Body1"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.spline.control_point", {"points": [[-90.0, 30.0], [-102.0, 30.0], [-115.0, 30.0], [-150.0, 25.0]]}],
+            ["sketch.line", {"points": [[-150.0, 25.0], [-150.0, 40.0], [-90.0, 40.0], [-90.0, 30.0]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch1", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 30.0], [-75.0, -150.0, 30.0]], "operation": "cut", "targets": ["Body1"]}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.line", {"points": [[-150.0, 18.0], [-90.0, 0], [-150.0, 0]], "closed": true}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch2", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 0], [-75.0, -150.0, 0]], "operation": "cut", "targets": ["Body1"]}],
+            ["solid.fillet", {"edges": [[-150.0, -150.0, 21.5]], "radius": "40.0", "tangent_chain": true, "overflow": "keep_edges"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 30.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}],
+            ["sketch.arc.three_point", {"start": [-90.0, -70.0], "through": [-84.14213562373095, -84.14213562373095], "end": [-70.0, -90.0]}],
+            ["sketch.line", {"points": [[-70.0, -90.0], [-110.0, -150.0]], "closed": false}],
+            ["sketch.line", {"points": [[-90.0, -70.0], [-150.0, -110.0]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.split_face", {"faces": [[-117.216, -20, 28.92], [-20, -117.216, 28.92], [-20, -20, 30.0]], "sketch": "Sketch3", "loops": true, "body": "Body1"}],
+            ["face.delete", {"faces": [[-117.216, -113.216, 28.92], [-113.216, -117.216, 28.92], [-85.0, -85.0, 30.0]], "heal": false, "body": "Body1"}],
+            ["solid.split_face", {"faces": [[-138.2842712474619, -138.2842712474619, 24.0]], "plane": {"origin": [0, 0, 25.0], "normal": [0, 0, 1]}, "body": "Body1"}],
+            ["face.delete", {"faces": [[-138.2842712474619, -138.2842712474619, 25.5]], "heal": false, "body": "Body1"}],
+            ["surface.patch", {"body": "Body1", "edges": [[-120.0632, -90.0421, 28.6621], [-84.1421, -84.1421, 30.0], [-90.0421, -120.0632, 28.6621], [-138.2843, -138.2843, 25.0]], "continuity": [{"edge": [-120.0632, -90.0421, 28.6621], "g": "g2"}, {"edge": [-84.1421, -84.1421, 30.0], "g": "g2"}, {"edge": [-90.0421, -120.0632, 28.6621], "g": "g2"}], "body_name": "Corner"}],
+            ["surface.stitch", {"bodies": ["Corner", "Body1"], "allow_open": true}]
+        ]"#;
+        let narrow = r#"[
+            ["solid.box", {"corner": [-150.0, -150.0, 0], "length": 150.0, "width": 150.0, "height": 30.0, "body_name": "Body1"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.spline.control_point", {"points": [[-110, 30], [-118, 30], [-127, 30], [-150, 25]]}],
+            ["sketch.line", {"points": [[-150, 25], [-150, 40], [-110, 40], [-110, 30]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch1", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 30.0], [-75.0, -150.0, 30.0]], "operation": "cut", "targets": ["Body1"]}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.line", {"points": [[-150, 18], [-110, 0], [-150, 0]], "closed": true}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch2", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 0], [-75.0, -150.0, 0]], "operation": "cut", "targets": ["Body1"]}],
+            ["solid.fillet", {"edges": [[-150, -150, 21.5]], "radius": "20.0", "tangent_chain": true, "overflow": "keep_edges"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 30.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}],
+            ["sketch.arc.three_point", {"start": [-110, -100], "through": [-107.0711, -107.0711], "end": [-100, -110]}],
+            ["sketch.line", {"points": [[-100, -110], [-130, -150]], "closed": false}],
+            ["sketch.line", {"points": [[-110, -100], [-150, -130]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.split_face", {"faces": [[-130, -20, 28.6888], [-20, -130, 28.6888], [-20, -20, 30]], "sketch": "Sketch3", "loops": true, "body": "Body1"}],
+            ["face.delete", {"faces": [[-130, -119.0, 28.6888], [-119.0, -130, 28.6888], [-108.5, -108.5, 30]], "heal": false, "body": "Body1"}],
+            ["solid.split_face", {"faces": [[-144.1421, -144.1421, 24]], "plane": {"origin": [0, 0, 25.0], "normal": [0, 0, 1]}, "body": "Body1"}],
+            ["face.delete", {"faces": [[-144.1421, -144.1421, 25.5]], "heal": false, "body": "Body1"}],
+            ["surface.patch", {"body": "Body1", "edges": [[-130, -115.0, 28.6888], [-107.0711, -107.0711, 30], [-115.0, -130, 28.6888], [-144.1421, -144.1421, 25]], "continuity": [{"edge": [-130, -115.0, 28.6888], "g": "g2"}, {"edge": [-107.0711, -107.0711, 30], "g": "g2"}, {"edge": [-115.0, -130, 28.6888], "g": "g2"}], "body_name": "Corner"}],
+            ["surface.stitch", {"bodies": ["Corner", "Body1"], "allow_open": true}]
+        ]"#;
+        // The wide one's patch is tangent only near its two G0 corners, and says so.
+        let said = "Curvature (G2) can't be met at 2 corners where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there.";
+        for (name, script, warned) in [("wide", wide, Some(said)), ("narrow", narrow, None)] {
+            let script: Value = serde_json::from_str(script).unwrap();
+            let mut s = Session::default();
+            for step in script.as_array().unwrap() {
+                let command = step[0].as_str().unwrap();
+                let reply = run(&mut s, command, step[1].clone());
+                if command == "surface.patch" {
+                    assert_eq!(reply["warning"].as_str(), warned, "{name}: {reply}");
+                }
+            }
+            let st = s.world_state().unwrap();
+            assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
+        }
+    }
+
     #[test]
     fn surface_extrude_profile_walls_stitch_into_the_solid() {
         let mut s = Session::default();

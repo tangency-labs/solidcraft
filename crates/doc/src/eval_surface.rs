@@ -159,7 +159,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // sews the ones they lie on to the named body for the fill.
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                    Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
+                    let (patch, report) = kernel::patch_edges_across(&bodies, &edges, &spec)?;
+                    say_tangent_corners(report.tangent_corners, warning);
+                    Ok(patch)
                 })?);
             }
             if made.is_empty() {
@@ -2705,6 +2707,20 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
         }
     }
     Ok(reached.iter().all(|r| *r))
+}
+
+/// Adds to `warning` that a patch is only tangent near `corners` of its corners where curvature
+/// was asked ([`kernel::PatchReport::tangent_corners`]): never silent.
+fn say_tangent_corners(corners: usize, warning: &mut Option<String>) {
+    if corners > 0 {
+        let plural = if corners == 1 { "corner" } else { "corners" };
+        append_warning(
+            warning,
+            format!(
+                "Curvature (G2) can't be met at {corners} {plural} where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there."
+            ),
+        );
+    }
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where
