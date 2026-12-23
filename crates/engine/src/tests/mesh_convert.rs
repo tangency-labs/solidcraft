@@ -2240,7 +2240,7 @@ fn two_cones_saved_as_spheres_by_0_63_0_are_rebuilt_as_cones() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mesh-convert-two-cones-0.63.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = 2817.746_754;
+    let saved = 2_817.746_754;
     let got = volume(&mut opened);
     assert!((got - saved).abs() < 1e-3, "shown as 0.63.0 saved it: {got}");
     let said = opened.settle_recheck(true);
