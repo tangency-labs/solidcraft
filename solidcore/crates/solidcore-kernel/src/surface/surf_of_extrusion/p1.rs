@@ -1829,8 +1829,17 @@ impl SurfOfExtrusion {
                     };
                 }
 
-                // CurrentHeight equals negative Line Param solution
-                let Some(&p) = params.first() else {
+                // CurrentHeight equals negative Line Param solution. Not upstream: of
+                // several solutions (a generator that passes the line more than once, as a
+                // helix swept along its own axis does once a turn), the first whose height
+                // lies on the surface's sweep: the point is on the surface there, and the
+                // first solution may be another pass of the generator, a whole sweep away.
+                let sweep = self.step_linear_param_extent().0;
+                let on_sweep = params
+                    .iter()
+                    .copied()
+                    .find(|&p| sweep.contains_value(-p, tol));
+                let Some(p) = on_sweep.or_else(|| params.first().copied()) else {
                     let mut failure = Failure::new(OP_DIRECTRIX, SurfaceFailure::DirectrixNotFound);
                     if let Some(e) = caught {
                         failure = failure.caused_by(e);

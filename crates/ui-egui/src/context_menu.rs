@@ -1289,7 +1289,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     if let Some(mark) = &app.menu.auto_mark {
         let label = if mark.line { tr!(app, "ui.drawing_auto_mark.hide_line") } else { tr!(app, "ui.drawing_auto_mark.hide_mark") };
         let at = json!({"view": encode(mark.view), "reference": crate::drawing_sheet_page::auto_marks::reference(mark)});
-        v.push(act(HIDE_AUTO_MARK, &label, "eye").with(at).key("Del"));
+        v.push(act(HIDE_AUTO_MARK, label, "eye").with(at).key("Del"));
         v.push(Item::sep());
     }
     // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
@@ -1320,7 +1320,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             }
             // The automatic centre marks and lines hidden from the view come back together.
             if drawing.view(*one).and_then(|view| view.centre_marks.as_ref()).is_some_and(|rule| !rule.exclude.is_empty()) {
-                v.push(act(SHOW_HIDDEN_AUTO_MARKS, &tr!(app, "ui.drawing_auto_mark.show_hidden"), "eye").with(json!({"view": encode(*one)})));
+                v.push(act(SHOW_HIDDEN_AUTO_MARKS, tr!(app, "ui.drawing_auto_mark.show_hidden"), "eye").with(json!({"view": encode(*one)})));
             }
             for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
                 let mut flyout = cmd(app, id, label);
