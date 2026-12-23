@@ -5609,6 +5609,15 @@ impl SolveApp {
     /// (`units` of an STL or OBJ file). The web file loader uses it for its own formats that have
     /// no staged open, and answers its request with the result.
     pub fn open_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>) -> Result<(), String> {
+        self.open_path_with_name(path, options, None)
+    }
+
+    /// Open a synchronous linked import as a clean copy, preserving edits in reused tabs.
+    pub fn open_linked_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>, name: String) -> Result<(), String> {
+        self.open_path_with_name(path, options, Some(name))
+    }
+
+    fn open_path_with_name(&mut self, path: &str, options: &serde_json::Map<String, Value>, linked_name: Option<String>) -> Result<(), String> {
         match documents::reuse_path(self, path) {
             Ok(true) => return Ok(()),
             Err(e) => {
@@ -5629,6 +5638,9 @@ impl SolveApp {
         if !self.docs.camera_recalled {
             self.cam.set_view(StandardView::Iso);
             self.fit_view();
+        }
+        if let Some(name) = linked_name {
+            file_load::adopt_linked_design(&mut self.session, name);
         }
         stand_up::offer(self, path, &[], Some(&r));
         // Print faces the open left out (#30189), before the notices that follow, which keep the

@@ -792,8 +792,10 @@ returns its current placement without moving it. Moving the last view out of a p
 window and sets `closed_source`. Closing a pop-out directly returns its live views to the main
 window. Window changes leave the design and its undo history untouched. A design can have eight
 pop-outs. Opening a ninth returns `too_many_windows`. Trying to move the last main-window view
-returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`. Invalid ids
-return `no_such_view` or `no_such_window`, and invalid geometry returns `bad_geometry`.
+returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`, and renaming it returns
+`cannot_rename_main_window`. The window options commands return `main_window_has_no_options` for window `0` and
+`no_pop_out_window` when no window is given and none has focus. Invalid ids
+return `no_such_view` or `no_such_window` (`window_not_found` for the options commands), and invalid geometry returns `bad_geometry`.
 A browser host returns `windows_unavailable` when asked to open a native window.
 A headless tab host reports its virtual windows with `display: null`.
 
@@ -1521,7 +1523,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `middle_double_click` (`home` (default), `fit`, `off`)
 - `msaa`
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
-- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
+- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `freecad`, `freecad-gesture`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)

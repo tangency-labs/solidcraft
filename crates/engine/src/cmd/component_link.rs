@@ -4749,6 +4749,12 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Parse a numeric `translate` placement (`[x, y, z]` or `{x, y, z}` in mm, finite and under 1e9
+/// in length), shared by `component.insert_design` and `file.insert_step`.
+pub(super) fn translation(v: &Value, cmd: &str) -> Result<cad_values::Vec3> {
+    move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))
+}
+
 /// Placement transform for `component.insert_design`: accepts `to_matrix` or `matrix` (row-major
 /// 3x4 or 4x4, with length expressions in the translation column), or `translate`, `axis`, `angle`,
 /// and `origin`.
@@ -4789,7 +4795,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
     let translate = match p.get("translate") {
         None => cad_values::Vec3::ZERO,
-        Some(v) => move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
+        Some(v) => translation(v, cmd)?,
     };
     let axis = super::component::move_vector(p, "axis", cad_values::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {

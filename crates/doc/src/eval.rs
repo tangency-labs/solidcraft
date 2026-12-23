@@ -4991,6 +4991,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // dogbone runs no blend, so the blend result version does not reach it.
         "dogbone-edge-pick-off-its-ends-32693".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Dogbone { .. }) {
+        // Saved dogbones predating #35551 skipped a corner a hair (up to 0.01°) more open than the
+        // largest angle; it is relieved now, so they rebuild once, on picked faces too.
+        "dogbone-angle-slack-35551".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);

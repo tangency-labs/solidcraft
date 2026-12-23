@@ -157,6 +157,10 @@ fn a_preview_cancelled_while_the_read_is_held_leaves_no_failure_in_the_shared_ca
     let _ = std::fs::remove_file(path);
 }
 
+/// The file-size limits are process-wide: tests that read or change them take turns.
+#[cfg(any(not(target_arch = "wasm32"), feature = "solidcore"))]
+pub(crate) static FILE_LIMITS_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "solidcore")]
 /// The largest files read (#4086). Over the default limits a STEP file, a design file and a glTF
 /// file (#17446) are refused before anything is read, saying how to raise the limit; with the
@@ -174,6 +178,7 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
             let _ = limits::set_preferred(FileLimits::DEFAULT);
         }
     }
+    let _turn = FILE_LIMITS_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _defaults = Defaults;
     let dir = std::env::temp_dir().join(format!("solidcraft-4086-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
