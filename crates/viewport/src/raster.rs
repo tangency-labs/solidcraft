@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::vec::Vec3Ops;
+use cad_geom::view_light::{light_turn, turned_over};
 use cad_values::Vec3;
 
 use crate::Camera;
@@ -91,8 +92,7 @@ impl Light {
     /// turns over as the view goes below level ([`light_turn`]), so an underside seen from below is
     /// lit as a top seen from above. The GPU's is `key_light` in viewport.wgsl.
     pub(crate) fn new(view_dir: Vec3, up: Vec3) -> Self {
-        let offset = Vec3::new(-0.3, 0.2, 0.6);
-        let offset = offset - up * (offset.dot(up) * (1.0 - light_turn(view_dir, up)));
+        let offset = turned_over(Vec3::new(-0.3, 0.2, 0.6), up, light_turn(view_dir, up, LIGHT_TURN));
         let key = (view_dir * 0.8 + offset).normalized().unwrap_or(view_dir);
         let half = (key + view_dir).normalized().unwrap_or(view_dir);
         Self { view_dir, key, half }
@@ -108,17 +108,9 @@ impl Light {
     }
 }
 
-/// The cosine of a view's angle below level from which the model is lit as its mirror image.
+/// How far below level a view has to be (the sine of its angle) to light the model as its mirror
+/// image ([`light_turn`]); the GPU's is `LIGHT_TURN` in viewport.wgsl.
 const LIGHT_TURN: f64 = 0.25;
-
-/// How the light's up stands for a view along `view_dir` (from the model toward the eye): 1 from
-/// above or level with the model, lit as always; -1 from further below than [`LIGHT_TURN`], lit as
-/// the mirror image of the model seen from above; smoothly in between, so orbiting below level
-/// never makes the light jump. The GPU's is `light_turn` in viewport.wgsl.
-fn light_turn(view_dir: Vec3, up: Vec3) -> f64 {
-    let t = (-view_dir.dot(up) / LIGHT_TURN).clamp(0.0, 1.0);
-    1.0 - 2.0 * t * t * (3.0 - 2.0 * t)
-}
 
 /// The CPU rasterizer's shading of colour `base` (linear 0..1) on a surface with normal `n` seen
 /// along `view_dir`: the light every picture without a GPU is lit by, in a world whose up is +Z.

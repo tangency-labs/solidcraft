@@ -1287,8 +1287,8 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     if (dot(front, front) < 1e-6) { front = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(up.x) > 0.9); }
     front = normalize(front);
     let side = cross(up, front);
-    // Seen from below, the studio's mirror image across the level plane: up and down swap, its
-    // sides stay where they are.
+    // Seen from below, the studio's mirror image across the level plane (up and down swap, its
+    // sides stay where they are), read as `studio_turned` says.
     let turn = light_turn(back);
     // Brushed metal reflects a streak across its grooves: Filament's bent normal for anisotropy
     // (getReflectedVector), along the grooves' cross direction.
@@ -1298,15 +1298,15 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let bent = normalize(mix(scratched, cross(streak, brush.across), BRUSH_ANISOTROPY * brush.strength));
     // Filament getSpecularDominantDirection, whose roughness is a (perceptual squared).
     let r = normalize(mix(reflect(-v, bent), n, a * a));
-    let rl = studio_dir(vec3<f32>(dot(r, side), dot(r, up) * turn, dot(r, front)));
-    let nl = studio_dir(vec3<f32>(dot(n, side), dot(n, up) * turn, dot(n, front)));
+    let rl = vec3<f32>(dot(r, side), dot(r, up), dot(r, front));
+    let nl = vec3<f32>(dot(n, side), dot(n, up), dot(n, front));
     // Khronos getIBLRadianceGGX: lod = perceptual roughness × (mips - 1).
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
+    let specular = studio_turned(studio_specular, rl, lod, turn) * specular_ao;
     let albedo = srgb_decode(base.rgb) * (1.0 + BRUSH_SHADE * brush.grain);
-    let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
+    let diffuse = studio_turned(studio_diffuse, nl, 0.0, turn) * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(0.04)));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
@@ -1324,7 +1324,7 @@ fn world_up() -> vec3<f32> {
 }
 
 /// How the light's up stands for a view looking along `-v`: 1 from above or level with the model,
-/// lit as always; -1 from further below than `LIGHT_TURN` (the cosine of the view's angle to
+/// lit as always; -1 from further below than `LIGHT_TURN` (the sine of the view's angle to
 /// level), where the model is lit as the mirror image of it seen from above, so an underside seen
 /// from below is lit as a top seen from above; smoothly in between, so orbiting below level never
 /// makes the light jump. `raster::Light` is the CPU's.
@@ -1332,15 +1332,22 @@ fn light_turn(v: vec3<f32>) -> f32 {
     return 1.0 - 2.0 * smoothstep(0.0, LIGHT_TURN, -dot(v, world_up()));
 }
 
-const LIGHT_TURN: f32 = 0.25;
+const LIGHT_TURN: f32 = 0.25;  // raster.rs LIGHT_TURN
 
-/// A studio direction whose up part `light_turn` scaled, as a direction again (straight ahead
-/// when nothing is left of it).
-fn studio_dir(d: vec3<f32>) -> vec3<f32> {
-    if (dot(d, d) < 1e-8) {
-        return vec3<f32>(0.0, 0.0, 1.0);
+/// The studio `t` read along the studio direction `d` (side, up, front) for a view whose light has
+/// turned by `turn` (`light_turn`): as it is at 1, its mirror image across the level plane at -1,
+/// and in between both readings mixed by how far the light has turned, so a face's light changes
+/// smoothly as the view goes below level (one reading outside that band).
+fn studio_turned(t: texture_2d<f32>, d: vec3<f32>, lod: f32, turn: f32) -> vec3<f32> {
+    let w = 0.5 + 0.5 * turn;
+    var c = vec3<f32>(0.0);
+    if (w > 0.0) {
+        c = c + textureSampleLevel(t, studio_s, studio_uv(d), lod).rgb * w;
     }
-    return normalize(d);
+    if (w < 1.0) {
+        c = c + textureSampleLevel(t, studio_s, studio_uv(vec3<f32>(d.x, -d.y, d.z)), lod).rgb * (1.0 - w);
+    }
+    return c;
 }
 
 /// The key light of a view looking along `-v`: 0.8 toward the eye plus (-0.3, 0.2, 0.6), whose
