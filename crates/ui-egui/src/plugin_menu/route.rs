@@ -12,16 +12,21 @@ use crate::viewport::{Hit, Proj};
 use cad_values::Vec3;
 use egui::Pos2;
 use solidcraft_engine::Sel;
-use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::doc::Document;
+use std::sync::Arc;
 
 /// How near the pointer a point of the route is taken (screen points), as a drawn 3D point is.
-const POINT_REACH: f32 = 8.0;
+const POINT_REACH: f64 = 8.0;
 
 /// A point of a route being dragged: its place in the field, and the route when it was taken.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct Drag {
     index: usize,
     start: Vec<Sel>,
+    /// The route as the drag last left it, and the design it was picked on: once either is another,
+    /// the picks are no longer the ones that were taken hold of, and the drag ends.
+    last: Vec<Sel>,
+    doc: Arc<Document>,
 }
 
 /// The field a route is being picked into, if the open picker is on one.
@@ -33,31 +38,28 @@ fn place(sel: &Sel) -> Option<Vec3> {
     if let Sel::Vertex { point, .. } = sel { Some(*point) } else { None }
 }
 
+/// How far `at` is from the pointer, in screen points.
+fn screen_gap(proj: &Proj, at: Vec3, pos: Pos2) -> Option<f64> {
+    let s = proj.to_screen(at)?;
+    Some(cad_geom::dimension::screen_distance([s.x.into(), s.y.into()], [pos.x.into(), pos.y.into()]))
+}
+
 /// The route's point under the pointer, the nearest one and the last of several in one place.
 fn point_under(input: &SelInput, proj: &Proj, pos: Pos2) -> Option<usize> {
     let near = |(i, sel): (usize, &Sel)| {
-        let gap = proj.to_screen(place(sel)?)?.distance(pos);
+        let gap = screen_gap(proj, place(sel)?, pos)?;
         (gap <= POINT_REACH).then_some((i, gap))
     };
     input.items.iter().enumerate().rev().filter_map(near).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
-/// `along` in whole steps of the grid, or `None` when that is no distance at all.
-pub(super) fn whole_steps(along: f64, step: f64) -> Option<f64> {
-    let steps = (along / step).round();
-    (steps.is_finite() && steps != 0.0).then_some(steps * step)
-}
-
 /// The point under the pointer on the X, Y or Z line through one of `anchors`, a whole number of
 /// grid steps from it: of the lines in reach, the one nearest the pointer.
 fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, anchors: &[Vec3]) -> Option<Vec3> {
-    let step = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
+    let step = crate::canvas::snap_step(proj.cam.half_height(), crate::canvas::grid_draw_context(app, proj));
     let on_axis = |anchor: &Vec3| {
         let (at, _) = crate::sketch3d::axis_point(app, proj, pos, *anchor)?;
-        let gap = proj.to_screen(at)?.distance(pos);
-        let along = at - *anchor;
-        let length = along.len();
-        Some((gap, *anchor + along * (whole_steps(length, step)? / length)))
+        Some((screen_gap(proj, at, pos)?, cad_geom::path_drag::whole_steps_from(*anchor, at, step)?))
     };
     anchors.iter().filter_map(on_axis).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at)
 }
@@ -89,44 +91,28 @@ pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) {
     if app.applying.is_some() {
         return;
     }
-    let held =
-        app.dialog.as_ref().and_then(input_of).and_then(|input| Some(Drag { index: point_under(input, proj, press)?, start: input.items.clone() }));
+    let held = app.dialog.as_ref().and_then(input_of).and_then(|input| {
+        let index = point_under(input, proj, press)?;
+        Some(Drag { index, start: input.items.clone(), last: input.items.clone(), doc: app.session.doc.clone() })
+    });
     app.plugin_menu.route_drag = held;
 }
 
-/// The route `start` with its point `index` moved to `to`. Its legs keep their directions: each
-/// next free point goes with the part of the move that is square to the leg before it, until
-/// nothing is left of the move or a point is on the model, which stays. So a corner pulled up
-/// lifts the whole run between two risers.
+/// The route `start` with its point `index` moved to `to`. Its legs keep their directions: the
+/// free points follow as [`cad_geom::path_drag::drag_point`] says, and a point on the model stays.
+/// So a corner pulled up lifts the whole run between two risers.
 pub(super) fn moved(start: &[Sel], index: usize, to: &Sel) -> Vec<Sel> {
     let mut route = start.to_vec();
-    let (Some(from), Some(target)) = (start.get(index).and_then(place), place(to)) else { return route };
-    let by = target - from;
-    // A loop's first and last items are one point: the walk below goes round through it.
+    // A loop's first and last items are one point.
     let closed = start.len() > 3 && start.first() == start.last();
     let count = if closed { start.len() - 1 } else { start.len() };
-    let index = index % count;
-    // The move the free point `b` takes from the move `by` of the point `a` before it.
-    let follows = |a: usize, b: usize, by: Vec3| {
-        let (p, q) = (place(start.get(a)?)?, place(start.get(b)?)?);
-        let free = matches!(start.get(b), Some(Sel::Vertex { body, .. }) if body.is_empty());
-        let leg = q - p;
-        let square = by - leg * (leg.dot(by) / leg.dot(leg));
-        // Not a number for two points in one place: no direction to keep.
-        (free && square.len() > 1e-9).then_some(square)
-    };
-    let next = |i: usize| if i + 1 < count { Some(i + 1) } else { closed.then_some(0) };
-    let previous = |i: usize| if i > 0 { Some(i - 1) } else { closed.then_some(count - 1) };
-    let mut gone = vec![false; count];
-    gone[index] = true;
-    for step in [&next as &dyn Fn(usize) -> Option<usize>, &previous] {
-        let (mut at, mut by) = (index, by);
-        while let Some((i, move_by)) = step(at).filter(|&i| !gone[i]).and_then(|i| Some((i, follows(at, i, by)?))) {
-            if let Some(Sel::Vertex { point, .. }) = route.get_mut(i) {
-                *point = *point + move_by;
-            }
-            gone[i] = true;
-            (at, by) = (i, move_by);
+    let index = if closed { index % count } else { index };
+    let points: Option<Vec<Vec3>> = start.iter().take(count).map(place).collect();
+    let (Some(points), Some(target)) = (points.filter(|points| index < points.len()), place(to)) else { return route };
+    let held: Vec<bool> = start.iter().take(count).map(|sel| !matches!(sel, Sel::Vertex { body, .. } if body.is_empty())).collect();
+    for (sel, at) in route.iter_mut().zip(cad_geom::path_drag::drag_point(&points, &held, closed, index, target)) {
+        if let Sel::Vertex { point, .. } = sel {
+            *point = at;
         }
     }
     route[index] = to.clone();
@@ -140,6 +126,11 @@ pub(super) fn moved(start: &[Sel], index: usize, to: &Sel) -> Vec<Sel> {
 /// where it was or from the points next to it in the route; with neither in reach it stays.
 pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let Some(drag) = app.plugin_menu.route_drag.clone() else { return };
+    let same = Arc::ptr_eq(&drag.doc, &app.session.doc) && app.dialog.as_ref().and_then(input_of).is_some_and(|input| input.items == drag.last);
+    if !same {
+        drag_end(app);
+        return;
+    }
     // The dialog's Undo keeps the route from before the press, as for a canvas handle.
     crate::tool_modifiers::set_manipulator_dragging(true);
     let Some(input) = app.dialog.as_ref().and_then(input_of) else { return };
@@ -158,6 +149,8 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
         && let Some(input) = picker.inputs.get_mut(picker.active)
     {
         input.items = moved(&drag.start, drag.index, &to);
+        let last = input.items.clone();
+        app.plugin_menu.route_drag = Some(Drag { last, ..drag });
     }
 }
 

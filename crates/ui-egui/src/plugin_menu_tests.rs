@@ -2681,9 +2681,6 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     let preview = fields_with_next_point(&fields, "route", &hover).unwrap();
     assert_eq!(params(&preview).unwrap()["route"].as_array().map(Vec::len), Some(2), "the point under the pointer completes the previewed route");
     assert!(matches!(&fields[0].1, Input::Selection(picks) if picks.len() == 1), "the field keeps what was clicked");
-    // A point in free space goes in whole grid steps from the route's last one, never onto it.
-    assert_eq!(route::whole_steps(503.0, 10.0), Some(500.0));
-    assert_eq!(route::whole_steps(4.0, 10.0), None);
     // A corner pulled up lifts the run up to the next riser: its legs keep their directions, and
     // the points on the model stay.
     let at = |body: &str, x: f64, y: f64, z: f64| Sel::Vertex { body: body.into(), point: cad_values::Vec3::new(x, y, z) };
@@ -3980,6 +3977,12 @@ fn on_screen(h: &mut Harness, at: cad_values::Vec3) -> (f64, f64) {
     (at[0].as_f64().unwrap(), at[1].as_f64().unwrap())
 }
 
+fn view_proj(app: &SolveApp) -> crate::viewport::Proj {
+    let rect = app.viewport.rect.unwrap();
+    let vp = app.cam.view_proj(f64::from(rect.width() / rect.height()), crate::viewport::scene_radius(app));
+    crate::viewport::Proj { cam: app.cam, vp, rect, bounds: None }
+}
+
 #[test]
 fn a_route_takes_free_points_along_an_axis_and_a_point_of_it_is_dragged() {
     use cad_values::Vec3;
@@ -4011,6 +4014,66 @@ fn a_route_takes_free_points_along_an_axis_and_a_point_of_it_is_dragged() {
     h.call("ui.key", json!({"key": "Z", "cmd": true}));
     h.settle();
     assert_eq!(route_points(&h), [corner, free], "undo takes back the drag");
+    // Ctrl+click takes a point out, and undo puts it back.
+    h.call("ui.click", json!({"x": from.0, "y": from.1, "ctrl": true}));
+    h.settle();
+    assert_eq!(route_points(&h), [corner], "the point is out");
+    h.call("ui.key", json!({"key": "Z", "cmd": true}));
+    h.settle();
+    assert_eq!(route_points(&h), [corner, free], "undo puts the point back");
+    // The design changes while a point is held: its picks are cleared, and the drag brings none back.
+    let proj = view_proj(&h.app);
+    let held = |at: (f64, f64)| egui::pos2(at.0 as f32, at.1 as f32);
+    route::drag_start(&mut h.app, &proj, held(from));
+    assert!(route::dragging(&h.app));
+    h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+    route::drag_to(&mut h.app, &proj, held(to));
+    assert!(!route::dragging(&h.app), "a drag begun on another design ends");
+    h.frames(2);
+    assert!(route_points(&h).is_empty(), "the old picks stay cleared");
+}
+
+#[test]
+fn a_free_point_steps_on_the_grid_of_the_preferences() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","properties":{
+        "route":{"type":"array","title":"Route","x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    open_dialog(&mut h);
+    h.step(&json!({"click":{"world":[20,20,0]}})).unwrap();
+    h.app.preferences.grid_match_design_unit = false;
+    h.app.preferences.grid_units = "in".into();
+    h.frames(2);
+    h.step(&json!({"click":{"world":[20,27,0]}})).unwrap();
+    h.frames(2);
+    let route = route_points(&h);
+    let [corner, free] = route[..] else { panic!("{route:?}") };
+    let proj = view_proj(&h.app);
+    let step = crate::canvas::snap_step(proj.cam.half_height(), crate::canvas::grid_draw_context(&h.app, &proj));
+    let steps = (free.y - corner.y) / step;
+    assert!(steps.round() >= 1.0 && (steps - steps.round()).abs() < 1e-6, "{free:?} is not on the {step} mm grid");
+    let decade = cad_geom::det::log10(step / 25.4);
+    assert!((decade - decade.round()).abs() < 1e-6, "{step} mm is a decimal part of an inch");
+}
+
+#[test]
+fn a_guarded_route_previews_with_the_pointer_point_before_it_can_run() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","required":["route"],"properties":{
+        "route":{"type":"array","title":"Route","minItems":2,"x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    open_form(&mut h.app, "inserts", "seats", &json!({"route":[{"type":"vertex","body":"","point":[0,0,0]}]})).unwrap();
+    checked_prefill(&h.app);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let next = ("route".to_owned(), Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) });
+    assert!(dialog.ready(&h.app).is_err(), "one point is too few to run");
+    let _ = dialog.ready_for_preview(&h.app, None, Some(&next));
+    let mut validation = dialog.preview_validation.lock().unwrap();
+    let running = validation.running.take().unwrap();
+    let errors = running.reply.recv().unwrap();
+    validation.cached = Some(CachedValidation { key: running.key.clone(), errors });
+    drop(validation);
+    let previewed = dialog.ready_for_preview(&h.app, None, Some(&next)).unwrap();
+    assert_eq!(previewed["route"].as_array().map(Vec::len), Some(2));
+    assert!(dialog.ready(&h.app).is_err(), "still one point");
 }
 
 #[test]

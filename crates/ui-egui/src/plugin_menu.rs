@@ -2878,12 +2878,14 @@ impl EntryDialog {
             Some(fields) => (fields, &self.preview_validation),
             None => (fields, &self.validation),
         };
-        if self.form_guard.is_some()
-            && let Some(error) = self.errors_for_fields(app, fields, validation).values().next()
-        {
-            return Err(error.clone());
-        }
         let routed = next.and_then(|(key, point)| fields_with_next_point(fields, key, point));
+        // A route still short of a point is checked with the one under the pointer.
+        if self.form_guard.is_some()
+            && let Some(error) = self.errors_for_fields(app, fields, validation).into_values().next()
+            && routed.as_deref().is_none_or(|routed| !self.errors_for_fields(app, routed, &self.preview_validation).is_empty())
+        {
+            return Err(error);
+        }
         let mut values = params(routed.as_deref().unwrap_or(fields)).map_err(|problem| match problem {
             Problem::Missing(label) => tr!("ui.plugin_dialog_missing", field = &label),
             Problem::Invalid(label) => tr!("ui.plugin_dialog_invalid", field = &label),
@@ -3580,7 +3582,8 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     {
         validation.running = None;
     }
-    if (!dialog.preview || dialog.font_preview.is_none() || dialog.session != app.session.uid)
+    let previews_a_choice = dialog.font_preview.is_some() || next_point(app, dialog).is_some();
+    if (!dialog.preview || !previews_a_choice || dialog.session != app.session.uid)
         && let Ok(mut validation) = dialog.preview_validation.lock()
     {
         validation.running = None;

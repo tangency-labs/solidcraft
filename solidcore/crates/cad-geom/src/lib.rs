@@ -58,6 +58,7 @@ pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod numbered;
 pub mod path;
+pub mod path_drag;
 pub mod placed_copy;
 pub mod placement3;
 pub mod planar;
