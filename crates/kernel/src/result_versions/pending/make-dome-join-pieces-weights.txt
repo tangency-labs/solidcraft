@@ -1,0 +1,1 @@
+make: dome smooth-run outline join preserves homogeneous weights across pieces with differing endpoint weights (#35633)
