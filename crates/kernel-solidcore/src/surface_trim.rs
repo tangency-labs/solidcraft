@@ -3719,7 +3719,7 @@ mod tests {
 
     /// The polyline (−5, `left`) (−5, 8) (5, 8) (5, `right`) swept z = 0…10: an arch of three flat
     /// faces, its two ends over y = 0.
-    fn arch(left: f64, right: f64) -> Body {
+    fn arch_to_floor(left: f64, right: f64) -> Body {
         let p = [Vec2::new(-5.0, left), Vec2::new(-5.0, 8.0), Vec2::new(5.0, 8.0), Vec2::new(5.0, right)];
         let chain = p.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
         extrude_sheet(&Plane::XY, &[chain], 0.0, 10.0).unwrap()
@@ -3736,7 +3736,7 @@ mod tests {
     /// left short and no note.
     #[test]
     fn an_arch_and_a_floor_short_at_both_ends_meet_at_both() {
-        let (a, b) = (arch(2.0, 2.0), spline_floor(-3.0, 3.0));
+        let (a, b) = (arch_to_floor(2.0, 2.0), spline_floor(-3.0, 3.0));
         let on = [Vec3::new(0.0, 8.0, 5.0), Vec3::new(0.0, 0.0, 5.0)];
         for (ta, tb) in met("arch", &a, &b, on, [260.0, 100.0]) {
             let sewn = stitch(&[&ta, &tb], 0.0).unwrap();
@@ -3753,7 +3753,7 @@ mod tests {
     /// not left free unsaid, in either order.
     #[test]
     fn a_side_left_short_is_named_in_the_note() {
-        let (a, b) = (arch(2.0, 1.0), spline_floor(-3.0, 8.0));
+        let (a, b) = (arch_to_floor(2.0, 1.0), spline_floor(-3.0, 8.0));
         let (ka, kb) = (TrimKeep::Side(Vec3::new(0.0, 8.0, 5.0)), TrimKeep::Side(Vec3::new(0.0, 0.0, 5.0)));
         let (tb, ta, swapped) = mutual_trim_noted(&b, &a, kb, ka, true).unwrap();
         let (sa, sb, note) = mutual_trim_noted(&a, &b, ka, kb, true).unwrap();
