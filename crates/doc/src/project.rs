@@ -2164,7 +2164,7 @@ pub fn unturned_planes(doc: &Document, sketch_id: Option<u64>) -> Option<String>
         .iter()
         .take(end)
         .filter_map(|f| match &f.kind {
-            crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::SurfaceExtrude { sketch, .. } => Some(*sketch),
+            crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::SurfaceExtrude { sketch, .. } => Some(sketch.0),
             _ => None,
         })
         .collect();
