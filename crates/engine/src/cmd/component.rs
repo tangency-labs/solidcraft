@@ -955,6 +955,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     s.pin_body_names();
     let imported = imported_body_owners(s);
     let made = s.made_bodies();
+    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -1044,12 +1045,13 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The configuration columns of the deleted bodies go too: a new body may take their names.
     let surviving: std::collections::BTreeSet<&str> =
         d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
-    let deleted: std::collections::BTreeSet<String> = feature_bodies
+    let gone_bodies: Vec<(u64, String)> = feature_bodies
         .into_iter()
         .filter(|(feature, _)| removed.deleted.contains(feature))
-        .flat_map(|(_, names)| names)
-        .filter(|name| !surviving.contains(name.as_str()))
+        .flat_map(|(feature, names)| names.into_iter().filter(|name| !name.is_empty()).map(move |name| (feature, name)))
+        .filter(|(_, name)| !surviving.contains(name.as_str()))
         .collect();
+    let deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
     d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     // Features elsewhere built on the component's sketches go with it.
@@ -1057,7 +1059,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let dead = made.into_iter().chain(body_owners.iter().map(|(name, feature, _)| (*feature, name.clone())));
     let dead = dead.filter(|(feature, _)| taken(feature)).map(|(_, name)| name);
     // With the names each gone feature saved for its bodies, a suppressed one's included.
-    let dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    let mut dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    dead.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);
@@ -1214,6 +1217,19 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         scratch.active_component = from;
         scratch.active_occurrence_path = None;
         let mut params = json!({"bodies": bodies, "copy": true});
+        // A body with an offset of its own (a STEP import's per-body placement) is shown through
+        // that offset: the copy is placed by it too, or it lands displaced by it (#34353). A Move
+        // run by a command gets no placements captured for it, so they are given here, as the
+        // command boundary gives them to a Move asked for directly.
+        let frames: Vec<Mat> = {
+            let state = scratch.model.state();
+            bodies
+                .iter()
+                .map(|name| state.body(name).and_then(|body| scratch.doc.model_body_offset(body)).copied().unwrap_or(solidcraft_doc::IDENTITY))
+                .collect()
+        };
+        let mut captured = json!({ "_copy_frames": frames });
+        let offset = frames.iter().any(|m| !solidcraft_doc::is_identity(m));
         // With the history rolled back the copies are named as they are made: renamed afterwards,
         // the later body of that name would be renamed too.
         if !later.is_empty() {
@@ -1225,7 +1241,11 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             }
             params["body_names"] = json!(names);
         }
-        let mut made = string_list(cmd, &scratch.execute("solid.move", &params)?, "created_bodies")?;
+        let moved = {
+            let _frames = crate::frames::copy_context("solid.move", offset.then_some(&mut captured));
+            scratch.execute("solid.move", &params)?
+        };
+        let mut made = string_list(cmd, &moved, "created_bodies")?;
         // Each copy is its body's name numbered as all copies are (`Cube (2)`, `Cube (2)(2)`): the
         // move names a copy of `Cube (2)` `Cube (2) (2)`.
         if made.len() == bodies.len() {
@@ -1317,6 +1337,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = super::component_link::kept_occurrence_refusal(s, src.id).or_else(|| super::component_link::kept_component_refusal(s, parent))
     {
         return Err(bad(cmd, why));
+    }
+    // A copy of a component holds what the component holds: not a place for it to go.
+    if s.doc.inside_component(parent, comp) {
+        let name = s.doc.components.iter().find(|c| c.id == comp).map_or("", |c| c.name.as_str());
+        return Err(bad(cmd, format!("can't place a copy of {name} inside itself or a component within it")));
     }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
