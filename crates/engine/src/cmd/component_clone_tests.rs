@@ -3038,8 +3038,7 @@ fn paste_new_of_many_features_keeps_a_fillet_on_the_last_ones() {
     near(volumes[0], 203_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 90.0);
     near(volumes[1], volumes[0]);
     let round = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).unwrap();
-    let cube =
-        s.doc.features.iter().filter(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).next_back().unwrap();
+    let cube = s.doc.features.iter().rfind(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
     assert_eq!((round.component, round.edge_names.clone()), (copied, vec![format!("F{0}:-x|F{0}:-y", cube.id)]));
 }
 
