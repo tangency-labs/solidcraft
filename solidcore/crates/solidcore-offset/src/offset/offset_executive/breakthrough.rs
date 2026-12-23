@@ -27,7 +27,6 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
-use crate::topology::brep::validation;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
@@ -836,13 +835,12 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// - every region is 0 or 1, no skin having moved over another;
 /// - the winding cannot be read (a face `sides`, from [`void_sides`], does not know);
 /// - a skin is turned inside out: a piece's bounds void on its inside now, or a hollow's material;
-/// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other;
-/// - the body fails the kernel's check as it is, with every skin.
+/// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other.
 ///
 /// # Errors
-/// Those of the face, face use and shell queries, of [`skins_meet`] and of the check.
+/// Those of the face, face use and shell queries, and of [`skins_meet`].
 pub(super) fn material_past_swallowed_skins(
-    kernel: &mut Kernel,
+    kernel: &Kernel,
     result: &mut Brep,
     sides: &BTreeMap<FaceId, VoidSide>,
 ) -> Result<Option<Vec<RegionId>>> {
@@ -879,12 +877,6 @@ pub(super) fn material_past_swallowed_skins(
         }
     }
     if skins_meet(kernel, result)? {
-        return Ok(None);
-    }
-    let mut whole = result.clone_standing_for_self()?;
-    crate::topology::brep::p5::set_alternating_void_flags(&mut whole)?;
-    let checked = ignored(validation::standing(kernel, &mut whole))?;
-    if checked.is_none_or(|found| !found.check.failure_classes().is_empty()) {
         return Ok(None);
     }
     Ok(Some(material(winding)))
