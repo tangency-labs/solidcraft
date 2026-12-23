@@ -157,6 +157,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::srf_adv::p1::{eval_pt_derivs_unbounded, UnboundedExtension};
 use crate::nurbs::srf_adv::p3::ExtendContinuity;
+use crate::surface::cone::Cone;
 use crate::surface::surf_of_revolution::SurfOfRevolution;
 use crate::surface::surface::p1::SurfaceBoxes;
 use crate::surface::surface::p2::{
@@ -3527,6 +3528,84 @@ const fn not_as_itself() -> SurfaceFailure {
     }
 }
 
+/// What [`extend_as_itself`] reads of a surface that continues as itself: its NURB, how it
+/// turns round its axis and how its generator continues.
+struct Turned<'a> {
+    net: &'a BSplineSurface,
+    turn: RotTurn,
+    generator: Generator,
+    origin: Point3,
+    /// Along the axis, of any length.
+    axis: Vec3,
+    /// A circle generator's arc, radians; unread for a line.
+    gen_angle: f64,
+}
+
+/// A B-spline or surface of extrusion that is exactly part of a circular cylinder (a
+/// circular arc swept along the axis, as a linear sweep of a sketch arc makes it) as what it
+/// is: the cylinder it continues as, on its own net, so its parameters stay the same inside
+/// its domain. `None` for any other surface, and for a whole turn, which needs no turning on.
+fn cylinder_strip<'a>(k: &Kernel, surface: &'a Surface) -> Result<Option<Turned<'a>>> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+    ) {
+        return Ok(None);
+    }
+    let net: &BSplineSurface = match ignored(surface.kind_with_nurb(k))? {
+        Some(SurfaceKind::BSpline(b)) => b,
+        Some(SurfaceKind::SurfOfExtrusion(e)) => e.base(),
+        _ => return Ok(None),
+    };
+    let Some(cone) = ignored(Cone::is_nurb_surface_cone(k, net, 1.0))?.flatten() else {
+        return Ok(None);
+    };
+    if !cone.is_cylinder() {
+        return Ok(None);
+    }
+    let rev = cone.rev();
+    let arc = (rev.end_angle_deg() - rev.start_angle_deg()) * (PI / 180.0);
+    if !gt(2.0 * PI - EFF_ZERO_SQRT, arc) {
+        return Ok(None);
+    }
+    let domain = net.natural_uv_domain();
+    // the arcs are the quadratic direction, the generator the linear one
+    let (rot, ivl) = if net.degree(SurfParamType::U) == 2 {
+        (0, domain.u_interval())
+    } else {
+        (1, domain.v_interval())
+    };
+    Ok(Some(Turned {
+        net,
+        turn: turn_of(rot, ivl, arc)?,
+        generator: Generator::Line,
+        origin: rev.position().origin(),
+        axis: rev.position().z_axis(),
+        gen_angle: 0.0,
+    }))
+}
+
+/// [`Turned`] of a surface [`extends_as_itself`] takes, or of a [`cylinder_strip`].
+fn turned_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<Turned<'a>> {
+    if let Some(strip) = cylinder_strip(k, surface)? {
+        return Ok(strip);
+    }
+    let (rev, generator) = revolution_of(k, surface)?;
+    let gen_angle = match generator {
+        // the fork's tangency-labs/smlib@43fd6b6: a revolved circle's arc is its generator's
+        Generator::Circle { angle, .. } => angle,
+        _ => rev.step_uv_domain().size().y * (PI / 180.0),
+    };
+    Ok(Turned {
+        net: rev.base(),
+        turn: rot_turn(rev)?,
+        generator,
+        origin: rev.position().origin(),
+        axis: rev.position().z_axis(),
+        gen_angle,
+    })
+}
+
 /// The surface of revolution of a cylinder, cone, sphere or torus (its NURB made), or of a
 /// surface of revolution whose generator is a circle ([`generator_is_circle`]), and how
 /// its generator continues.
@@ -3739,6 +3818,11 @@ fn rot_turn(rev: &SurfOfRevolution) -> Result<RotTurn> {
         (domain.u_interval(), 0)
     };
     let arc = (rev.end_angle_deg() - rev.start_angle_deg()) * (PI / 180.0);
+    turn_of(rot, ivl, arc)
+}
+
+/// [`rot_turn`] of an arc of `arc` radians whose direction `rot` has the parameters `ivl`.
+fn turn_of(rot: usize, ivl: Extent1d, arc: f64) -> Result<RotTurn> {
     let length = ivl.max() - ivl.min();
     if !gt(arc, 0.0) || !le(arc, 2.0 * PI) || !gt(length, 0.0) {
         return Err(SolidError::surface(
@@ -3949,11 +4033,16 @@ fn extend_as_itself(
     };
     let shape = || fail(SurfaceFailure::AsItselfNetUnexpected);
     let defect = |why: &'static str| fail(SurfaceFailure::Defect { why });
-    let (rev, generator) = revolution_of(k, surface)?;
+    let Turned {
+        net: b,
+        turn,
+        generator,
+        origin: o,
+        axis,
+        gen_angle,
+    } = turned_of(k, surface)?;
     let gen_circle = !matches!(generator, Generator::Line);
-    let turn = rot_turn(rev)?;
     let l_rot = turn.rot;
-    let b = rev.base();
 
     // The net as g[r][i]: r along the rotation, i along the generator.
     let net = b.control_point_net()?;
@@ -4023,18 +4112,9 @@ fn extend_as_itself(
         return Err(shape());
     }
 
-    let o = rev.position().origin();
-    let z = rev
-        .position()
-        .z_axis()
+    let z = axis
         .unitize()
         .map_err(|e| fail_from(SurfaceFailure::RevolutionAxisDegenerate, e))?;
-    let deg_to_rad = PI / 180.0;
-    // the fork's tangency-labs/smlib@43fd6b6: a revolved circle's arc is its generator's
-    let gen_angle = match generator {
-        Generator::Circle { angle, .. } => angle,
-        _ => rev.step_uv_domain().size().y * deg_to_rad,
-    };
     let (rot_lo, rot_hi, gen_lo, gen_hi) = if l_rot == 0 {
         (lo.x, hi.x, lo.y, hi.y)
     } else {
@@ -4313,8 +4393,9 @@ fn extend_as_itself(
 /// never less than the `current` extension's domain, so one point always gives one
 /// extension whatever was evaluated first. `Ok(None)` when `have` already contains `uv`.
 ///
-/// A surface that continues as itself ([`extends_as_itself`]; WR-633 and WR-650, the
-/// fork's tangency-labs/smlib@b298cc2): a cylinder's, cone's, sphere's or torus's extension reaches round its axis no further
+/// A surface that continues as itself ([`extends_as_itself`], or a [`cylinder_strip`]; WR-633
+/// and WR-650, the fork's tangency-labs/smlib@b298cc2): a cylinder's, cone's, sphere's or
+/// torus's extension reaches round its axis no further
 /// than closing the turn ([`RotTurn`]); once the extension reaches it, that direction is
 /// periodic and `uv` is wrapped to the closed turn, as a periodic surface's. Along a
 /// generator circle that meets the axis (a sphere's) it stops there, and `uv` is clamped
@@ -4336,7 +4417,9 @@ fn extend_from_base(
     // So does (the fork's tangency-labs/smlib@43fd6b6) a surface of revolution whose
     // generator is a circle (a round's cross section revolved, as SMLib's concave round of an
     // arc is): its generator carried on as its own circle.
-    let as_itself = extends_as_itself(k, base);
+    // Not upstream (#37305): an extruded circular arc, held as its B-spline, is a cylinder
+    // and continues as one too.
+    let as_itself = extends_as_itself(k, base) || cylinder_strip(k, base)?.is_some();
     // WR-650 (the fork's tangency-labs/smlib@b298cc2): round the axis such a surface is a
     // circle, and its extension reaches no further than closing the turn (half the gap past
     // either end, `sm_RotTurn`); from there on that direction is periodic, its parameters
@@ -4345,7 +4428,7 @@ fn extend_from_base(
     let mut turn = RotTurn::default();
     let mut can_close = false;
     if as_itself {
-        turn = rot_turn(revolution_of(k, base)?.0)?;
+        turn = turned_of(k, base)?.turn;
         let periodic_rot = if turn.rot == 0 {
             periodic[0]
         } else {
@@ -6494,6 +6577,43 @@ mod tests {
     fn issue_419_offset_extension_does_not_depend_on_evaluation_order() {
         let fixed = offset_extension_gap();
         assert!(fixed < 1e-9, "fixed copies disagree by {fixed}");
+    }
+
+    /// #37305: a linear sweep of a circular arc, held as its B-spline, is a cylinder of
+    /// radius 5 about Z, and its offset past the arc's ends stays on the circle. The sweep is
+    /// linear in `u` and runs counter-clockwise in `v`, so `S_u x S_v = Z x t` points to the
+    /// axis and an offset of -4 lies at radius 5 + 4 = 9, past the ends too (a G1 extension
+    /// leaves that circle). Half an arc past either end of 30..60 degrees is 15 and 75
+    /// degrees.
+    #[test]
+    fn offset_of_an_extruded_arc_extends_round_its_cylinder() {
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let k = Kernel::default();
+        let mut arc = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::default(),
+            5.0,
+            30.0,
+            60.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let base =
+            Surface::from(BSplineSurface::create_linear_sweep(&mut arc, Vec3::Z * 10.0).unwrap());
+        let d = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let u = 0.5 * (d.min().x + d.max().x);
+        let len = d.max().y - d.min().y;
+        let mut offset =
+            OffsetSurface::new(&k, -4.0, base, true, crate::geom::extent2d::SS_NONE).unwrap();
+        offset.set_allow_extension(true);
+        for v in [d.min().y - 0.5 * len, d.min().y, d.max().y + 0.5 * len] {
+            let p = offset
+                .evaluate_point_extending(&k, Point2::new(u, v))
+                .unwrap();
+            let radius = (p - Vec3::Z * p.z).length();
+            assert!((radius - 9.0).abs() < 1e-9, "radius {radius} at v {v}");
+            assert!((p.z - 5.0).abs() < 1e-9, "height {} at v {v}", p.z);
+        }
     }
 
     /// The farthest two copies of an offset (4) of `base` disagree at points 0.3 and 0.9

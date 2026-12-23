@@ -1,0 +1,1 @@
+blend: a round on an extruded circular arc follows the arc's cylinder past the arc's ends, not a tangent extension, so rounds meeting where the arc stops build (#37305)

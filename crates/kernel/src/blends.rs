@@ -226,6 +226,58 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
 mod tests {
     use super::*;
 
+    /// #37305: a hub of radius 60 through a bar whose crown is the radius 90 cylinder about the
+    /// X axis at z = -60, milled flat at z = 27. The bar extruded from its section (lines and two
+    /// crown arcs) is the same solid as a box cut to that cylinder, so the rounds where the hub
+    /// rises through it give the same volume. The flat meets the crown where each arc stops, and
+    /// the rounds on the two run on past that edge: the arc continues as its circle.
+    #[test]
+    fn rounds_build_where_an_extruded_crown_arc_meets_a_flat() {
+        use solidcraft_kernel_api::modelling::BoolOp;
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (hub_radius, w, crown, axis, flat, half) = (60.0_f64, 30.0_f64, 90.0_f64, -60.0_f64, 27.0_f64, 100.0_f64);
+        let height = |y: f64| axis + (crown * crown - y * y).sqrt();
+        // half the flat's width: where the crown's circle crosses z = 27
+        let f = (crown * crown - (flat - axis) * (flat - axis)).sqrt();
+        let a0 = cad_geom::det::atan2(height(w) - axis, w);
+        let a1 = cad_geom::det::atan2(flat - axis, f);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let arc = |start: f64| Seg2::Arc { center: Vec2::new(0.0, axis), radius: crown, start, sweep: a1 - a0 };
+        let segs = vec![
+            line((-w, 0.0), (w, 0.0)),
+            line((w, 0.0), (w, height(w))),
+            arc(a0),
+            line((f, flat), (-f, flat)),
+            arc(std::f64::consts::PI - a1),
+            line((-w, height(w)), (-w, 0.0)),
+        ];
+        let plane = Plane { origin: Vec3::new(-half, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let section = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let extruded = crate::extrude(&plane, &[section], 0.0, 2.0 * half).unwrap().remove(0);
+        let block = crate::box_solid(Vec3::new(-half, -w, 0.0), Vec3::new(half, w, flat)).unwrap();
+        let round = crate::cylinder(Vec3::new(-half - 10.0, 0.0, axis), Vec3::X, crown, 2.0 * half + 20.0).unwrap();
+        let milled = crate::boolean(&block, &round, BoolOp::Intersect).unwrap().unwrap();
+        // a point on each edge where the hub meets a wall, the crown or the flat
+        let mut edges = Vec::new();
+        let across = |y: f64| (hub_radius * hub_radius - y * y).sqrt();
+        let mid = 0.5 * (w + f);
+        for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            edges.push(Vec3::new(sx * across(w), sy * w, 0.5 * height(w)));
+            edges.push(Vec3::new(sx * across(mid), sy * mid, height(mid)));
+            edges.push(Vec3::new(sx * across(0.5 * f), sy * 0.5 * f, flat));
+        }
+        let hub = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, hub_radius, 50.0).unwrap();
+        let rounded = |bar: &Body| {
+            let part = crate::boolean(&hub, bar, BoolOp::Union).unwrap().unwrap();
+            let filleted = crate::fillet(&part, &edges, 3.0).unwrap();
+            (crate::measure::measure(&part).unwrap().volume, crate::measure::measure(&filleted).unwrap().volume)
+        };
+        let (sharp, got) = rounded(&extruded);
+        let (_, want) = rounded(&milled);
+        assert!(got > sharp, "the rounds are concave and add material: {got} after {sharp}");
+        assert!((got - want).abs() < 1e-6 * want, "extruded {got}, box and cylinder {want}");
+    }
+
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
     /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and
     /// what the kernel does not take, naming the kernel.

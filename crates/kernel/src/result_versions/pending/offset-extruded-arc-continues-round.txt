@@ -1,0 +1,1 @@
+offset: an offset reaching past the end of an extruded circular arc follows its cylinder, not a tangent extension (#37305)
