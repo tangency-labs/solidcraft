@@ -303,9 +303,11 @@ fn a_spline_stopping_just_short_of_the_edges_cuts_as_one_edge() {
 ///
 /// The first curve's end slows down: its last span runs x = 0, 39.945, 39.995 in control points,
 /// so carried on it turns back at x = 39.99506, before the edge. It is left as it is and continued
-/// by the line along its end, which makes one more edge: 12 + 2 + 2 = 16. With `u = 1 - t` the
-/// area under it is `15 · 39.995 - 5 · 39.945 - (5 / 3) · 0.05 = 400.11667`, and the line adds
-/// `0.005 · 15 = 0.075`.
+/// by the line along its end, which makes one more edge: 12 + 2 + 2 = 16. With `u = 1 - t` it lies
+/// `0.1 · u²` below y = 15 and `dx = 2 (39.945 · u + 0.05 · t) du`, so the area under it is
+/// `15 · 39.995 - 0.1 · (39.945 / 2 + 0.05 / 6) = 597.92692`, and the line adds `0.005 · 15 =
+/// 0.075`. It bends to a radius of 0.05 at its end, where it is slowest; a radius near the
+/// tolerance the kernel's check takes for a kink.
 ///
 /// The second ends in a span only 0.01 long, which can be carried on by its own length and no
 /// further: enough for the 0.005 to the edge. A line and that span cut: 12 + 2 + 2 = 16 again, with
@@ -322,14 +324,14 @@ fn a_short_end_is_lengthened_only_where_its_own_curve_reaches_the_edge() {
         let tool = curves3d_tool(&b, &[top], vec![wire], None).unwrap();
         split_faces_with_map(&b, &[top], &tool).unwrap()
     };
-    let (split, from) = cut(vec![span([[0.0, 5.0], [39.945, 15.0], [39.995, 15.0]])]);
+    let (split, from) = cut(vec![span([[0.0, 14.9], [39.945, 15.0], [39.995, 15.0]])]);
     assert_eq!((split.face_count(), split.edge_count()), (7, 16));
     let form = split.ops_body().unwrap();
     let least = (0..split.face_count())
         .filter(|f| from.get(*f) == Some(&top))
         .map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap())
         .fold(f64::INFINITY, f64::min);
-    assert!(rel(least, 400.191_67) < 1e-6, "{least}");
+    assert!(rel(least, 598.001_917) < 1e-6, "{least}");
 
     let to = Vec3::new(39.985, 14.999, 20.0);
     let line = PathSeg::Line { a: Vec3::new(0.0, 14.0, 20.0), b: to };
