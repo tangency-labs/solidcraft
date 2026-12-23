@@ -3698,9 +3698,12 @@ impl OffsetExecutive {
                 None,
             )?;
             if let Some(i) = self.local_faces.iter().position(|&f| f == gone) {
+                // the two lists run side by side: the same place goes from both
                 if i < self.local_surfaces.len() {
-                    self.local_faces.remove(i);
-                    self.local_surfaces.remove(i);
+                    let mut stays = (0usize..).map(|at| at != i);
+                    self.local_faces.retain(|_| stays.next().unwrap_or(true));
+                    let mut stays = (0usize..).map(|at| at != i);
+                    self.local_surfaces.retain(|_| stays.next().unwrap_or(true));
                 }
             }
         }
@@ -3754,7 +3757,9 @@ impl OffsetExecutive {
     /// `moved`'s edges there, `side` across the other and `gone` across `side`'s other edge.
     /// Both kept faces are planes (the surface kind: the one discarded is not measured
     /// against the one kept), on one plane and facing one way, share no edge at the
-    /// vertex, and have beyond their other edges there faces that stay where they are; and
+    /// vertex, and have beyond their other edges there one and the same face, which stays where
+    /// it is (the rim both end on: with two different faces there the vertex parts without a
+    /// join, and the two faces keep an edge between them); and
     /// `side`'s edge with `gone` runs from the vertex back behind `moved`, so the corner moved
     /// in slides along it.
     fn faces_parted_at(
@@ -3810,7 +3815,7 @@ impl OffsetExecutive {
             let (Some((_, x)), Some((_, y))) = (beyond(keep, moved), beyond(gone, side)) else {
                 continue;
             };
-            if adjacent || x == side || y == keep || !stays(x) || !stays(y) {
+            if adjacent || x != y || x == side || y == keep || !stays(x) {
                 continue;
             }
             let (s, t) = crate::topology::edge::start_end_vertices(original, along)?;
