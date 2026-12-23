@@ -4288,8 +4288,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.status,
                 self.error.comment.clone(),
             );
-            let Ok(mut site) = self.note_fit_on_its_faces(k, access, solver) else {
-                continue;
+            // a cancel ends the call; any other failure of the sizing leaves the build's own
+            // refusal (#36093 review)
+            let mut site = match self.note_fit_on_its_faces(k, access, solver) {
+                Ok(site) => site,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
             };
             if let Some(fit) = run.fit.filter(|_| run.into_material) {
                 self.note_open_fit(access, true, fit.size, fit.kind, solver)?;
