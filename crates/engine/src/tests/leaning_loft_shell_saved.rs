@@ -1,5 +1,5 @@
-//! A shell of a loft from a circle to a circle moved sideways, in a design saved by 0.69.0
-//! (#36906). The volumes are held against a closed form in solidcore-ops `shell_leaning_loft.rs`,
+//! A shell of a loft from a circle to a circle moved sideways, in designs saved by 0.69.0, which
+//! built it, and by 0.70.0, which refused it (#36906). The volumes are held against a closed form in solidcore-ops `shell_leaning_loft.rs`,
 //! which gives 6782.92897 and 5257.15245 mm³ for these two walls.
 
 use super::*;
@@ -28,4 +28,35 @@ fn a_leaning_loft_s_shell_saved_by_0_69_0_rebuilds() {
     run(&mut s, "parameters.change", json!({"name": "wall", "expression": "3 mm"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, 5257.152868987241);
+}
+
+/// The same loft in `leaning-loft-shell-refused-0.70.0.sc`: 0.70.0 hollowed it 3 mm thick,
+/// refused 4 mm, and saved it so (`solidcraft-cli run --save --allow-errors`), as the solid loft
+/// of `16 pi / 3 (20^2 + 20 * 16 + 16^2)` mm³. It opens as saved; the shell now builds, which is
+/// said, with the solid loft kept beside the timeline, and Undo shows the hollow one.
+#[test]
+fn a_leaning_loft_s_shell_refused_by_0_70_0_builds_when_opened_and_keeps_the_saved_loft() {
+    let error = |s: &Session| {
+        let id = s.doc.find_feature("Hollow").unwrap().id;
+        s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+    };
+    let solid = |s: &mut Session| {
+        let want = 16.0 * std::f64::consts::PI / 3.0 * (400.0 + 320.0 + 256.0);
+        let got = volume(s);
+        assert!(rel(got, want) < 1e-9, "{got} against {want}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-loft-shell-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused = error(&s);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("Bad CurveCusp")), "0.70.0 refused it: {refused:?}");
+    solid(&mut s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Cone came out differently"), "{said}");
+    assert!(s.doc.find_feature("Cone Saved Model").is_some(), "{said}");
+    assert_eq!(error(&s), None, "the shell builds now");
+    solid(&mut s);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error(&s), None);
+    holds(&mut s, 6782.929339170642);
 }
