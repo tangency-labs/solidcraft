@@ -635,14 +635,18 @@ pub fn page_heading(ui: &Ui, space: Rect, bottom: f32) {
     let t = Tokens::get();
     let top = ui.clip_rect().top().min(bottom - space.height()).max(space.top());
     let rect = Rect::from_min_size(egui::pos2(space.left(), top), space.size());
-    let response = ui.interact(rect, Id::unique(("prefs_search_page_heading", page)), Sense::click());
+    let font = crate::type_face::semibold(t.font_intro);
+    // Only the words are the link: the room beside them is not.
+    let width = ui.painter().layout_no_wrap(path.clone(), font.clone(), t.form_ink).size().x.min(rect.width());
+    let link = Rect::from_min_size(rect.min, vec2(width, rect.height()));
+    let response = ui.interact(link, Id::unique(("prefs_search_page_heading", page)), Sense::click());
     if top > space.top() {
         ui.painter().rect_filled(rect.expand2(vec2(t.space_8, 0.0)), 0.0, t.dialog_body);
         t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
     }
-    paint_heading(ui, rect, &path, &crate::type_face::semibold(t.font_intro), t.form_ink, false, &response);
+    paint_heading(ui, rect, &path, &font, t.form_ink, false, &response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &path));
-    solidcraft_ui_registry::publish_target(&format!("{prefix}:search:page:{page}"), rect);
+    solidcraft_ui_registry::publish_target(&format!("{prefix}:search:page:{page}"), link);
     if response.clicked() {
         open_heading(ui.ctx(), page, "");
     }

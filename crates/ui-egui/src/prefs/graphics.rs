@@ -83,12 +83,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:adaptive_mesh_detail", response.rect);
         });
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui_kit::text(ui, tr!(app, "ui.anti_aliasing"), ui_kit::Text::Heading("antialiasing"));
-                if msaa_restart_pending(app.msaa_at_setup, app.preferences.msaa, &app.msaa_supported) {
-                    ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
-                }
-                ui_kit::help_icon(ui, tr!(app, "settings.msaa_applies_on_restart"));
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui_kit::text(ui, tr!(app, "ui.anti_aliasing"), ui_kit::Text::Heading("antialiasing"));
+                    if msaa_restart_pending(app.msaa_at_setup, app.preferences.msaa, &app.msaa_supported) {
+                        ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
+                    }
+                    if !ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, tr!(app, "settings.msaa_applies_on_restart"));
+                    }
+                });
             });
             let figures: [fn(&egui::Painter, egui::Rect); 4] = [
                 |p, r| paint_graphics_figure(p, r, PreferenceFigure::Antialiasing(1)),
@@ -96,33 +100,35 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 |p, r| paint_graphics_figure(p, r, PreferenceFigure::Antialiasing(4)),
                 |p, r| paint_graphics_figure(p, r, PreferenceFigure::Antialiasing(8)),
             ];
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
-                for (m, figure) in MSAA.into_iter().zip(figures) {
-                    let enabled = app.msaa_supported.is_empty() || app.msaa_supported.contains(&m);
-                    let label = if m == 1 { tr!(app, "ui.colour_vision_off").to_owned() } else { format!("{m}×") };
-                    let response = ui_kit::picture_card(
-                        ui,
-                        &ui_kit::Card {
-                            label: &label,
-                            sub: Some(if enabled { "" } else { tr!(app, "prefs.not_on_gpu") }),
-                            selected: app.preferences.msaa == m,
-                            enabled,
-                            options: None,
-                            check: app.preferences.msaa == m,
-                            aspect: 120.0 / 64.0,
-                            figure: &figure,
-                        },
-                        (t.space_24 * 5.0 + t.space_10).min(ui.max_rect().width()),
-                    )
-                    .backing_on_hover_text(tr!(app, "settings.msaa_applies_on_restart"))
-                    .backing_on_disabled_hover_text(tr!(app, "settings.msaa_applies_on_restart"));
-                    crate::scenario::publish_target(&format!("prefs:msaa:{m}"), response.rect);
-                    crate::scenario::publish_target(&format!("prefs:option:{label}"), response.rect);
-                    if enabled && response.clicked() {
-                        app.preferences.msaa = m;
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
+                    for (m, figure) in MSAA.into_iter().zip(figures) {
+                        let enabled = app.msaa_supported.is_empty() || app.msaa_supported.contains(&m);
+                        let label = if m == 1 { tr!(app, "ui.colour_vision_off").to_owned() } else { format!("{m}×") };
+                        let response = ui_kit::picture_card(
+                            ui,
+                            &ui_kit::Card {
+                                label: &label,
+                                sub: Some(if enabled { "" } else { tr!(app, "prefs.not_on_gpu") }),
+                                selected: app.preferences.msaa == m,
+                                enabled,
+                                options: None,
+                                check: app.preferences.msaa == m,
+                                aspect: 120.0 / 64.0,
+                                figure: &figure,
+                            },
+                            (t.space_24 * 5.0 + t.space_10).min(ui.max_rect().width()),
+                        )
+                        .backing_on_hover_text(tr!(app, "settings.msaa_applies_on_restart"))
+                        .backing_on_disabled_hover_text(tr!(app, "settings.msaa_applies_on_restart"));
+                        crate::scenario::publish_target(&format!("prefs:msaa:{m}"), response.rect);
+                        crate::scenario::publish_target(&format!("prefs:option:{label}"), response.rect);
+                        if enabled && response.clicked() {
+                            app.preferences.msaa = m;
+                        }
                     }
-                }
+                });
             });
             if app.msaa_compatibility {
                 ui_kit::text(ui, tr!(app, "prefs.anti_aliasing_amd_dx12"), ui_kit::Text::Hint("msaa_compatibility"));
@@ -153,10 +159,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.add_enabled_ui(app.preferences.supersampling > 1.0, |ui| {
-                let response = setting::supersampling_adaptive(app, ui);
-                crate::scenario::publish_target("prefs:supersampling_adaptive", response.rect);
-                crate::scenario::publish_target("dialog:Only when the view is still", response.rect);
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.add_enabled_ui(app.preferences.supersampling > 1.0, |ui| {
+                    let response = setting::supersampling_adaptive(app, ui);
+                    crate::scenario::publish_target("prefs:supersampling_adaptive", response.rect);
+                    crate::scenario::publish_target("dialog:Only when the view is still", response.rect);
+                });
             });
             let response = setting::dark_parts_shading(app, ui).backing_on_hover_text(tr!(app, "prefs.dark_parts_shading_help"));
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
