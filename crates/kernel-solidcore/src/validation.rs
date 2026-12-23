@@ -532,7 +532,8 @@ pub(crate) fn grazing_cut_face(
         return None;
     }
     let names = test_names(detail)?;
-    if !matches!(names.as_slice(), [name] if matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
+    // The edge's trims on its two faces draw the same tip, so the check may refuse both.
+    if names.is_empty() || !names.iter().all(|name| matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
         return None;
     }
     let history = body.history()?;
@@ -1019,6 +1020,8 @@ pub(crate) struct Tried {
     pub(crate) cusps: Option<Heal>,
     /// The periodic-seam heal.
     pub(crate) seams: Option<Heal>,
+    /// The face-loop heal (`crate::tolerance_heal::heal_face_loops`).
+    pub(crate) loops: Option<Heal>,
     /// Repair Part's turn of a closed solid that faces inward (it was not turned).
     pub(crate) outward: bool,
 }

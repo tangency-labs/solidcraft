@@ -526,7 +526,15 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
         .into_iter()
         .map(|g| {
             g.into_iter()
-                .map(|f| RoundFeature { faces: f.faces, origin: f.origin, axis: f.axis, radius: f.radius, length: f.length, inward: f.inward })
+                .map(|f| RoundFeature {
+                    faces: f.faces,
+                    rims: f.rims,
+                    origin: f.origin,
+                    axis: f.axis,
+                    radius: f.radius,
+                    length: f.length,
+                    inward: f.inward,
+                })
                 .collect()
         })
         .collect())

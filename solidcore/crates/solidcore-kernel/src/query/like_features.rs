@@ -89,6 +89,10 @@ pub enum Rim {
 pub struct RoundFeature {
     /// Its faces, ascending.
     pub faces: Vec<usize>,
+    /// Its rims: the edges its walls use once (the circles at its two levels, as many pieces as
+    /// they are split into), as indices into the rims given, ascending. A seam, used twice by one
+    /// wall, and an edge between two of its walls, used once by each, are not rims.
+    pub rims: Vec<usize>,
     /// The axis point at its lower level (along `axis`).
     pub origin: Vec3,
     /// The unit axis.
@@ -263,6 +267,7 @@ fn round_feature(
         }
     }
     let mut levels: Vec<f64> = Vec::new();
+    let mut boundary: Vec<usize> = Vec::new();
     for (&e, _) in uses.iter().filter(|(_, n)| **n == 1) {
         let Rim::Circle {
             centre,
@@ -283,6 +288,7 @@ fn round_feature(
         if !levels.iter().any(|l| (l - t).abs() <= tol) {
             levels.push(t);
         }
+        boundary.push(e);
     }
     let [a, b] = levels.as_slice() else {
         return None;
@@ -296,6 +302,7 @@ fn round_feature(
     faces.dedup();
     Some(RoundFeature {
         faces,
+        rims: boundary,
         origin: w.origin + axis * lo,
         axis,
         radius: w.radius,
@@ -393,6 +400,8 @@ mod tests {
         assert_eq!(counts(&groups), vec![4, 1]);
         let first = &groups[0][0];
         assert_eq!(first.faces, vec![10, 11]);
+        // Its four half rims; the two seams, each used by both walls, are none.
+        assert_eq!(first.rims, vec![0, 1, 2, 3]);
         assert_eq!((first.radius, first.length, first.inward), (3.0, 8.0, true));
         assert_eq!(first.origin, v(0.0, 0.0, 0.0));
         assert_eq!(first.axis, v(0.0, 0.0, 1.0));
@@ -465,6 +474,9 @@ mod tests {
             (groups[0][0].faces.clone(), groups[0][0].length),
             (vec![0, 1], 10.0)
         );
+        // The circle between the bands is used by both and the seam twice by each: the rims are
+        // the two ends only.
+        assert_eq!(groups[0][0].rims, vec![0, 2]);
     }
 
     #[test]

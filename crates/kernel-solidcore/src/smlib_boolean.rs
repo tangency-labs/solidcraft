@@ -38,9 +38,21 @@ mod smlib {
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading, and where it split an edge at a corner exactly the tolerance off it, without
-    /// that split ([`solidcore_ops::session::settling_contacts`], #36480, #27209).
+    /// that split ([`solidcore_ops::session::settling_splits`], #36480, #27209).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
+        solidcore_ops::session::settling_splits(
+            || boolean_as_read(a, b, op),
+            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
+        )
+    }
+
+    /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
+    /// Split at a corner exactly the tolerance off an edge, a wall that thin can come off its
+    /// block as a solid of its own, two faces that meet all round: the full check accepts the
+    /// two together, and refuses that sheet once a design keeps each piece as a body.
+    fn whole(made: Option<&Body>, of: &Body) -> bool {
+        made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt or an
@@ -192,7 +204,11 @@ mod smlib {
     /// the result's history is over `bodies` in order. At least one body. Tried again as
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
-        solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)))
+        solidcore_ops::session::settling_splits(
+            || union_all_as_read(bodies),
+            |r| stands(r.as_ref().map(Some)),
+            |r| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first)),
+        )
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
