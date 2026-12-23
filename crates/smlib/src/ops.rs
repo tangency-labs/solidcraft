@@ -686,6 +686,17 @@ impl Brep {
         r
     }
 
+    /// [`Brep::fillet_variable_chains`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_variable_chains_edges(&self, chains: &[Vec<usize>], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains_edges(self.core(), chains, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| traced_edge_indices(edges)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, cut by
     /// a chamfer `distance` back along the face whose outward normal leans most along `first`,
     /// and by `second` on the other, with bevelled corners (setbacks measured at each edge's

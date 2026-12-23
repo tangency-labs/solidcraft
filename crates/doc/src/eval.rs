@@ -1679,7 +1679,8 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// ([`law_in_turns`]), or where one of those fails, all of them in one blend
 /// ([`law_in_one_blend`]). A blend that ends on another pick's edge, a rim's at the notch cut
 /// through it, can fail at the corner where a blend of both joins the two rounds, as a constant
-/// fillet does. When neither builds, the failure is the first one's.
+/// fillet does. When neither builds, the failure is the first one's, with its own code. Work that was
+/// stopped ([`surface::stopped`]) and a kernel panic, in either, are passed on as they are.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1696,13 +1697,28 @@ fn law_by_law(
         }
         Err(e) => e,
     };
-    let stopped = kernel::stop_token().is_some_and(|token| token.is_cancelled());
-    if stopped || edges.len() < 2 || matches!(failed, DocError::Kernel(kernel::KernelError::Internal(_))) {
+    let passed_on = |e: &DocError| surface::stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)));
+    if edges.len() < 2 || passed_on(&failed) {
         return Err(failed);
     }
+    // The code of the failure that stands, before the blend tried below fails with its own.
+    let code = match &failed {
+        DocError::Kernel(e) => kernel::failure::code_for(e),
+        _ => None,
+    };
     match law_in_one_blend(&input.body, edges, start, law, tangent_chain) {
         Ok(Some(made)) => Ok((made, input)),
-        _ => Err(failed),
+        Ok(None) => Err(failed),
+        Err(e) if passed_on(&e) => Err(e),
+        Err(_) => Err(match failed {
+            DocError::Kernel(e) => {
+                if code.is_none() {
+                    kernel::failure::clear();
+                }
+                DocError::Kernel(kernel::failure::with_code(e, code))
+            }
+            other => other,
+        }),
     }
 }
 

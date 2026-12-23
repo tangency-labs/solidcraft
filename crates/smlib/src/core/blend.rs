@@ -766,7 +766,25 @@ pub(crate) fn fillet_variable_chains(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    let ok = chains.iter().all(|points| Edges::Nearest { points, tolerance }.is_ok()) && !chains.is_empty();
+    let chains: Vec<_> = chains.iter().map(|points| Edges::Nearest { points, tolerance }).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+/// [`fillet_variable_chains`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn fillet_variable_chains_edges(
+    body: &Body,
+    chains: &[Vec<usize>],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    let chains: Vec<_> = chains.iter().map(|edges| Edges::Native(edges)).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+fn fillet_variable_chains_with(body: &Body, chains: Vec<Edges<'_>>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    let ok = !chains.is_empty() && chains.iter().all(|edges| edges.is_ok());
     if !ok || chains.len() > MAX_POINTS || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -775,8 +793,7 @@ pub(crate) fn fillet_variable_chains(
     }
     const CALL: &str = "smlib_fillet_variable_chains";
     let w = copy(CALL, body)?;
-    let picked =
-        chains.iter().map(|points| Ok(resolve_edges(CALL, &w, Edges::Nearest { points, tolerance })?.entities)).collect::<Result<Vec<_>>>()?;
+    let picked = chains.into_iter().map(|edges| Ok(resolve_edges(CALL, &w, edges)?.entities)).collect::<Result<Vec<_>>>()?;
     ops(CALL, &w, || solidcore_ops::fillet_variable_chains_from(&w, &picked, start, degree, knots, radii))?;
     Ok(w)
 }

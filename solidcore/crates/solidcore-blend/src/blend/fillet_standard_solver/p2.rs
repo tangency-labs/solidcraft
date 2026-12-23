@@ -2775,10 +2775,10 @@ impl VariableRadiusFs {
         // A foot on or past the curve's end moves along the tangent there (upstream's
         // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
         let drop_t = sol.start.param(0)?;
-        let mut fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
-        if let Some(other) = self.nearer_other_end(k, drop_t, pnt)? {
-            fillet_edge_t = other;
-        }
+        let (fillet_edge_t, seed_t) = match self.nearer_other_end(k, drop_t, pnt)? {
+            Some(other) => (other, other),
+            None => (law_station(k, &curve, drop_t, pnt)?, drop_t),
+        };
 
         let mut tsect = TsectPnt::new();
         if let Some(slot) = tsect.user_doubles.first_mut() {
@@ -2829,7 +2829,7 @@ impl VariableRadiusFs {
                 let (uv_curve, _) = edgeuse::uv_trim_curve(b, eu)?;
                 let uv_curve = uv_curve
                     .ok_or_else(|| SolidError::invalid_input(OP, "edge use without UV curve"))?;
-                s2d = uv_curve.evaluate_point(k, drop_t)?;
+                s2d = uv_curve.evaluate_point(k, seed_t)?;
                 let guess = Point2::new(s2d.x, s2d.y);
                 if let Some((sol_uv, dist)) =
                     offset_local_point_solve(k, surface2, &extended, pnt, guess)?
