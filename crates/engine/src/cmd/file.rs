@@ -6047,7 +6047,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6338,7 +6338,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6502,7 +6502,7 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6644,7 +6644,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }

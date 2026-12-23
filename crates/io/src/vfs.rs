@@ -56,13 +56,22 @@ mod imp {
     /// half way leaves the file that was there, not a cut-off copy of the new one. A destination
     /// that exists and is neither a regular file nor a folder (a pipe a reader waits on, a device)
     /// is written to as it is: a rename over it would report success and leave the reader nothing.
+    /// So is a file in a folder that lets no temporary file be made or renamed over it (a shared
+    /// folder where only that file is the user's): it can be written, so it is.
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
         check_write(path)?;
         touched();
         if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
             return std::fs::write(path, bytes);
         }
-        crate::safe_write::write_atomic(std::path::Path::new(path), bytes, false)
+        crate::safe_write::write_atomic(std::path::Path::new(path), bytes, false).or_else(|refused| {
+            if refused.kind() == ErrorKind::PermissionDenied && std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                // A file that can't be written in place either is told as the first refusal.
+                std::fs::write(path, bytes).map_err(|_| refused)
+            } else {
+                Err(refused)
+            }
+        })
     }
     pub fn len(path: &str) -> Result<u64> {
         check(path)?;
@@ -1647,6 +1656,34 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), OLD, "the failed write changed the file");
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["export.obj"], "a temporary file was left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file the user may write in a folder they may not add files to is written in place; one
+    /// they may not write is refused and left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_file_in_a_folder_that_takes_no_new_files_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-shared-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (open, closed) = (dir.join("mine.obj"), dir.join("theirs.obj"));
+        std::fs::write(&open, b"old").unwrap();
+        std::fs::write(&closed, b"old").unwrap();
+        mode(&open, 0o644);
+        mode(&closed, 0o444);
+        mode(&dir, 0o555);
+        let written = super::write(&open.to_string_lossy(), b"new content");
+        let refused = super::write(&closed.to_string_lossy(), b"new content");
+        mode(&dir, 0o755);
+        written.unwrap();
+        assert_eq!(std::fs::read(&open).unwrap(), b"new content");
+        // The superuser writes a read-only file too.
+        if let Err(e) = refused {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+            assert_eq!(std::fs::read(&closed).unwrap(), b"old");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
