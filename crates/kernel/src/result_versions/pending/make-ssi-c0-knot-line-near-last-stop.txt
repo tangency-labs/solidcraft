@@ -1,0 +1,1 @@
+make: a stop of the surface intersector on a C0 knot line within the tolerance of the last stop is passed over (#36654)
