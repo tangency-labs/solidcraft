@@ -370,7 +370,7 @@ fn above(
         let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
             continue;
         };
-        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP {
+        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP && walled_in(k, b, f)? {
             pockets.push((p + up * probe_step(below, zone), p + up * below + step));
         }
     }
@@ -511,6 +511,27 @@ const BELOW_SAMPLES: usize = 4;
 /// How far above the other face [`BandIsland::below`]'s first points lie, as a share of the way
 /// from it to the hole.
 const FOOT_STEP: f64 = 1e-3;
+
+/// Whether walls rise from every edge of `f`, as from a pocket's floor: not from the side of a boss
+/// sunk in a leaning wall, which may look the same way. An edge that cannot be read counts as none.
+///
+/// # Errors
+/// A failed read of the topology, and a cancellation.
+fn walled_in(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    let mut walls = false;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        // (a seam)
+        if edge::faces(b, e, None)?.iter().all(|&g| g == f) {
+            continue;
+        }
+        match is_concave_edge(k, b, e) {
+            Ok(true) => walls = true,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(walls)
+}
 
 /// How nearly along the normal of the face an island stands on a face of it looks to be a
 /// pocket's floor: the cosine of the angle between the two.

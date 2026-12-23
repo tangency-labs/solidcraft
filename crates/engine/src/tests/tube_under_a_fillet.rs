@@ -174,3 +174,26 @@ fn a_chamfer_0_69_0_built_over_a_hole_that_nicks_the_wall_rebuilds_unchanged() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!((volume(&mut s) - 24545.17288).abs() < 1e-4, "rebuilt: {}", volume(&mut s));
 }
+
+/// A bored boss half sunk in a wall that leans away: the slanted side of the bore that comes out of
+/// the wall looks up like a pocket's floor, and is not one. The chamfer is as on the part without
+/// the boss, and the boss with its open bore stands in it.
+#[test]
+fn a_chamfer_beside_a_bored_boss_sunk_in_a_leaning_wall_is_built() {
+    let boss = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"radius": 0.64, "height": 5.6, "base": [12, 1.286, -1], "axis": [0, 0, 1], "operation": "join"}));
+        run(s, "solid.cylinder", json!({"radius": 0.41, "height": 34.3, "base": [12, 1.286, -2.3], "axis": [0, 0, 1], "operation": "cut"}));
+    };
+    let chamfer = |s: &mut Session| {
+        run(s, "solid.chamfer", json!({"edges": [[3, 0, 0], [27, 0, 0]], "distance": 2.3}));
+    };
+    let (mut s, mut after) = (Session::default(), Session::default());
+    leaning(&mut s, 112.0);
+    leaning(&mut after, 112.0);
+    boss(&mut s);
+    chamfer(&mut s);
+    chamfer(&mut after);
+    boss(&mut after);
+    let (built, expected) = (volume(&mut s), volume(&mut after));
+    assert!((built - expected).abs() < 1e-4, "{built} against {expected}");
+}
