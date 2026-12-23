@@ -230,6 +230,32 @@ impl Lineage {
             .collect()
     }
 
+    /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
+    /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
+    /// history alone, through every stage: a pattern has one for each copy.
+    fn faces_held(&self, names: &std::collections::BTreeSet<String>, before: &crate::ModelState) -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        let mut open: Vec<(&Lineage, usize)> = (0..self.history.faces.len()).map(|face| (self, face)).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((lineage, face)) = open.pop() {
+            if !seen.insert((std::ptr::from_ref(lineage), face)) {
+                continue;
+            }
+            for origin in lineage.history.faces.get(face).map(|f| f.origins.as_slice()).unwrap_or_default() {
+                let FaceOrigin::Face { operand, face } = *origin else { continue };
+                match lineage.operands.get(operand).map(Arc::as_ref) {
+                    Some(Operand::Stage(stage)) => open.push((&stage.lineage, face)),
+                    Some(Operand::Body(name)) if names.contains(name) => {
+                        let named = before.body(name).map(crate::naming::face_names);
+                        found.extend(named.and_then(|n| n.get(face).map(|n| crate::naming::strip_piece(n).to_string())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     /// `tool`, a body the feature built whose faces have no role, with its faces and its edges: a
     /// cut by it reports where its edges went, and a lineage without them could not take that in,
     /// leaving the whole result to be named from geometry (a modelled Thread, #18460).
@@ -1729,12 +1755,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             ),
             (_, had) => had,
         };
-        let holds = |i: usize| {
-            let Some((b, had)) = bodies.get(i).zip(had.as_ref()) else { return false };
-            face_stems(b, origin).iter().any(|stem| had.contains(stem))
+        let own: Vec<std::collections::BTreeSet<String>> = match had.as_ref().filter(|_| whole.is_some()) {
+            Some(had) => keys.iter().filter_map(|(_, i)| bodies.get(*i)).map(|b| faces_of_body(b, had, &apart, origin)).collect(),
+            None => Vec::new(),
         };
-        let held = keys.iter().enumerate().filter(|(_, (_, i))| !joined || holds(*i)).map(|(at, _)| at).collect();
-        prepared.push(Prepared { members, had, keys, source, held, apart, joined, cuts });
+        let held = (0..keys.len()).filter(|at| !joined || own.get(*at).is_some_and(|faces| !faces.is_empty())).collect();
+        prepared.push(Prepared { members, had, keys, source, own, held, apart, joined, cuts });
     }
     // Which piece of each family takes the body's name: the largest when the cut first splits one
     // body, then the one the record names.
@@ -1767,14 +1793,10 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         }
         _ => false,
     };
-    for (Prepared { members, had, mut keys, source, joined, .. }, at) in prepared.into_iter().zip(chosen) {
-        if let Some(ahead) = at.and_then(|at| keys.get_mut(..=at)) {
+    for (Prepared { members, mut keys, source, own, joined, .. }, at) in prepared.into_iter().zip(chosen) {
+        if let Some((at, ahead)) = at.and_then(|at| keys.get_mut(..=at).map(|ahead| (at, ahead))) {
             ahead.rotate_right(1);
-            let key = if joined {
-                had.as_ref().and_then(|had| own_face(bodies, &keys, had, origin))
-            } else {
-                keys.first().and_then(|((_, made, _), _)| made.clone())
-            };
+            let key = if joined { own_face(&own, at) } else { keys.first().and_then(|((_, made, _), _)| made.clone()) };
             kept_by.extend(source.zip(key));
         }
         // A name moves with the feature it belongs to: in a cut's family the first name is the
@@ -1854,6 +1876,9 @@ struct Prepared {
     had: Option<std::collections::BTreeSet<String>>,
     keys: Vec<(PieceKey, usize)>,
     source: Option<u64>,
+    /// For a join with a record, what [`faces_of_body`] gives each piece, as `keys` lists them;
+    /// else empty.
+    own: Vec<std::collections::BTreeSet<String>>,
     /// The places in `keys` of the pieces that hold faces of the body, for a join; else all.
     held: Vec<usize>,
     /// The names of the bodies before the feature that are one body kept apart ([`kept_apart`]),
@@ -1907,28 +1932,28 @@ fn kept_apart(source: &crate::ModelBody, before: &crate::ModelState) -> std::col
     }
 }
 
-/// The names (without piece qualifiers) of the faces piece `b` holds.
-fn face_stems(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>) -> std::collections::BTreeSet<String> {
-    named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect()
+/// The names (without piece qualifiers) of the faces piece `b` holds of the body it was split from,
+/// as they were before the feature: `apart` names that body and those kept apart from it, `had`
+/// their faces. The names `b`'s faces have now do not tell: once the body a pattern copies is gone,
+/// they come from the display mesh, and with some counts all of them are named as a copy's
+/// (`F1:bottom@F7.7`). They are read only for a piece without a history.
+fn faces_of_body(
+    b: &crate::ModelBody,
+    had: &std::collections::BTreeSet<String>,
+    apart: &std::collections::BTreeSet<String>,
+    origin: &Arc<crate::naming::NamingOrigin>,
+) -> std::collections::BTreeSet<String> {
+    match b.lineage() {
+        Some(lineage) => lineage.faces_held(apart, &origin.before),
+        None => named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n)).filter(|n| had.contains(*n)).map(str::to_string).collect(),
+    }
 }
 
-/// What a join records of the first piece in `keys`: the least face name the body had that only
-/// this piece holds.
-fn own_face(
-    bodies: &[crate::ModelBody],
-    keys: &[(PieceKey, usize)],
-    had: &std::collections::BTreeSet<String>,
-    origin: &Arc<crate::naming::NamingOrigin>,
-) -> Option<String> {
-    let (first, others) = keys.split_first()?;
-    let mut own = face_stems(bodies.get(first.1)?, origin);
-    own.retain(|stem| had.contains(stem));
-    for (_, i) in others {
-        for stem in face_stems(bodies.get(*i)?, origin) {
-            own.remove(&stem);
-        }
-    }
-    own.into_iter().next()
+/// What a join records of the piece at place `at` of `own`: the least face name the body had that
+/// only this piece holds.
+fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<String> {
+    let others = |face: &String| own.iter().enumerate().any(|(k, faces)| k != at && faces.contains(face));
+    own.get(at)?.iter().find(|face| !others(face)).cloned()
 }
 
 /// The family and the place in its `keys` of the piece a cut's record `entry` names, `None` where it
@@ -1947,11 +1972,7 @@ fn recorded_piece(
         .filter_map(|(f, p)| {
             let at = if p.joined {
                 // A face name the body had, held by one piece only.
-                let mut with = p
-                    .held
-                    .iter()
-                    .copied()
-                    .filter(|at| p.keys.get(*at).and_then(|(_, i)| bodies.get(*i)).is_some_and(|b| face_stems(b, origin).contains(key)));
+                let mut with = p.own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
                 match (with.next(), with.next()) {
                     (Some(at), None) => Some(at),
                     _ => None,
