@@ -164,10 +164,6 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
-- `crates/eframe/src/web/app_runner.rs`: `AppRunner::new` waits, without blocking the page, for the
-  GPU to finish the pipelines the app made while it was created, before the first frame. Safari
-  compiles them in its GPU process, and the calls that set up the canvas wait for that process and
-  give up after 15 s.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The

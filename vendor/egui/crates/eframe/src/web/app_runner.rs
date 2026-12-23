@@ -191,18 +191,6 @@ impl AppRunner {
             .native_pixels_per_point = Some(super::native_pixels_per_point());
         runner.input.raw.system_theme = super::system_theme();
 
-        // SolidCraft: let the browser finish the pipelines the app just made before the first frame.
-        // Safari compiles them in order in its GPU process, and a call that waits for it there gives
-        // up after 15 s with nothing. Popping an error scope takes its turn in the same order and
-        // doesn't block. On WebGL it is ready at once.
-        #[cfg(feature = "wgpu_no_default_features")]
-        if let Some(render_state) = runner.frame.wgpu_render_state() {
-            let scope = render_state
-                .device
-                .push_error_scope(wgpu::ErrorFilter::Validation);
-            scope.pop().await;
-        }
-
         Ok(runner)
     }
 
