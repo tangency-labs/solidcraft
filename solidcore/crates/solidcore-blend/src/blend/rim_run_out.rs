@@ -216,7 +216,7 @@ pub fn plan_past_narrow_side(
         floor_out,
         kept_face,
     };
-    let (planned, contact) = match kind {
+    let (mut planned, contact) = match kind {
         RunOutKind::Round => {
             match round_past_side(&wedge, &plain, size, keep_edges, &ns, tolerance) {
                 Some(found) => found,
@@ -260,6 +260,9 @@ pub fn plan_past_narrow_side(
     if !clear {
         return Ok(None);
     }
+    // the bands are read as planes along a straight edge; nothing stands within the contact
+    // circle here (the room above is up to the kept face's nearest other edge)
+    planned.bands = [None; 2];
     Ok(Some(planned))
 }
 
@@ -449,11 +452,10 @@ fn chamfer_rolled_past(
         (t0[1] + q[1] + foot[1]) / 3.0,
     ];
     let face_mid = [(t0[0] + q[0]) * 0.5, (t0[1] + q[1]) * 0.5];
-    Some(RunOut {
-        section: RunOutSection::Quad(points),
-        inside: to3(inside),
-        face_point: to3(face_mid),
-        reach: d.max(ns.width),
-        ..*plain
-    })
+    let mut p = *plain;
+    p.section = RunOutSection::Quad(points);
+    p.inside = to3(inside);
+    p.face_point = to3(face_mid);
+    p.reach = d.max(ns.width);
+    Some(p)
 }

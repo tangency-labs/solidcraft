@@ -880,12 +880,32 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     legacy
 }
 
+/// Told to the upgrade steps, never saved: the build that saved the design patched 3D sketch loops exactly.
+pub(crate) const PATCH_LOOPS_EXACT: &str = "patch_loops_exact";
+/// Told by an upgrade step, never saved: see [`Document::faces_renumbered`].
+pub(crate) const FACES_RENUMBERED: &str = "faces_renumbered";
+
+/// Upgrade a design's JSON. Returns whether faces that something outside the timeline is on have other names now.
+fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<bool> {
+    // The nightly of 2026-12-22 saved exact patches, and lists this change, which came after them.
+    let exact = applied.is_some_and(|names| names.iter().any(|n| n == "corner-join-miter"));
+    if let Some(design) = v.as_object_mut() {
+        design.remove(FACES_RENUMBERED);
+        design.insert(PATCH_LOOPS_EXACT.into(), Value::Bool(exact));
+    }
+    DESIGN.upgrade(v, version, applied)?;
+    Ok(v.as_object_mut().is_some_and(|design| {
+        design.remove(PATCH_LOOPS_EXACT);
+        design.remove(FACES_RENUMBERED).is_some()
+    }))
+}
+
 /// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     take_drawings(&mut v, None)?;
-    DESIGN.upgrade(&mut v, version, applied)?;
+    upgrade(&mut v, version, applied)?;
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     check_typed_numbers(&d)
@@ -901,11 +921,12 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    DESIGN.upgrade(&mut v, version, applied)?;
+    let faces_renumbered = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
-    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    d.faces_renumbered = faces_renumbered;
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
@@ -1092,6 +1113,12 @@ fn finish_decode(
             for note in repair_spline_handles(sketch)? {
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
+        }
+        // A circular symmetry that is not the cage's own is turned off: the Form opens without it.
+        if let crate::FeatureKind::Form { definition, .. } = &mut feature.kind
+            && let Some(note) = definition.turn_off_mismatched_symmetry()
+        {
+            d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
     for feature in &d.features {
@@ -1861,6 +1888,22 @@ mod tests {
         assert_eq!(file["metadata"], metadata);
     }
 
+    /// A release moves the files in `pending/` to its own `v<N>/`. A merge can bring one back beside its moved copy,
+    /// and the step then runs twice, on designs that release saved too.
+    #[test]
+    fn no_pending_change_is_in_a_released_format_too() {
+        for (folder, formats) in [("format", &DESIGN.formats), ("drawing/format", &DRAWING.formats)] {
+            let twice: Vec<String> = formats
+                .folded
+                .iter()
+                .flat_map(|(version, parts)| parts.iter().map(move |part| (version, part.name)))
+                .filter(|(_, name)| formats.pending.iter().any(|part| part.name == *name))
+                .map(|(version, name)| format!("{folder}/pending/{name}.rs is in {folder}/v{version}/ too"))
+                .collect();
+            assert!(twice.is_empty(), "delete the pending copy, or name the file after its new change: {twice:?}");
+        }
+    }
+
     /// An experimental producer can use a number that a release later folds without its
     /// change. Its unknown concept is still a newer build's.
     #[test]
@@ -2180,6 +2223,7 @@ mod tests {
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -3029,6 +3073,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
@@ -3040,6 +3085,32 @@ mod tests {
         let opened = read(&d.to_json()).unwrap();
         assert_eq!(opened, d);
         assert!(opened.joint(joint_id).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    /// #33176: the column is saved as `{"suppress_occurrence": id}`, and the occurrences the active
+    /// row suppresses in `configs.suppressed_occurrences`, which is left out while there are none.
+    #[test]
+    fn configuration_occurrence_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        let mut d = Document::new("configured occurrence");
+        let part = d.add_component(Some("Part"), 0).unwrap();
+        let first = d.occurrence_of(part).unwrap().id;
+        let spare = d.add_occurrence(part, 0, crate::IDENTITY).unwrap();
+        d.configs.columns = vec![Column::SuppressOccurrence(spare)];
+        d.configs.rows = vec![
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "With the spare".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Without".into(), cells: vec!["true".into()] }),
+        ];
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(saved["configs"]["columns"], serde_json::json!([{"suppress_occurrence": spare}]));
+        assert!(saved["configs"].get("suppressed_occurrences").is_none(), "{}", saved["configs"]);
+        d.apply_configuration("Without").unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(saved["configs"]["suppressed_occurrences"], serde_json::json!([spare]));
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened.configs, d.configs);
+        assert_eq!(opened.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), [first]);
         assert!(opened.configuration_matches());
     }
 
@@ -3941,6 +4012,8 @@ mod tests {
                     "angle": 0, "opacity": 0.5, "flip": false, "visible": true}),
             ),
             ("point_clouds", json!({"id": 100, "name": "Scan", "origin": [0, 0, 0], "points": ""})),
+            ("notes", json!({"id": 100, "anchor": [0, 0, 0], "text": "Note"})),
+            ("bend_notes", json!({"id": 100, "face": {"body": "Sheet1", "origin_feature": 3, "name": "f3:bend1:in"}})),
             ("joints", json!({"id": 100, "name": "Joint", "kind": "rigid", "a": origin, "b": origin})),
             ("contact_sets", json!({"id": 100, "name": "Contact", "occurrences": []})),
             ("studies", json!({"id": 100, "name": "Study", "steps": 10, "keys": []})),
@@ -3950,7 +4023,7 @@ mod tests {
         for (field, item) in cases {
             let json = edited(&Document::new("Legacy IDs"), |v| {
                 v.as_object_mut().unwrap().remove("next_id");
-                if matches!(field, "browser_groups" | "timeline_groups" | "canvases" | "point_clouds") {
+                if matches!(field, "browser_groups" | "timeline_groups" | "canvases" | "point_clouds" | "notes" | "bend_notes") {
                     v[field] = json!([item]);
                 } else if field == "configs" {
                     v[field] = item;
@@ -3960,9 +4033,9 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
-            if matches!(field, "canvases" | "point_clouds") {
-                // A canvas's or point cloud's id saves as the number it loaded as (#1017), and a
-                // text id does not load.
+            if matches!(field, "canvases" | "point_clouds" | "notes" | "bend_notes") {
+                // A canvas's, point cloud's, note's or bend note's id saves as the number it
+                // loaded as (#1017), and a text id does not load.
                 let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
                 assert_eq!(saved[field][0]["id"], json!(100), "{field}");
                 let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
@@ -3973,6 +4046,8 @@ mod tests {
             back.timeline_groups.clear();
             back.canvases.clear();
             back.point_clouds.clear();
+            back.notes.clear();
+            back.bend_notes.clear();
             back.assembly = Default::default();
             back.configs = Default::default();
             let mut reopened = read(&back.to_json()).unwrap();
