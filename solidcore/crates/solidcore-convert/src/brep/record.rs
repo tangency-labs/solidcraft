@@ -29,15 +29,12 @@
 //!   pair of faces the kernel's radial order puts across one sector round it.
 //! - **Order:** faces, edges and vertices renumbered in the record's canonical walk, each edge's
 //!   uses from that walk (`upper = !forward`); [`Order`] names each record entity's kernel one.
-//! - **Offsets:** an implicit offset surface is written as its certified net, and a free edge
-//!   along a side of that net as the net's own boundary curve ([`net_side_edges`]).
 //! - **Tolerances:** each edge's and vertex's own (the largest of its own, the body's and its
 //!   faces'), the body's the least of them.
 
 use std::collections::HashMap;
 
 use solidcore::curve::from_parameters::{intersection_tolerance, record_of, record_trim};
-use solidcore::eval::pcurve::side_edge;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
@@ -219,7 +216,6 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
 
     // Faces: loops as the kernel keeps them, turned over where its normal is not the record's.
     let mut faces = Vec::new();
-    let mut on_offset = Vec::new();
     for (fi, fd) in bd.faces.iter().enumerate() {
         let f = *at(&face_ids, fi)?;
         let surface = b
@@ -241,7 +237,6 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         } else {
             tolerances.body
         };
-        on_offset.push(matches!(surface.kind(), SurfaceKind::OffsetSurface(_)));
         let surface = match surface.kind() {
             SurfaceKind::OffsetSurface(offset) => {
                 certified = certified_offset_surface(k, offset, tol)?.0;
@@ -562,15 +557,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         regions,
         radial,
     };
-    let (mut brep, order) = canonical(parts, bd.vertices.len(), &bd, &tolerances)?;
-    let offsets: Vec<usize> = order
-        .faces
-        .iter()
-        .enumerate()
-        .filter(|&(_, &f)| on_offset.get(f) == Some(&true))
-        .map(|(i, _)| i)
-        .collect();
-    net_side_edges(&mut brep, &offsets)?;
+    let (brep, order) = canonical(parts, bd.vertices.len(), &bd, &tolerances)?;
     let kernel = Order {
         faces: order
             .faces
@@ -590,54 +577,6 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         split_edges: order.split_edges,
     };
     Ok((brep, kernel))
-}
-
-/// Writes each free edge of `faces` (indices in the record) that runs along a side of its face's
-/// net as that side ([`side_edge`]): the net's own boundary curve, with a straight pcurve. The
-/// faces are those on an implicit offset, written as a certified net. There the kernel's edge is a
-/// fit to the offset, which can lie off the side by more than rounding, so the face would read as
-/// trimmed. An edge used twice keeps its curve, which lies on both uses.
-///
-/// # Errors
-///
-/// [`Unsupported::Invalid`] for a face, edge or vertex the record does not have, and for a net or
-/// curve deeper than the record takes.
-pub fn net_side_edges(record: &mut r::Brep, faces: &[usize]) -> R<()> {
-    for &f in faces {
-        let face = record
-            .faces
-            .get_mut(f)
-            .ok_or(Unsupported::Invalid("a face"))?;
-        let net = crate::surface(face.nurbs.as_ref().unwrap_or(&face.surface))?;
-        for l in &mut face.loops {
-            let r::Loop::Edges { edges } = l else {
-                continue;
-            };
-            for used in edges {
-                let edge = record
-                    .edges
-                    .get_mut(data_index(u64::from(used.edge))?)
-                    .ok_or(Unsupported::Invalid("an edge"))?;
-                if edge.uses.len() != 1 || !matches!(edge.curve, r::Curve::Spline { .. }) {
-                    continue;
-                }
-                let mut ends = [[0.0; 3]; 2];
-                let mut within = edge.tolerance;
-                for (end, &v) in ends.iter_mut().zip(&edge.vertices) {
-                    let vertex = at(&record.vertices, data_index(u64::from(v))?)?;
-                    *end = vertex.point;
-                    within = within.min(vertex.tolerance);
-                }
-                let pcurve = crate::curve2(&used.pcurve);
-                if let Some((curve, line)) = side_edge(&net, &pcurve, edge.interval, ends, within) {
-                    edge.curve = crate::record_curve(curve)?;
-                    edge.nurbs = None;
-                    used.pcurve = crate::record_curve2(line);
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The record's tolerances: the body's, and each data edge's and vertex's own.

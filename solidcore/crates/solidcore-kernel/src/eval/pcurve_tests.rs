@@ -6,6 +6,7 @@
 use super::super::{form, CurveEval, Frame, SurfaceEval};
 use super::*;
 use crate::math::det;
+use crate::surface::side::BoxSide;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 fn frame(origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]) -> Frame {
@@ -4329,46 +4330,33 @@ fn a_net_of_869_by_515_points_evaluates_and_takes_its_pcurves() {
     }
 }
 
-/// A ruled patch from a cubic at y = 0 to another at y = 4, u along the cubics: its side at
-/// v = 1 is the second cubic. A pcurve 2 x 10⁻⁸ inside that side, run from u = 1 to u = 0, is
-/// that side run backwards: on the edge's interval [2, 5] its points are the cubic's in reverse
-/// order. Its knots are the cubic's, 0 and 1, mapped to 2 and 5.
+/// A ruled patch from a cubic at y = 0 to another at y = 4, u along the cubics, so its side at
+/// v = 1 is the second cubic. Across that side the derivative is the difference of the two cubics'
+/// control points, the longest (0, 4, -2): sqrt(20) = 4.48 mm per unit of v. A pcurve 2 x 10⁻⁸
+/// inside the side lifts within 9 x 10⁻⁸ mm of it, so it runs along the side. On the same patch
+/// 1000 times as large it lifts up to 9 x 10⁻⁵ mm off, past 10⁻⁵ mm, and one 10⁻³ inside is a
+/// trim.
 #[test]
-fn a_pcurve_a_fit_off_a_side_gives_that_side() {
-    let top = [[0., 4., 0.], [1., 4., 2.], [2., 4., -1.], [3., 4., 0.]];
-    let low = [[0., 0., 0.], [1., 0., 1.], [2., 0., 1.], [3., 0., 0.]];
-    let surface = Surface::Spline {
-        u_knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
-        v_knots: vec![0., 0., 1., 1.],
-        points: low.iter().zip(top).map(|(&a, b)| vec![a, b]).collect(),
+fn a_pcurve_a_fit_off_a_side_runs_along_it() {
+    let patch = |size: f64| {
+        let top = [[0., 4., 0.], [1., 4., 2.], [2., 4., -1.], [3., 4., 0.]];
+        let low = [[0., 0., 0.], [1., 0., 1.], [2., 0., 1.], [3., 0., 0.]];
+        let scaled = |p: [f64; 3]| p.map(|x| x * size);
+        Surface::Spline {
+            u_knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: low
+                .into_iter()
+                .zip(top)
+                .map(|(a, b)| vec![scaled(a), scaled(b)])
+                .collect(),
+        }
     };
-    let near = 1.0 - 2e-8;
-    let pcurve = Curve2::Spline {
+    let inside = |by: f64| Curve2::Spline {
         knots: vec![2., 2., 2., 5., 5., 5.],
-        points: vec![[1.0, near], [0.5, 1.0], [0.0, near]],
+        points: vec![[1.0, 1.0 - by], [0.5, 1.0], [0.0, 1.0 - by]],
     };
-    let ends = [top[3], top[0]];
-    let (curve, line) = side_edge(&surface, &pcurve, [2., 5.], ends, 1e-6).unwrap();
-    let mut back = top.to_vec();
-    back.reverse();
-    assert_eq!(
-        curve,
-        Curve::Spline {
-            knots: vec![2., 2., 2., 2., 5., 5., 5., 5.],
-            points: back,
-        }
-    );
-    assert_eq!(
-        line,
-        Curve2::Spline {
-            knots: vec![2., 2., 5., 5.],
-            points: vec![[1., 1.], [0., 1.]],
-        }
-    );
-    // 10⁻³ off the side is a trim
-    let cut = Curve2::Spline {
-        knots: vec![2., 2., 5., 5.],
-        points: vec![[1.0, 0.999], [0.0, 0.999]],
-    };
-    assert_eq!(side_edge(&surface, &cut, [2., 5.], ends, 1e-6), None);
+    assert_eq!(near_side(&patch(1.0), &inside(2e-8)), Some(BoxSide::VMax));
+    assert_eq!(near_side(&patch(1000.0), &inside(2e-8)), None);
+    assert_eq!(near_side(&patch(1.0), &inside(1e-3)), None);
 }

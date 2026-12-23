@@ -985,4 +985,4 @@ pub fn recognised(
 }
 
 mod record;
-pub use record::{net_side_edges, to_record};
+pub use record::to_record;
