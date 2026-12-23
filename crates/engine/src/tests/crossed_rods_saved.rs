@@ -1,7 +1,7 @@
 //! Two rods whose axes cross at 20 degrees, a hair into each other, joined.
 //!
-//! One rod has radius `R` = 5 and length 200, the other radius `r` = 2 and length 300: `pi 25 200
-//! + pi 4 300`, 19477.874, less what the two share. Take `x` along the axes' common
+//! One rod has radius `R` = 5 and length 200, the other radius `r` = 2 and length 300, together
+//! `pi 25 200 + pi 4 300`, 19477.874, less what the two share. Take `x` along the axes' common
 //! perpendicular, where the walls run `δ` into each other, so the shared part is `δ` thick. A cut
 //! across it at `x` meets each rod in a strip, of half widths `a` and `b` with `a^2 <= 2 R t` and
 //! `b^2 <= 2 r (δ - t)`, `t` the depth inside the first wall. The strips cross at the axes' angle
