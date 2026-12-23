@@ -606,6 +606,61 @@ fn end_faces(b: &Brep, blend: FaceId, rails: &[EdgeId]) -> Result<BTreeSet<FaceI
     Ok(ends)
 }
 
+/// Not in the fork (tangency-labs/solidcraft#37278): [`identify_fillet`], asked again of a face it
+/// finds no fillet with the face's surface trimmed to the face. It looks for the two contact lines
+/// at the ends of the surface, and a round's surface can run on past them: a sheet metal bend's
+/// cylinder does where the bend was cut from a longer one. Such a round was no blend to the move,
+/// which left it where it was and a step beside it. The trimmed surface is the same one over less
+/// of its domain; it stays only where the face is then a fillet.
+///
+/// A piece of a split cylinder or cone, trimmed to itself, also ends at two tangent edges, but the
+/// face past them is another piece of its own surface ([`on_target`]): it rolls on nothing there
+/// and is no fillet.
+///
+/// # Errors
+///
+/// Those of [`identify_fillet`]; a cancellation of the trim.
+fn identify_round(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    options: &IdentifyFilletOptions,
+) -> Result<crate::blend::identify_fillet::FilletIdentification> {
+    let whole = identify_fillet(k, b, f, options)?;
+    let own = match crate::topology::face::p2::surface(b, f)? {
+        Some(s) if !whole.is_fillet && !matches!(s.kind(), SurfaceKind::Plane(_)) => {
+            [s.clone_for_evaluation()?]
+        }
+        _ => return Ok(whole),
+    };
+    let trimmed = b.with_rollback(
+        |b| {
+            let naming = b.naming();
+            let recorded = b.geometry_owner_keys().clone();
+            let keys = |e: EntityRef| {
+                crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+            };
+            crate::topology::face::p1::shrink_geometry(k, b, f, &keys)?;
+            let mut id = identify_fillet(k, b, f, options)?;
+            for &e in id.rail_edges_min.iter().chain(&id.rail_edges_max) {
+                if let Some(beside) = face_across(b, e, f)? {
+                    if on_target(k, b, beside, &own, options.tol_3d)? {
+                        id.is_fillet = false;
+                        break;
+                    }
+                }
+            }
+            Ok(id)
+        },
+        |r| r.as_ref().is_ok_and(|id| id.is_fillet),
+    );
+    match trimmed {
+        Ok(id) if id.is_fillet => Ok(id),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(whole),
+    }
+}
+
 /// Whether a move was refused because the outlines of the faces it makes cross
 /// ([`OffsetFailure::LoopsCross`]), by the refusal itself or by what caused it.
 fn outlines_cross(refused: &SolidError) -> bool {
@@ -750,7 +805,7 @@ impl OffsetFacesExecutive {
                     continue;
                 }
 
-                let id = identify_fillet(
+                let id = identify_round(
                     k,
                     b,
                     blend,
@@ -5151,7 +5206,7 @@ impl OffsetFacesExecutive {
                 if moved.contains(&across) || blends.iter().any(|x| x.blend == Some(across)) {
                     continue;
                 }
-                let id = identify_fillet(
+                let id = identify_round(
                     k,
                     b,
                     across,
@@ -5324,7 +5379,7 @@ impl OffsetFacesExecutive {
         f: FaceId,
         tol: f64,
     ) -> Result<Option<(Followed, bool)>> {
-        let read = identify_fillet(
+        let read = identify_round(
             k,
             b,
             f,
