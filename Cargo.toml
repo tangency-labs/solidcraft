@@ -75,7 +75,11 @@ solidcraft-design-preview = { path = "crates/design-preview" }
 # A PNG or JPEG file's header and EXIF orientation, read the same way by doc and render (#19106)
 solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
-solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
+# Without its defaults, `plugins` included: a crate that only runs commands (engine-cam,
+# engine-app, a headless program built on them) compiles no WebAssembly runtime (wasmtime,
+# cranelift, #34335). The crates that load plugins (ui-egui, mcp, the solidcraft and
+# solidcraft-cli apps) ask for `plugins` on their own line.
+solidcraft-engine = { path = "crates/engine", default-features = false }
 solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
 solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
