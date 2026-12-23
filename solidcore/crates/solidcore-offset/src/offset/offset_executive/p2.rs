@@ -101,6 +101,7 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
+use crate::query::trim_onto_domain::trim_onto_domain;
 
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
@@ -214,23 +215,22 @@ fn thread_cylinder_extension_trims(
 }
 
 /// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
-/// no more than its coordinates' rounding: each control point of a trim that lies outside is, on
-/// the surface, within [`ROUNDING_ULPS`] of the face's largest coordinate of the nearest point of
-/// the domain. `false` for a trim that is no polynomial B-spline, and where no trim passes a side
+/// no more than its coordinates' rounding: put back on the domain they are proved to move, over
+/// their whole length, by at most [`ROUNDING_ULPS`] of the largest coordinate at the domain's
+/// corners, the smaller of two opposite ones ([`trim_onto_domain`]). `false` where that is not proved, and where no trim passes a side
 /// across which the net of `own`, the face's surface before it was extended, is curved.
 ///
 /// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
 /// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
 /// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
 /// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
-/// applications ask (solidcraft#32235). The distance is taken at the points themselves, as one
-/// rounding is many more parameters beside a ball's pole than away from it. Across a side where the
-/// net is of degree 1 (a plane's, a cylinder's ends) the extension is the same line made longer,
-/// with no such strip, and the face stays on it.
+/// applications ask (solidcraft#32235). Across a side where the net is of degree 1 (a plane's, a
+/// cylinder's ends) the extension is the same line made longer, with no such strip, and the face
+/// stays on it.
 ///
 /// # Errors
 ///
-/// Those of the face's trims, its surface and its evaluation.
+/// Those of the face's trims, its surface and its net.
 fn passes_by_rounding(
     k: &Kernel,
     b: &Brep,
@@ -238,51 +238,29 @@ fn passes_by_rounding(
     own: &crate::surface::surface::Surface,
     original: &Extent2d,
 ) -> Result<bool> {
-    use crate::math::Point2;
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
-    let curved = [
-        own.degree_with_nurb(k, SurfParamType::U)? > 1,
-        own.degree_with_nurb(k, SurfParamType::V)? > 1,
-    ];
-    let mut on_a_curved_side = false;
     let surface = present(
         b.face(face)?.surface.as_ref(),
         OP_EXTENDED,
         OFFSET_FACE_NO_SURFACE,
     )?;
-    let (u, v) = (original.u_interval(), original.v_interval());
+    let (lo, hi) = (
+        surface.evaluate_point(k, original.min())?,
+        surface.evaluate_point(k, original.max())?,
+    );
+    let size = |p: crate::math::Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let allowed = ROUNDING_ULPS * f64::EPSILON * size(lo).min(size(hi));
+    let mut past = [false; 2];
     for (_, trim) in face_trims(b, face, |_| true)? {
-        let Some(base) = trim.b_spline_base() else {
-            return Ok(false);
-        };
-        let (points, weights) = base.control_polygon()?;
-        if !weights.is_empty() {
-            return Ok(false);
-        }
-        for point in points {
-            if !point.x.is_finite() || !point.y.is_finite() {
-                return Ok(false);
+        match trim_onto_domain(k, surface, &trim, original)? {
+            Some(onto) if onto.shift <= allowed => {
+                past = [past[0] || onto.past[0], past[1] || onto.past[1]];
             }
-            let (past, side) = (
-                Point2::new(point.x, point.y),
-                Point2::new(u.clamp_value(point.x), v.clamp_value(point.y)),
-            );
-            if past == side {
-                continue;
-            }
-            on_a_curved_side |= (curved[0] && past.x != side.x) || (curved[1] && past.y != side.y);
-            let (p, q) = (
-                surface.evaluate_point(k, side)?,
-                surface.evaluate_point(k, past)?,
-            );
-            let largest = p.x.abs().max(p.y.abs()).max(p.z.abs());
-            let gap = (q - p).length();
-            if gap.is_nan() || gap > ROUNDING_ULPS * f64::EPSILON * largest {
-                return Ok(false);
-            }
+            _ => return Ok(false),
         }
     }
-    Ok(on_a_curved_side)
+    Ok((past[0] && own.degree_with_nurb(k, SurfParamType::U)? > 1)
+        || (past[1] && own.degree_with_nurb(k, SurfParamType::V)? > 1))
 }
 
 /// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
