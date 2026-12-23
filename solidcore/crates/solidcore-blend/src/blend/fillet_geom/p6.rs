@@ -122,6 +122,7 @@
 //! - **Iteration.** No recursion; `JoinTwoFilletVertsByCurves` removes a side edge use
 //!   per step, so it runs at most once per side edge use.
 
+use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::p3::ErrorInfo;
@@ -169,7 +170,7 @@ use crate::topology::topology_traverser::{collect_faces, Entity, FaceTraversalMa
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
 
 use super::p1::{
-    classify_face_point, interpolate_endpts_and_tangents, is_order_correct, set_rail_curve,
+    classify_face_point_in, interpolate_endpts_and_tangents, is_order_correct, set_rail_curve,
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType,
     FilletGeomId, FilletGeomType, FilletSolverId, FilletVertexType,
 };
@@ -546,6 +547,63 @@ fn uv_tol_towards(
     }
 }
 
+/// Whether `uv_a` and `uv_b` both lie on the same open degenerate boundary iso-curve of `surface`
+/// (such as the collapsed pole of a ball triangle patch, where every parameter along that side
+/// evaluates to one 3D point, excluding closed/periodic poles whose opposite seam ends must stay
+/// distinct).
+fn same_degenerate_boundary(
+    k: &Kernel,
+    surface: &Surface,
+    uv_a: Point2,
+    uv_b: Point2,
+) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let (lo, hi) = (domain.min(), domain.max());
+    let u_tol = EFF_ZERO_SQRT * (1.0 + (hi.x - lo.x).abs());
+    let v_tol = EFF_ZERO_SQRT * (1.0 + (hi.y - lo.y).abs());
+    let sides = [
+        (
+            SurfParamType::U,
+            SurfParamType::V,
+            lo.x,
+            (uv_a.x - lo.x).abs() <= u_tol && (uv_b.x - lo.x).abs() <= u_tol,
+        ),
+        (
+            SurfParamType::U,
+            SurfParamType::V,
+            hi.x,
+            (uv_a.x - hi.x).abs() <= u_tol && (uv_b.x - hi.x).abs() <= u_tol,
+        ),
+        (
+            SurfParamType::V,
+            SurfParamType::U,
+            lo.y,
+            (uv_a.y - lo.y).abs() <= v_tol && (uv_b.y - lo.y).abs() <= v_tol,
+        ),
+        (
+            SurfParamType::V,
+            SurfParamType::U,
+            hi.y,
+            (uv_a.y - hi.y).abs() <= v_tol && (uv_b.y - hi.y).abs() <= v_tol,
+        ),
+    ];
+    for (iso, along, value, both_on_side) in sides {
+        if !both_on_side {
+            continue;
+        }
+        if surface.is_closed(k, &domain, along, None, false)?.0 {
+            continue;
+        }
+        let curve = surface
+            .create_iso_parametric_curve(k, iso, value, 0.0, Some(&domain), false)?
+            .curve;
+        if curve.is_degenerate(k, EFF_ZERO, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
     k: &Kernel,
@@ -600,99 +658,120 @@ pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
     while curr_fv != end_fv && made_connection {
         made_connection = false;
 
-        // for every SideEdgeuse
-        let mut ii = 0;
-        while ii < copy_side_eus.len() {
-            let side_eu = *copy_side_eus
-                .get(ii)
-                .ok_or_else(|| broken_link(OP_JOIN, SIDE_EU_PAST_LIST))?;
-            let curr_edge =
-                eu1::edge(fb.brep(), side_eu)?.ok_or_else(|| broken_link(OP_JOIN, EU_NO_EDGE))?;
-            let curve = fb.brep().edge(curr_edge)?.curve.as_ref();
-            let edge_start = edge::vertex(fb.brep(), curr_edge)?;
-            let edge_end = edge::other_vertex(fb.brep(), curr_edge, edge_start)?;
-            let side_uv_curve = eu1::uv_trim_curve(fb.brep(), side_eu)?.0;
+        // for every SideEdgeuse: try direct UV-tolerance matches first; only fall back to a
+        // same-degenerate-pole match (e.g. a collapsed ball-patch pole) if no direct match exists.
+        for allow_pole_jump in [false, true] {
+            let mut ii = 0;
+            while ii < copy_side_eus.len() {
+                let side_eu = *copy_side_eus
+                    .get(ii)
+                    .ok_or_else(|| broken_link(OP_JOIN, SIDE_EU_PAST_LIST))?;
+                let curr_edge = eu1::edge(fb.brep(), side_eu)?
+                    .ok_or_else(|| broken_link(OP_JOIN, EU_NO_EDGE))?;
+                let curve = fb.brep().edge(curr_edge)?.curve.as_ref();
+                let edge_start = edge::vertex(fb.brep(), curr_edge)?;
+                let edge_end = edge::other_vertex(fb.brep(), curr_edge, edge_start)?;
+                let side_uv_curve = eu1::uv_trim_curve(fb.brep(), side_eu)?.0;
 
-            // skip edges not connected to the current FilletVertex
-            if edge_start != curr_fv && edge_end != curr_fv {
-                ii += 1;
-                continue;
-            }
-
-            // Found 'NEXT' curve
-            let side_ivl = side_uv_curve.map(Curve::natural_interval);
-            let (orient, next_fv) = if edge_start == curr_fv {
-                (OrientType::Same, edge_end)
-            } else {
-                (OrientType::Opposite, edge_start)
-            };
-
-            // when testing in 2D with UVTrimCurves - skip Curves with bad gaps - no
-            // skips in 3D
-            if let (true, Some(side_uv), Some(side_ivl)) = (do_2d_test, side_uv_curve, side_ivl) {
-                // get ordered endParameters
-                let mut start_param = side_ivl.min();
-                let mut end_param = side_ivl.max();
-                if orient == OrientType::Opposite {
-                    core::mem::swap(&mut end_param, &mut start_param);
+                // skip edges not connected to the current FilletVertex
+                if edge_start != curr_fv && edge_end != curr_fv {
+                    ii += 1;
+                    continue;
                 }
 
-                // when distance between last and current curve endPoints is out of
-                // tolerance
-                let start_pnt = side_uv.evaluate_point(k, start_param)?;
-                let uv_dist = start_pnt.distance(end_pnt);
+                // Found 'NEXT' curve
+                let side_ivl = side_uv_curve.map(Curve::natural_interval);
+                let (orient, next_fv) = if edge_start == curr_fv {
+                    (OrientType::Same, edge_end)
+                } else {
+                    (OrientType::Opposite, edge_start)
+                };
 
-                if uv_dist > uv_tol {
-                    // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
-                    // u; the gap is too large by the tolerance in its own direction
-                    let gap_tol = match fillet_surface {
-                        Some(surface) if uv_dist > 0.0 => {
-                            let dir = Vec2::new(
-                                (start_pnt.x - end_pnt.x) / uv_dist,
-                                (start_pnt.y - end_pnt.y) / uv_dist,
-                            );
-                            let tol_3d = crate::geom::tol::approx_tol3d(k, d3d_tolerance);
-                            uv_tol_towards(k, surface, tol_3d, uv_tol, dir)?
+                // when testing in 2D with UVTrimCurves - skip Curves with bad gaps - no
+                // skips in 3D
+                if let (true, Some(side_uv), Some(side_ivl)) = (do_2d_test, side_uv_curve, side_ivl)
+                {
+                    // get ordered endParameters
+                    let mut start_param = side_ivl.min();
+                    let mut end_param = side_ivl.max();
+                    if orient == OrientType::Opposite {
+                        core::mem::swap(&mut end_param, &mut start_param);
+                    }
+
+                    // when distance between last and current curve endPoints is out of
+                    // tolerance
+                    let start_pnt = side_uv.evaluate_point(k, start_param)?;
+                    let uv_dist = start_pnt.distance(end_pnt);
+
+                    if uv_dist > uv_tol {
+                        // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
+                        // u; the gap is too large by the tolerance in its own direction
+                        let gap_tol = match fillet_surface {
+                            Some(surface) if uv_dist > 0.0 => {
+                                let dir = Vec2::new(
+                                    (start_pnt.x - end_pnt.x) / uv_dist,
+                                    (start_pnt.y - end_pnt.y) / uv_dist,
+                                );
+                                let tol_3d = crate::geom::tol::approx_tol3d(k, d3d_tolerance);
+                                uv_tol_towards(k, surface, tol_3d, uv_tol, dir)?
+                            }
+                            _ => uv_tol,
+                        };
+
+                        // skip curves with large gaps, unless we are in the fallback pass and
+                        // both UVs sit on the same open degenerate boundary side where arbitrary
+                        // parameter values along that side name one 3D point.
+                        if uv_dist > 20.0 * gap_tol {
+                            let on_same_pole = allow_pole_jump
+                                && match fillet_surface {
+                                    Some(surface) => same_degenerate_boundary(
+                                        k,
+                                        surface,
+                                        Point2::new(start_pnt.x, start_pnt.y),
+                                        Point2::new(end_pnt.x, end_pnt.y),
+                                    )?,
+                                    None => false,
+                                };
+                            if !on_same_pole {
+                                ii += 1;
+                                continue; // Too much of a gap
+                            }
                         }
-                        _ => uv_tol,
-                    };
 
-                    // skip curves with large gaps
-                    if uv_dist > 20.0 * gap_tol {
-                        ii += 1;
-                        continue; // Too much of a gap
-                    }
+                        // for slightly out of tolerance gaps - test 3D distance between
+                        // endPoints
+                        let surface =
+                            fillet_surface.ok_or_else(|| broken_link(OP_JOIN, GEOM_NO_SURFACE))?;
+                        let uv_start = Point2::new(start_pnt.x, start_pnt.y);
+                        let uv_end = Point2::new(end_pnt.x, end_pnt.y);
+                        let s3d_start_pnt = surface.evaluate_point(k, uv_start)?;
+                        let s3d_end_pnt = surface.evaluate_point(k, uv_end)?;
+                        let gap = s3d_start_pnt.distance(s3d_end_pnt);
 
-                    // for slightly out of tolerance gaps - test 3D distance between
-                    // endPoints
-                    let surface =
-                        fillet_surface.ok_or_else(|| broken_link(OP_JOIN, GEOM_NO_SURFACE))?;
-                    let uv_start = Point2::new(start_pnt.x, start_pnt.y);
-                    let uv_end = Point2::new(end_pnt.x, end_pnt.y);
-                    let s3d_start_pnt = surface.evaluate_point(k, uv_start)?;
-                    let s3d_end_pnt = surface.evaluate_point(k, uv_end)?;
-                    let gap = s3d_start_pnt.distance(s3d_end_pnt);
+                        // reject gaps larger than 10*tolerance
+                        if gap > 10.0 * d3d_tolerance {
+                            ii += 1;
+                            continue;
+                        }
+                    } // end 2D gap larger than tolerance check
 
-                    // reject gaps larger than 10*tolerance
-                    if gap > 10.0 * d3d_tolerance {
-                        ii += 1;
-                        continue;
-                    }
-                } // end 2D gap larger than tolerance check
+                    // found a keeper edge -increment EndPoint
+                    end_pnt = side_uv.evaluate_point(k, end_param)?;
+                } // end 2DTest check
 
-                // found a keeper edge -increment EndPoint
-                end_pnt = side_uv.evaluate_point(k, end_param)?;
-            } // end 2DTest check
-
-            // Add Edge to Arrays - prepare for next iteration
-            curves_3d.push(curve.cloned());
-            uv_curves.push(side_uv_curve.cloned());
-            curve_orients.push(orient);
-            copy_side_eus.remove(ii);
-            curr_fv = next_fv;
-            made_connection = true;
-            break;
-        } // end iter every sideEdgeuse
+                // Add Edge to Arrays - prepare for next iteration
+                curves_3d.push(curve.cloned());
+                uv_curves.push(side_uv_curve.cloned());
+                curve_orients.push(orient);
+                copy_side_eus.remove(ii);
+                curr_fv = next_fv;
+                made_connection = true;
+                break;
+            } // end iter every sideEdgeuse
+            if made_connection || !do_2d_test {
+                break;
+            }
+        }
     } // end while trying to connect to target endFilletVertex
 
     Ok(curr_fv == end_fv)
@@ -1837,7 +1916,7 @@ impl FilletBrep {
     }
 
     /// Whether every point of rail `e`'s curve lies farther from `new_box` (a proved box
-    /// holding the split-off face) than the zone tolerance [`classify_face_point`] allows,
+    /// holding the split-off face) than the zone tolerance [`classify_face_point`](super::p1::classify_face_point) allows,
     /// so that none of its points can be classified as on `new_face`. `false` when the
     /// curve has no proved box, and then the point is classified as upstream.
     fn rail_is_apart_from(
@@ -1900,7 +1979,15 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<bool> {
-        self.should_swap_faces_apart_from(k, e, orig_face, new_face, target, corners, None)
+        self.should_swap_faces_apart_from(
+            k,
+            e,
+            orig_face,
+            new_face,
+            target,
+            corners,
+            SplitHints::default(),
+        )
     }
 
     /// [`Self::should_swap_faces`] with a proved box holding `new_face` (grown by its
@@ -1915,9 +2002,9 @@ impl FilletBrep {
         new_face: FaceId,
         target: &mut Brep,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<bool> {
-        if let Some(new_box) = new_face_box {
+        if let Some(new_box) = split.new_face_box {
             if self.rail_is_apart_from(k, e, target, orig_face, new_box)? {
                 return Ok(false);
             }
@@ -1970,7 +2057,8 @@ impl FilletBrep {
                 return Ok(false);
             }
 
-            let which_face = classify_face_point(k, target, test_pt, orig_face, new_face)?;
+            let which_face =
+                classify_face_point_in(k, target, test_pt, orig_face, new_face, split.domains)?;
 
             if which_face == 1 {
                 return Ok(false);
@@ -4442,8 +4530,10 @@ mod tests {
     }
 
     /// `CalcFilletEnd` on a body whose side edge's curve stops at the fillet vertex: a
-    /// quadratic whose first two control points coincide has a zero first derivative at
-    /// its start, so the side tangent there has no direction. The fillet end is refused
+    /// curve of degree 6 whose first six control points coincide has no derivative of order
+    /// 1 to 5 at its start, so the side tangent there has no direction the evaluation finds
+    /// (a curve that only stalls there, with a second derivative, has one since #33566, the
+    /// way it leaves the point, and is not refused). The fillet end is refused
     /// at that edge and parameter, a refusal no size decides (`SideEdgeDegenerate`), under
     /// upstream's `SM_ERR`; at an interior parameter the same curve has a tangent and the
     /// refusal is not raised.
@@ -4451,8 +4541,8 @@ mod tests {
     fn fillet_end_refuses_a_side_edge_whose_tangent_vanishes() {
         let k = Kernel::default();
 
-        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a quadratic with its first
-        // control point repeated, and an edge use the fillet vertices are classified to
+        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a curve of degree 6 with its
+        // first control point six times, and an edge use the fillet vertices are classified to
         let mut target = Brep::new();
         let o = Point3::new(0.0, 0.0, 0.0);
         let top = Point3::new(0.0, 0.0, 1.0);
@@ -4461,10 +4551,10 @@ mod tests {
         let te = target.add_edge(ta, tb).unwrap();
         let stalled = BSplineCurve::create_canonical(&CanonicalData {
             dim: 3,
-            degree: 2,
-            control_points: &[o, o, top],
+            degree: 6,
+            control_points: &[o, o, o, o, o, o, top],
             form: BSplineCurveForm::Unspecified,
-            knot_multiplicities: &[3, 3],
+            knot_multiplicities: &[7, 7],
             knots: &[0.0, 1.0],
             knot_type: KnotType::Unspecified,
             weights: None,
@@ -4955,5 +5045,70 @@ mod tests {
             chosen_piece(&pieces, -along, || Ok(Some(side))).unwrap(),
             Some(2)
         );
+    }
+
+    #[test]
+    fn same_degenerate_boundary_matches_open_pole_and_excludes_closed_pole() {
+        use crate::surface::cone::p1::Cone;
+
+        let k = Kernel::default();
+        // Open 90-degree cone whose apex (v = 0) collapses to a single point along an open u span.
+        let open_cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            1.0,
+            0.0,
+            90.0,
+            1.0,
+            false,
+            false,
+            false,
+        ));
+        let open_dom = open_cone.natural_uv_domain_with_nurb(&k).unwrap();
+        let (o_lo, o_hi) = (open_dom.min(), open_dom.max());
+        let u_mid = 0.5 * (o_lo.x + o_hi.x);
+        // Two distinct u parameters on the open degenerate apex side match.
+        assert!(same_degenerate_boundary(
+            &k,
+            &open_cone,
+            Point2::new(u_mid, o_lo.y),
+            Point2::new(o_hi.x, o_lo.y),
+        )
+        .unwrap());
+        // Two distinct u parameters on the non-degenerate base side do not match.
+        assert!(!same_degenerate_boundary(
+            &k,
+            &open_cone,
+            Point2::new(u_mid, o_hi.y),
+            Point2::new(o_hi.x, o_hi.y),
+        )
+        .unwrap());
+
+        // Full 360-degree closed cone: apex iso-curve is closed along u, so opposite seam ends
+        // must remain distinct and return false.
+        let closed_cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            1.0,
+            0.0,
+            360.0,
+            1.0,
+            false,
+            false,
+            false,
+        ));
+        let closed_dom = closed_cone.natural_uv_domain_with_nurb(&k).unwrap();
+        let (c_lo, c_hi) = (closed_dom.min(), closed_dom.max());
+        assert!(!same_degenerate_boundary(
+            &k,
+            &closed_cone,
+            Point2::new(c_lo.x, c_lo.y),
+            Point2::new(c_hi.x, c_lo.y),
+        )
+        .unwrap());
     }
 }

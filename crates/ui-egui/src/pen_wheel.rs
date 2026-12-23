@@ -385,12 +385,13 @@ mod tests {
             });
         }
         let mut picked = None;
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() },
             |ui| {
                 picked = show(app, ui.ctx(), pos2(640.0, 360.0), list);
             },
         );
+        output.textures_delta.clear();
         picked
     }
 

@@ -1,0 +1,60 @@
+{
+  "scope": "native experimental optical-array host only; synthetic diagonal clearance fixture",
+  "original_opus_rendered": false,
+  "normal_application_admission_unchanged": true,
+  "resolution": [
+    280,
+    218
+  ],
+  "samples": 24,
+  "cpu_module_tests_passed": 5,
+  "minimum_clearance_mm": 0.001,
+  "refusal_controls": [
+    "conventional four-slot host retains bounds guard",
+    "coincident shells",
+    "intersecting subject",
+    "sub-clearance separated subject",
+    "opaque components inside dielectric",
+    "nested optical shell",
+    "capacity overflow",
+    "finite emitters in directional straight-shadow compatibility mode"
+  ],
+  "backends": {
+    "radeon": {
+      "prior_exports_unchanged": 18,
+      "diagonal_exports_capture_order_identical": true,
+      "diagonal_output_sha256": {
+        "opaque": {
+          "exr": "bd9f9285a4c2aa17e91e8e3700221fdff883ae7cfaaeb86113ec9ef31bfef050",
+          "png": "128398a0f16308b150effa1f54438cdf2d3a52abd4ade093eeda1da1de5fdd84"
+        },
+        "glass": {
+          "exr": "60d0f3506d70f0e329f2f880681948847e26d1c2e9333c66669f61f5d0331b96",
+          "png": "bcffd4e8f8d6fb55548008e2e673f5209be0e0a09b607e630d04ebb97a511b22"
+        }
+      }
+    },
+    "software": {
+      "prior_exports_unchanged": 18,
+      "diagonal_exports_capture_order_identical": true,
+      "diagonal_output_sha256": {
+        "opaque": {
+          "exr": "f15aac608c7facd9b5e14d14533056576c0344df565a423c3a01b69b387e39f3",
+          "png": "128398a0f16308b150effa1f54438cdf2d3a52abd4ade093eeda1da1de5fdd84"
+        },
+        "glass": {
+          "exr": "1fa5662ee06576cf0fdf1af75463ad4e1448dbc3f4adced07ae96c79f92f8d11",
+          "png": "bcffd4e8f8d6fb55548008e2e673f5209be0e0a09b607e630d04ebb97a511b22"
+        }
+      }
+    }
+  },
+  "filesystem_counters_unchanged": true,
+  "radeon_gallery_crop_pixels": [
+    5,
+    0,
+    280,
+    213
+  ],
+  "radeon_gallery_sha256": "f8644a75abb6318cc005062288e3427582a2f916aaaff69f6ec1c7c439788ac7"
+}

@@ -472,6 +472,8 @@ pub(crate) struct NurbData {
     /// Whether the NURB is stored compactly with knots [`fixup_knot_vector`] leaves as they
     /// are, so that [`BSplineSurface::copy`] would make it value for value (read once).
     copies_as_is: OnceLock<bool>,
+    /// Content of this immutable NURB, independent of the surface that owns it.
+    content_id: OnceLock<Option<crate::geom::content::ContentId>>,
 }
 
 // Surface diagnostics describe the NURB itself, regardless of whether a query has built the index.
@@ -488,6 +490,7 @@ impl Clone for NurbData {
             value: self.value.clone(),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }
     }
 }
@@ -532,6 +535,7 @@ impl NurbSlot {
         let data = Arc::make_mut(&mut self.0);
         data.cells.take();
         data.copies_as_is.take();
+        data.content_id.take();
         data
     }
 
@@ -546,6 +550,14 @@ impl NurbSlot {
         }
         let index = build()?.map(Box::new);
         Ok(self.0.cells.get_or_init(|| index).as_deref())
+    }
+
+    fn content_id(&self) -> Option<crate::geom::content::ContentId> {
+        let surface = self.as_ref()?;
+        *self
+            .0
+            .content_id
+            .get_or_init(|| crate::geom::content::content_id(surface))
     }
 
     /// Whether there is no NURB.
@@ -600,6 +612,7 @@ impl From<Option<Surface>> for NurbSlot {
             value: nurb.map_or_else(OnceLock::new, OnceLock::from),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }))
     }
 }
@@ -934,6 +947,11 @@ impl BSplineSurface {
             nurb: Some(nurb).into(),
             ..Self::new()
         }
+    }
+
+    /// Whether the copy constructor leaves all inputs to the geometric queries unchanged.
+    pub(crate) fn copies_as_is_for_queries(&self) -> bool {
+        self.nurb.copies_as_is() && !self.continues_past_domain()
     }
 
     /// A copy (copy constructor, `Copy`): out-of-bounds flag, knot type and form are
@@ -1816,7 +1834,9 @@ impl BSplineSurface {
     /// `InvalidInput` for a degree outside 1..=32, a weight count other than the point
     /// count, a point count other than the product of the counts the knots and degrees
     /// give, fewer multiplicities than knots or no control points; `SM_ERR` when NLib
-    /// fails.
+    /// fails, with NLib's failure as the cause:
+    /// [`NurbsFailure::Weight`](crate::error::nurbs::NurbsFailure::Weight) for a weight
+    /// outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN, among others.
     pub fn create_canonical(data: &CanonicalSurfaceData<'_>) -> Result<Self> {
         let u_degree = data.u_degree;
         let v_degree = data.v_degree;
@@ -1867,10 +1887,13 @@ impl BSplineSurface {
         }
 
         // when weights are all 1.0 within tolerance, make BSpline non-rational.
+        // A NaN weight counts as not 1.0 (upstream's `> EFF_ZERO` test alone is false
+        // for NaN and swapped NaN weights for 1.0): the weights then reach
+        // `iges_128_surface`, which refuses them.
         let mut non1_weight = false;
         if let Some(w) = data.weights {
             for &wi in w {
-                if (wi - 1.0).abs() > EFF_ZERO {
+                if wi.is_nan() || (wi - 1.0).abs() > EFF_ZERO {
                     non1_weight = true;
                 }
             }
@@ -2664,11 +2687,25 @@ fn polar_guess_basis(g: &PolarBox) -> Vec3 {
     }
 }
 
-/// Not upstream: the content digest ([`crate::geom::content`]). The NURB is written when
-/// present. Whether it is borrowed decides no evaluation, and the two out-of-bounds flags
-/// are a solve's scope on a shared surface, not the surface: they are left out.
-impl crate::geom::content::Content for BSplineSurface {
-    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+impl BSplineSurface {
+    /// Evaluation identity for point drops and edge gap checks. Evaluation copies
+    /// share the digest of the immutable NURB. Each copy contributes its own
+    /// surface form and knot type.
+    pub(crate) fn write_evaluation_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+    ) -> Option<()> {
+        self.write_content(d, |slot, _, d| {
+            d.hashed(&slot.content_id()?);
+            Some(())
+        })
+    }
+
+    fn write_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+        write_nurb: impl FnOnce(&NurbSlot, &Surface, &mut crate::geom::content::Digest) -> Option<()>,
+    ) -> Option<()> {
         let Self {
             nurb,
             nurb_is_borrowed: _,
@@ -2681,13 +2718,23 @@ impl crate::geom::content::Content for BSplineSurface {
         match nurb.as_ref() {
             Some(n) => {
                 d.bool(true);
-                n.content(d)?;
+                write_nurb(nurb, n, d)?;
             }
             None => d.bool(false),
         }
         d.hashed(knot_type);
         d.hashed(form);
         Some(())
+    }
+}
+
+/// The ordinary content digest writes the NURB directly. Borrowing and the two
+/// out-of-bounds flags describe how a solve uses the surface.
+impl crate::geom::content::Content for BSplineSurface {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        self.write_content(d, |_, nurb, d| {
+            crate::geom::content::Content::content(nurb, d)
+        })
     }
 }
 
@@ -2709,6 +2756,29 @@ mod tests {
             Point3::new(10.0, 10.0, 0.0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn evaluation_content_tracks_edits_to_a_shared_or_unique_nurb() {
+        use crate::geom::content::Digest;
+
+        let evaluation_id = |s: &BSplineSurface| {
+            let mut d = Digest::new();
+            s.write_evaluation_content(&mut d).unwrap();
+            d.finish()
+        };
+        let original = bilinear();
+        let mut edited = original.copy();
+        let before = evaluation_id(&original);
+        assert_eq!(evaluation_id(&edited), before);
+        assert!(edited.nurb.is_cell(&original.nurb.cell()));
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&original), before);
+        assert_ne!(evaluation_id(&edited), before);
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&edited), before);
     }
 
     /// A point 10 off the plane has no foot within the tolerance: the inversion names
@@ -2842,6 +2912,46 @@ mod tests {
             BSplineSurface::create_canonical(&bad),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// NaN weights are refused, not replaced by 1.0 (#35667). The all-ones test
+    /// `(w - 1).abs() > EFF_ZERO` is false for NaN, so weights of 1.0 and NaN used to
+    /// build a non-rational surface as if every weight were 1.0. The refusal is the
+    /// NLib routine's failure with the weight check as its cause.
+    #[test]
+    fn canonical_refuses_nan_weights() {
+        let pts: Vec<Point3> = (0..4)
+            .map(|k| Point3::new(f64::from(k / 2), f64::from(k % 2), 0.0))
+            .collect();
+        let data = |weights: &'static [f64]| CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &pts,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            uv_domain: None,
+        };
+        let ones = BSplineSurface::create_canonical(&data(&[1.0; 4])).unwrap();
+        assert!(!ones.is_rational());
+        for weights in [&[1.0, f64::NAN, 1.0, 1.0][..], &[f64::NAN; 4][..]] {
+            let e = BSplineSurface::create_canonical(&data(weights)).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::RoutineFailed)),
+                "{weights:?}: {e:?}"
+            );
+            assert_eq!(e.operation(), OP_CANON, "{e:?}");
+            assert_eq!(
+                e.cause().and_then(SolidError::nurbs_failure),
+                Some(&NurbsFailure::Weight),
+                "{weights:?}: {e:?}"
+            );
+        }
     }
 
     #[test]

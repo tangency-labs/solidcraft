@@ -1,5 +1,6 @@
 //! Bodies into SMLib through their schema 4 records: the kernel's primitives keep their analytic
 //! volume.
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::Vec3;
@@ -166,7 +167,7 @@ fn a_revolved_annulus_goes_with_its_flat_faces() {
 fn a_cone_apex_comes_back_measuring_as_it_went() {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let r = 3.4;
-    let h = r / (59f64.to_radians()).tan();
+    let h = r / (59f64.to_radians()).det_tan();
     let profile =
         Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 3.0 - h), Vec2::new(r, 3.0), Vec2::new(r, 16.0), Vec2::new(0.0, 16.0)]), holes: vec![] };
     let plane = Plane { origin: v(20.0, 15.0, 0.0), x: v(1., 0., 0.), y: v(0., 0., 1.) };
@@ -185,7 +186,7 @@ fn a_cone_apex_comes_back_measuring_as_it_went() {
 #[test]
 fn a_hole_in_a_dome_by_its_seam_measures_as_smlib_cuts_it() {
     use solidcraft_smlib::sweeps::Curve;
-    let a0 = 6.9f64.atan2(26.0);
+    let a0 = 6.9f64.det_atan2(26.0);
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
     let profile = [
         line([0., 0.], [7., 0.]),
@@ -202,12 +203,197 @@ fn a_hole_in_a_dome_by_its_seam_measures_as_smlib_cuts_it() {
     let cut = cap.tagged(0).unwrap().boolean(&ball.tagged(1).unwrap(), solidcraft_smlib::BooleanOp::Subtract).unwrap().unwrap();
     // The cap less the lens of two spheres, radii 4 and 26.9 at 26.9 apart.
     let (big, small) = (26.9f64, 4.0f64);
-    let cap_volume = PI * (49.0 * 20.0 + (26f64.powi(3) - 343.0) / 3.0 + big * big * 20.0 - (big.powi(3) - 6.9f64.powi(3)) / 3.0);
-    let lens = PI * small.powi(2) * (8.0 * big * small - 3.0 * small * small) / (12.0 * big);
+    let cap_volume = PI * (49.0 * 20.0 + (26f64.det_powi(3) - 343.0) / 3.0 + big * big * 20.0 - (big.det_powi(3) - 6.9f64.det_powi(3)) / 3.0);
+    let lens = PI * small.det_powi(2) * (8.0 * big * small - 3.0 * small * small) / (12.0 * big);
     let exact = cap_volume - lens;
     let got = cut.volume(1e-7).unwrap();
     assert!((got - exact).abs() <= 1e-6 * exact, "SMLib volume {got}, exact {exact}");
     let back = super::body_from_smlib(&cut).unwrap();
     let m = crate::measure(&back).unwrap();
     assert!((m.volume - exact).abs() <= 2e-4 * exact, "mesh volume {} ({}), exact {exact}", m.volume, m.measured_by);
+}
+
+/// The operations that tag their operand's SMLib form, each on a block of its own.
+fn tagging_operations() -> [(&'static str, fn(&Body) -> crate::Result<Body>); 5] {
+    [
+        ("fillet", |b| crate::fillet(b, &[v(20., 0., 20.)], 3.0)),
+        ("chamfer", |b| crate::chamfer(b, &[v(40., 15., 20.)], 2.0)),
+        ("shell", |b| crate::shell(b, &[v(20., 15., 20.)], 2.0)),
+        ("draft", |b| crate::draft(b, &[v(40., 15., 10.)], &solidcore_record::Plane::XY, Vec3::Z, 5f64.to_radians())),
+        ("offset faces", |b| crate::offset_faces(b, &[v(20., 15., 20.)], 2.0)),
+    ]
+}
+
+fn block() -> Body {
+    box_solid(v(0., 0., 0.), v(40., 30., 20.)).unwrap()
+}
+
+/// `op` on a new block, traced: the SMLib copies made, the bodies tagged, and how many of
+/// those were such a copy.
+fn traced_copies(name: &str, op: fn(&Body) -> crate::Result<Body>) -> (usize, usize, usize) {
+    use solidcraft_smlib::trace::{Event, Run};
+    let body = block();
+    let trace = Run::new();
+    trace.within(|| op(&body)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let events = trace.take();
+    let copies: std::collections::BTreeSet<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "copy", outputs: Ok(made), .. } => Some(made.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let tagged: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "tagged", inputs, .. } => Some(inputs.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let tagged_copies = tagged.iter().filter(|i| copies.contains(i)).count();
+    (copies.len(), tagged.len(), tagged_copies)
+}
+
+/// A fillet, chamfer, shell, draft or offset of faces tags the SMLib form the body keeps, as a
+/// boolean does: the tag is a copy itself, so no other copy is made first.
+#[test]
+fn tagging_operations_tag_the_kept_form_without_copying_it_first() {
+    for (name, op) in tagging_operations() {
+        let (_, tagged, tagged_copies) = traced_copies(name, op);
+        assert!(tagged > 0, "{name}: nothing tagged");
+        assert_eq!(tagged_copies, 0, "{name}: a copy of the body's SMLib form was tagged");
+    }
+}
+
+/// Tagging the form the body keeps gives, bit for bit, what tagging a copy of it gave: the
+/// tagged body, what an operation builds on it, and that result's history.
+#[test]
+fn tagging_the_kept_form_matches_tagging_a_copy_of_it() {
+    use solidcraft_smlib::Brep;
+    fn outcome(r: solidcraft_smlib::Result<Brep>) -> String {
+        match r {
+            Err(e) => format!("error: {e}"),
+            Ok(b) => {
+                let raw = b.history().map(|h| format!("{h:?}")).unwrap_or_else(|e| format!("no history: {e}"));
+                let native = b
+                    .to_native_ordered()
+                    .map(|(record, order)| format!("{} {order:?}", serde_json::to_string(&record).unwrap_or_else(|e| e.to_string())))
+                    .unwrap_or_else(|e| format!("no export: {e}"));
+                format!("{raw}\n{native}")
+            }
+        }
+    }
+    let plain = block();
+    let tool = cylinder(v(20., 15., -1.), Vec3::Z, 5., 30.).unwrap();
+    let drilled = crate::boolean(&plain, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let rounded = crate::fillet(&plain, &[v(20., 0., 20.)], 3.0).unwrap();
+    let stretch = [[1.5, 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]];
+    let ops: [(&str, &dyn Fn(&Brep) -> solidcraft_smlib::Result<Brep>); 5] = [
+        ("tag", &|b| b.try_clone()),
+        ("chamfer", &|b| b.chamfer(&[[40., 15., 20.]], 0.5, 2.0)),
+        ("offset", &|b| b.offset_faces_by_index(&[0], 1.5)),
+        ("shell", &|b| b.shell_faces(&[0], -2.0)),
+        ("stretch", &|b| b.transformed(&stretch)),
+    ];
+    let mut built = 0;
+    for (body_name, body) in [("block", &plain), ("drilled", &drilled), ("rounded", &rounded)] {
+        let (copy, copy_order) = super::smlib_body_ordered(body).unwrap();
+        let (kept, kept_order) = super::smlib_operand_ordered(body).unwrap();
+        assert_eq!(copy_order, kept_order, "{body_name}");
+        for (op_name, op) in &ops {
+            let before = outcome(copy.tagged(0).and_then(|t| op(&t)));
+            let after = outcome(kept.tagged(0).and_then(|t| op(&t)));
+            built += usize::from(!before.starts_with("error: "));
+            assert!(before == after, "{body_name} {op_name}: tagging the kept form builds something else");
+        }
+    }
+    assert!(built >= 5, "only {built} operations built");
+}
+
+/// Measurement: the SMLib copies the tagging operations make on a block, and a digest of
+/// what they build (`SMLIBCOPY` line).
+#[test]
+#[ignore = "measurement: cargo test -p solidcraft-kernel-solidcore --lib -- smlib_copy_measure --ignored --nocapture"]
+fn smlib_copy_measure() {
+    use std::hash::{Hash, Hasher};
+    let (mut copies, mut tagged, mut tagged_copies) = (0, 0, 0);
+    for (name, op) in tagging_operations() {
+        let (c, t, tc) = traced_copies(name, op);
+        copies += c;
+        tagged += t;
+        tagged_copies += tc;
+    }
+    // untraced: what the operations build, and how long they take
+    let mut digest = std::hash::DefaultHasher::new();
+    let rounds = 3;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        for (name, op) in tagging_operations() {
+            let out = op(&block()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            serde_json::to_string(out.record()).unwrap().hash(&mut digest);
+        }
+    }
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "SMLIBCOPY ops={} copies={copies} tagged={tagged} tagged_copies={tagged_copies} digest={:016x} ms={ms:.1}",
+        tagging_operations().len(),
+        digest.finish()
+    );
+}
+
+/// What `body`'s kept SMLib form exports to, read on a copy so the export leaves the form as it
+/// was.
+fn kept_export(body: &Body) -> String {
+    let (kept, order) = super::smlib_operand_ordered(body).unwrap();
+    let copy = kept.try_clone().unwrap();
+    let (record, exported) = copy.to_native_ordered().map_err(|e| e.to_string()).unwrap();
+    format!("{} {order:?} {exported:?}", serde_json::to_string(&record).unwrap())
+}
+
+/// A blend whose result SMLib's check refuses checks its input to name it on a copy of the body's
+/// kept form, which it tagged and which every later operation shares: the copy is made after the
+/// result is imported for its check, and the kept form stays as it was.
+#[test]
+fn a_blend_whose_result_check_refuses_leaves_the_kept_form_as_it_was() {
+    use solidcraft_smlib::trace::{Event, Run};
+    let mut record = box_solid(v(0., 0., 0.), v(10., 10., 10.)).unwrap().record().clone();
+    // a corner moved off its three edges: SMLib's check refuses the body and what is made from it
+    record.vertices[0].point[2] += 0.5;
+    let bad = Body::from_record(record).unwrap();
+    let kept = bad.smlib().unwrap();
+    let before = kept_export(&bad);
+    let edge = [v(10., 5., 10.)];
+    let trace = Run::new();
+    let (round, _) = trace.within(|| crate::validation::validating(crate::Validation::EachStep, || crate::fillet(&bad, &edge, 1.0)));
+    let e = round.unwrap_err().to_string();
+    assert!(e.contains("SMLib's check refuses the result (the input already fails it)"), "{e}");
+    let events = trace.take();
+    // the kept form, as the blend tagged it
+    let tagged: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "tagged", inputs, .. } => Some(inputs.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!tagged.is_empty(), "nothing tagged");
+    let first_tag = events.iter().position(|e| matches!(e, Event::Call { op: "tagged", .. })).unwrap();
+    // the result imported for its check, after the tag
+    let result_import = events
+        .iter()
+        .enumerate()
+        .skip(first_tag)
+        .find(|(_, e)| matches!(e, Event::Import { id, .. } if !tagged.contains(id)))
+        .map(|(i, _)| i)
+        .expect("the result was not imported for its check");
+    let input_copied = events
+        .iter()
+        .skip(result_import)
+        .any(|e| matches!(e, Event::Call { op: "copy", inputs, .. } if !inputs.is_empty() && inputs.iter().all(|i| tagged.contains(i))));
+    assert!(input_copied, "the input was checked on the body's kept form, not on a copy of it");
+    assert!(std::sync::Arc::ptr_eq(&kept, &bad.smlib().unwrap()), "the body keeps another SMLib form");
+    assert!(kept_export(&bad) == before, "the refused fillet changed the body's kept SMLib form");
 }

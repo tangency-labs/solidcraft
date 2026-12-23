@@ -3,33 +3,52 @@
 
 use solidcraft_kernel_api::OpKind;
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::dxf::NoDxf;
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel that runs DXF geometry.
+#[cfg(feature = "solidcore")]
 fn kernel() -> Solidcore {
     match which(OpKind::Dxf) {
         Which::Solidcore => Solidcore,
     }
 }
 
+/// What answers DXF geometry in the stub build, which has no kernel ([`crate::stub::dxf`]).
+#[cfg(not(feature = "solidcore"))]
+fn kernel() -> NoDxf {
+    match which(OpKind::Dxf) {
+        Which::Stub => NoDxf,
+    }
+}
+
 /// Writing DXF: a path's pieces converted for the file, their bounds, the drawing's scale and
 /// translation, and the checks a written entity must pass.
 pub mod export {
+    #[cfg(feature = "solidcore")]
     use solidcraft_kernel_api::dxf::Dxf;
     use solidcraft_kernel_api::record::{Seg2, Vec2};
 
     pub use solidcraft_kernel_api::dxf::{Bounds, PathRefusal, PathShape, PathStyle, ScalarEncoding, Vertex};
 
     use super::kernel;
+    #[cfg(feature = "solidcore")]
     use solidcraft_kernel_solidcore::backend::Solidcore;
 
     /// Export geometry in the record's coordinates.
     pub type Shape = PathShape;
 
     /// The most source pieces, result entities or accumulated polyline vertices one path takes:
-    /// the kernel's. This build holds solidcore only.
+    /// the kernel's: solidcore's, or none in the stub build.
+    #[cfg(feature = "solidcore")]
     pub const MAX_PATH_ITEMS: usize = <Solidcore as Dxf>::MAX_PATH_ITEMS;
+    /// The most source pieces, result entities or accumulated polyline vertices one path takes:
+    /// the kernel's: solidcore's, or none in the stub build.
+    #[cfg(not(feature = "solidcore"))]
+    pub const MAX_PATH_ITEMS: usize = crate::stub::dxf::MAX_PATH_ITEMS;
 
     /// Check source geometry, style and budgets before any conversion.
     ///
@@ -196,6 +215,7 @@ pub mod export {
 
 /// Reading DXF: a source's unit scale and the checks a read entity must pass.
 pub mod import {
+    #[cfg(feature = "solidcore")]
     use solidcraft_kernel_api::dxf::Dxf;
     use solidcraft_kernel_api::record::Vec2;
 

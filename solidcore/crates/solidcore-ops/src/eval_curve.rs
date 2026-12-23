@@ -54,6 +54,13 @@ impl ExactCurve {
             .map(solidcore_convert::record_pair)
     }
 
+    /// The first derivative at parameter `t` on the curve itself, in its record parameter (a
+    /// traced intersection's along its leader's normal planes); `None` for a parameter that is
+    /// not finite or a derivative the curve does not give.
+    pub fn derivative(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.parameter_derivs(t).map(|(_, d)| [d.x, d.y, d.z])
+    }
+
     /// The point at parameter `t` on the curve itself (not an interval's fraction); `None` for
     /// a parameter that is not finite or a point the curve does not give.
     pub fn point(&self, t: f64) -> Option<Vec3> {
@@ -64,6 +71,18 @@ impl ExactCurve {
     /// tangent is not held) or a parameter that is not finite.
     pub fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
         self.0.derivs(t).map(solidcore_convert::record_pair)
+    }
+
+    /// The parameters inside `range` where the curve, seen along `direction`, turns back on
+    /// itself ([`solidcore::query::curve_folds::folds_along`]): where a curve projected along
+    /// `direction` onto a surface crosses the surface's outline, from its near side to its far
+    /// side. Ascending; `None` when they could not all be isolated.
+    pub fn folds_along(&self, range: [f64; 2], direction: Vec3) -> Option<Vec<f64>> {
+        solidcore::query::curve_folds::folds_along(
+            &self.0,
+            range,
+            solidcore_convert::vec3(direction),
+        )
     }
 
     /// The point, unit tangent and curvature vector at `t` ([`CurveEval::jet`]).

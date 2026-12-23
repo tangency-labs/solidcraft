@@ -1,6 +1,7 @@
 use super::*;
 use crate::linkage::surface_jet;
-use solidcore_record::brep::{Curve, Frame, Surface};
+use cad_geom::det::DetMath;
+use solidcraft_kernel_api::record::brep::{Curve, Frame, Surface};
 use solidcraft_kernel_services::eval_surface::ExactSurface;
 
 /// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
@@ -15,6 +16,27 @@ impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
     }
     fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
         self.0.partials(u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame as F, SurfaceForm as S};
+        use solidcraft_kernel_services::eval_surface::{Form, FormFrame};
+        let frame = |f: FormFrame| F { origin: f.origin, x: f.x, y: f.y, z: f.z };
+        match self.0.form() {
+            Form::Plane { origin, du, dv } => S::Plane { origin, du, dv },
+            Form::Cylinder { frame: f, radius } => S::Cylinder { frame: frame(f), radius },
+            Form::Cone { frame: f, radius_at_origin, slope } => S::Cone { frame: frame(f), radius_at_origin, slope },
+            Form::Sphere { frame: f, radius } => S::Sphere { frame: frame(f), radius },
+            Form::Torus { frame: f, major, minor, tube } => S::Torus { frame: frame(f), major, minor, tube },
+            Form::Nurbs { degree, knots, count, ctrl } => S::Nurbs { degree, knots, count, ctrl },
+            Form::Other => S::Other,
+        }
     }
 }
 
@@ -54,13 +76,13 @@ fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Frame {
 /// A window in a sphere of radius `R` about the origin: longitudes `±ALPHA`, latitudes `±BETA`;
 /// the bottom latitude east, the east meridian up, the top latitude west, the west meridian down.
 fn window() -> Vec<IsoEdge> {
-    let radial = |u: f64| Vec3::new(u.cos(), u.sin(), 0.0);
-    let latitude = |v: f64| frame(Vec3::Z * (R * v.sin()), Vec3::X, Vec3::Y);
+    let radial = |u: f64| Vec3::new(u.det_cos(), u.det_sin(), 0.0);
+    let latitude = |v: f64| frame(Vec3::Z * (R * v.det_sin()), Vec3::X, Vec3::Y);
     let meridian = |u: f64| frame(Vec3::ZERO, radial(u), Vec3::Z);
     vec![
-        arc(latitude(-BETA), R * BETA.cos(), [-ALPHA, ALPHA], false),
+        arc(latitude(-BETA), R * BETA.det_cos(), [-ALPHA, ALPHA], false),
         arc(meridian(ALPHA), R, [-BETA, BETA], false),
-        arc(latitude(BETA), R * BETA.cos(), [-ALPHA, ALPHA], true),
+        arc(latitude(BETA), R * BETA.det_cos(), [-ALPHA, ALPHA], true),
         arc(meridian(-ALPHA), R, [-BETA, BETA], true),
     ]
 }
@@ -74,7 +96,7 @@ fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -
         ts.iter()
             .map(|t| {
                 let p = eval_edge_h(e, *t).unwrap().project().unwrap();
-                let uv = [p.y.atan2(p.x), (p.z / R).clamp(-1.0, 1.0).asin()];
+                let uv = [p.y.det_atan2(p.x), (p.z / R).clamp(-1.0, 1.0).det_asin()];
                 let (_, su, sv) = sphere.derivs(uv[0], uv[1]).unwrap();
                 let normal = su.cross(sv).normalized().unwrap();
                 let leave = match k {
@@ -130,12 +152,12 @@ fn jump(fill: &IsoFill, edges: &[IsoEdge], k: usize) -> f64 {
             let across = beside(side, &[a + (b - a) * f]).unwrap()[0].unwrap();
             let (uv, (du, dv, sign)) = station_on(side, f);
             let d = surface.partials(uv[0], uv[1]).unwrap();
-            let c: Vec<Vec3> = (1..=k).map(|m| d[m * du][m * dv] * sign.powi(m as i32)).collect();
+            let c: Vec<Vec3> = (1..=k).map(|m| d[m * du][m * dv] * sign.det_powi(m as i32)).collect();
             let (n, t, w) = (across.normal, across.normal.cross(across.leave), across.leave);
             let x: Vec<[f64; 2]> = c.iter().map(|d| [d.dot(t), d.dot(w)]).collect();
             let want = across.jet.unwrap().targets(&x).unwrap()[k - 2];
             let foot = (c[0] - n * c[0].dot(n)).len();
-            worst = worst.max(((n.dot(c[k - 1]) - want) / foot.powi(k as i32)).abs());
+            worst = worst.max(((n.dot(c[k - 1]) - want) / foot.det_powi(k as i32)).abs());
         }
     }
     worst
@@ -313,6 +335,86 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
     assert!(top(&crowned) > top(&fill) + 0.5, "{} {}", top(&crowned), top(&fill));
 }
 
+/// The circle of radius `r` about z at height `z` in `n` equal arcs, each with `breaks` more
+/// knots of its own (at places no other arc has them), on its NURBS form.
+fn circle_arcs(z: f64, r: f64, n: usize, breaks: usize) -> Vec<IsoEdge> {
+    let f = frame(Vec3::Z * z, Vec3::X, Vec3::Y);
+    let step = std::f64::consts::TAU / n as f64;
+    (0..n)
+        .map(|k| {
+            let e = arc(f.clone(), r, [k as f64 * step, (k + 1) as f64 * step], false);
+            let from = Space::new(e.degree, e.knots.clone()).unwrap();
+            let [a, b] = from.domain();
+            let extra: Vec<f64> = (0..breaks).map(|i| a + (b - a) * (i as f64 + 0.3 + 0.1 * k as f64) / (breaks as f64 + 1.0)).collect();
+            let to = from.refined(&extra).unwrap();
+            let h = carried(&from, &e.homogeneous(), &to).unwrap();
+            IsoEdge {
+                degree: e.degree,
+                knots: to.knots().to_vec(),
+                points: h.iter().map(|q| q.project().unwrap()).collect(),
+                weights: Some(h.iter().map(|q| q.w).collect()),
+            }
+        })
+        .collect()
+}
+
+/// A loop with no corner is the ring whatever its edges: a whole circle, two, three, five or six
+/// equal arcs of one, or four of 60°, 60°, 120° and 120° (in three orders). Its four sides are cut at
+/// quarters of the loop's length, so the ring's patches are of one size: on the four uneven
+/// arcs as sides, the fit refined until its equations were too ill-conditioned to solve. Each
+/// patch has proper corners, and the wall is held. Before, a loop of four edges only was
+/// filled, and these four not (#27981).
+#[test]
+fn a_loop_with_no_corner_of_any_count_of_edges_is_filled_as_a_ring() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let f = frame(Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let degree = std::f64::consts::PI / 180.0;
+    let uneven = |cuts: [f64; 5]| -> Vec<IsoEdge> { (0..4).map(|k| arc(f.clone(), 10.0, [cuts[k] * degree, cuts[k + 1] * degree], false)).collect() };
+    let loops = [
+        ("a whole circle", circle_arcs(30.0, 10.0, 1, 0)),
+        ("2 arcs", circle_arcs(30.0, 10.0, 2, 0)),
+        ("3 arcs", circle_arcs(30.0, 10.0, 3, 0)),
+        ("5 arcs", circle_arcs(30.0, 10.0, 5, 0)),
+        ("6 arcs", circle_arcs(30.0, 10.0, 6, 0)),
+        ("60, 60, 120, 120", uneven([0.0, 60.0, 120.0, 240.0, 360.0])),
+        ("120, 60, 60, 120", uneven([0.0, 120.0, 180.0, 240.0, 360.0])),
+        ("60, 60, 120, 120 from 30", uneven([30.0, 90.0, 150.0, 270.0, 390.0])),
+    ];
+    for (name, edges) in &loops {
+        let fill = iso_fill(edges, &mut beside_by(edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}: the ring and the inner patch");
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+        for (k, p) in fill.patches.iter().enumerate() {
+            for c in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                let (angle, ..) = corner_angle(p, c);
+                assert!(angle > 0.5 && angle < 179.5, "{name}, patch {k}: a flat corner at {c:?}: {angle}°");
+            }
+        }
+    }
+}
+
+/// Each side's knots stay in its own ring patch: the inner patch holds only the refinement's
+/// breaks, so edges of many knots each (as intersection curves are) give a fill of a few
+/// thousand free points. A whole circle of many knots is cut on its own knots: cut at quarters
+/// of its parameter, slivers of a span beside a knot made the equations singular. In one space round the ring, the inner patch held every side's knots
+/// and their mirror images both ways: 4 × 2 × 40 breaks, the square of that, refused as too
+/// large (#27981).
+#[test]
+fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    for (name, edges) in [("4 arcs", circle_arcs(30.0, 10.0, 4, 40)), ("a whole circle", circle_arcs(30.0, 10.0, 1, 40))] {
+        let fill = iso_fill(&edges, &mut beside_by(&edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}");
+        let inner = &fill.patches[4].surface;
+        assert!(inner.count()[0] < 40 && inner.count()[1] < 40, "{name}: the inner patch holds no side's knots: {:?}", inner.count());
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+    }
+}
+
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
@@ -326,7 +428,7 @@ fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
     .unwrap();
     let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
     let cos = su.dot(sv) / (su.len() * sv.len());
-    (cos.clamp(-1.0, 1.0).acos().to_degrees(), su.len(), sv.len())
+    (cos.clamp(-1.0, 1.0).det_acos().to_degrees(), su.len(), sv.len())
 }
 
 /// Loops of five to eight sides about a centre on a wavy rim: at the centre every
@@ -339,7 +441,7 @@ fn patches_about_a_centre_have_proper_corners_there() {
         let corners: Vec<Vec3> = (0..n)
             .map(|k| {
                 let a = 0.3 + k as f64 * std::f64::consts::TAU / n as f64;
-                Vec3::new(20.0 * a.cos(), 20.0 * a.sin(), 3.0 * (2.0 * a).sin())
+                Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 3.0 * (2.0 * a).det_sin())
             })
             .collect();
         // Quadratic edges bowed up out of the rim's surface.
@@ -429,7 +531,7 @@ fn a_fill_is_the_same_to_the_last_bit_every_time() {
     let s = IsoSpec { tol: 2e-5, ..spec() };
     let ring = |_: usize| iso_fill(&tube, &mut beside_by(&tube, radial), &s).unwrap();
     let corners: Vec<Vec3> =
-        (0..6).map(|k| Vec3::new((k as f64 * 1.047).cos(), (k as f64 * 1.047).sin(), 0.0) * 20.0 + Vec3::Z * (k % 2) as f64).collect();
+        (0..6).map(|k| Vec3::new((k as f64 * 1.047).det_cos(), (k as f64 * 1.047).det_sin(), 0.0) * 20.0 + Vec3::Z * (k % 2) as f64).collect();
     let hexagon: Vec<IsoEdge> = (0..6)
         .map(|k| {
             let (a, b) = (corners[k], corners[(k + 1) % 6]);
@@ -506,7 +608,7 @@ fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular()
                 let (uv, _) = station_on(side, t);
                 let (_, u, v) = p.surface.derivs(uv).unwrap();
                 let actual = u.cross(v).normalized().unwrap();
-                assert!(actual.dot(*normal).abs().clamp(0.0, 1.0).acos() <= spec().angle_tol, "side {side}, t={t}");
+                assert!(actual.dot(*normal).abs().clamp(0.0, 1.0).det_acos() <= spec().angle_tol, "side {side}, t={t}");
             }
         }
         for uv in [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]] {
@@ -527,74 +629,96 @@ fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular()
     let transition = Asked::near(1, [(Some(0), 1.5 * CLASH_SHARE), (None, 1.0)]);
     assert_eq!(transition.order(), 1);
     assert!(transition.fade > 0.0 && transition.fade < 1.0 && transition.held);
+    // Just at CLASH_SHARE the station is held again while the fade is still 0: it is asked G1,
+    // since it is checked against the angle tolerance there.
+    let edge = Asked::near(1, [(Some(0), CLASH_SHARE), (None, 1.0)]);
+    assert!(edge.held && edge.fade == 0.0);
+    assert_eq!(edge.order(), 1);
+    // A G2 station there is asked G1, not G2: orders of two and up still fade in.
+    assert_eq!(Asked::near(2, [(Some(0), CLASH_SHARE), (None, 1.0)]).order(), 1);
 }
 
+/// A fill is the same wherever the loop is: the tube end G1 (rational arcs) and a square through
+/// a guide point, built about the origin and again a metre and a kilometre away, are the same
+/// surfaces moved. Solved about the world origin, the far tube ends came out 0.005 mm and 7 mm off.
 #[test]
-fn exact_quad_cap_reproduces_a_rational_quarter_cylinder_with_split_directed_sides() {
-    use crate::bspline::CurveN;
-    let w = std::f64::consts::FRAC_1_SQRT_2;
-    let arc = [HPoint::weighted(Vec3::X, 1.0), HPoint::weighted(Vec3::new(1.0, 1.0, 0.0), w), HPoint::weighted(Vec3::Y, 1.0)];
-    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let cut = 0.375;
-    let curve = |[a, b]: [f64; 2], z: f64, reverse: bool| {
-        let (k, h) = segment(2, &knots, &arc, a, b).unwrap();
-        let values = |p: HPoint| [p.x, p.y, p.z + p.w * z, p.w];
-        let spline = if reverse {
-            CurveN { degree: 2, knots: k.iter().rev().map(|&t| (b - t) / (b - a)).collect(), ctrl: h.into_iter().rev().map(values).collect() }
+fn a_fill_far_from_the_origin_is_the_fill_near_it_moved() {
+    let q = std::f64::consts::FRAC_PI_2;
+    let square = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
+    let fill = |shift: Vec3, guided: bool| -> IsoFill {
+        if guided {
+            let edges: Vec<IsoEdge> = (0..4)
+                .map(|i| IsoEdge {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![square[i] + shift, square[(i + 1) % 4] + shift],
+                    weights: None,
+                })
+                .collect();
+            let points = [Vec3::new(5.7, 4.6, 3.0) + shift];
+            iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap()
         } else {
-            CurveN { degree: 2, knots: k.iter().map(|&t| (t - a) / (b - a)).collect(), ctrl: h.into_iter().map(values).collect() }
-        };
-        (if reverse { [1.0 - b, 1.0 - a] } else { [a, b] }, spline)
+            let f = frame(shift + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+            let edges: Vec<IsoEdge> = (0..4).map(|k| arc(f.clone(), 10.0, [k as f64 * q, (k + 1) as f64 * q], false)).collect();
+            let radial = move |p: Vec3| {
+                let r = p - shift;
+                (Vec3::new(r.x, r.y, 0.0).normalized().unwrap(), Vec3::Z)
+            };
+            iso_fill(&edges, &mut beside_by(&edges, radial), &IsoSpec { tol: 2e-5, ..spec() }).unwrap()
+        }
     };
-    let line = |a: Vec3, b: Vec3| {
-        ([0.0, 1.0], CurveN { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[a.x, a.y, a.z, 1.0], [b.x, b.y, b.z, 1.0]] })
-    };
-    let mut bottom = [curve([0.0, cut], 0.0, false), curve([cut, 1.0], 0.0, false)];
-    let right = [line(Vec3::Y, Vec3::Y + Vec3::Z * 2.0)];
-    let top = [curve([cut, 1.0], 2.0, true), curve([0.0, cut], 2.0, true)];
-    let left = [line(Vec3::X + Vec3::Z * 2.0, Vec3::X)];
-    let cap = quad_cap([&bottom, &right, &top, &left]).unwrap();
-    for i in 0..=100 {
-        let u = i as f64 / 100.0;
-        let h = arc[0] * (1.0 - u).powi(2) + arc[1] * (2.0 * u * (1.0 - u)) + arc[2] * u.powi(2);
-        let point = h.project().unwrap();
-        for v in [0.0, 0.2, 0.5, 0.8, 1.0] {
-            assert!(cap.eval(u, v).unwrap().dist(point + Vec3::Z * (2.0 * v)) < 1e-11, "u={u}, v={v}");
+    for guided in [false, true] {
+        let near = fill(Vec3::ZERO, guided);
+        for d in [1e3, 1e6] {
+            let shift = Vec3::new(d, -0.7 * d, 0.3 * d);
+            let far = fill(shift, guided);
+            assert_eq!(far.patches.len(), near.patches.len());
+            let mut worst = 0.0f64;
+            for (a, b) in far.patches.iter().zip(&near.patches) {
+                for i in 0..=8 {
+                    for j in 0..=8 {
+                        let (u, v) = (i as f64 / 8.0, j as f64 / 8.0);
+                        worst = worst.max((a.surface.eval(u, v).unwrap() - shift).dist(b.surface.eval(u, v).unwrap()));
+                    }
+                }
+            }
+            eprintln!("guided {guided}, {d} mm away: the fill is {worst:e} from the near one moved");
+            assert!(worst < 1e-4, "guided {guided}, {d} mm away: {worst}");
         }
     }
-    assert!(quad_cap([&bottom, &left, &top, &right]).is_err(), "crossed rim order is invalid");
-    bottom[1].0[0] += 1e-5;
-    assert!(quad_cap([&bottom, &right, &top, &left]).is_err(), "a missing rim interval must not be interpolated");
-    bottom[1].0[0] = cut;
-    bottom[1].1.ctrl[1][3] = f64::INFINITY;
-    assert!(quad_cap([&bottom, &right, &top, &left]).is_err(), "hostile homogeneous data is refused");
 }
 
+/// A cap G1 to the walls of a hole of three arcs meeting in one corner (a half circle and two
+/// arcs twice its radius), the walls standing square to the loop's plane. At the corner no
+/// surface is tangent to both walls, so G1 is left out within [`CLASH_SHARE`] of it; past that
+/// it is held, and asked at its full weight. Faded there with the orders above it, the cap
+/// missed the walls by 0.125° just past the corner, and was refused (#27981).
 #[test]
-fn quad_cap_adapter_keeps_source_pieces_intact_on_success_and_refusal() {
-    use crate::bspline::CurveN;
-    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-    let sides = std::array::from_fn::<_, 4, _>(|i| {
-        let [a, b] = [corners[i], corners[(i + 1) % 4]];
-        vec![([0., 1.], CurveN { degree: 1, knots: vec![0., 0., 1., 1.], ctrl: vec![[a[0], a[1], 0., 1.], [b[0], b[1], 0., 1.]] })]
-    });
-    let saved = sides.clone();
-    let surface = quad_cap(sides.each_ref().map(Vec::as_slice)).unwrap();
-    assert!(surface.eval(0.3, 0.7).unwrap().dist(Vec3::new(0.3, 0.7, 0.)) < 1e-13);
-    assert_eq!(sides, saved);
-    let mut gap = sides.clone();
-    gap[0][0].0[0] = 0.125;
-    let saved = gap.clone();
-    assert!(quad_cap(gap.each_ref().map(Vec::as_slice)).is_err());
-    assert_eq!(gap, saved);
-    let mut negative = sides.clone();
-    negative[2][0].1.ctrl[0][3] = -1.;
-    let saved = negative.clone();
-    assert!(quad_cap(negative.each_ref().map(Vec::as_slice)).is_err());
-    assert_eq!(negative, saved);
-    let mut over = sides.clone();
-    over[0] = vec![sides[0][0].clone(); CAP_MAX_PIECES + 1];
-    let saved = over.clone();
-    assert!(quad_cap(over.each_ref().map(Vec::as_slice)).is_err());
-    assert_eq!(over, saved);
+fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner() {
+    use std::f64::consts::PI;
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let at = |c: Vec3| frame(c + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let centres = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)];
+    let edges = vec![
+        arc(at(centres[0]), 10.0, [0.0, PI], false),
+        arc(at(centres[1]), 20.0, [PI, 4.0 * PI / 3.0], false),
+        arc(at(centres[2]), 20.0, [-PI / 3.0, 0.0], false),
+    ];
+    // Each wall's normal points away from its arc's centre; the wall goes on upwards.
+    let walls = edges.clone();
+    let mut beside = move |k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> {
+        ts.iter()
+            .map(|t| {
+                let p = eval_edge_h(&walls[k], *t).map_err(|e| e.to_string())?.project().ok_or("a point at infinity")?;
+                let c = centres[k];
+                let normal = Vec3::new(p.x - c.x, p.y - c.y, 0.0).normalized().ok_or("the arc's centre")?;
+                Ok(Some(Across { leave: Vec3::Z, normal, bend: None, jet: None }))
+            })
+            .collect()
+    };
+    let fill = iso_fill(&edges, &mut beside, &s).unwrap();
+    eprintln!("three arcs g1: {} patches, {:?}", fill.patches.len(), fill.achieved);
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
 }

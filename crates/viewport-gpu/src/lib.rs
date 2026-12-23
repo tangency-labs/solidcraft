@@ -14,6 +14,9 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -285,7 +288,9 @@ fn open_own_headless(policy: select::Policy) -> Result<(wgpu::Adapter, wgpu::Dev
 fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless device"),
-        required_features: depth_features(adapter),
+        // As the window's device: the adapter's own sample counts (8x where it has them, not only
+        // WebGPU's guaranteed 1x and 4x), so headless pictures get the best anti-aliasing too.
+        required_features: depth_features(adapter) | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
         // Never more than the adapter offers: older drivers report fewer colour attachments
         // (2 on Debian 11's Mesa 20.3) than the downlevel defaults' 8; the viewport uses 2.
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).or_worse_values_from(&adapter.limits()),

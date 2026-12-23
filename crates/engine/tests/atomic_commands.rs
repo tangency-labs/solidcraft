@@ -15,6 +15,9 @@
 use solidcraft_doc::Document;
 use solidcraft_engine::{Session, fuzz};
 
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
+
 fn seeds() -> std::ops::Range<u64> {
     let s = std::env::var("ATOMIC_SEEDS").unwrap_or_else(|_| "0..4".into());
     let (a, b) = s.split_once("..").expect("ATOMIC_SEEDS looks like 0..4");
@@ -23,13 +26,15 @@ fn seeds() -> std::ops::Range<u64> {
 
 /// The commands a seed's design runs, flattened.
 fn commands(seed: u64) -> Vec<(String, serde_json::Value)> {
+    // The fuzzer makes its own sessions: the command families go in first.
+    solidcraft_engine_app::install();
     fuzz::run(seed, 8).steps.into_iter().flat_map(|s| s.commands).collect()
 }
 
 /// Run the commands. For each failed command, check the design did not change.
 /// Returns the session and a list of contract breaks.
 fn replay(seed: u64, cmds: &[(String, serde_json::Value)]) -> (Session, Vec<String>) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let mut broken = Vec::new();
     for (i, (id, p)) in cmds.iter().enumerate() {
         let before: Document = (*s.doc).clone();
@@ -53,7 +58,7 @@ fn failed_commands_leave_the_design_unchanged() {
 
 #[test]
 fn undo_all_then_redo_all_round_trips() {
-    let empty = (*Session::default().doc).clone();
+    let empty = (*crate::session().doc).clone();
     let mut broken = Vec::new();
     for seed in seeds() {
         let (mut s, _) = replay(seed, &commands(seed));

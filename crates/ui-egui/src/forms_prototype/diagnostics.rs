@@ -247,8 +247,8 @@ fn compute_value(
     level: solidcraft_engine::schema::ParamCheck,
 ) -> solidcraft_engine::Result<serde_json::Value> {
     solidcraft_engine::schema::run_read_query_checked(level, params, "form.prototype.validate", || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read("form.prototype.validate", params)?;
         Ok(json!(input.check(&args)?))
     })
 }
@@ -258,11 +258,11 @@ fn compute(input: Arc<Input>, params: &serde_json::Value, level: solidcraft_engi
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     let _ = start_with_gate(app, ctx, worker_gate(), || {});
 }
 #[cfg(target_arch = "wasm32")]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     use solidcraft_engine::forms_prototype::validation::BrowserCheck;
     let Some(key) = key(app) else { return };
     let Some(host) = &app.browser_form_check else { return };
@@ -460,11 +460,6 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(egui::RichText::new(app.tr_by_id(summary(report))).color(color)).wrap());
     }
 }
-pub(super) fn show_legacy_details(app: &mut SolveApp, ui: &mut egui::Ui) {
-    show_check_button(app, ui);
-    let title = tr!(app, "forms.diagnostics.details").to_owned();
-    crate::ui_kit::editor_section(ui, "forms_cad_diagnostics", &title, false, |ui| show_details(app, ui));
-}
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
@@ -566,25 +561,24 @@ fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
         });
         let (count, angle) = (row.seams.to_string(), number(row.max_normal_angle_deg));
         let line = if row.kind == SeamKind::Crease {
-            solidcraft_ui_text::format("forms.diagnostics.seam_crease_line", &[("kind", kind), ("count", &count), ("angle", &angle)])
+            tr!(app, "forms.diagnostics.seam_crease_line", kind = kind, count = &count, angle = &angle)
         } else {
             let jump = number(row.max_curvature_jump_per_mm);
-            solidcraft_ui_text::format("forms.diagnostics.seam_line", &[("kind", kind), ("count", &count), ("angle", &angle), ("jump", &jump)])
+            tr!(app, "forms.diagnostics.seam_line", kind = kind, count = &count, angle = &angle, jump = &jump)
         };
         ui.add(egui::Label::new(line).wrap());
         if row.over_threshold > 0 {
-            let text = solidcraft_ui_text::format(
+            let text = tr!(
+                app,
                 "forms.diagnostics.seams_flagged",
-                &[
-                    ("count", &row.over_threshold.to_string()),
-                    ("angle", &seams.angle_threshold_deg.to_string()),
-                    ("jump", &seams.curvature_threshold_per_mm.to_string()),
-                ],
+                count = &row.over_threshold.to_string(),
+                angle = &seams.angle_threshold_deg.to_string(),
+                jump = &seams.curvature_threshold_per_mm.to_string(),
             );
             crate::ui_kit::status_line(ui, &text, StatusTone::Warning);
         }
         if row.unmeasured > 0 {
-            let text = solidcraft_ui_text::format("forms.diagnostics.seams_unmeasured", &[("count", &row.unmeasured.to_string())]);
+            let text = tr!(app, "forms.diagnostics.seams_unmeasured", count = &row.unmeasured.to_string());
             crate::ui_kit::status_line(ui, &text, StatusTone::Dim);
         }
     }

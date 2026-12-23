@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.cut_keep_removed": "Keep Removed Material",
+    "ui.cut_keep_removed_tip": "Keep the material the cut removes as a new body. Body Name names it."
+  },
+  "ar": {
+    "ui.cut_keep_removed": "الاحتفاظ بالمادة المزالة",
+    "ui.cut_keep_removed_tip": "يحتفظ بالمادة التي يزيلها القطع كجسم جديد يأخذ اسمه من حقل «اسم الجسم»."
+  },
+  "de": {
+    "ui.cut_keep_removed": "Entferntes Material behalten",
+    "ui.cut_keep_removed_tip": "Behält das Material, das der Schnitt entfernt, als neuen Körper. Der Körpername benennt ihn."
+  },
+  "he": {
+    "ui.cut_keep_removed": "שמירת החומר שהוסר",
+    "ui.cut_keep_removed_tip": "שומר את החומר שהחיתוך מסיר כגוף חדש. שם הגוף קובע את שמו."
+  },
+  "ja": {
+    "ui.cut_keep_removed": "除去した材料を保持",
+    "ui.cut_keep_removed_tip": "カットで除去される材料を新しいボディとして残します。名前はボディ名で指定します。"
+  },
+  "ko": {
+    "ui.cut_keep_removed": "제거된 재료 유지",
+    "ui.cut_keep_removed_tip": "잘라낸 재료를 새 바디로 남깁니다. 바디 이름으로 이름을 지정합니다."
+  },
+  "vi": {
+    "ui.cut_keep_removed": "Giữ vật liệu đã cắt bỏ",
+    "ui.cut_keep_removed_tip": "Giữ phần vật liệu bị cắt bỏ thành một thân mới. Tên thân đặt tên cho nó."
+  },
+  "zh": {
+    "ui.cut_keep_removed": "保留切除的材料",
+    "ui.cut_keep_removed_tip": "将切除的材料保留为新实体。实体名称为其命名。"
+  }
+}

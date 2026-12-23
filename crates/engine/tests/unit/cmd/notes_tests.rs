@@ -11,7 +11,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 
 #[test]
 fn add_update_delete_and_list_round_trip() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let added = run(&mut s, "note.add", json!({"anchor": [10.0, 20.0, 30.0], "text": "Check clearance here."}));
     let id = added["note"].as_u64().unwrap();
     assert!(id > 0);
@@ -38,17 +38,17 @@ fn add_update_delete_and_list_round_trip() {
 
 #[test]
 fn notes_survive_a_save_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 5.0], "text": "Extra thickness added for strength."}));
     let saved = serde_json::to_string(&*s.doc).unwrap();
-    let reopened = Session::new(serde_json::from_str(&saved).unwrap());
+    let reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
     assert_eq!(reopened.doc.notes.len(), 1);
     assert_eq!(reopened.doc.notes[0].text, "Extra thickness added for strength.");
 }
 
 #[test]
 fn undo_undoes_note_changes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "first"}));
     run(&mut s, "note.add", json!({"anchor": [1.0, 0.0, 0.0], "text": "second"}));
     run(&mut s, "edit.undo", json!({}));
@@ -62,7 +62,7 @@ fn undo_undoes_note_changes() {
 
 #[test]
 fn ids_are_never_reused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let a = run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "a"}))["note"].as_u64().unwrap();
     run(&mut s, "note.delete", json!({"note": a}));
     let b = run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "b"}))["note"].as_u64().unwrap();
@@ -74,7 +74,7 @@ fn ids_are_never_reused() {
 #[test]
 fn note_add_without_an_anchor_lands_the_note_where_the_selection_points() {
     // Nothing selected: the note lands at the origin.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let added = run(&mut s, "note.add", json!({"text": "Check clearance here."}));
     let id = added["note"].as_u64().unwrap();
     let listed = run(&mut s, "note.list", json!({}));
@@ -82,7 +82,7 @@ fn note_add_without_an_anchor_lands_the_note_where_the_selection_points() {
     assert_eq!(listed["notes"][0]["anchor"], json!([0.0, 0.0, 0.0]));
 
     // A picked face: the note lands at the point the face was picked at.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box"}));
     run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "Box", "point": [5.0, 10.0, 30.0]}]}));
     run(&mut s, "note.add", json!({"text": "On the top face."}));
@@ -92,7 +92,7 @@ fn note_add_without_an_anchor_lands_the_note_where_the_selection_points() {
 
 #[test]
 fn bad_calls_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Empty or missing text.
     assert!(s.execute("note.add", &json!({"anchor": [0.0, 0.0, 0.0], "text": "   "})).is_err());
     assert!(s.execute("note.add", &json!({"anchor": [0.0, 0.0, 0.0]})).is_err());
@@ -111,7 +111,7 @@ fn bad_calls_are_refused() {
 /// RFC 0025 §4.1: a note on an annotation plane is the plane's component's, and goes with the plane.
 #[test]
 fn a_note_on_an_annotation_plane_is_its_components_and_goes_with_the_plane() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let component = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
     let plane = run(&mut s, "annotation.plane.add", json!({"component": component, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
     run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Deburr", "plane": plane}));
@@ -129,4 +129,28 @@ fn a_note_on_an_annotation_plane_is_its_components_and_goes_with_the_plane() {
     assert_eq!(ids, [root], "the plane's note went with it");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 2, "one step, which Undo brings back");
+}
+
+/// Deleting a component takes its annotation planes and the notes on the part or on those planes,
+/// as it takes its images and decals; notes of the root and of other components stay.
+#[test]
+fn deleting_a_component_takes_its_notes_and_annotation_planes() {
+    let mut s = crate::session();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    let other = run(&mut s, "component.create", json!({"name": "Other", "parent": 0}))["component"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let kept_plane = run(&mut s, "annotation.plane.add", json!({"component": other, "on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "On the plane", "plane": plane}));
+    run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "On the plate", "component": plate}));
+    let root = run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Root"}))["note"].as_u64().unwrap();
+    let elsewhere = run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Elsewhere", "plane": kept_plane}))["note"].as_u64().unwrap();
+    run(&mut s, "component.delete", json!({"component": plate}));
+    let ids: Vec<u64> = run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [root, elsewhere], "the plate's notes went with it");
+    let planes: Vec<u64> =
+        run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().iter().map(|p| p["plane"].as_u64().unwrap()).collect();
+    assert_eq!(planes, [kept_plane], "its annotation plane went with it, not left as a lost one");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
+    assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }

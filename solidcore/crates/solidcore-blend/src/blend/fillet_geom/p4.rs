@@ -21,10 +21,10 @@
 //! | `degenerate_side_at` (private)                    | none (solidcore #2403)                       |
 //!
 //! Deviations:
-//! - **Degenerate sides (solidcore #2403, not in the fork).** `sm_CreateUVCurve` takes an end that drops to one solution on a degenerate side of
-//!   the surface (a patch's pole, `degenerate_side_at`) onto the iso-curve through the
-//!   other end, as its rule for an end with more than two solutions does: the global
-//!   solve reports such an end once, anywhere along the side.
+//! - **Degenerate sides (solidcore #2403, #3637).** An end on a surface's collapsed
+//!   side (`degenerate_side_at`) takes the other end's free parameter. The global
+//!   solve can report one or two arbitrary names on that side. The trim follows
+//!   the iso-curve through the other end in either case, as for more than two hits.
 //! - **Object model.** As in `blend.fillet_geom_p1`, a fillet vertex, edge or geometry
 //!   is an id of the [`FilletBrep`] (`self`). `GetFilletSolver()` is an opaque
 //!   [`FilletSolverId`] resolved in the caller's `solvers` table (index `id.0`); an id
@@ -169,6 +169,7 @@ const OP_UV: &str = "blend::fillet_geom::p4::create_uv_curve";
 const OP_NX2: &str = "blend::fillet_geom::p4::FilletBrep::calc_nx2_vert_fillet_x_fillet";
 const OP_INT2: &str = "blend::fillet_geom::p4::FilletBrep::calc_fillet_int_2_fillets";
 const OP_EXT: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_extended_edgeuse";
+const OP_RAIL_END: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
 const OP_FACE: &str = "blend::fillet_geom::p4::FilletBrep::make_face_brep";
 const OP_RAIL_IDX: &str = "blend::fillet_geom::p4::FilletBrep::rail_index_of_vertex";
 const OP_INSERT: &str = "blend::fillet_geom::p4::FilletBrep::insert_intersection_topology";
@@ -248,7 +249,41 @@ pub(crate) fn rail_crossing_nearest(
     near: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3)>> {
-    let interval = rail.natural_interval();
+    let mut best = None;
+    let mut best_dist = BIG_DOUBLE;
+    for (t, pnt) in rail_crossings(k, rail, surface, tol)? {
+        let dist = pnt.distance(near);
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((t, pnt));
+        }
+    }
+    Ok(best)
+}
+
+/// Every crossing of the rail curve `rail` with `surface`, its parameter and point, in the
+/// order the intersection finds them.
+///
+/// # Errors
+///
+/// Those of the intersection and evaluations.
+pub(crate) fn rail_crossings(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossings_in(k, rail, surface, &rail.natural_interval(), tol)
+}
+
+/// Rail crossings on a specified part of the rail.
+pub(crate) fn rail_crossings_in(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
     let solutions = surface.global_curve_intersect(
         k,
         [
@@ -257,21 +292,18 @@ pub(crate) fn rail_crossing_nearest(
         ],
         &surface.natural_uv_domain_with_nurb(k)?,
         rail,
-        &interval,
+        interval,
         tol,
     )?;
-    let mut best = None;
-    let mut best_dist = BIG_DOUBLE;
-    for sol in solutions.as_slice() {
-        let t = sol.start.param(0)?;
-        let pnt = rail.evaluate_point(k, t)?;
-        let dist = pnt.distance(near);
-        if dist < best_dist {
-            best_dist = dist;
-            best = Some((t, pnt));
-        }
-    }
-    Ok(best)
+    solutions
+        .as_slice()
+        .iter()
+        .map(|sol| {
+            k.check_cancelled("blend::fillet_geom::p4::rail_crossings")?;
+            let t = sol.start.param(0)?;
+            Ok((t, rail.evaluate_point(k, t)?))
+        })
+        .collect()
 }
 
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
@@ -650,6 +682,12 @@ pub trait IntersectionTopologyContext {
     /// # Errors
     /// Missing attribute or unresolvable users.
     fn attribute_edges(&self) -> Result<Vec<EdgeId>>;
+    /// Whether `edge` is a live user of the executive's edge attribute.
+    /// # Errors
+    /// Missing attribute or unresolvable users.
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        Ok(self.attribute_edges()?.contains(&edge))
+    }
     /// Attach the marker, run the body, and clean up on every return. Rail scopes
     /// also restore the previous editing flag after the body.
     /// # Errors
@@ -1093,21 +1131,6 @@ pub fn create_uv_curve_on_face(
     let mut start_uv1 = Point2::UNDEF;
     let mut end_uv1 = Point2::UNDEF;
 
-    // Not in the fork (#2403): an end on a degenerate side of the surface (a patch's pole,
-    // one point for every value of the side's free parameter) drops to one solution
-    // anywhere along that side, where the multi-solution rule below needs more than two
-    // to know it. The curve is the iso-curve through the other end, as that rule makes
-    // it: the end takes the other end's free parameter.
-    if num_solutions1 == 1 && num_solutions2 == 1 {
-        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
-        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
-        match (on_side1, on_side2) {
-            (Some(side), None) => start_uv = side.through(end_uv),
-            (None, Some(side)) => end_uv = side.through(start_uv),
-            _ => {}
-        }
-    }
-
     // when start point still dropped to surface multiple times
     if num_solutions1 > 1 {
         start_uv1 = solution_uv(&solutions1, 1, OP_UV)?;
@@ -1134,6 +1157,21 @@ pub fn create_uv_curve_on_face(
                 end_uv = end_uv1;
             }
             num_solutions2 = 1;
+        }
+    }
+
+    // At a pole (#2403), every value of the collapsed side's free parameter
+    // names one point. A drop can return one or two of those names. Resolve
+    // the two-solution case first so either count gives the iso-curve through
+    // the other end. Joining two arbitrary names can wind away from the
+    // shared section even though both endpoints are correct.
+    if num_solutions1 == 1 && num_solutions2 == 1 {
+        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
+        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
+        match (on_side1, on_side2) {
+            (Some(side), None) => start_uv = side.through(end_uv),
+            (None, Some(side)) => end_uv = side.through(start_uv),
+            _ => {}
         }
     }
 
@@ -2142,40 +2180,14 @@ impl FilletBrep {
         context: &(impl super::p5::FilletEdgeContext + ?Sized),
         target: &Brep,
     ) -> Result<()> {
-        const OP: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
+        const OP: &str = OP_RAIL_END;
         let corner_id = self
             .fillet_vertex(v)?
             .fillet_corner()
             .ok_or_else(|| without_corner(OP, v))?;
         let corner = corners.corner(corner_id)?;
 
-        // the end rib and this vertex's rail
-        let mut rib = None;
-        let mut rail = None;
-        for e in vertex::edges(self.brep(), v, None)? {
-            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
-            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
-                rib = Some(e);
-            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
-                rail = Some(e);
-            }
-        }
-        let rib =
-            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
-        let rail =
-            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
-        let rib_eu = primary_edgeuse(self.brep(), rib)?
-            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
-        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
-            set_up(
-                OP,
-                FilletSetUp::EdgeUseGeom,
-                Some(EntityRef::Edgeuse(rib_eu)),
-            )
-        })?;
-        let rail_curve = edge::curve(self.brep(), rail)?.cloned();
-        let (true, Some(rail_curve)) = (self.geom(fillet_geom)?.has_fillet_surface(), rail_curve)
-        else {
+        let Some((rib, fillet_geom, rail_curve)) = self.rail_to_end_rib(v)? else {
             // not traced yet: the corner's second pass finds it
             return Ok(());
         };
@@ -2226,6 +2238,49 @@ impl FilletBrep {
         set_vertex_point(self.brep_mut(), v, best)?;
         self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
         Ok(())
+    }
+
+    /// The end rib at the rail end `v` of an End, the rib's fillet geometry and the traced rail
+    /// that ends at `v`; `None` before the blend is traced (no fillet surface or rail curve
+    /// yet).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without end rib, rail, primary edge use or fillet geometry.
+    pub(crate) fn rail_to_end_rib(
+        &self,
+        v: VertexId,
+    ) -> Result<Option<(EdgeId, FilletGeomId, Curve)>> {
+        const OP: &str = OP_RAIL_END;
+        let mut rib = None;
+        let mut rail = None;
+        for e in vertex::edges(self.brep(), v, None)? {
+            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
+            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
+                rib = Some(e);
+            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
+                rail = Some(e);
+            }
+        }
+        let rib =
+            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
+        let rail =
+            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
+        let rib_eu = primary_edgeuse(self.brep(), rib)?
+            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
+        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
+            set_up(
+                OP,
+                FilletSetUp::EdgeUseGeom,
+                Some(EntityRef::Edgeuse(rib_eu)),
+            )
+        })?;
+        if !self.geom(fillet_geom)?.has_fillet_surface() {
+            return Ok(None);
+        }
+        Ok(edge::curve(self.brep(), rail)?
+            .cloned()
+            .map(|curve| (rib, fillet_geom, curve)))
     }
 
     // ---- SmFilletGeom ----------------------------------------------------------------
@@ -2870,7 +2925,6 @@ impl FilletBrep {
             for rail in rails {
                 let face = self.fillet_edge(rail)?.original_face();
                 let managed_edge = self.fillet_edge(rail)?.fillet_brep_edge();
-                let users = context.attribute_edges()?;
                 let curve = self
                     .brep()
                     .edge(rail)?
@@ -2884,7 +2938,7 @@ impl FilletBrep {
                 let (Some(face), Some(managed_edge)) = (face, managed_edge) else {
                     continue;
                 };
-                if !users.contains(&managed_edge) {
+                if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
                 context.with_rail_base(target, solver_id, ii, |context, target| {
@@ -2938,13 +2992,15 @@ impl FilletBrep {
             })?;
             let face = self.fillet_edge(edge)?.original_face();
             let managed_edge = self.fillet_edge(edge)?.fillet_brep_edge();
-            let users = context.attribute_edges()?;
             let Some(face) = face else {
                 continue;
             };
-            let Some(managed_edge) = managed_edge.filter(|edge| users.contains(edge)) else {
+            let Some(managed_edge) = managed_edge else {
                 continue;
             };
+            if !context.has_attribute_edge(managed_edge)? {
+                continue;
+            }
             context.with_face_scope(
                 target,
                 face,

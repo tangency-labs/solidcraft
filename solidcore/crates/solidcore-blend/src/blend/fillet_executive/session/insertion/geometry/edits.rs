@@ -218,4 +218,11 @@ impl crate::intersect::curve_class::p6::MergeIntervalBrep<FilletObject> for Inse
             },
         )
     }
+    fn growth_is_bounded(&self) -> bool {
+        // The fillet surface is a new construction: its δ (its approximation to the exact
+        // rolling-ball surface) is not carried by the edge's or the face's tolerance, so
+        // their sum is not a certificate for the gap this merge measures. Keep the native
+        // growth until the blend carries its δ (validity §8).
+        false
+    }
 }

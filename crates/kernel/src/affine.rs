@@ -113,6 +113,13 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     cad_geom::affine::apply_point(matrix, point)
 }
 
+/// The part of the way from rigid move `from` to rigid move `to` that an eased move shows at `t`
+/// (0 to 1 of its time), eased out: the turn by the shortest arc, `centre` (the moved bodies'
+/// middle) along a straight line. At `t >= 1`, `to` itself.
+pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matrix {
+    cad_geom::affine::eased_pose(from, to, centre, t)
+}
+
 /// The translation that brings `from` to `to`.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
     cad_geom::affine::translation_between(from, to).map_err(|r| AffineRefused(r.to_string()))
@@ -264,6 +271,19 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite the axis is one square to
+/// `from`, so a half turn about it reverses `from`. `None` when either has no length or a number
+/// not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.turn_between(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// The corners (bottom-left, bottom-right, top-right, top-left) of a parallelogram on a plane:
 /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
 /// `aspect` (height over width) times as high as wide. `None` for no area.
@@ -394,6 +414,17 @@ pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, 
     match which(OpKind::Affine) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d` (`d · p` less its least
+/// coordinate along `d`, within `eps`): `None` for a malformed region, direction or point.
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.region_reach_behind(region, p, d, eps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => None,
     }

@@ -6,7 +6,7 @@ This page describes the stage that turns the faces, edges and vertices an import
 
 ## What a reader gives
 
-A reader creates an `Assembly` with a tolerance (mm) and, optionally, a `Trims`: the kernel that makes the pcurves which have no closed form. It then adds the pieces of one body:
+A reader creates an `Assembly` with a tolerance (mm) and, optionally, a `Trims`: the kernel that makes the pcurves which have no closed form. The CADIR reader calls `anchoring_lines()` before adding edges: a line held so far from its edge that moving its two stored points would amplify rounding into the edge is held from the point at the interval's start instead, with the same direction and interval `[0, t1 - t0]`, provided a bound on both ends' displacement, with every rounding made in holding it anew, stays within 1% of the tolerance (otherwise the line is kept as given). This happens before any pcurve is made, so the pcurves use the new parameter. (The STEP reader already holds each LINE from its first vertex's projection when it maps the edge.) Callers that give their producer's pcurves keep the original parameters instead; a given pcurve on an edge re-anchored this way is refused, not silently read on the wrong interval. It then adds the pieces of one body:
 
 - **Vertices** (`add_vertex`): a point each.
 - **Edges**, each on a record curve between two vertices:
@@ -44,6 +44,10 @@ The STEP reader reads its own surfaces of linear extrusion and of revolution, an
 2. Completes faces that cover all of a closed surface:
    - A sphere face bounded only by its pole vertices gets a meridian for its seam.
    - A face bounded only by a slit gets its seams.
+   - A slit beside other bounds that runs from pole to pole along a meridian is the surface's seam, so it is the outer bound, whichever bound the file marks.
+   - Any other slit beside other bounds is left out, since it encloses nothing. On a sphere it first says which side of the other loops the face is, since the slit lies on the face.
+   - A sphere face bounded by rims alone, with no seam, each running clockwise about the outward normal, is the sphere less what the rims enclose. Its sphere is turned to put a pole in one of the rims, and step 3 adds its seam from there. A rim that the file writes the wrong way round looks the same, so the rims have to be proved right first. Where there are two or more, each must have the others on its left, since the face reaches them all. One rim alone bounds both sides of the sphere, so a face beside it has to settle it: a face on the same sphere, or a face on a plane, a cylinder or a cone whose own loops prove to run the right way round and which runs the rim the opposite way.
+   - A torus face, and a face on a surface of revolution closed at both poles, is completed the same way with the surface's own seams, where such a neighbour settles its rims. A face that nothing settles is left as read, and step 8 turns it over.
 3. Splits edges that pass through a face's pole, and adds seam edges to faces that wind around a periodic surface without one.
 4. Turns round faces' frames so that each face's NURBS form covers it once. A face that goes once round its axis starts at its seam (or, a strip one turn long, at the first of the two rulings it goes round between), on whichever side of it the face's other edges end within the tolerance: the form's seam then lies on the seam edge (`form::extent`).
 5. Gives each edge its label and NURBS form.

@@ -8,6 +8,8 @@
 
 pub mod a_object;
 pub mod affine_fit;
+pub mod analytic_contact;
+pub mod analytic_sign;
 pub mod assert_array;
 pub mod attribute;
 pub mod axial_section;
@@ -19,7 +21,8 @@ pub mod content;
 pub mod context;
 pub mod curve_sweep;
 pub mod datum;
-pub mod endpoint_incidence;
+/// Planar endpoint incidence through a tolerance grid: cad-geom's, on its plain points.
+pub use cad_geom::endpoint_incidence;
 pub mod expansion;
 pub mod extended_levels;
 pub mod extent1d;
@@ -27,12 +30,7 @@ pub mod extent2d;
 pub mod extent3d;
 pub mod facing_trough;
 pub mod footprint;
-pub mod form_cage;
-pub mod form_curves;
 pub mod form_fill;
-pub mod form_match;
-pub mod form_pipe;
-pub mod form_subdivision;
 pub mod form_surface_replace;
 pub mod geom_utility;
 pub mod global_solver;
@@ -57,8 +55,9 @@ pub mod polyline;
 pub mod polynomial;
 pub mod pseudo_box;
 pub mod regularized_fit;
-/// Outward-rounded gap bounds between rational rims: `cad-nurbs`, shared with the applications.
-pub use cad_nurbs::rim_coincidence;
+pub mod revolve_plane;
+/// Outward-rounded gap bounds between rational rims: `solidcore-nurbs`, shared with the applications.
+pub use solidcore_nurbs::rim_coincidence;
 pub mod segment_band;
 pub mod solution_array;
 pub mod spline_interpolation;

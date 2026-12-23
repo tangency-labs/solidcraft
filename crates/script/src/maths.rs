@@ -136,6 +136,8 @@ pub(crate) fn register_exact(engine: &mut Engine) {
             .ok()
             .filter(|p| (0..=15).contains(p))
             .ok_or_else(|| fail(format!("round: {places} decimal places; use 0 to 15")))?;
+        // Repeated products, the same on every platform (powi calls no libm).
+        #[allow(clippy::disallowed_methods)]
         let scale = 10f64.powi(places);
         Ok((x * scale).round() / scale)
     });

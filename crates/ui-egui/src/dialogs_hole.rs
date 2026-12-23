@@ -9,11 +9,12 @@ use crate::dialogs::{HoleOpts, Kind};
 use crate::tool_form::{Accessory, Field};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
+use cad_geom::det::DetMath;
 #[cfg(test)]
 use egui::{Pos2, Rect, Shape, pos2, vec2};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-pub(crate) use solidcraft_panel_layout::form::HoleDimension as Dim;
-use solidcraft_panel_layout::form::HoleSection as Section;
+pub(crate) use solidcraft_ui_intent::form::HoleDimension as Dim;
+use solidcraft_ui_intent::form::HoleSection as Section;
 
 /// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`).
 pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose")];
@@ -99,6 +100,33 @@ impl RecessDrafts {
             self.values.insert(key.clone(), (top.to_owned(), second.to_owned()));
         }
     }
+}
+
+/// Hole Type switched from `from` to `to`, Counterbore (1) and Countersink (2): both size the
+/// recess by its top diameter, so the one typed for `from` (`from_top`) goes to `to_top` (owner,
+/// 2026-12-17). One still at its type's default (`from_default`), or as a screw head filled it,
+/// was not typed and leaves `to`'s own value. With a Clearance tap the Head row keeps each type's
+/// diameter aside and puts it back on return; the carried one replaces it there too, so a later
+/// visit shows the diameter typed last, not the one typed before. Depth and angle stay apart.
+pub(crate) fn carry_top_diameter(
+    opts: &mut HoleOpts,
+    from: usize,
+    to: usize,
+    from_top: &str,
+    from_default: &str,
+    to_top: &mut String,
+    to_second: &str,
+) {
+    let head_filled = head_texts(opts, from).is_some_and(|(d, _)| d == from_top);
+    if from == to || from_top == from_default || head_filled {
+        return;
+    }
+    to_top.clear();
+    to_top.push_str(from_top);
+    let head = opts.recess_drafts.selected.get(&to).copied().unwrap_or(0);
+    let key = (to, head, if head == 0 { String::new() } else { opts.clearance_size.trim().to_owned() });
+    let second = opts.recess_drafts.values.get(&key).map_or_else(|| to_second.to_owned(), |v| v.1.clone());
+    opts.recess_drafts.values.insert(key, (from_top.to_owned(), second));
 }
 
 /// A clearance recess's Head row, for a hole of Hole Type `kind`: a counterbore lists the cap
@@ -343,7 +371,9 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
             let recess = match kind {
                 1 => len(cb_depth.as_str()).unwrap_or(0.0),
                 2 => match (bore, len(cs_diameter.as_str())) {
-                    (Some(d), Some(top)) => hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).tan()),
+                    (Some(d), Some(top)) => {
+                        hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).det_tan())
+                    }
                     _ => 0.0,
                 },
                 _ => 0.0,
@@ -578,6 +608,45 @@ mod tests {
         opts.clearance_size = "M4".into();
         draw(&mut opts, &mut diameter, &mut depth);
         assert_eq!(diameter, "head_clearance");
+    }
+
+    /// Owner, 2026-12-17: a mode switch keeps what was typed. With a Clearance tap the Head row
+    /// keeps each Hole Type's diameter aside; a round trip Counterbore -> Countersink ->
+    /// Counterbore shows the diameter typed last, not the one the counterbore had before.
+    #[test]
+    fn a_typed_top_diameter_survives_a_counterbore_countersink_round_trip() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M5".into(), ..Default::default() };
+        let (mut cb, mut depth) = ("9 mm".to_string(), "5 mm".to_string());
+        let (mut cs, mut angle) = ("10 mm".to_string(), "90 deg".to_string());
+        let draw = |opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String| {
+            let mut output = ctx.run_ui(Default::default(), |ui| head_row(ui, opts, kind, top, second));
+            output.textures_delta.clear();
+        };
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        cb = "12 mm".into();
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        assert_eq!(cs, "12 mm", "first visit to Countersink");
+        cs = "14 mm".into();
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        carry_top_diameter(&mut opts, 2, 1, &cs, "10 mm", &mut cb, &depth);
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        assert_eq!((cb.as_str(), depth.as_str()), ("14 mm", "5 mm"), "back on Counterbore: the diameter typed last, its own depth");
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        assert_eq!((cs.as_str(), angle.as_str()), ("14 mm", "90 deg"), "and on Countersink again");
+
+        // A diameter a socket head filled was not typed: the countersink keeps its own.
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        opts.head = 1;
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        assert_eq!(cb, "9.5 mm", "M5 socket head");
+        let before = cs.clone();
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        assert_eq!(cs, before, "a head's table diameter is not carried");
     }
 
     #[test]

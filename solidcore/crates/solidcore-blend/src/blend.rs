@@ -6,14 +6,19 @@
 //! `SmFilletRemoval`, `SmCurveFilletExecutive`, `SmFeatureExecutive` in `source/SMLib`, and
 //! `SM_API/SmApiFillets`.
 
+pub mod apex_cone;
+pub mod band_islands;
 pub mod band_room;
 pub mod blend_corner;
 pub mod blend_refusal;
+pub mod bore_cone;
 pub use solidcore_kernel::blend::blend_setback;
 pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_section;
 pub mod chamfer_side;
+pub mod consume;
+pub mod contact_crossings;
 pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
 pub mod exact_round;
@@ -27,6 +32,7 @@ pub mod fillet_exact;
 pub mod fillet_executive;
 pub mod fillet_geom;
 pub mod fillet_intersector;
+pub mod fillet_outline;
 pub use solidcore_kernel::blend::fillet_law;
 pub use solidcore_kernel::blend::fillet_overflow;
 pub mod fillet_removal;
@@ -40,10 +46,16 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod past_opening;
+pub mod pinched_wall;
 pub mod rim_cone;
+pub mod round_chain;
+pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;
+mod tangent_seam;
 pub mod touching_faces;
+pub mod wall_carried_down;
 pub mod weld_bead;

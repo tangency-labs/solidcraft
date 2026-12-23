@@ -23,15 +23,18 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::blend::fillet_section::interval::{round_down, round_up};
+use cad_geom::interval::norm3_upper;
+
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::nurbs::knots::BEZIER_POLL_MASK;
 use crate::nurbs::math::{gamma, NOW, NOZ};
-use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
 use crate::offset::construction::bernstein::Bernstein2;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p3::definition_bound;
@@ -228,6 +231,16 @@ fn euclid_points(h: &[Bernstein2; 4]) -> Vec<[f64; 3]> {
         .collect()
 }
 
+/// How far a computed quotient `v / w` of coefficients within `err` may be from the exact one, the
+/// least weight `w_min` and the largest quotient `size`; `None` for weights not proved positive.
+pub fn quotient_error(err: f64, w_min: f64, size: f64) -> Option<f64> {
+    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
+    // own rounding. The formula's own seven operations round as well, each by a share of a
+    // term no larger than the whole: it is taken up by gamma_8.
+    above(w_min - err, 0.0)
+        .then(|| (err * (1.0 + size) / (w_min - err) + gamma(2) * size) * (1.0 + gamma(8)))
+}
+
 /// The box of the Euclidean control points of `h`, and how far each coordinate is to be
 /// widened for coefficients within `err` (and the quotients' own rounding): `(lo, hi,
 /// widen)`.
@@ -239,13 +252,6 @@ fn euclid_box(h: &[Bernstein2; 4], err: f64) -> Result<([f64; 3], [f64; 3], f64)
         z.coefficients(),
         w.coefficients(),
     );
-    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
-    if !above(w_min - err, 0.0) {
-        return Err(SolidError::Unsupported {
-            operation: OP,
-            reason: "a patch's weights are not proved positive",
-        });
-    }
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut size = 0.0_f64;
@@ -259,9 +265,11 @@ fn euclid_box(h: &[Bernstein2; 4], err: f64) -> Result<([f64; 3], [f64; 3], f64)
             }
         }
     }
-    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
-    // own rounding
-    let widen = err * (1.0 + size) / (w_min - err) + gamma(2) * size;
+    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
+    let widen = quotient_error(err, w_min, size).ok_or(SolidError::Unsupported {
+        operation: OP,
+        reason: "a patch's weights are not proved positive",
+    })?;
     if !(widen.is_finite() && lo.iter().chain(&hi).all(|v| v.is_finite())) {
         return Err(SolidError::Unsupported {
             operation: OP,
@@ -302,6 +310,10 @@ fn analytic_origin(k: &Kernel, surf: &Surface) -> Result<Option<Point3>> {
 ///
 /// Those of making the NURB.
 pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
+    measurable_with_poll(k, surf, || Ok(()))
+}
+
+fn measurable_with_poll(k: &Kernel, surf: &Surface, poll: impl Fn() -> Result<()>) -> Result<bool> {
     let Some(form) = as_b_spline(k, surf)? else {
         return Ok(false);
     };
@@ -309,7 +321,10 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
         return Ok(false);
     };
     for row in nurb.rows() {
-        for q in row {
+        for (i, q) in row.iter().enumerate() {
+            if i & BEZIER_POLL_MASK == 0 {
+                poll()?;
+            }
             let w = if q.w == NOW { 1.0 } else { q.w };
             let finite = q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && w.is_finite();
             if q.z == NOZ || !finite || !above(w, 0.0) {
@@ -414,6 +429,46 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
     let dot = offset.dot(n).abs();
     let err = gamma(10) * 6.0 * size * xs * ys;
     let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
+    lo.is_finite().then_some(lo.max(0.0))
+}
+
+/// A certified lower bound on positive depth along the plane's normal, or against it
+/// when `reverse` is set. Zero when no positive depth on that side is proved.
+/// The cross and dot products are enclosed component by component. Exact zero
+/// components of the normal contribute zero even for a distant tangent origin.
+/// The upper norm bound scales before squaring to enclose subnormal products.
+/// `None` when the axes are not proved independent or the bound is not finite.
+#[must_use]
+pub fn plane_side_distance_lower_bound(
+    plane: &crate::surface::plane::Plane,
+    p: Point3,
+    reverse: bool,
+) -> Option<f64> {
+    let at = plane.position();
+    let [x0, x1, x2] = at.x_axis().to_array().map(Ivl::from);
+    let [y0, y1, y2] = at.y_axis().to_array().map(Ivl::from);
+    let normal = [
+        x1.mul_ulp(y2).sub_ulp(x2.mul_ulp(y1)),
+        x2.mul_ulp(y0).sub_ulp(x0.mul_ulp(y2)),
+        x0.mul_ulp(y1).sub_ulp(x1.mul_ulp(y0)),
+    ];
+    if !normal.iter().all(|n| n.is_finite()) || normal.iter().all(|n| n.mig() == 0.0) {
+        return None;
+    }
+    let n_hi = norm3_upper(normal.map(Ivl::mag));
+    let dot = p
+        .to_array()
+        .into_iter()
+        .zip(at.origin().to_array())
+        .zip(normal)
+        .fold(Ivl::from(0.0), |sum, ((p, o), n)| {
+            sum.add_ulp(Ivl::from(p).sub_ulp(Ivl::from(o)).mul_ulp(n))
+        });
+    if !dot.is_finite() {
+        return None;
+    }
+    let projection = if reverse { -dot.hi } else { dot.lo };
+    let lo = Ivl::from(projection.max(0.0)).div_ulp(Ivl::from(n_hi)).lo;
     lo.is_finite().then_some(lo.max(0.0))
 }
 
@@ -590,7 +645,15 @@ impl BezierPatches {
     /// of positive weights, or an analytic surface without its analytic data; those of making
     /// the form and of its Bézier decomposition.
     pub fn of(k: &Kernel, surf: &Surface) -> Result<Self> {
-        if !measurable(k, surf)? {
+        Self::of_with_poll(k, surf, || Ok(()))
+    }
+
+    pub(crate) fn of_with_poll(
+        k: &Kernel,
+        surf: &Surface,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        if !measurable_with_poll(k, surf, &poll)? {
             return Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "a surface without a finite 3D NURBS form of positive weights",
@@ -606,7 +669,10 @@ impl BezierPatches {
         // the net's largest homogeneous coefficient, for the extraction's and the form's rounding
         let mut net_size = 0.0_f64;
         for row in nurb.rows() {
-            for q in row {
+            for (i, q) in row.iter().enumerate() {
+                if i & BEZIER_POLL_MASK == 0 {
+                    poll()?;
+                }
                 let w = if q.w == NOW { 1.0 } else { q.w };
                 net_size = net_size
                     .max(q.x.abs())
@@ -617,25 +683,29 @@ impl BezierPatches {
         }
         let (np, nq) = (nurb.p(), nurb.q());
         // an interior knot below full multiplicity is where the extraction inserts
-        let inserts = |knots: &[f64], degree: usize| {
+        let inserts = |knots: &[f64], degree: usize| -> Result<bool> {
             let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
-                return false;
+                return Ok(false);
             };
             let mut i = 0;
             while let Some(&u) = knots.get(i) {
+                poll()?;
                 let mut m = 1;
                 while knots.get(i + m) == Some(&u) {
                     m += 1;
+                    if m & BEZIER_POLL_MASK == 0 {
+                        poll()?;
+                    }
                 }
                 if u > first && u < last && m < degree {
-                    return true;
+                    return Ok(true);
                 }
                 i += m;
             }
-            false
+            Ok(false)
         };
         let mut form_err = 0.0;
-        if inserts(nurb.u_knots(), np) || inserts(nurb.v_knots(), nq) {
+        if inserts(nurb.u_knots(), np)? || inserts(nurb.v_knots(), nq)? {
             form_err += gamma(16 * (np + nq)) * net_size;
         }
         let kind = surf.kind_with_nurb(k)?;
@@ -659,7 +729,7 @@ impl BezierPatches {
             let far = o.x.abs().max(o.y.abs()).max(o.z.abs());
             form_err += gamma(32) * (2.0 * net_size + far);
         }
-        let patches = decompose_to_bez(nurb)?;
+        let patches = decompose_to_bez_with_poll(nurb, &poll)?;
         // the patches' knot range
         let (mut ulo, mut uhi, mut vlo, mut vhi) = (
             f64::INFINITY,
@@ -668,6 +738,7 @@ impl BezierPatches {
             f64::NEG_INFINITY,
         );
         for patch in patches.iter().flatten() {
+            poll()?;
             let (uk, vk) = (patch.u_knots(), patch.v_knots());
             for &u in uk {
                 ulo = ulo.min(u);
@@ -736,16 +807,26 @@ impl BezierPatches {
     ///
     /// As [`pieces_about`]'s for the box and the point.
     pub fn pieces_about(&self, uv_box: Option<&Extent2d>, p: Point3) -> Result<(Vec<Piece>, f64)> {
+        self.pieces_about_with_poll(uv_box, p, || Ok(()))
+    }
+
+    /// Also poll the caller's work limit before reading each patch.
+    pub(crate) fn pieces_about_with_poll(
+        &self,
+        uv_box: Option<&Extent2d>,
+        p: Point3,
+        mut poll: impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<Piece>, f64)> {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(SolidError::invalid_input(OP, "point not finite"));
         }
         let Self {
             patches,
-            form_err,
             slack,
             range: [ulo, uhi, vlo, vhi],
+            ..
         } = self;
-        let (form_err, slack, ulo, uhi, vlo, vhi) = (*form_err, *slack, *ulo, *uhi, *vlo, *vhi);
+        let (slack, ulo, uhi, vlo, vhi) = (*slack, *ulo, *uhi, *vlo, *vhi);
         let dom = uv_box.filter(|d| {
             let (lo, hi) = (d.min(), d.max());
             lo.x < hi.x && lo.y < hi.y
@@ -766,88 +847,162 @@ impl BezierPatches {
         let mut pieces = Vec::new();
         let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
-            let (pu, pv) = patch.degrees();
-            let (uk, vk) = (patch.u_knots(), patch.v_knots());
-            let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
-                (uk.first(), uk.last(), vk.first(), vk.last())
-            else {
-                return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
-            };
+            poll()?;
+            let [u0, u1, v0, v1] = knots_of(patch)?;
             // the part of the patch inside the UV box, in the patch's [0, 1]^2
-            let (mut a0, mut a1, mut b0, mut b1) = (0.0, 1.0, 0.0, 1.0);
+            let mut part = WHOLE;
             if let Some(d) = dom {
                 let (dlo, dhi) = (d.min(), d.max());
                 if dhi.x <= u0 || dlo.x >= u1 || dhi.y <= v0 || dlo.y >= v1 {
                     continue;
                 }
-                a0 = ((dlo.x - u0) / (u1 - u0)).max(0.0);
-                a1 = ((dhi.x - u0) / (u1 - u0)).min(1.0);
-                b0 = ((dlo.y - v0) / (v1 - v0)).max(0.0);
-                b1 = ((dhi.y - v0) / (v1 - v0)).min(1.0);
+                let a0 = ((dlo.x - u0) / (u1 - u0)).max(0.0);
+                let a1 = ((dhi.x - u0) / (u1 - u0)).min(1.0);
+                let b0 = ((dlo.y - v0) / (v1 - v0)).max(0.0);
+                let b1 = ((dhi.y - v0) / (v1 - v0)).min(1.0);
                 // each end and the restriction's own split parameters ((u1 - u0) / (1 - u0))
                 // round within 3 u of the unit interval: 8 EPSILON (16 u) each way covers them
-                a0 = (a0 - 8.0 * f64::EPSILON).max(0.0);
-                b0 = (b0 - 8.0 * f64::EPSILON).max(0.0);
-                a1 = (a1 + 8.0 * f64::EPSILON).min(1.0);
-                b1 = (b1 + 8.0 * f64::EPSILON).min(1.0);
+                part = [
+                    (a0 - 8.0 * f64::EPSILON).max(0.0),
+                    (a1 + 8.0 * f64::EPSILON).min(1.0),
+                    (b0 - 8.0 * f64::EPSILON).max(0.0),
+                    (b1 + 8.0 * f64::EPSILON).min(1.0),
+                ];
             }
-            let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            let count = patch.rows().map(<[_]>::len).sum();
-            for v in &mut c {
-                let _ = v.try_reserve_exact(count);
-            }
-            let mut err = 0.0_f64;
-            let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
-            for prow in patch.rows() {
-                for q in prow {
-                    if q.z == NOZ {
-                        return Err(SolidError::Unsupported {
-                            operation: OP,
-                            reason: "a 2D form",
-                        });
-                    }
-                    let w = if q.w == NOW { 1.0 } else { q.w };
-                    // H - p W, each rounded within gamma_2 of its terms
-                    let t = [q.x - p.x * w, q.y - p.y * w, q.z - p.z * w];
-                    for (h, o) in [q.x, q.y, q.z].into_iter().zip([p.x, p.y, p.z]) {
-                        err = err.max(gamma(2) * (h.abs() + (o * w).abs()));
-                    }
-                    for (dst, v) in c.iter_mut().zip([t[0], t[1], t[2], w]) {
-                        dst.push(v);
-                    }
-                }
-            }
-            // the form's error in H and in W, carried through the translation
-            err += form_err * (1.0 + p_size) * (1.0 + gamma(2));
-            let [cx, cy, cz, cw] = c;
-            let h = [
-                Bernstein2::new(pu, pv, cx)?,
-                Bernstein2::new(pu, pv, cy)?,
-                Bernstein2::new(pu, pv, cz)?,
-                Bernstein2::new(pu, pv, cw)?,
-            ];
-            let restricted = (a0, a1, b0, b1) != (0.0, 1.0, 0.0, 1.0);
-            let h = if restricted {
-                // four de Casteljau levels at most, on the coefficients before them
-                let largest = h
-                    .iter()
-                    .map(Bernstein2::max_abs_coefficient)
-                    .fold(0.0_f64, f64::max);
-                err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
-                h.map(|x| x.restrict(a0, a1, b0, b1))
-            } else {
-                h
-            };
-            let uv = [
-                u0 + a0 * (u1 - u0),
-                u0 + a1 * (u1 - u0),
-                v0 + b0 * (v1 - v0),
-                v0 + b1 * (v1 - v0),
-            ];
-            pieces.push(Piece::new(h, err, 0, uv)?);
+            pieces.push(self.piece(patch, [u0, u1, v0, v1], part, p)?);
         }
         Ok((pieces, slack))
     }
+
+    /// Every patch's rectangle in the surface's parameters, in the order of the patches, as the
+    /// piece of the whole patch carries it ([`Self::piece_about`], and [`Self::pieces_about`]
+    /// without a box): the patches' knot lines, without translating a patch.
+    ///
+    /// # Errors
+    ///
+    /// A defect for a patch without its knots.
+    pub(crate) fn rectangles(&self) -> Result<Vec<[f64; 4]>> {
+        self.patches
+            .iter()
+            .flatten()
+            .map(|patch| Ok(rectangle(knots_of(patch)?, WHOLE)))
+            .collect()
+    }
+
+    /// The piece of the whole patch `index` (in the order of [`Self::rectangles`]) about `p`,
+    /// exactly as [`Self::pieces_about`] without a box gives it: for a caller that reads a few
+    /// patches of a surface of many.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pieces_about`]'s for the point and the patch; a defect for an index past the
+    /// patches (the callers take it from [`Self::rectangles`]).
+    pub(crate) fn piece_about(&self, index: usize, p: Point3) -> Result<Piece> {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return Err(SolidError::invalid_input(OP, "point not finite"));
+        }
+        let patch = self
+            .patches
+            .iter()
+            .flatten()
+            .nth(index)
+            .ok_or_else(|| {
+                SolidError::query(OP, QueryFailure::Defect { why: "a patch index past the patches, though the index is a rectangle's of the same patches" })
+            })?;
+        self.piece(patch, knots_of(patch)?, WHOLE, p)
+    }
+
+    /// The slack every distance from the pieces is to lose (as [`Self::pieces_about`] returns
+    /// it).
+    #[must_use]
+    pub(crate) fn slack(&self) -> f64 {
+        self.slack
+    }
+
+    /// `patch`'s piece about `p`, restricted to `part` of its `[0, 1]^2` (`[a0, a1, b0, b1]`;
+    /// [`WHOLE`] for all of it); `knots` its knot ranges ([`knots_of`]).
+    fn piece(
+        &self,
+        patch: &crate::nurbs::srf_basic::Surface,
+        knots: [f64; 4],
+        part: [f64; 4],
+        p: Point3,
+    ) -> Result<Piece> {
+        let [a0, a1, b0, b1] = part;
+        let (pu, pv) = patch.degrees();
+        let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let count = patch.rows().map(<[_]>::len).sum();
+        for v in &mut c {
+            let _ = v.try_reserve_exact(count);
+        }
+        let mut err = 0.0_f64;
+        let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        for prow in patch.rows() {
+            for q in prow {
+                if q.z == NOZ {
+                    return Err(SolidError::Unsupported {
+                        operation: OP,
+                        reason: "a 2D form",
+                    });
+                }
+                let w = if q.w == NOW { 1.0 } else { q.w };
+                // H - p W, each rounded within gamma_2 of its terms
+                let t = [q.x - p.x * w, q.y - p.y * w, q.z - p.z * w];
+                for (h, o) in [q.x, q.y, q.z].into_iter().zip([p.x, p.y, p.z]) {
+                    err = err.max(gamma(2) * (h.abs() + (o * w).abs()));
+                }
+                for (dst, v) in c.iter_mut().zip([t[0], t[1], t[2], w]) {
+                    dst.push(v);
+                }
+            }
+        }
+        // the form's error in H and in W, carried through the translation
+        err += self.form_err * (1.0 + p_size) * (1.0 + gamma(2));
+        let [cx, cy, cz, cw] = c;
+        let h = [
+            Bernstein2::new(pu, pv, cx)?,
+            Bernstein2::new(pu, pv, cy)?,
+            Bernstein2::new(pu, pv, cz)?,
+            Bernstein2::new(pu, pv, cw)?,
+        ];
+        let h = if part == WHOLE {
+            h
+        } else {
+            // four de Casteljau levels at most, on the coefficients before them
+            let largest = h
+                .iter()
+                .map(Bernstein2::max_abs_coefficient)
+                .fold(0.0_f64, f64::max);
+            err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
+            h.map(|x| x.restrict(a0, a1, b0, b1))
+        };
+        Piece::new(h, err, 0, rectangle(knots, part))
+    }
+}
+
+/// The whole of a patch's `[0, 1]^2`, as `[a0, a1, b0, b1]`.
+const WHOLE: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
+
+/// `patch`'s knot range, `[u0, u1, v0, v1]`.
+fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
+    let (uk, vk) = (patch.u_knots(), patch.v_knots());
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+        (uk.first(), uk.last(), vk.first(), vk.last())
+    else {
+        return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
+    };
+    Ok([u0, u1, v0, v1])
+}
+
+/// The rectangle in the surface's parameters of `part` (`[a0, a1, b0, b1]` of `[0, 1]^2`) of the
+/// patch over `knots` (`[u0, u1, v0, v1]`).
+fn rectangle([u0, u1, v0, v1]: [f64; 4], [a0, a1, b0, b1]: [f64; 4]) -> [f64; 4] {
+    [
+        u0 + a0 * (u1 - u0),
+        u0 + a1 * (u1 - u0),
+        v0 + b0 * (v1 - v0),
+        v0 + b1 * (v1 - v0),
+    ]
 }
 
 #[cfg(test)]
@@ -1758,6 +1913,62 @@ mod tests {
         assert_eq!(bound(1e15), local);
     }
 
+    #[test]
+    fn surface_solve_keeps_the_conservative_plane_bound_for_a_distant_tangent_origin() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = Surface::from(Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let point = Point3::new(0.0, 0.0, 2.0);
+        // The shared bound subtracts gamma(10) * 6 * 2e15, which exceeds the
+        // exact distance of 2. It therefore cannot certify discarding this candidate.
+        let bound = surface_solve_distance_lower_bound(&k, &surface, &domain, point, 1.0).unwrap();
+        assert_eq!(bound, Some(0.0));
+    }
+
+    #[test]
+    fn plane_depth_ignores_a_distant_tangent_origin_and_keeps_its_side() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let front = Point3::new(0.0, 0.0, 2.0);
+        let back = Point3::new(0.0, 0.0, -2.0);
+        for (point, reverse) in [(front, false), (back, true)] {
+            let depth = plane_side_distance_lower_bound(&plane, point, reverse).unwrap();
+            assert!(depth > 1.999999999 && depth <= 2.0, "{depth}");
+            assert_eq!(
+                plane_side_distance_lower_bound(&plane, point, !reverse),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn plane_depth_bounds_a_normal_whose_squared_length_is_subnormal() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // A failed canonical placement leaves X as Z and retains the supplied Y.
+        let plane = Plane::new(
+            Point3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.0, 2.5e-162, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let depth =
+            plane_side_distance_lower_bound(&plane, Point3::new(-1.0, 0.0, 0.0), false).unwrap();
+        assert!(depth > 0.999999999 && depth <= 1.0, "{depth}");
+    }
+
     /// A sphere of radius 1000 about (1, 2, 3): from its centre, 5 from it, on it (a 3-4-5
     /// point, 600 and 800 off), and 200 outside it, the bound is at most the exact distance and
     /// within a millionth of a micrometre of it per millimetre of size (#27213: the patch bound
@@ -1983,6 +2194,25 @@ mod tests {
                 );
             }
         }
+        // one patch at a time: each the same bits as among every patch's, and the rectangles
+        // theirs, without a box
+        let rects = patches.rectangles().unwrap();
+        for p in [Point3::new(2.0, 1.0, 4.0), Point3::new(-3.0, 0.5, 1.0)] {
+            let (all, slack) = patches.pieces_about(None, p).unwrap();
+            assert_eq!(rects.len(), all.len());
+            assert_eq!(patches.slack().to_bits(), slack.to_bits());
+            for (i, (whole, rect)) in all.into_iter().zip(&rects).enumerate() {
+                let one = patches.piece_about(i, p).unwrap();
+                assert_eq!(
+                    bits((vec![one], slack)),
+                    bits((vec![whole.clone()], slack)),
+                    "{i}"
+                );
+                assert_eq!(rect.map(f64::to_bits), whole.uv.map(f64::to_bits), "{i}");
+            }
+            let past = patches.piece_about(rects.len(), p).unwrap_err();
+            assert!(past.is_defect(), "{past:?}");
+        }
     }
 
     /// A procedural blend evaluates on its definition, which its net is within its bound of:
@@ -2187,5 +2417,19 @@ mod tests {
         let d = surface_distance_lower_bound(&k, &s, Some(&tiny), p, 0.0).unwrap();
         // the surface over the tiny box is within its size of `at`: no nearer than 1e-3 less it
         assert!(d <= 1e-3 + 1e-12, "{d}");
+    }
+
+    /// Coefficients 0 and 4 within 1 can be 1 and 3: the quotient is off by a third, exactly.
+    /// The nearest number to a third is below it, so the bound is above that one. Weights
+    /// within their error of 0 have no bound.
+    #[test]
+    fn a_quotients_error_bound_is_not_below_the_error() {
+        let bound = quotient_error(1.0, 4.0, 0.0).unwrap();
+        assert!(bound > 1.0 / 3.0 && bound < 1.0 / 3.0 + 1e-12, "{bound:e}");
+        // 2 and 4 within 1, the quotient 0.5 at most: 3 / 3 against 2 / 4 is off by a half
+        let bound = quotient_error(1.0, 4.0, 0.5).unwrap();
+        assert!((0.5..0.5 + 1e-12).contains(&bound), "{bound:e}");
+        assert!(quotient_error(1.0, 1.0, 0.0).is_none());
+        assert!(quotient_error(2.0, 1.0, 0.0).is_none());
     }
 }

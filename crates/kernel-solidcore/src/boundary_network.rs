@@ -30,18 +30,19 @@ use crate::{KernelError, PathSeg, PointPath, Result};
 pub const CROSS_TOLERANCE: f64 = 0.01;
 /// How far the surface may stray from its curves (mm).
 pub const FIT_TOLERANCE: f64 = 1e-4;
-/// Most points picking the edges of one curve.
-pub const MAX_EDGE_PICKS: usize = 10_000;
-/// Most sketch curves one curve of a boundary surface chains.
-pub const MAX_CHAIN_CURVES: usize = 1000;
-/// Most curves in one direction of a network.
-pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
-/// The smallest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MIN_STRENGTH`).
-pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;
-/// The largest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MAX_STRENGTH`).
-pub const MAX_TANGENT_STRENGTH: f64 = ops_net::MAX_STRENGTH;
+/// Most curves in one direction of a network: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_NETWORK_CURVES;
+/// Most points picking the edges of one curve, and most sketch curves one curve of a boundary
+/// surface chains: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS};
+// kernel-api repeats solidcore's number; the two must agree.
+const _: () = assert!(MAX_NETWORK_CURVES == ops_net::MAX_BOUNDARY_CURVES);
+/// The smallest and largest tangent strength of a G1 or G2 curve: kernel-api's, so every build
+/// names them (the kernel's, `solidcore::nurbs::network::{MIN_STRENGTH, MAX_STRENGTH}`).
+pub use solidcraft_kernel_api::op_values::{MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
+// kernel-api repeats solidcore's numbers; they must agree.
+const _: () = assert!(MIN_TANGENT_STRENGTH.to_bits() == ops_net::MIN_STRENGTH.to_bits());
+const _: () = assert!(MAX_TANGENT_STRENGTH.to_bits() == ops_net::MAX_STRENGTH.to_bits());
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).
@@ -58,36 +59,11 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
     }
 }
 
-/// Where a curve of a boundary surface comes from.
-pub enum CurveSource<'a> {
-    /// Sketch segments on a plane, each starting where the one before it ends.
-    Sketch { plane: Plane, segs: Vec<Seg2> },
-    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
-    /// a side of the face, the curve the side is proved against is the lines between the points.
-    Points(Vec<Vec3>),
-    /// A 3D sketch curve as its path: followed smoothly through the path's points
-    /// ([`PointPath::points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
-    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
-    /// line), one proof a curve, not against each line between two of those points.
-    Path(&'a PointPath),
-    /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
-    /// user sees, every piece a seam cuts it into ([`edge_chain`]).
-    Edges { body: &'a Body, at: Vec<Vec3> },
-    /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
-    /// meet.
-    Point(Vec3),
-}
+/// Where a curve of a boundary surface comes from: kernel-api's, over this crate's body.
+pub type CurveSource<'a> = solidcraft_kernel_api::op_values::CurveSource<'a, Body>;
 
-/// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
-/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
-/// [`MIN_TANGENT_STRENGTH`] to [`MAX_TANGENT_STRENGTH`]).
-pub struct BoundaryCurve<'a> {
-    pub label: String,
-    pub source: CurveSource<'a>,
-    pub continuity: Continuity,
-    pub strength: f64,
-}
+/// A curve of a boundary surface: kernel-api's, over this crate's body.
+pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a, Body>;
 
 /// The face beside edge `e` of `r`, walked the way `forward` says: its surface and domain, and
 /// whether its loop runs the edge the way the chain does. Refused for an edge that is not an
@@ -293,6 +269,15 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+        // a failure of the kernel's fit, not of the input: still a failure, now with its reason
+        R::FitFailed { what, failure } => {
+            let fit = match what {
+                Some(Fitted::Curve(c)) => format!("the fit of {}", label(c)),
+                Some(Fitted::CrossTangent(c)) => format!("the fit of the cross-boundary tangent along {}", label(c)),
+                None => "the fit of the surface through the curves".to_owned(),
+            };
+            KernelError::Failed(format!("boundary surface: {fit} failed: {failure}"))
+        }
     }
 }
 
@@ -344,7 +329,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     OpsCurve::Sketch(pieces)
                 }
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
-                CurveSource::Path(path) => OpsCurve::Points(path.points().iter().map(|p| [p.x, p.y, p.z]).collect()),
+                CurveSource::Path(path) => OpsCurve::Points(crate::point_path_points(path).iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -437,14 +422,14 @@ fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidc
 
 /// The curves the 3D sketch path `path` is made of, each on its interval, in the path's order: a
 /// drawn spline's spans (cubics), an arc as its circle, any other exact curve as itself, and a
-/// polyline's lines. A span is one curve however many points [`PointPath::points`] gives it
+/// polyline's lines. A span is one curve however many points [`crate::point_path_points`] gives it
 /// ([`solidcraft_geom::catmull_rom::SPAN_SAMPLES`] for a drawn spline's): the proof of a side
 /// runs once a curve ([`input_gap`]), and a proof costs the same for a short line as for a whole
 /// span (#26358). A curve of no length is left out: it bounds nothing, as a line between two
 /// equal points bounds nothing.
 fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
     let mut out = Vec::new();
-    for seg in path.segs()? {
+    for seg in crate::point_path::path_segs(path)? {
         if seg.length().is_some_and(|l| l <= 0.0) {
             continue;
         }
@@ -452,9 +437,9 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
             // from `a`, `angle` about `axis`: a turn the other way is a turn about the axis reversed
             PathSeg::Arc { a, center, axis, angle } => {
                 let (normal, sweep) = if angle < 0.0 { (-axis, -angle) } else { (axis, angle) };
-                crate::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
+                crate::backend::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
             }
-            seg => crate::datum::record_curve(&seg)?,
+            seg => crate::point_path::record_curve(&seg)?,
         });
     }
     Ok(out)
@@ -854,6 +839,7 @@ fn index(i: usize) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::patch_region;
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::{Loop2, Region2};
 
@@ -1201,7 +1187,7 @@ mod tests {
         let r = 10.0_f64;
         let half = 6.0_f64;
         let h = (r * r - half * half).sqrt();
-        let theta = (half / r).asin();
+        let theta = (half / r).det_asin();
         let up = Seg2::Arc { center: Vec2::new(0.0, -h), radius: r, start: PI / 2.0 + theta, sweep: -2.0 * theta };
         let down = Seg2::Arc { center: Vec2::new(0.0, h), radius: r, start: -PI / 2.0 - theta, sweep: 2.0 * theta };
         let pl = Plane::XY;
@@ -1268,7 +1254,7 @@ mod tests {
             let (_, su, sv) = s.derivs(u, v).unwrap();
             su.cross(sv).normalized().unwrap()
         };
-        n(a).dot(n(b)).abs().clamp(0.0, 1.0).acos().to_degrees()
+        n(a).dot(n(b)).abs().clamp(0.0, 1.0).det_acos().to_degrees()
     }
 
     /// A G1 edge's tangent strength reaches the kernel (#24168): the loft from the sheet's edge
@@ -1597,7 +1583,7 @@ mod tests {
             let s = face_surface(body);
             for k in 0..=90 {
                 let a = sweep * k as f64 / 90.0;
-                let p = Vec3::new(r * a.cos(), r * a.sin(), z);
+                let p = Vec3::new(r * a.det_cos(), r * a.det_sin(), z);
                 let [u, w] = s.project(p, None, f64::INFINITY).unwrap();
                 let d = s.point([u, w]).unwrap().dist(p);
                 assert!(d < 10.0 * FIT_TOLERANCE, "sweep {sweep}: {p:?} is {d} mm from the face");
@@ -1609,7 +1595,7 @@ mod tests {
             for i in 0..=40 {
                 for j in 0..=10 {
                     let q = s.point([u0 + (u1 - u0) * i as f64 / 40.0, v0 + (v1 - v0) * j as f64 / 10.0]).unwrap();
-                    let off = (q.x.hypot(q.y) - r).abs();
+                    let off = (q.x.det_hypot(q.y) - r).abs();
                     assert!(off < 10.0 * FIT_TOLERANCE, "{q:?} is {off} mm off the cylinder");
                 }
             }
@@ -1618,7 +1604,7 @@ mod tests {
         on_face(&loft, PI, 0.0);
         on_face(&loft, 1.5 * PI, 200.0);
         for sweep in [PI, 1.5 * PI] {
-            let end = Vec3::new(r * sweep.cos(), r * sweep.sin(), 0.0);
+            let end = Vec3::new(r * sweep.det_cos(), r * sweep.det_sin(), 0.0);
             let patch = boundary_surface(
                 &[sketch("low", low, vec![arc(sweep)]), sketch("high", high, vec![arc(sweep)])],
                 &[line3("start", Vec3::new(r, 0.0, 0.0), Vec3::new(r, 0.0, 200.0)), line3("end", end, end + Vec3::new(0.0, 0.0, 200.0))],
@@ -1629,7 +1615,7 @@ mod tests {
             on_cylinder(&patch);
         }
         let wall = crate::extrude_sheet(&low, &[vec![arc(1.5 * PI)]], 0.0, 200.0).unwrap();
-        let at = |z: f64| Vec3::new(r * (0.75 * PI).cos(), r * (0.75 * PI).sin(), z);
+        let at = |z: f64| Vec3::new(r * (0.75 * PI).det_cos(), r * (0.75 * PI).det_sin(), z);
         let rim = |l: &str, z: f64| BoundaryCurve {
             label: l.into(),
             source: CurveSource::Edges { body: &wall, at: vec![at(z)] },
@@ -1654,7 +1640,7 @@ mod tests {
         let part = |start: f64| crate::extrude_sheet(&Plane::XY, &[vec![quarter(start)]], 0.0, h).unwrap();
         let wall = crate::stitch(&[&part(0.0), &part(0.5 * PI)], 1e-6).unwrap();
         assert_eq!(crate::merged_topology(&wall).unwrap().faces, 1, "one face to the user");
-        let at = |a: f64, z: f64| Vec3::new(r * a.cos(), r * a.sin(), z);
+        let at = |a: f64, z: f64| Vec3::new(r * a.det_cos(), r * a.det_sin(), z);
         assert_ne!(
             crate::surfaces::edge_near(&wall, at(0.25 * PI, 0.0)),
             crate::surfaces::edge_near(&wall, at(0.75 * PI, 0.0)),
@@ -1687,7 +1673,7 @@ mod tests {
 
     /// The 3D sketch path of one drawn spline through `fit`.
     fn drawn(fit: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![crate::PathPiece::Spline { fit, reversed: false }] }
+        PointPath { pieces: vec![crate::PointPiece::Spline { fit, reversed: false }] }
     }
 
     fn on_path<'a>(label: &str, path: &'a PointPath) -> BoundaryCurve<'a> {
@@ -1697,7 +1683,7 @@ mod tests {
     /// The points of `path` alone: the curve as the surface is fitted to it, and as a side was
     /// proved before #26358.
     fn on_points(label: &str, path: &PointPath) -> BoundaryCurve<'static> {
-        BoundaryCurve { label: label.into(), source: CurveSource::Points(path.points()), continuity: Continuity::G0, strength: 1.0 }
+        BoundaryCurve { label: label.into(), source: CurveSource::Points(crate::point_path_points(path)), continuity: Continuity::G0, strength: 1.0 }
     }
 
     /// The widest tolerance of the edges of `b`.
@@ -1725,7 +1711,7 @@ mod tests {
                 (0..5)
                     .map(|i| {
                         let x = 25.0 * f64::from(i);
-                        Vec3::new(x, 12.0 * (PI * x / 100.0).sin(), z)
+                        Vec3::new(x, 12.0 * (PI * x / 100.0).det_sin(), z)
                     })
                     .collect(),
             )
@@ -1739,7 +1725,7 @@ mod tests {
         let by_points = boundary_surface(&[on_points("U1", &near), on_points("U2", &far)], &[]).unwrap();
         assert_eq!((by_path.face_count(), by_path.edge_count()), (1, 4));
         assert_eq!(by_path.record().faces[0].surface, by_points.record().faces[0].surface, "the surface is fitted to the same points");
-        let sag = (25.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+        let sag = (25.0_f64 / 24.0).det_powi(2) * 12.0 * (PI / 100.0).det_powi(2) / 8.0;
         assert!(widest(&by_points) > 1.8 * sag, "the lines: {} vs a sag of {sag}", widest(&by_points));
         assert!(widest(&by_path) < sag, "the spline: {} vs a sag of {sag}", widest(&by_path));
     }
@@ -1756,9 +1742,9 @@ mod tests {
             let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
             PointPath {
                 pieces: vec![
-                    crate::PathPiece::Segs(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
-                    crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
-                    crate::PathPiece::Spline {
+                    crate::PointPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PointPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
+                    crate::PointPiece::Spline {
                         fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
                         reversed: false,
                     },
@@ -1783,7 +1769,7 @@ mod tests {
         // an arc that turns nothing has no length: it is no curve to prove
         let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
         let mut with_still = low.clone();
-        with_still.pieces.insert(0, crate::PathPiece::Segs(vec![still]));
+        with_still.pieces.insert(0, crate::PointPiece::Spans(vec![still]));
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));
@@ -1807,14 +1793,14 @@ mod tests {
                 (0..12)
                     .map(|k| {
                         let x = 100.0 * f64::from(k) / 11.0;
-                        let z = 8.0 * (PI * x / 100.0).sin() * (PI * y / 160.0).cos() + 0.05 * x;
+                        let z = 8.0 * (PI * x / 100.0).det_sin() * (PI * y / 160.0).det_cos() + 0.05 * x;
                         Vec3::new(0.02 * x, 0.02 * y, 0.02 * z)
                     })
                     .collect(),
             )
         };
         let (near, far) = (side(0.0), side(60.0));
-        let points = near.points();
+        let points = crate::point_path_points(&near);
         assert!(points.windows(2).all(|w| w[0].dist(w[1]) < CROSS_TOLERANCE), "the lines are shorter than the tolerance");
         // the lines alone: no end is told from a joint
         let lines = input_curves(&on_points("U1", &near)).unwrap().unwrap();
@@ -1844,12 +1830,12 @@ mod tests {
             paths.iter().enumerate().map(curve).collect()
         }
         let cases = std::env::var("NETWORK_BENCH").unwrap_or_else(|_| "5x4,13x7".into());
-        let at = |s: f64, t: f64| Vec3::new(550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5));
+        let at = |s: f64, t: f64| Vec3::new(550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.det_powi(5));
         for case in cases.split(',') {
             let Some((nu, nv)) = case.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) else {
                 panic!("NETWORK_BENCH: `{case}` is not NUxNV");
             };
-            let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+            let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).det_powf(1.6)).collect();
             let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
             let across: Vec<PointPath> = ts.iter().map(|&t| drawn(ss.iter().map(|&s| at(s, t)).collect())).collect();
             let along: Vec<PointPath> = ss.iter().map(|&s| drawn(ts.iter().map(|&t| at(s, t)).collect())).collect();

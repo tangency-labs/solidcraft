@@ -40,6 +40,11 @@
 //! 12918e9): [`PrimitiveCreation::create_linear_sweep`] makes a circular arc short of a
 //! whole turn that is swept square to its plane a cylinder (`arc_sweep_cylinder`), where
 //! upstream makes it an `SmSurfOfExtrusion`.
+//! Not upstream (SolidCraft #31191): [`PrimitiveCreation::create_linear_sweep`] makes a line
+//! that is neither square nor parallel to the sweep direction its exact plane, bounded by the
+//! parallelogram the line sweeps (`oblique_line_wall`), where upstream makes it an
+//! `SmSurfOfExtrusion`: a flat wall kept as a spline, which every intersection with it then
+//! paid for.
 //! Not upstream (WR-576, tangency-labs/solidcore#1507; SolidCraft change,
 //! tangency-labs/smlib fd59111): [`PrimitiveCreation::create_linear_sweep`] tests a profile curve for an arc
 //! to the zero an `SmCylinder`'s own check holds its generating curve to (`arc_zero`),
@@ -71,11 +76,12 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::Vec3;
+use crate::math::{Point3, Vec3};
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::p1::Cone;
 use crate::surface::plane::p1::Plane;
 use crate::surface::sphere::Sphere;
@@ -210,8 +216,9 @@ fn stitch_with_keys(
 /// - the solid is convex, so every point of it off a face's plane is on that face's inner
 ///   side, and the side of the face away from such a point is outside.
 ///
-/// The stitch's end searches as ever. Without `outside` the solid is stitched as every
-/// stitch is, and so is every cone.
+/// The stitch's end reads the infinite region off `outside` too, where the shell closed
+/// (no ray either). Without `outside` the solid is stitched as every stitch is, and so is
+/// every cone.
 fn stitch_solid(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) -> Result<()> {
     stitch_faces_of(k, b, &crate::topology::loopuse::notify_ref, outside)
 }
@@ -307,7 +314,6 @@ fn side_away_from(
     (face, at): (FaceId, [f64; 2]),
     (inside_face, inside): (FaceId, [f64; 2]),
 ) -> Option<FaceuseId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let record = b.face(face).ok()?;
     let surface = record.surface.as_ref()?;
@@ -446,7 +452,6 @@ fn trimmed_face(
     domain: Extent2d,
     notifications: &mut NotifyEnv<'_>,
 ) -> Result<FaceId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     detailed_face(
         k,
         b,
@@ -461,6 +466,65 @@ fn trimmed_face(
         domain,
         notifications,
     )
+}
+
+/// [`create_face_id`] of a whole sphere or torus made alone in an empty B-rep
+/// ([`is_empty`]), whose face closes the solid by itself: `outside` is the orientation of
+/// the face use outside that solid ([`outward_orientation`]), and the face's split of the
+/// infinite region takes that face use's half as the infinite one with no ray fired
+/// ([`crate::topology::brep::p8::create_face_from_surface_outside`]); `None` searches.
+/// With no search, the face's seams are given the trims the search leaves on them
+/// ([`crate::heal::stitch::p2::seam_trims`]).
+fn closed_face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    domain: Extent2d,
+    outside: Option<OrientType>,
+) -> Result<FaceId> {
+    let face = with_face_env(k, b, |k, b, fenv| {
+        crate::topology::brep::p8::create_face_from_surface_outside(
+            k, b, surface, &domain, outside, fenv,
+        )
+    })?;
+    if outside.is_some() {
+        crate::heal::stitch::p2::seam_trims(k, b)?;
+    }
+    Ok(face)
+}
+
+/// The orientation, relative to `surface`, of the face use outside the solid a whole closed
+/// surface bounds, for a surface whose every point `p` has the point `centre(p)` of the
+/// solid within its normal's reach: a sphere's centre, or the point of a ring torus's
+/// middle circle nearest `p` (the middle of its tube there). The surface normal at a point
+/// of `domain` clear of its poles and seams then points straight away from that point
+/// (outward, [`OrientType::Same`]) or straight at it (inward, [`OrientType::Opposite`]).
+/// `None` where the normal is not within 60 degrees of either (no such surface, or one
+/// that cannot be evaluated there): the split then searches as ever.
+fn outward_orientation(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    centre: impl Fn(Point3) -> Point3,
+) -> Option<OrientType> {
+    use crate::nurbs::knots::Side;
+    let uv = domain.evaluate(0.37, 0.41);
+    let point = surface.evaluate_point(k, uv).ok()?;
+    let normal = surface
+        .evaluate_normal(k, uv, Side::Right, Side::Right)
+        .ok()?;
+    let away = point - centre(point);
+    let reach = normal.length() * away.length();
+    let along = normal.dot(away);
+    if !(reach.is_finite() && reach > 0.0) {
+        None
+    } else if along > 0.5 * reach {
+        Some(OrientType::Same)
+    } else if along < -0.5 * reach {
+        Some(OrientType::Opposite)
+    } else {
+        None
+    }
 }
 
 fn create_face_id(
@@ -528,7 +592,6 @@ pub(super) fn detailed_face_with_owners(
     notifications: &mut NotifyEnv<'_>,
     owners: &mut Vec<Option<crate::topology::EdgeId>>,
 ) -> Result<FaceId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
     let loops = boundary
         .curve_loops
@@ -919,7 +982,7 @@ impl PrimitiveCreation {
             Err(e) => {
                 return Err(Failure::new(OP, PrimitiveFailure::CylinderDomainNotSet)
                     .caused_by(e)
-                    .into_error())
+                    .into_error());
             }
         }
 
@@ -999,9 +1062,17 @@ impl PrimitiveCreation {
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
         let result = (|| {
+            // (not upstream) alone in the B-rep, the sphere's outside is the side its
+            // normal points away from its centre
+            let alone = is_empty(brep);
             let surface = sphere_surface(k, frame, radius)?;
             let domain = surface.base().base().natural_uv_domain();
-            sphere_face(k, brep, &surface, domain).map(|_| ())
+            let surface = Surface::from(surface);
+            let centre = frame.origin();
+            let outside = alone
+                .then(|| outward_orientation(k, &surface, &domain, |_| centre))
+                .flatten();
+            closed_face(k, brep, surface, domain, outside).map(|_| ())
         })();
         brep.set_editing_enabled(editing);
         result
@@ -1027,6 +1098,7 @@ impl PrimitiveCreation {
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
         let result = (|| {
+            let alone = is_empty(brep);
             let horn = (minor == major).then(|| Extent2d::from_bounds(0.0, -180.0, 360.0, 180.0));
             let torus = Torus::create_canonical(
                 k,
@@ -1037,7 +1109,23 @@ impl PrimitiveCreation {
                 horn.as_ref(),
             )?;
             let domain = torus.base().base().natural_uv_domain();
-            torus_face(k, brep, &torus, domain).map(|_| ())
+            // (not upstream) a ring torus alone in the B-rep: its outside is the side its
+            // normal points away from the middle of its tube
+            let ring = alone && minor > 0.0 && minor < major;
+            let surface = Surface::from(torus);
+            let (origin, axis) = (frame.origin(), frame.z_axis());
+            let tube_middle = |p: Point3| {
+                let off = p - origin;
+                let radial = off - axis * off.dot(axis);
+                match radial.unitize() {
+                    Ok(radial) => origin + radial * major,
+                    Err(_) => p,
+                }
+            };
+            let outside = ring
+                .then(|| outward_orientation(k, &surface, &domain, tube_middle))
+                .flatten();
+            closed_face(k, brep, surface, domain, outside).map(|_| ())
         })();
         brep.set_editing_enabled(editing);
         result
@@ -1462,6 +1550,69 @@ fn square_to_sweep(
     frame.set_step_canonical(origin, axis, frame.x_axis())
 }
 
+/// Not upstream (SolidCraft #31191): the wall of a line that is neither square nor
+/// parallel to the sweep direction is its exact plane, bounded by its parallelogram
+/// (upstream makes an `SmSurfOfExtrusion`). The four edges are the line itself, its copy
+/// moved to the far end as the end cap's is (so the walls and the caps stitch on the same
+/// curves as before), and the two lines its ends sweep; the face is made on the plane
+/// through them, as the caps are (`planar_faces`), and faces along `t x d`, the line's
+/// direction crossed with the sweep's, as the wall of a line square to the sweep does.
+///
+/// `false`, with nothing made, for a line whose parallelogram is no wider than the B-rep's
+/// tolerance either way (the line's length or the sweep's distance times the sine of the
+/// angle between them): a line along the sweep, or a sliver whose opposite edges the B-rep
+/// cannot hold apart, which has no plane to lie on. Its wall stays the surface of
+/// extrusion. The choice is made from these two widths before anything is built.
+///
+/// # Errors
+///
+/// Those of the curve copies, the lines, `planar_faces`, the normal and `swap_uv`.
+fn oblique_line_wall(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    line: &Curve,
+    (start, end): (Vec3, Vec3),
+    sweep_dir: Vec3,
+    distance: f64,
+) -> Result<bool> {
+    let along = end - start;
+    let len = along.length();
+    let across = along.cross(sweep_dir);
+    // `len sin`, the gap between the lines the two ends sweep; `distance sin`, the gap
+    // between the line and its far copy, is `width * distance / len`
+    let width = across.length();
+    let floor = brep.tolerance();
+    // Written so that a NaN keeps the surface of extrusion.
+    let wide = width > floor && width * distance > floor * len;
+    if !wide {
+        return Ok(false);
+    }
+    let offset = sweep_dir * distance;
+    let mut translation = Axis2Placement::IDENTITY;
+    translation.translate(offset);
+    let mut far = line.copy(k)?;
+    far.transform(k, &translation, None)?;
+    let quad = [
+        line.copy(k)?,
+        Curve::from(Line::create_line_segment(3, end, end + offset, None)?),
+        far,
+        Curve::from(Line::create_line_segment(3, start + offset, start, None)?),
+    ];
+    // in the B-rep's infinite region, where the other walls are made
+    let faces = planar_faces(k, brep, None, &quad, brep.tolerance())?;
+    for face in faces {
+        let Some(surface) = brep.face(face)?.surface.as_ref() else {
+            continue;
+        };
+        let uv = surface.natural_uv_domain_with_nurb(k)?.mid();
+        let normal = crate::query::brep::evaluate_surface_normal(k, Some(surface), uv)?;
+        if normal.dot(across) < 0.0 {
+            crate::topology::face::p1::swap_uv(k, brep, face)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (WR-576, #1507): the zero a
 /// linear sweep tests a profile curve's arc to, the one an `SmCylinder`'s own check holds
 /// its generating curve to: `SM_EFF_ZERO * 1000 * (1 + the largest coordinate of the
@@ -1516,6 +1667,42 @@ impl PrimitiveCreation {
         distance: f64,
         cap_ends: bool,
     ) -> Result<()> {
+        self.linear_sweep_with_cap(k, brep, curves, direction, distance, (cap_ends, None))
+    }
+
+    /// Sweep to an independently placed end profile, preserving side and cap order.
+    /// The caller supplies the same profile translated by the sweep displacement.
+    ///
+    /// # Errors
+    /// Those of the surfaces, planar caps and stitching.
+    pub fn create_linear_sweep_to_cap(
+        &mut self,
+        k: &mut Kernel,
+        brep: &mut Brep,
+        profiles: (Vec<Curve>, Vec<Curve>),
+        direction: Vec3,
+        distance: f64,
+    ) -> Result<()> {
+        let (curves, end_curves) = profiles;
+        self.linear_sweep_with_cap(
+            k,
+            brep,
+            curves,
+            direction,
+            distance,
+            (true, Some(end_curves)),
+        )
+    }
+
+    fn linear_sweep_with_cap(
+        &mut self,
+        k: &mut Kernel,
+        brep: &mut Brep,
+        curves: Vec<Curve>,
+        direction: Vec3,
+        distance: f64,
+        (cap_ends, end_profile): (bool, Option<Vec<Curve>>),
+    ) -> Result<()> {
         use crate::geom::vector2d::Vec2;
         use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
         // fork c8f6a31 (WR-662): CreateLinearSweep's dropped statuses are SER.
@@ -1569,6 +1756,15 @@ impl PrimitiveCreation {
                             )),
                             Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
                         ))
+                    } else if oblique_line_wall(
+                        k,
+                        brep,
+                        curve,
+                        (ends.start, ends.end),
+                        sweep_dir,
+                        distance,
+                    )? {
+                        continue;
                     } else {
                         None
                     }
@@ -1585,7 +1781,8 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
-                        if sweep_dir.dot(frame.z_axis()) < 0.0 {
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
+                        if against {
                             frame.rotate_about_axis_at_point(
                                 180.0 * core::f64::consts::PI / 180.0,
                                 frame.origin(),
@@ -1603,6 +1800,13 @@ impl PrimitiveCreation {
                             let alone = was_empty
                                 && one_solid_as_built(brep, &frame, &[radius, radius, distance]);
                             let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                // Flipping the frame for a sweep against the arc's normal leaves
+                                // the cylinder's normal pointing radially outward (-(t x d)).
+                                // Reverse the face on uncapped sweeps so every wall follows
+                                // t x d regardless of curve type or listing order (#31030).
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             if alone {
                                 single_cylinder = Some(side);
                             }
@@ -1617,11 +1821,15 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
                         if let Some(cylinder) =
                             arc_sweep_cylinder(k, frame, radius, (start, end), sweep_dir, distance)?
                         {
                             let domain = cylinder.rev.base().natural_uv_domain();
-                            cone_face(k, brep, &cylinder, domain)?;
+                            let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             continue;
                         }
                     }
@@ -1641,14 +1849,19 @@ impl PrimitiveCreation {
             }
             if cap_ends {
                 planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
-                let mut translation = Axis2Placement::IDENTITY;
-                translation.translate(sweep_dir * distance);
-                let mut end_curves = Vec::new();
-                for curve in &curves {
-                    let mut copy = curve.copy(k)?;
-                    copy.transform(k, &translation, None)?;
-                    end_curves.push(copy);
-                }
+                let end_curves = if let Some(profile) = end_profile {
+                    profile
+                } else {
+                    let mut translation = Axis2Placement::IDENTITY;
+                    translation.translate(sweep_dir * distance);
+                    let mut translated = Vec::new();
+                    for curve in &curves {
+                        let mut copy = curve.copy(k)?;
+                        copy.transform(k, &translation, None)?;
+                        translated.push(copy);
+                    }
+                    translated
+                };
                 planar_faces(k, brep, self.region(), &end_curves, brep.tolerance())?;
                 let outside = if brep.face_list().len() == 3 {
                     single_cylinder.and_then(|side| {
@@ -1685,7 +1898,6 @@ impl PrimitiveCreation {
         tolerance: f64,
         notifications: &mut NotifyEnv<'_>,
     ) -> Result<()> {
-        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::nurbs::crv_basic::ConicType;
         use crate::nurbs::crv_common::{circ_arc, Arc};
         use crate::nurbs::srf_common::revolved_srf;
@@ -1869,10 +2081,10 @@ impl PrimitiveCreation {
 /// of a quadratic in the axial coordinate, not linear in it (WR-776).
 #[must_use]
 pub(crate) fn coplanar_with_axis(
-    axis_base: crate::math::Point3,
+    axis_base: Point3,
     axis: Vec3,
-    start: crate::math::Point3,
-    end: crate::math::Point3,
+    start: Point3,
+    end: Point3,
     tol: f64,
 ) -> bool {
     let line = end - start;
@@ -1894,7 +2106,7 @@ pub fn analytic_rotational_sweep(
     k: &mut Kernel,
     brep: &mut Brep,
     curve: &Curve,
-    axis_base: crate::math::Point3,
+    axis_base: Point3,
     axis: Vec3,
 ) -> Result<()> {
     use crate::curve::curve::Curve;

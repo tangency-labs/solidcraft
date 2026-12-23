@@ -146,6 +146,28 @@ pub fn min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
     min2(min2(a, b), min2(c, d))
 }
 
+/// `x` held to `[lo, hi]`, as `f64::clamp` holds it (a NaN stays one), without its panic when
+/// `lo > hi`: then `lo` wins below it and `hi` above it.
+#[must_use]
+pub fn clamp_to(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// The Cartesian point of the homogeneous point `h` = `[x w, y w, z w, w]`, where its weight is
+/// usable.
+#[must_use]
+pub fn project_homogeneous(h: &[f64; 4]) -> Option<Vec3> {
+    let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    (h[3].abs() > f64::MIN_POSITIVE && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .then_some(p)
+}
+
 /// `SM_RAD2DEG(a)` = `a * (180.0 / SM_PI)`: radians to degrees.
 #[must_use]
 pub fn rad_to_deg(a: f64) -> f64 {
@@ -495,6 +517,28 @@ impl Transform {
         } else {
             Verdict::Undecided
         }
+    }
+
+    /// Whether the linear part is a similarity: the images of the axes are of one length and
+    /// at right angles, so the map is a rotation or a reflection times one scale, and a
+    /// translation. Both are held to [`EFF_ZERO`] relative to the scale squared. A map with an
+    /// axis image that is not finite, or of no length, is none.
+    #[must_use]
+    pub fn is_similarity(&self) -> bool {
+        let (x, y, z) = (self.x_axis(), self.y_axis(), self.z_axis());
+        let scale = x.dot(x);
+        let zero = EFF_ZERO * scale;
+        scale > 0.0
+            && zero.is_finite()
+            && [
+                y.dot(y) - scale,
+                z.dot(z) - scale,
+                x.dot(y),
+                y.dot(z),
+                z.dot(x),
+            ]
+            .iter()
+            .all(|d| d.abs() <= zero)
     }
 
     /// Whether this finite affine map is a rotation or reflection and a translation.
@@ -1103,6 +1147,51 @@ fn own_direction(placement: &Transform, axis: Vec3) -> Result<Vec3, AxisRefusal>
         Ok(own)
     } else {
         Err(AxisRefusal::NotFinite)
+    }
+}
+
+/// Not upstream: ray `i` (0, 1 or 2) of the three skew rays a closed shell's facing is read by
+/// ([`faces_against_ray`]): its start and unit direction, aimed at the middle of the box
+/// `min`..`max` from outside it (one diagonal and one beyond from the middle). The directions
+/// are skew to the axes, so a ray along a box's edge or face is unlikely. `None` for `i` past 2
+/// or a box not finite.
+#[must_use]
+pub fn skew_ray_at_box(min: Point3, max: Point3, i: usize) -> Option<(Point3, Vec3)> {
+    const SKEW: [[f64; 3]; 3] = [
+        [0.5773, 0.5774, 0.5776],
+        [-0.6123, 0.3141, 0.7254],
+        [0.2718, -0.8414, 0.4673],
+    ];
+    let [x, y, z] = *SKEW.get(i)?;
+    if !finite3(min) || !finite3(max) {
+        return None;
+    }
+    let dir = Vec3::new(x, y, z).unitize().ok()?;
+    let middle = (min + max) * 0.5;
+    let reach = (max - min).length() + 1.0;
+    Some((middle - dir * reach, dir))
+}
+
+/// Not upstream: the point `t` along the ray from `origin` with unit direction `dir`.
+#[must_use]
+pub fn ray_point(origin: Point3, dir: Vec3, t: f64) -> Point3 {
+    origin + dir * t
+}
+
+/// Not upstream: whether a face whose outward unit normal is `normal` (within `bound` of the
+/// exact one) faces against the unit direction `dir` (`Some(true)`) or along it
+/// (`Some(false)`), clear of grazing it by `1e-3` past the bound; `None` where it is within that
+/// of grazing.
+#[must_use]
+pub fn faces_against_ray(normal: Vec3, bound: f64, dir: Vec3) -> Option<bool> {
+    let along = normal.dot(dir);
+    let clear = 1e-3 + bound;
+    if along < -clear {
+        Some(true)
+    } else if along > clear {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -2209,6 +2298,43 @@ mod tests {
         for noise in [-1.0, f64::INFINITY, f64::NAN] {
             assert_eq!(Transform::axis_squared_frame(Vec3::X, Vec3::Y, noise), None);
         }
+    }
+
+    /// A turn or a mirror times one scale is a similarity at any size; a stretch or a shear of
+    /// `1e-9` is none, nor is a map that is not finite or flattens everything.
+    #[test]
+    fn a_similarity_is_a_rotation_or_reflection_times_one_scale() {
+        let similar = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+            let row = |[a, b, c]: [f64; 3]| [a, b, c, 0.0];
+            let m = [row(x), row(y), row(z), [1.0e5, -2.0e5, 3.0e5, 1.0]];
+            Transform { m }.is_similarity()
+        };
+        for k in [1.0e-6, 1.0, 25.4, 1.0e6] {
+            let (c, s) = (0.8 * k, 0.6 * k);
+            assert!(
+                similar([c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, k]),
+                "turn {k}"
+            );
+            assert!(
+                similar([c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, k]),
+                "mirror {k}"
+            );
+            let off = 1.0e-9 * k;
+            assert!(
+                !similar([k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k + off]),
+                "stretch {k}"
+            );
+            assert!(
+                !similar([k, 0.0, 0.0], [off, k, 0.0], [0.0, 0.0, k]),
+                "shear {k}"
+            );
+        }
+        assert!(!similar(
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0]
+        ));
+        assert!(!similar([0.0; 3], [0.0; 3], [0.0; 3]));
     }
 
     #[test]

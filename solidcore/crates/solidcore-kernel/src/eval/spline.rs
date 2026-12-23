@@ -22,13 +22,11 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::nurbs::srf_nurb::EuclidNet;
 
-/// The highest spline degree the evaluator takes (`cad-nurbs`, shared with the applications).
-pub use cad_nurbs::MAX_SPLINE_DEGREE;
-/// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
-/// degree 16, so at most `131_089` knots; `262_144` covers that.
-pub const MAX_EVAL_KNOTS: usize = 1 << 18;
-/// Most control points in one evaluable surface.
-pub const MAX_EVAL_POINTS: usize = 1 << 18;
+/// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
+/// Most knots in one evaluable knot vector, and most control points in one evaluable surface
+/// (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS};
 
 /// The highest total order of [`Partials`].
 pub const MAX_PARTIAL_ORDER: usize = 4;
@@ -64,7 +62,7 @@ pub(crate) fn trig_derivative(t: f64, k: usize) -> (f64, f64) {
 }
 
 /// Whether `knots` fit a spline of degree `p` over `n` control points the evaluator takes.
-pub(crate) fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
+pub fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
     (1..=MAX_SPLINE_DEGREE).contains(&p)
         && n > p
         && n.checked_add(p).and_then(|last| last.checked_add(1)) == Some(knots.len())
@@ -656,18 +654,12 @@ impl EvalSurface {
             EvalSurface::Plane { .. } => Some((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)),
             EvalSurface::Nurbs(n) => {
                 let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(u, v, Side::Left, Side::Left, true, 2, 2)
-                        .ok()?;
-                let at = |i: usize, j: usize| {
-                    d.get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .filter(|x| x.is_finite())
-                };
-                Some((at(2, 0)?, at(1, 1)?, at(0, 2)?))
+                let (nl, euclid) = n.nl.as_ref()?;
+                let mut d = [[Vec3::ZERO; 3]; 3];
+                nl.second_derivs_net_into(Some(euclid), u, v, Side::Left, Side::Left, true, &mut d)
+                    .ok()?;
+                let [[_, _, vv], [_, uv, _], [uu, _, _]] = d;
+                (uu.is_finite() && uv.is_finite() && vv.is_finite()).then_some((uu, uv, vv))
             }
             EvalSurface::Revolved { .. } => {
                 let d = self.partials(u, v)?;

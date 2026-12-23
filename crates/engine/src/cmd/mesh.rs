@@ -58,7 +58,7 @@ const DEFAULT_MAX_SECTIONS: u32 = 100;
 const MOST_SECTIONS: u32 = 1000;
 const MAX_NAME: usize = 100;
 
-use super::board_import::mm;
+use super::board_import::{design_mm, mm};
 
 /// The planes' distances along the normal: `from` and `to` (either way round), each kept inside
 /// `[reach[0] + STACK_EDGE, reach[1] - STACK_EDGE]`, then every `step` from the lower one, the
@@ -67,7 +67,20 @@ use super::board_import::mm;
 /// instead of adding a plane a hair from it, and ends that close are one plane. More than `most`
 /// planes is refused before any is made, naming the spacing that fits; so are ends wholly
 /// outside the reach, which would cut none of the body.
+#[cfg(test)]
 pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most: usize) -> std::result::Result<Vec<f64>, String> {
+    stack_offsets_shown(from, to, step, reach, most, &|v| format!("{} mm", mm(v)))
+}
+
+/// [`stack_offsets`], each length in a refusal written by `show` (a length in mm, with its unit).
+fn stack_offsets_shown(
+    from: f64,
+    to: f64,
+    step: f64,
+    reach: [f64; 2],
+    most: usize,
+    show: &dyn Fn(f64) -> String,
+) -> std::result::Result<Vec<f64>, String> {
     let [low, high] = reach;
     if ![from, to, step, low, high].iter().all(|v| v.is_finite()) {
         return Err("the stack's numbers must be finite".into());
@@ -77,15 +90,15 @@ pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most
     }
     let (inner_low, inner_high) = (low + STACK_EDGE, high - STACK_EDGE);
     if inner_high < inner_low {
-        return Err(format!("the body is only {} mm thick along the plane's normal: there is nothing to cut", mm(high - low)));
+        return Err(format!("the body is only {} thick along the plane's normal: there is nothing to cut", show(high - low)));
     }
     if from.max(to) < low || from.min(to) > high {
         return Err(format!(
-            "`from` and `to` ({} mm to {} mm) lie outside the mesh body, which reaches from {} mm to {} mm along the plane's normal",
-            mm(from.min(to)),
-            mm(from.max(to)),
-            mm(low),
-            mm(high)
+            "`from` and `to` ({} to {}) lie outside the mesh body, which reaches from {} to {} along the plane's normal",
+            show(from.min(to)),
+            show(from.max(to)),
+            show(low),
+            show(high)
         ));
     }
     let keep = |v: f64| v.max(inner_low).min(inner_high);
@@ -102,16 +115,16 @@ pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most
     let too_many = |n: f64| -> String {
         let fits = if most > 1 { ((hi - lo) / (most as f64 - 1.0) * 1000.0).ceil() / 1000.0 } else { f64::INFINITY };
         let advice = if fits.is_finite() {
-            format!("a spacing of at least {} mm fits", mm(fits))
+            format!("a spacing of at least {} fits", show(fits))
         } else {
             "give `from` and `to` the same value for one section".to_string()
         };
         format!(
-            "{} sections from {} mm to {} mm every {} mm are more than `max_sections` ({most}): {advice}",
+            "{} sections from {} to {} every {} are more than `max_sections` ({most}): {advice}",
             if n.is_finite() && n < 1e15 { format!("{n}") } else { "too many".to_string() },
-            mm(lo),
-            mm(hi),
-            mm(step)
+            show(lo),
+            show(hi),
+            show(step)
         )
     };
     if !count.is_finite() || count - 1.0 > most as f64 {
@@ -174,11 +187,11 @@ pub(crate) fn stack_extrudes(ats: &[f64], step: f64, far: f64) -> Vec<Option<f64
 }
 
 /// The outer curve ids of a sketch's material profiles, by the rule an extrude takes when it is
-/// given none ([`super::features::material_profiles`]). Read from the sketch, not the model: the
+/// given none ([`solidcraft_doc::material_profiles`]). Read from the sketch, not the model: the
 /// model is evaluated once the whole stack is made. A section's fitted outlines never cross, so it
 /// has no enclosed gaps.
 fn material_outlines(profiles: &[solidcraft_sketch::Profile]) -> Vec<Vec<String>> {
-    super::features::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
+    solidcraft_doc::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
 }
 
 /// A length key: `None` when absent, else its value in mm, refused when it doesn't evaluate as a
@@ -201,7 +214,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     if !source.body.is_mesh() {
-        return Err(bad(cmd, "select a mesh body"));
+        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))));
     }
     // The sketches go into the active component. A body of that component is measured where it
     // is defined; with the design's top level active, a body of a component inside it (where
@@ -256,14 +269,14 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The first plane, as the sketches will have it, and the body's reach along its normal.
     let base = super::sketch::plane_ref(s, &json!({ "plane": plane_value }), cmd)?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let plane = s.doc.resolve_plane_in(&vals, &base, 0, s.active_component, Some(state.as_ref())).map_err(|e| bad(cmd, e.to_string()))?;
     let v3 = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let reach = solidcraft_kernel::affine::span_along(v3(bounds.min), v3(bounds.max), v3(plane.origin), v3(plane.normal()))
         .map_err(|_| bad(cmd, "the mesh body's reach along the plane's normal is not a finite length"))?;
     let from = length(s, p, "from", cmd)?.unwrap_or(reach[0]);
     let to = length(s, p, "to", cmd)?.unwrap_or(reach[1]);
-    let offsets = stack_offsets(from, to, spacing, reach, most as usize).map_err(|why| bad(cmd, why))?;
+    let offsets = stack_offsets_shown(from, to, spacing, reach, most as usize, &|v| design_mm(&s.doc, v)).map_err(|why| bad(cmd, why))?;
     let n = offsets.len();
     // Each triangle's span along the normal. A plane crosses the mesh where a triangle has
     // corners both sides of it, and meets it where triangles touch it from both sides (a plane
@@ -416,6 +429,12 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     super::find_command(id).ok_or_else(|| EngineError::Other(format!("`{id}` is missing")))?.run_nested(s, p)
 }
 
+/// What a body that is not a mesh is, for a refusal that names it (#34127). A surface by what
+/// made it counts as one also where its shells close (a full turn of a closed profile).
+fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
+    if body.is_surface() { "a surface body" } else { "a solid body" }
+}
+
 /// The mesh body to convert: `body`, else the one selected body.
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(name) = str_(p, "body").filter(|b| !b.trim().is_empty()) {
@@ -439,8 +458,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // component, as `appearance.assign` reads it (#9740).
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    // A body that is not a mesh is named with what it is: a converted body keeps the mesh
+    // body's name, so converting it again must not read as if the selection was not taken (#34127).
     if !source.body.is_mesh() {
-        return Err(bad(cmd, "select a mesh body"));
+        return Err(bad(cmd, format!("`{given}` is already {}: there is nothing to convert", kind_of(source))));
     }
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
@@ -469,7 +490,7 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let state = s.model.state();
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, "select a mesh body"))?.1.len();
+    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))))?.1.len();
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
@@ -520,6 +541,62 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
     Ok(result)
+}
+
+/// The facet of the mesh body `b` nearest `p` and its distance: a mesh body has no exact faces, its
+/// facets (the faces its triangles are grouped in) are its faces. `None` for a B-rep body, whose
+/// faces are found on its exact geometry, or a mesh with no triangle.
+pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> Option<(u32, f64)> {
+    if !b.body.is_mesh() {
+        return None;
+    }
+    let m = b.mesh();
+    let mut near: Option<(u32, f64)> = None;
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let Some([a, bb, c]) = m.tri(t) else { continue };
+        let d = point_triangle_dist(p, a, bb, c);
+        if near.is_none_or(|(_, nd)| d < nd) {
+            near = Some((*f, d));
+        }
+    }
+    near
+}
+
+/// The normals of facet `facet`'s triangles of the mesh body `b`, in triangle order (a degenerate
+/// triangle has none). Empty for a B-rep body, whose face normals come from its exact surface.
+pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<cad_values::Vec3> {
+    use solidcraft_geom::prelude::*;
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    let m = b.mesh();
+    m.triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == facet)
+        .filter_map(|(t, _)| m.tri(t))
+        .filter_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+        .collect()
+}
+
+/// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
+/// body, whose face edges come from their exact curves.
+pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<cad_values::Vec3>> {
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
+}
+
+/// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
+pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
+    use solidcraft_geom::prelude::*;
+    let n = (b - a).cross(c - a);
+    let Some(nn) = n.normalized() else { return f64::INFINITY };
+    let h = (p - a).dot(nn);
+    let q = p - nn * h;
+    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
+    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 #[cfg(test)]
