@@ -2253,11 +2253,22 @@ fn folds(patch: &Patch) -> bool {
     false
 }
 
+/// The control values in `space` of the spline with `f`'s values at the space's knot averages
+/// (`f` itself where the space holds it).
+fn coefficients(space: &Space, f: &dyn Fn(f64) -> f64) -> SplineResult<Vec<f64>> {
+    let at = greville(space);
+    let values: Vec<f64> = at.iter().map(|t| f(*t)).collect();
+    let conds = at.into_iter().map(|t| Cond { t, der: 0 }).collect();
+    let fit = Interpolant::new(space.clone(), conds)?;
+    fit.fit(&values)
+}
+
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to
 /// the side the neighbours' normals face), on
 /// control points clear of the rows the conditions hold (n + 1 rows from a G^n edge), so the loop and the conditions across it do not move. One patch
-/// rises by `16·u(1−u)·v(1−v)`; patches about a centre by `u(2−u)·v(2−v)`, nought on the loop and
-/// one at the centre, the same on a spoke from either side.
+/// rises by `(16·u(1−u)·v(1−v))^(n+1)`; patches about a centre by `(u(2−u)·v(2−v))^(n+1)`, nought on the loop and
+/// one at the centre, the same on a spoke from either side. The power leaves the loop to order n
+/// by itself, so the held rows are its own and the rise starts without a step beside them (#37458).
 fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> SplineResult<Quilt> {
     if crown == 0.0 {
         return Ok(quilt);
@@ -2274,17 +2285,27 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> Spl
     let out = if facing < 0.0 { -1.0 } else { 1.0 };
     let layout = quilt.layout;
     let about_centre = layout != Layout::One;
-    let bump = |k: usize, x: f64, y: f64| match layout {
-        Layout::One => 16.0 * x * (1.0 - x) * y * (1.0 - y),
-        Layout::Centre => x * (2.0 - x) * y * (2.0 - y),
-        // The ring's patches rise from the loop (v = 0) to one at the inner patch, which is one.
-        Layout::Ring if k < 4 => y * (2.0 - y),
-        Layout::Ring => 1.0,
+    // The rise is a product of one factor each way: up from the loop and down to it again, up
+    // to a spoke's far end, or one all along.
+    let power = held.min(MAX_CONTINUITY + 1) as i32;
+    let over = move |x: f64| solidcore_nurbs::powi(4.0 * x * (1.0 - x), power);
+    let up = move |x: f64| solidcore_nurbs::powi(x * (2.0 - x), power);
+    let factors = |k: usize, spaces: &[Space; 2]| -> SplineResult<[Vec<f64>; 2]> {
+        let [u, v] = spaces;
+        let flat = |s: &Space| vec![1.0; s.count()];
+        Ok(match layout {
+            Layout::One => [coefficients(u, &over)?, coefficients(v, &over)?],
+            Layout::Centre => [coefficients(u, &up)?, coefficients(v, &up)?],
+            // The ring's patches rise from the loop (v = 0) to one at the inner patch, which is one.
+            Layout::Ring if k < 4 => [flat(u), coefficients(v, &up)?],
+            Layout::Ring => [flat(u), flat(v)],
+        })
     };
     let mut moved = std::collections::HashMap::new();
     for (k, patch) in quilt.patches.iter().enumerate() {
         let [cu, cv] = patch.counts();
         let (gu, gv) = (greville(&patch.spaces[0]), greville(&patch.spaces[1]));
+        let [fu, fv] = factors(k, &patch.spaces)?;
         // The rows clear of those the conditions hold: from the loop's sides of each patch (a
         // ring patch's sides across the loop are spokes, the inner patch has none).
         let (ring, inside) = (layout == Layout::Ring && k < 4, layout == Layout::Ring && k >= 4);
@@ -2295,7 +2316,8 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> Spl
                 let Some(Some(id)) = quilt.slots.get(k).and_then(|s| s.get(patch.flat(i, j))) else { continue };
                 let (x, y) = (gu.get(i).copied().unwrap_or(0.5), gv.get(j).copied().unwrap_or(0.5));
                 let Some(n) = patch.normal(x, y) else { continue };
-                moved.entry(*id).or_insert_with(|| patch.at(i, j) + n * (out * crown * size * bump(k, x, y)));
+                let (Some(a), Some(b)) = (fu.get(i), fv.get(j)) else { continue };
+                moved.entry(*id).or_insert_with(|| patch.at(i, j) + n * (out * crown * size * a * b));
             }
         }
     }

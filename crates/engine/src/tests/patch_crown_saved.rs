@@ -1,0 +1,114 @@
+use super::*;
+
+/// The opened cup of `patch-crown-cup-0.70.0.sc`: a cylinder of radius 25 hollowed by one of
+/// radius 60 lying across it, and a Patch with crown 0.12 on the curved rim.
+fn cup_cover(s: &mut Session) {
+    run(s, "solid.cylinder", json!({"radius": 25, "height": 40, "base": [0, 0, -10], "axis": "Z", "body_name": "Cup"}));
+    run(s, "solid.cylinder", json!({"radius": 60, "height": 200, "base": [0, -100, 70], "axis": "Y", "operation": "cut", "targets": ["Cup"]}));
+    let high = 70.0 - (60.0f64 * 60.0 - 25.0 * 25.0).sqrt();
+    let rim = json!([[25, 0, high], [0, 25, 10], [-25, 0, high], [0, -25, 10]]);
+    run(s, "surface.patch", json!({"edges": rim, "body": "Cup", "body_name": "Cover", "crown": 0.12}));
+}
+
+/// The trimmed curved floor of `patch-crown-floor.json` (the steps of #37173 up to its patch).
+fn floor(s: &mut Session) {
+    let steps: Vec<Value> = serde_json::from_str(include_str!("fixtures/patch-crown-floor.json")).unwrap();
+    for step in steps {
+        run(s, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+}
+
+/// The patch of #37173 on the floor's four-sided opening, tangent to the floor.
+fn floor_patch(s: &mut Session, crown: f64) {
+    let edges = json!([[-50.8, 0.092105, 50.355438], [0.252797, 38.1, 48.52923], [50.8, -0.091643, 57.216941], [0.077576, -38.1, 48.503418]]);
+    run(s, "surface.patch", json!({"body": "Floor", "edges": edges, "continuity": "g1", "crown": crown, "body_name": "Fill"}));
+}
+
+fn area(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+}
+
+/// #37458: SolidCraft 0.70.0 saved both designs when a patch's crown was a bump cut off along the
+/// patch's grid. This build makes it one smooth rise (the pending result version
+/// `make-patch-crown-smooth.txt`), with less area for the same height, so the saved patch is not
+/// this build's result: opened, it is shown as saved, the rebuild says it came out differently
+/// and keeps it, and Undo shows it rebuilt, as the design built fresh here.
+#[test]
+fn crowned_patches_saved_by_0_70_0_say_they_came_out_differently() {
+    let mut cup = Session::default();
+    cup_cover(&mut cup);
+    let mut fill = Session::default();
+    floor(&mut fill);
+    floor_patch(&mut fill, 0.05);
+    for (file, name, now) in [("cup", "Cover", area(&cup, "Cover")), ("floor", "Fill", area(&fill, "Fill"))] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/patch-crown-{file}-0.70.0.sc"));
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let saved = area(&opened, name);
+        assert!(saved - now > 10.0, "{file}: a smooth rise has less area than the lumpy one: {now} vs {saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((area(&opened, name) - saved).abs() < 1e-6, "{file}: kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, name) - now).abs() < 1e-6, "{file}: rebuilt as built here: {} vs {now}", area(&opened, name));
+    }
+}
+
+/// #37173: a tangent patch with a larger crown was built, and then Stitch refused it for a break
+/// in its tangent, where the bump was cut off. It now stitches into the floor it fills.
+#[test]
+fn a_crowned_tangent_patch_stitches_into_its_floor() {
+    for crown in [0.05, 0.1, 0.2] {
+        let mut s = Session::default();
+        floor(&mut s);
+        floor_patch(&mut s, crown);
+        let apart = area(&s, "Floor") + area(&s, "Fill");
+        run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Fill"], "body_name": "Whole"}));
+        let st = s.world_state().unwrap();
+        assert_eq!(st.bodies.len(), 1, "crown {crown}: one sheet");
+        let whole = solidcraft_kernel::measure(&st.bodies.first().unwrap().body).unwrap().area;
+        assert!((whole - apart).abs() < 1e-3, "crown {crown}: {whole} against {apart}");
+    }
+}
+
+/// A wall that fits a crowned patch is built on both its sides. Thicken offsets the whole surface
+/// under the face; past the loop the fitted heights rippled more tightly than on the patch, so the
+/// offset of this five-sided opening's patch folded for a wall of 0.264.
+///
+/// The two walls are `A t + t^2 M + t^3 G / 3` and `A t - t^2 M + t^3 G / 3` for the patch's area
+/// `A`, integrated mean curvature `M` and integrated Gaussian curvature `G`. A height field's
+/// normals stay on one half of the sphere, and here none is met more than twice, so `G` is under
+/// `4 pi` and the walls add up to `2 A t` within `2 t^3 / 3` times that.
+#[test]
+fn a_crowned_patch_over_five_curved_edges_thickens_on_both_sides() {
+    let corners = [[5.783, -0.259], [2.432, 6.086], [-4.414, 3.126], [-4.618, -3.847], [2.105, -6.303]];
+    let (radius, high) = (12.216f64, 25.434);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let mut rim = Vec::new();
+    for (k, a) in corners.iter().enumerate() {
+        let b = corners[(k + 1) % corners.len()];
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+        let [x, y] = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        rim.push([x, y, high - (radius * radius - x * x).sqrt()]);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 32, "body_name": "Cup"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": radius, "height": 40, "base": [0, -20, high], "axis": "Y", "operation": "cut", "targets": ["Cup"]}),
+    );
+    run(&mut s, "surface.patch", json!({"edges": rim, "body": "Cup", "body_name": "Cover", "crown": 0.05}));
+    let area = area(&s, "Cover");
+    let cup = volume(&mut s);
+    let t = 0.264;
+    let mut both = 0.0;
+    for wall in [t, -t] {
+        run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": wall}));
+        both += volume(&mut s) - cup;
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let slack = 2.0 * t * t * t / 3.0 * 4.0 * std::f64::consts::PI;
+    assert!((both - 2.0 * area * t).abs() < slack, "{both} against {}", 2.0 * area * t);
+}
