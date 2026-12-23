@@ -268,11 +268,11 @@ fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_set_apart() {
 }
 
 /// #37253: a file with no room for the state after the pattern doesn't say which piece had which name
-/// there. Nothing is guessed: both pieces are kept as saved, no name is stored and the step to check is
-/// said. The rebuild calls the hub `Wheel`, so a new spoke height changes its `Wheel (1)`, the rim,
+/// there. Both pieces are kept as saved, the pattern stores the names the rebuild gives them and the
+/// step to check is said. The rebuild calls the hub `Wheel`, so a new spoke height changes its `Wheel (1)`, the rim,
 /// and the rim shown is the one kept as `Wheel`: the edit's reply names both.
 #[test]
-fn a_wheel_whose_file_left_the_step_out_guesses_no_name() {
+fn a_wheel_whose_file_left_the_step_out_keeps_the_names_of_its_rebuild() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
     let (doc, mut stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(path).unwrap()).unwrap();
     let at = doc.features.iter().position(|f| f.name == "Pat").unwrap();
@@ -280,7 +280,14 @@ fn a_wheel_whose_file_left_the_step_out_guesses_no_name() {
     let mut s = Session::opened(doc.clone(), None);
     let said = crate::cmd::piece_names::settle(&mut s, Some(&stale));
     assert!(said.len() == 1 && said[0].contains("check that Mv, made on one of them"), "{said:?}");
-    assert_eq!(s.doc.features, doc.features, "no name is stored");
+    let state = s.model.state();
+    let hub = state.bodies.iter().find(|b| b.name.starts_with("Wheel") && b.body.face_count() == 3).unwrap();
+    assert_eq!(hub.name, "Wheel", "the rebuild calls the hub so");
+    let record = s.doc.features[at].name_kept_by.clone().unwrap();
+    assert!(
+        record.len() == 1 && record[0].1.starts_with(&format!("F{}:", s.doc.features.iter().find(|f| f.name == "Hub").unwrap().id)),
+        "{record:?}"
+    );
     assert!(!s.is_dirty() && s.undo.is_empty());
     let kept = crate::cmd::open_saved_model::keep_saved_model(&mut s, &stale);
     assert_eq!(kept.iter().filter(|k| k.contains("came out differently")).count(), 2, "{kept:?}");
@@ -457,6 +464,44 @@ fn a_wheel_with_a_tall_hub_keeps_its_name_when_only_the_count_changes() {
             on_the_rim(&opened, "opened");
             run(&mut opened, "timeline.edit", fewer_or_more.clone());
             on_the_rim(&opened, &format!("{to} once {} is opened", file.display()));
+        }
+    }
+}
+
+/// #37253: a design of 0.69.0 or 0.70.0 with no saved bodies opens with the pieces named as this build
+/// does. Saved here and opened again, a change of the count alone, up or down, leaves each name and the
+/// Move on its piece, with the built model the file has and without one.
+#[test]
+fn a_wheel_whose_names_could_not_be_told_keeps_them_when_only_the_count_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, count) in [("9-0.69.0", 9), ("19-0.69.0", 19), ("31-0.69.0", 31), ("4-0.70.0", 4)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/spoked-wheel-{file}.sc"));
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("document.json").unwrap(), &mut text).unwrap();
+        let plain = dir.path().join(format!("{file}.json"));
+        std::fs::write(&plain, text).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": plain}));
+        let shown = hub_and_rim(&s);
+        let pattern = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().id;
+        let same = |s: &Session, when: &str| {
+            let now = hub_and_rim(s);
+            let still = now.iter().zip(&shown).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6);
+            assert!(still, "{file}, {when}: {now:?} against {shown:?}");
+        };
+        for kind in ["sc", "json"] {
+            let again = dir.path().join(format!("{file}-again.{kind}"));
+            run(&mut s, "file.save_as", json!({"path": again}));
+            for to in [count - 1, count + 1] {
+                let mut opened = Session::default();
+                run(&mut opened, "doc.open", json!({"path": again}));
+                same(&opened, "opened again");
+                run(&mut opened, "timeline.edit", json!({"feature": pattern, "set": {"pattern.count": to}}));
+                same(&opened, &format!("{to} from .{kind}"));
+                run(&mut opened, "edit.undo", json!({}));
+                same(&opened, "undone");
+            }
         }
     }
 }
