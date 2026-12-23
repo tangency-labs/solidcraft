@@ -331,7 +331,21 @@ impl<'a> Region<'a> {
     /// joined faces its two ends are shot (no offset is made of it: a fit of each of the hundred or
     /// so slivers a search asks for cost minutes, #35320), else, and where that fails other than by
     /// leaving, the sliver is offset on its face alone at the loose tolerance `distance`.
+    /// The kernel may refuse so short a part of a circle or an ellipse (its form is not proved on the
+    /// conic, by a rounding): its chord is shot then, less than the sliver's own turn off its tangent.
     fn stays(&self, s: &Source, r: [f64; 2], distance: f64, tolerance: f64) -> Result<bool> {
+        let said = self.sliver_stays(s, r, distance, tolerance);
+        if !matches!(said, Err(KernelError::Invalid(_))) {
+            return said;
+        }
+        match chord(&s.curve, r) {
+            Some(curve) => self.sliver_stays(&Source { curve, range: [0.0, 1.0], ..s.clone() }, [0.0, 1.0], distance, tolerance),
+            None => said,
+        }
+    }
+
+    /// [`Self::stays`] of the part `r` of `s` as it is.
+    fn sliver_stays(&self, s: &Source, r: [f64; 2], distance: f64, tolerance: f64) -> Result<bool> {
         let read = |made: std::result::Result<(), solidcore_ops::Error>| match made {
             Ok(()) => Some(Ok(true)),
             Err(e) if leaves_surface(&e) => Some(Ok(false)),
@@ -882,6 +896,16 @@ fn sliver_width([a, b]: [f64; 2]) -> f64 {
 fn sliver(range: [f64; 2], t: f64) -> [f64; 2] {
     let width = sliver_width(range);
     if t + width <= range[1] { [t, t + width] } else { [t - width, t] }
+}
+
+/// The chord of the part `r` of a circle or an ellipse; none of another curve, nor where the part's
+/// ends can't be read.
+fn chord(curve: &brep::Curve, [from, to]: [f64; 2]) -> Option<brep::Curve> {
+    if !matches!(curve, brep::Curve::Circle { .. } | brep::Curve::Ellipse { .. }) {
+        return None;
+    }
+    let c = ExactCurve::read(curve).ok()?;
+    Some(brep::Curve::Line { start: c.point(from)?.to_array(), end: c.point(to)?.to_array() })
 }
 
 /// The `k`th of the [`PROBES`] + 1 probes over `range`, its ends exactly the range's own (in
