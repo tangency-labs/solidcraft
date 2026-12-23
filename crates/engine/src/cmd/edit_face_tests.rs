@@ -245,6 +245,37 @@ fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
     assert!(lifted.contains("plane"), "{lifted}");
 }
 
+/// #37917: the bottom of a prism 8 tall on the triangle (0, 0), (20, 0), (10, 15) has a net of two by
+/// two points whose first two are both the corner (0, 0). With one of the other corners raised by `t`
+/// it is still flat, `z = t (x/20 - y/30)` or `z = t y/15`, and a shell of 1 open at the top is the
+/// one a plane bottom gives.
+///
+/// The section's area is 150, its centroid (10, 5) and its inradius `r = 300 / (20 + 2 sqrt(325))`.
+/// Moved in by 1 it is itself scaled by `k = 1 - 1/r` about its incentre (10, r), so its centroid
+/// goes to `(10, 6 - 5/r)`. The bottom moved in by 1 lies `sqrt(1 + |grad z|^2)` higher. A prism cut
+/// by a plane is its area times its height at the centroid: the body is `150 (8 - t/3)` less a
+/// hollow of `150 k^2` times its own height, 505.7293 for the smallest move.
+#[test]
+fn a_flat_triangle_on_a_net_drawn_to_a_point_is_shelled_as_a_plane() {
+    let r = 300.0 / (20.0 + 2.0 * 325.0_f64.sqrt());
+    let (k, y) = (1.0 - 1.0 / r, 6.0 - 5.0 / r);
+    for t in [1e-7, 1.0] {
+        for (at, slope2, z) in [([1, 1], 13.0 * t * t / 3600.0, t * (0.5 - y / 30.0)), ([1, 0], t * t / 225.0, t * y / 15.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [10, 15]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "P"}));
+            run(&mut s, "surface.edit_face", json!({"face": [6, 4, 0], "body": "P", "moves": [{"at": at, "by": [0, 0, t]}], "freeform": true}));
+            run(&mut s, "solid.shell", json!({"body": "P", "faces": [[6, 4, 8]], "thickness": 1}));
+            let want = 150.0 * (8.0 - t / 3.0) - 150.0 * k * k * (8.0 - (1.0 + slope2).sqrt() - z);
+            let v = volume(&s, "P");
+            assert!((v - want).abs() < 1e-6, "{at:?} raised by {t}: {v}, not {want}");
+            assert_eq!(s.world_state().unwrap().body("P").unwrap().body.face_count(), 9, "{at:?} raised by {t}");
+        }
+    }
+}
+
 /// A point a lock holds, a point past the net, moves that move nothing, and hostile parameters
 /// are refused. Nothing is changed.
 #[test]
