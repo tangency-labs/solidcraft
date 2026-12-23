@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces between two chamfered notches whose tooth is narrower than the chamfer is built and trimmed where it was refused as running past its side edge

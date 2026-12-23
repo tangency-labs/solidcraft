@@ -481,15 +481,18 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
+            // Refine a collapsed contact for a radius bound on the extension
+            // used to trim a fitted support. At a cusp the first round can be
+            // the only fitted support, opposite an analytic wall (#3750).
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let has_fitted_support = surfaces.iter().any(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                });
+                if let Some([r, _]) = ball
+                    .radii
+                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
+                {
                     return g
                         .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
                         .map(|skin| (Surface::from(skin), None));
@@ -739,6 +742,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
+    /// where its chain's edges between planes have another. Where that face is flat under the
+    /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
+    /// chamfer meets it at a slight angle, and a shell extends a plane across the gap there.
+    pub chamfer_keeps_own_offset: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -759,9 +767,17 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Smooth seams, by rail, when a pair of contact stations reversed order.
+    pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
+    /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
+    /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
+    /// do the roll-over and the corners take a piece's end on that seam
+    /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
+    pub seam_split: bool,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -903,6 +919,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            seam_split: false,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -935,12 +952,14 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_keeps_own_offset: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
@@ -3951,6 +3970,7 @@ pub fn test_manifold_tangent_rollover(
     e: EdgeId,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    k.work_counters.add_tangent_rollover_test();
     let test_param = edge::interval(b, e)?.evaluate(0.34);
     test_manifold_tangent_rollover_at(k, b, e, test_param, tangency_tol_rad)
 }
@@ -3966,6 +3986,51 @@ pub(crate) fn test_manifold_tangent_rollover_at(
     test_param: f64,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    let (across, opposite_normals) = manifold_binormal_across(k, b, e, test_param)?;
+    // Test tangency. Note, we're comparing vectors that would be perpendicular when
+    // the Faces are tangent.
+    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
+    if across.abs() > dot_limit {
+        // (not upstream) a crease a round's seam split pass rolls over, its contacts lying
+        // past it ([`Kernel::rolled_creases`]): tangent where the faces turn no more than its
+        // measured turn
+        let rolled = k
+            .rolled_creases
+            .iter()
+            .any(|&(g, turn)| g == e && det::asin(across.abs().min(1.0)) <= turn);
+        return Ok((rolled, opposite_normals));
+    }
+    Ok((true, opposite_normals))
+}
+
+/// (not upstream) The angle (radians, 0 to a right angle) by which the faces at `e` turn at
+/// `test_param`, as [`test_manifold_tangent_rollover_at`] measures it: its sine is the second
+/// edge use's binormal across the first face use's normal, so the faces are tangent there
+/// within a tolerance exactly when this is no more than it. As that test, it does not read
+/// whether the face use normals oppose (which face uses an edge's two uses lie in, not the
+/// crease's turn).
+///
+/// # Errors
+/// As [`test_manifold_tangent_rollover`].
+pub(crate) fn manifold_turn_at(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    test_param: f64,
+) -> Result<f64> {
+    let (across, _) = manifold_binormal_across(k, b, e, test_param)?;
+    Ok(det::asin(across.abs().min(1.0)))
+}
+
+/// `sm_TestManifoldTangentRollover`'s measure at `test_param`: the second edge use's binormal
+/// dotted with the first face use's normal (each normal turned to its face use), and whether
+/// the two face use normals oppose.
+fn manifold_binormal_across(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    test_param: f64,
+) -> Result<(f64, bool)> {
     let edge_use = eu::primary_edgeuse(b, e)?.ok_or_else(|| invalid("edge without edge use"))?;
     // SE(EvaluateBinormal(dTestParam, FALSE, sPnt, sBinVec, NULL, &sFaceuseNormal))
     let (_pnt, _bin_vec, mut faceuse_normal) = binormal_status_ignored(k, b, edge_use, test_param)?;
@@ -3983,14 +4048,7 @@ pub(crate) fn test_manifold_tangent_rollover_at(
         faceuse_normal2 = -faceuse_normal2;
     }
     let opposite_normals = faceuse_normal.dot(faceuse_normal2) < 0.0;
-
-    // Test tangency. Note, we're comparing vectors that would be perpendicular when
-    // the Faces are tangent.
-    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
-    if bin_vec2.dot(faceuse_normal).abs() > dot_limit {
-        return Ok((false, opposite_normals));
-    }
-    Ok((true, opposite_normals))
+    Ok((bin_vec2.dot(faceuse_normal), opposite_normals))
 }
 
 /// `sm_TestSideEdgeConvexity(pSideEdge, bIsTangentialSideEdge)`: whether a radial
