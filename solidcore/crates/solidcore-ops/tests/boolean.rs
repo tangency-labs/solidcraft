@@ -17703,6 +17703,486 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// #34578: a box whose side stops a tiny distance short of a tube's rounded bore must not silently
+/// drop one of the two intersection lumps in Cut or Intersect.
+#[test]
+fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
+    all_fixes();
+
+    let rect = [
+        Curve::Line {
+            start: [7.5, 0.0, 0.0],
+            end: [15.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [15.0, 0.0, 0.0],
+            end: [15.0, 0.0, -27.5],
+        },
+        Curve::Line {
+            start: [15.0, 0.0, -27.5],
+            end: [7.5, 0.0, -27.5],
+        },
+        Curve::Line {
+            start: [7.5, 0.0, -27.5],
+            end: [7.5, 0.0, 0.0],
+        },
+    ];
+    let tube = revolve(&rect, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let bore_rim = common::edge_at(&tube, [-7.5, 0.0, -27.5]);
+    blend(
+        &tube,
+        Blend::Round,
+        &[bore_rim],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let tube_vol = volume(&tube);
+
+    // Exact common volume for width = 2.5 is ~88.2512 mm^3 (two lumps: 3.1560 and 85.0952 mm^3).
+    // At width = 2.5 - 1e-7 both cut and intersect build accurately; use it as the reference.
+    let ref_box = make_box([-7.5, 5.0, -28.0], [10.0, 2.5 - 1e-7, 10.0]).unwrap();
+    let ref_cut = boolean(
+        tube.copy().unwrap(),
+        ref_box.copy().unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let ref_inter = boolean(tube.copy().unwrap(), ref_box, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let want_cut = volume(&ref_cut);
+    let want_inter = volume(&ref_inter);
+    assert!(
+        (want_cut + want_inter - tube_vol).abs() < 1e-3,
+        "reference cut {want_cut} + intersect {want_inter} vs tube {tube_vol}"
+    );
+    assert!(
+        (want_inter - 88.2512).abs() < 0.01,
+        "unexpected reference common volume {want_inter}"
+    );
+
+    for &(label, delta) in &[
+        ("1e-7 short", -1e-7),
+        ("3e-8 short", -3e-8),
+        ("1e-8 short", -1e-8),
+        ("3e-9 short", -3e-9),
+        ("1e-9 short", -1e-9),
+        ("1e-10 short", -1e-10),
+        ("1e-8 past", 1e-8),
+    ] {
+        let width = 2.5 + delta;
+        let bx = make_box([-7.5, 5.0, -28.0], [10.0, width, 10.0]).unwrap();
+        let box_vol = volume(&bx);
+        let cut = boolean(
+            tube.copy().unwrap(),
+            bx.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap_or_else(|e| panic!("{label}: cut failed: {e:?}"))
+        .expect("cut must not be empty");
+        let inter = boolean(
+            tube.copy().unwrap(),
+            bx.copy().unwrap(),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{label}: intersect failed: {e:?}"))
+        .expect("intersect must not be empty");
+        let join = boolean(tube.copy().unwrap(), bx, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{label}: union failed: {e:?}"))
+            .expect("union must not be empty");
+
+        let got_cut = volume(&cut);
+        let got_inter = volume(&inter);
+        let got_join = volume(&join);
+        let want_join = tube_vol + box_vol - want_inter;
+        assert!(
+            (got_cut - want_cut).abs() < 0.01,
+            "{label}: cut volume {got_cut} vs expected {want_cut} (diff {})",
+            got_cut - want_cut
+        );
+        assert!(
+            (got_inter - want_inter).abs() < 0.01,
+            "{label}: intersect volume {got_inter} vs expected {want_inter} (diff {})",
+            got_inter - want_inter
+        );
+        assert!(
+            (got_join - want_join).abs() < 0.01,
+            "{label}: union volume {got_join} vs expected {want_join} (diff {})",
+            got_join - want_join
+        );
+        assert!(
+            cut.is_manifold_solid().unwrap(),
+            "{label}: cut not manifold"
+        );
+        assert!(
+            join.is_manifold_solid().unwrap(),
+            "{label}: union not manifold"
+        );
+        assert_eq!(
+            inter.solid_count().unwrap(),
+            2,
+            "{label}: intersect must keep both lumps"
+        );
+        // Both lumps of the common volume are present in `inter` and removed from `cut`.
+        for pt in [[-5.5, 6.5, -22.0], [2.0, 7.4, -22.0]] {
+            assert_eq!(
+                inter.classify_point(pt).unwrap(),
+                PointClass::Inside,
+                "{label}: lump point {pt:?} missing from intersect"
+            );
+            assert_eq!(
+                cut.classify_point(pt).unwrap(),
+                PointClass::Outside,
+                "{label}: lump point {pt:?} still inside cut"
+            );
+        }
+    }
+
+    // PR #34746 review (`cusp.json`): 30 mm tube with 15 mm bore (app seam angle 0.6131), both
+    // rims rounded r = 1, cut/unioned/intersected with a box whose side stops 1e-8..5e-7 mm
+    // short of the bore must keep both lumps AND pass `CheckLevel::All` without `Bad CurveCusp`
+    // (Test #13 / #14), both directly and after a record round-trip.
+    let make_app_cyl = |z0: f64, radius: f64, height: f64| {
+        let circle = Curve::Arc {
+            center: [0.0, 0.0, z0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let outer = make_app_cyl(-27.5, 15.0, 27.5);
+    let bore = make_app_cyl(-32.5, 7.5, 37.5);
+    let tube_app = boolean(outer, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let e1 = common::edge_at(&tube_app, [-7.5, 0.0, -27.5]);
+    let e2 = common::edge_at(&tube_app, [-7.5, 0.0, 0.0]);
+    blend(
+        &tube_app,
+        Blend::Round,
+        &[e1, e2],
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let tube_app_vol = volume(&tube_app);
+    let tube_app_rt = round_tripped(&tube_app);
+
+    let x0 = -3.72;
+    let y0 = 3.668_054_685_602_063;
+    let z0 = -28.720_415_169_418_935;
+    let x1 = x0 + 12.73;
+    let z1 = z0 + 4.537_041_700_641_058;
+    for gap in [
+        1e-8_f64, 2e-8, 3e-8, 4e-8, 5e-8, 7e-8, 1e-7, 1.5e-7, 2e-7, 3e-7, 5e-7,
+    ] {
+        let y1 = 7.5 - gap;
+        let box_reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ]),
+            holes: vec![],
+        };
+        let bx = extrude_planar_regions(&Plane::XY, &[box_reg], z0, z1).unwrap();
+        let bx_vol = volume(&bx);
+        let bx_rt = round_tripped(&bx);
+
+        for (tag, a_op, b_op) in [
+            ("direct", &tube_app, &bx),
+            ("round_tripped", &tube_app_rt, &bx_rt),
+        ] {
+            let cut = boolean(
+                a_op.copy().unwrap(),
+                b_op.copy().unwrap(),
+                BooleanOp::Subtract,
+            )
+            .unwrap_or_else(|e| panic!("cusp gap {gap:.1e} {tag} cut: {e:?}"))
+            .expect("cut must not be empty");
+            let inter = boolean(
+                a_op.copy().unwrap(),
+                b_op.copy().unwrap(),
+                BooleanOp::Intersect,
+            )
+            .unwrap_or_else(|e| panic!("cusp gap {gap:.1e} {tag} intersect: {e:?}"))
+            .expect("intersect must not be empty");
+            let join = boolean(a_op.copy().unwrap(), b_op.copy().unwrap(), BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("cusp gap {gap:.1e} {tag} union: {e:?}"))
+                .expect("union must not be empty");
+
+            for (op_name, body) in [("cut", &cut), ("intersect", &inter), ("union", &join)] {
+                let rep = body.check(CheckLevel::All).unwrap();
+                assert!(
+                    rep.is_valid(),
+                    "cusp gap {gap:.1e} {tag} {op_name}: {}",
+                    rep.text
+                );
+            }
+            assert_eq!(
+                inter.solid_count().unwrap(),
+                2,
+                "cusp gap {gap:.1e} {tag}: intersect must keep both lumps"
+            );
+            let v_cut = volume(&cut);
+            let v_inter = volume(&inter);
+            let v_join = volume(&join);
+            assert!(
+                (v_cut - 14500.6213).abs() < 0.02,
+                "cusp gap {gap:.1e} {tag}: cut volume {v_cut:.4} vs 14500.6213"
+            );
+            assert!(
+                (v_cut + v_inter - tube_app_vol).abs() < 1e-3,
+                "cusp gap {gap:.1e} {tag}: cut + inter != tube"
+            );
+            assert!(
+                (v_join - (tube_app_vol + bx_vol - v_inter)).abs() < 1e-3,
+                "cusp gap {gap:.1e} {tag}: union volume conservation"
+            );
+        }
+    }
+
+    // PR #34746 rev-179 + follow-up: boxes starting close to the bore's nearest point (0.05..1 mm
+    // beside x = 0) with gaps 3e-10..3e-8 mm must still bridge the hyperbolic knee without leaving
+    // a Test #13/#14 Bad CurveCusp when the marcher jumps across a large step past the knee.
+    let make_app_box = |corner: [f64; 3], size: [f64; 3]| {
+        let [cx, cy, cz] = corner;
+        let [lx, ly, lz] = size;
+        let reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(cx, cy),
+                Vec2::new(cx + lx, cy),
+                Vec2::new(cx + lx, cy + ly),
+                Vec2::new(cx, cy + ly),
+            ]),
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[reg], cz, cz + lz).unwrap()
+    };
+    let make_rounded_tube = |r_out: f64, r_bore: f64, fillet_r: f64| {
+        let o = make_app_cyl(0.0, r_out, 10.0);
+        let b = make_app_cyl(-5.0, r_bore, 20.0);
+        let t = boolean(o, b, BooleanOp::Subtract).unwrap().unwrap();
+        let top = common::edge_at(&t, [-r_bore, 0.0, 10.0]);
+        let bot = common::edge_at(&t, [-r_bore, 0.0, 0.0]);
+        blend(
+            &t,
+            Blend::Round,
+            &[top, bot],
+            &[fillet_r, fillet_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        t
+    };
+
+    // 1. Tube R_out=11.5, R_bore=7.5, fillet=0.3: cut=2279.9905, intersect=105.7833.
+    {
+        let part = make_rounded_tube(11.5, 7.5, 0.3);
+        let bx = make_app_box(
+            [
+                -0.070_773_968_017_535_22,
+                4.397_500_547_702_496,
+                1.129_749_352_418_217_6,
+            ],
+            [
+                8.173_395_430_639_12,
+                3.102_499_446_646_107_6,
+                9.154_569_236_087_006,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 2279.9905),
+            (BooleanOp::Intersect, "intersect", 105.7833),
+        ] {
+            let res = boolean(part.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore7.5 {name}: {e:?}"))
+                .expect("rev179 bore7.5 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore7.5 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore7.5 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 2. Tube R_out=16, R_bore=12, fillet=1: cut=3262.1754, intersect=223.4448, join=4601.7683.
+    let tube_12 = make_rounded_tube(16.0, 12.0, 1.0);
+    {
+        let bx = make_app_box(
+            [
+                -0.327_531_284_788_318_1,
+                4.818_645_246_020_387,
+                4.243_243_270_650_414,
+            ],
+            [
+                22.837_566_578_196_764,
+                7.181_354_753_362_073,
+                8.168_016_884_787_221,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 3262.1754),
+            (BooleanOp::Intersect, "intersect", 223.4448),
+            (BooleanOp::Union, "join", 4601.7683),
+        ] {
+            let res = boolean(tube_12.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore12 {name}: {e:?}"))
+                .expect("rev179 bore12 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore12 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore12 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 3. Block 40x40x10 with bore R=3, fillet=1: cut=15656.6979, intersect=51.8661, join=15746.2661.
+    {
+        let blk = make_app_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]);
+        let bore = make_app_cyl(-5.0, 3.0, 20.0);
+        let part = boolean(blk, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let top = common::edge_at(&part, [-3.0, 0.0, 10.0]);
+        let bot = common::edge_at(&part, [-3.0, 0.0, 0.0]);
+        blend(
+            &part,
+            Blend::Round,
+            &[top, bot],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let bx = make_app_box(
+            [
+                -0.074_425_014_045_395_25,
+                1.315_128_648_975_661_7,
+                2.654_606_538_157_841,
+            ],
+            [
+                6.241_392_270_969_78,
+                1.684_871_350_319_988,
+                8.517_373_803_287_626,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 15656.6979),
+            (BooleanOp::Intersect, "intersect", 51.8661),
+            (BooleanOp::Union, "join", 15746.2661),
+        ] {
+            let res = boolean(part.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore3 {name}: {e:?}"))
+                .expect("rev179 bore3 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore3 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore3 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 4. Follow-up table on tube R_out=16, R_bore=12, fillet=1: box starting at x0 in
+    //    [-0.006..-1.0] and stopping gap in [1e-10..3e-8] short of y = 12.
+    for &bx0 in &[-0.006_f64, -0.05, -0.1, -0.2, -0.3, -0.5, -1.0] {
+        for &gap in &[1e-10_f64, 3e-10, 1e-9, 3e-9, 1e-8, 3e-8] {
+            let bx = make_app_box([bx0, 8.0, 4.0], [20.0, 4.0 - gap, 8.0]);
+            let cut = boolean(tube_12.copy().unwrap(), bx, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("table x0={bx0} gap={gap:.0e}: {e:?}"))
+                .expect("table cut must not be empty");
+            let rep = cut.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "table x0={bx0} gap={gap:.0e}: {}", rep.text);
+            if (bx0 + 0.1).abs() < 1e-12 && (gap - 1e-8).abs() < 1e-15 {
+                let got = volume(&cut);
+                assert!(
+                    (got - 3338.4707).abs() < 0.01,
+                    "table x0=-0.1 gap=1e-8: {got:.4} vs 3338.4707"
+                );
+            }
+        }
+    }
+}
+
+/// #34746: a tube (radius 16, bore 12, height 10, both rims of the bore rounded 0.3) less a box
+/// that begins 0.593 beside the bore's nearest point and whose side stops 4.5e-10 short of it. The
+/// intersection's points lie far closer together there than their steps, so each span is drawn with
+/// a shorter derivative (`span_speed`), and `span_within_tolerance` has to judge the span that is
+/// drawn. Judging it with the whole step refused this cut (`Bad CurveCusp`).
+///
+/// The volume, with R(z) the bore's radius at the height z (12, and 12.3 - sqrt(0.09 - (0.3 - t)^2)
+/// at t from 0 to 0.3 into a rim): the tube, 3515.655000490, less the integral over the height of
+/// the part of the box's rectangle between the circles R(z) and 16, 247.916083709.
+#[test]
+fn a_box_beginning_beside_a_rounded_bore_s_nearest_point_is_cut_out() {
+    all_fixes();
+    let seamed = |z0: f64, radius: f64, height: f64| {
+        let circle = Curve::Arc {
+            center: [0.0, 0.0, z0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let tube = boolean(
+        seamed(0.0, 16.0, 10.0),
+        seamed(-5.0, 12.0, 20.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rims = [10.0, 0.0].map(|z| common::edge_at(&tube, [-12.0, 0.0, z]));
+    blend(
+        &tube,
+        Blend::Round,
+        &rims,
+        &[0.3, 0.3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let bx = make_box(
+        [-0.593_127_674_610_219_6, 8.0, -1.0],
+        [20.0, 3.999_999_999_548_101_5, 12.0],
+    )
+    .unwrap();
+    let cut = boolean(tube, bx, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (got, want) = (volume(&cut), 3_267.738_916_780);
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
 /// The area of the convex polygon `poly` (counter-clockwise, in a plane) inside the disc of
 /// radius `r` about the origin: the sum over the polygon's sides of the signed area between the
 /// origin and the side, within the disc. A side is cut where it crosses the circle (the roots of
