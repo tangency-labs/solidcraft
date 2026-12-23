@@ -209,6 +209,7 @@ mod loft_centerline_dialog_tests;
 pub(crate) mod loft_handles;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
+pub(crate) mod loft_sections;
 pub mod log_file;
 #[cfg(test)]
 mod look_at_tests;
@@ -419,6 +420,7 @@ pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
 pub(crate) mod quick_menu;
+mod radial_context;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;
@@ -860,6 +862,10 @@ pub struct Services {
     /// host has no such dialog.
     pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
+    /// The files of the design [`Self::pick_save`] is asked for (its own and its drawings'),
+    /// written just before the call. A host with no dialog to ask before a file is replaced, the
+    /// browser's storage, replaces only these.
+    pub save_dialog_own: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,
     /// Bring such a design back and open it when it arrives (asks the user for access, so call it
@@ -4233,7 +4239,7 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+            self.pick_open_many_for(&["3mf", "stl", "obj", "osd", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
                 mesh_units::insert_chosen(app, paths);
             });
             return;
@@ -4305,6 +4311,12 @@ impl SolveApp {
         }
         if id == "sketch.edit" {
             self.start_sketch_edit(opener);
+            return;
+        }
+        // Edit Feature from a key or command search: the selected feature opens for editing, as
+        // the History bar's own Edit Feature does, rather than running with no feature (#35580).
+        if matches!(id, "timeline.edit" | "timeline.redefine") {
+            self.start_feature_edit();
             return;
         }
         if id == "sketch.finish" {
@@ -4750,6 +4762,17 @@ impl SolveApp {
         }
     }
 
+    /// Edit Feature started without a feature (a key, command search): the one selected feature,
+    /// else a status line asking for one. While a change to the design is still being worked out
+    /// (a Cancel Sketch or Finish Sketch rebuilding the history), it waits and says so: opening
+    /// the editor first would take the sketch as it was, and a cancelled sketch's changes with it.
+    fn start_feature_edit(&mut self) {
+        match timeline::selected_feature_ids(self).as_slice() {
+            [id] => self.edit_feature(*id),
+            _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
+        }
+    }
+
     /// Edit a feature: sketches open in sketch mode; other features roll the
     /// timeline back to just before themselves and reopen their dialog, filled in.
     pub fn edit_feature(&mut self, id: u64) {
@@ -4819,6 +4842,13 @@ impl SolveApp {
     /// arrow sits by that point (a fillet's or chamfer's edge nearest it).
     pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<cad_values::Vec3>) {
         use solidcraft_engine::doc::FeatureKind;
+        // A Cancel or Finish Sketch still rebuilding the history in the background ends first:
+        // opening an editor now would finish the sketch as it was and keep cancelled changes
+        // (#35580). The status line says to wait, as the in-place editors do.
+        if self.deferred.is_some() {
+            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
+            return;
+        }
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
@@ -7033,6 +7063,7 @@ impl SolveApp {
                     context_menu::show(self, ui.ctx());
                 }
                 app_bar_custom::show(self, ui.ctx());
+                radial_context::show_editor(self, ui.ctx());
                 if settings_open {
                     panel_runtime::hide_app_host(self);
                 }
@@ -7104,6 +7135,7 @@ impl SolveApp {
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
         prefs::show(self, ui.ctx());
+        radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
         // All persistent producers have now registered this pass's actual
@@ -7940,6 +7972,8 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
     "tab.view.move_to_window",
+    "timeline.edit",
+    "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
     "view.layout",
