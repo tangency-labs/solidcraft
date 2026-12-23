@@ -15982,3 +15982,53 @@ fn intersect_keeps_the_sliver_beside_a_tear_relief() {
         assert!((got - expected).abs() < 1e-6, "{label}: volume {got}, expected {expected}");
     }
 }
+
+/// A cut that runs off the plate's side and leaves a 1 mm strip along the edge, past the end of an
+/// edge flange's bend, keeps the strip (#37295): a loose piece beside the relief. The cut takes 50 x
+/// 18 x 2 mm less the 2 x 1 mm of it the relief had taken. A design saved by 0.70.0, which dropped the
+/// strip (48 x 1 x 2 mm past the 2 mm relief) and filled the 2 x 1 x 2 mm of the relief beside the
+/// cut, opens as saved, says it came out differently, and Undo shows it with the strip.
+#[test]
+fn a_cut_beside_a_bend_end_keeps_the_strip_it_leaves() {
+    let strip = json!([[240.0, -38.5, -1.0], [240.0, -37.0, -1.0]]);
+    let holds = |s: &mut Session, when: &str, expected: f64, shells: usize, classes: [&str; 2]| {
+        let got = volume(s);
+        assert!((got - expected).abs() < 1e-3, "{when}: volume {got}, expected {expected}");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), shells, "{when}");
+        let at = run(s, "inspect.classify_points", json!({"body": "Body1", "points": strip}));
+        let at: Vec<&str> = at["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(at, classes, "{when}");
+    };
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-250, -39], "p1": [250, 39]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, -39, -2]], "height": 12, "position": "material_outside", "start_setback": 50, "end_setback": 50}),
+    );
+    let uncut = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, -38], "p1": [260, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "operation": "cut", "distance": 5, "direction": "negative"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let cut = uncut - 2.0 * (50.0 * 18.0 - 2.0 * 1.0);
+    holds(&mut s, "cut now", cut, 2, ["inside", "outside"]);
+    let f = flat(&mut s);
+    assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-beside-bend-end-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let without = cut - 48.0 * 2.0 + 2.0 * 2.0;
+    holds(&mut s, "opened as 0.70.0 saved it", without, 1, ["outside", "outside"]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    holds(&mut s, "kept as saved", without, 1, ["outside", "outside"]);
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "rebuilt", cut, 2, ["inside", "outside"]);
+}
