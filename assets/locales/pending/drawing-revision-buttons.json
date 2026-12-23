@@ -14,10 +14,10 @@
     "cmd.drawing_revision_table": "جدول المراجعات",
     "help.drawing.revision": "يضيف صف مراجعة إلى الرسم بتاريخ اليوم، وفي خانة الرسام الاسم الذي أدخلته آخر مرة. استخدمه كلما عُدل الرسم وأُصدر من جديد.",
     "help.drawing.revision_table": "يضع جدول مراجعات الرسم على هذه الورقة. استخدمه لإظهار سجل مراجعات الرسم.",
-    "revision.checked": "دققه",
+    "revision.checked": "المدقق",
     "revision.date": "التاريخ",
     "revision.description": "الوصف",
-    "revision.drawn": "رسمه"
+    "revision.drawn": "الرسام"
   },
   "de": {
     "cmd.drawing_revision": "Zeichnungsrevision hinzufügen",
