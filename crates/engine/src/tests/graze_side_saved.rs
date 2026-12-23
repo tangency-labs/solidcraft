@@ -51,3 +51,46 @@ fn combines_touching_a_side_from_outside_saved_by_0_69_0_reopen_as_saved() {
         assert!(rel(rebuilt.0, want) < 1e-9 && rebuilt.1 == built.1, "{operation} rebuilt: {rebuilt:?} against {want}");
     }
 }
+
+/// #38085: `groove-touching-top-past-hole-refused-0.70.0.sc`, saved by SolidCraft 0.70.0: a
+/// 40 x 30 x 20 block with a hole of radius 5.55 down through it at (23.68, 17.825), and `Groove`, a
+/// cut by a cylinder of radius 2.875989 along y at x = 27.528, made with its top line on the block's
+/// top face and then raised 5e-6 past it by the parameter `axis_height`. 0.70.0 refused that (0.69.0
+/// builds it) and saved the block with the hole alone, `24000 - 20 pi 5.55²`.
+///
+/// 5e-6 is a touch along the line. The groove takes `30 pi 2.875989²` less what it shares with the
+/// hole, `4 sqrt(2.875989² - (x - a)²) sqrt(5.55² - x²)` over x from `a - 2.875989` to 5.55 with
+/// `a = 27.528 - 23.68`. With `x = m + w sin p` over that range the integrand is smooth and periodic
+/// and the midpoint rule sums it to rounding. The sliver above the top face is under 1e-6 mm³.
+///
+/// The design opens as saved, the note says it came out differently, and Undo shows the groove.
+#[test]
+fn a_groove_a_hair_past_the_top_refused_by_0_70_0_builds_when_opened() {
+    use cad_geom::det::DetMath;
+    let (big, r, a) = (5.55_f64, 2.875989_f64, 27.528 - 23.68);
+    let (m, w) = ((big + a - r) / 2.0, (big - a + r) / 2.0);
+    let step = PI / 400.0;
+    let slice = |i: i32| {
+        let p = (f64::from(i) + 0.5) * step - PI / 2.0;
+        let (x, c) = (m + w * p.det_sin(), w * p.det_cos());
+        4.0 * c * c * ((a + r - x) * (big + x)).sqrt() * step
+    };
+    let shared = (0..400).map(slice).sum::<f64>();
+    let saved = 24000.0 - 20.0 * PI * big * big;
+    let rebuilt = saved - (30.0 * PI * r * r - shared);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/groove-touching-top-past-hole-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = measured(&mut s);
+    assert!(rel(shown.0, saved) < 1e-9 && shown.1 == 7, "shown as saved: {shown:?} against {saved}");
+    assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "0.70.0 refused the groove: {:?}", s.model.results);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = measured(&mut s);
+    assert!(rel(kept.0, saved) < 1e-9, "kept as saved: {kept:?} against {saved}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let now = measured(&mut s);
+    assert!(rel(now.0, rebuilt) < 1e-9 && now.1 == 9, "rebuilt: {now:?} against {rebuilt}");
+}

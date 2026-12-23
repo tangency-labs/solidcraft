@@ -751,6 +751,18 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+An edge that reaches past a face it is parallel to at one point, by a depth h within the tolerance,
+touches the face there: that point is the place, though the surfaces still cross on the edge
+sqrt(2ρh) to either side of it (ρ the radius the two curve apart with). So a crossing is held by the
+touching point's definition, and not given one of its own beside it, where the edge is parallel to
+the face at one of the two points and not at the other, stays inside the band that puts a point of
+the face on the edge all the way between them, and the vertex covers the crossing within the most
+the body check takes (`ProtoTopologyManager::touch_definition`, `proto_topology/p3.rs`). A cylinder
+of radius 2.876 that runs 5e-6 past a block's top face and through a hole meets the hole's rim 7.4e-3
+to either side of where the two touch (`solidcore-ops` `boolean.rs`,
+`a_cylinder_a_hair_past_a_face_with_a_hole_touches_it`). Two crossings with no touching point
+between them stay two.
+
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
 `intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's

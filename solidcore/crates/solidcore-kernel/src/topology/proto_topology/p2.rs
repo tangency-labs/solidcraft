@@ -2841,7 +2841,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // the proto vertex at that definition's position can still cover the incoming point
         // within `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or
         // when they lie within the vertex-definition combine tolerance, or either side is a
-        // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595).
+        // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595),
+        // or one is where the edge touches the face and the other a crossing beside it that
+        // the vertex can cover (solidcraft#38085).
         // Otherwise a distinct grazing crossing captured into this proto vertex via
         // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
         // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
@@ -2857,12 +2859,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
                 match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
-                    Ok(found) => Some(found.position),
+                    Ok(found) => Some((found.position, pc1_probe, pc2_probe)),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => None,
                 }
             };
-            let reuse = if let Some(new_pos) = new_pos {
+            let reuse = if let Some((new_pos, placed1, placed2)) = new_pos {
                 let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
                 let factor =
                     if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
@@ -2884,10 +2886,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         closest = Some((dist, vd));
                     }
                 }
-                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                if let Some((_, vd)) = closest {
+                    Some(vd)
+                } else if self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
                     matching.first().copied()
                 } else {
-                    closest.map(|(_, vd)| vd)
+                    self.touch_definition(k, brep, &matching, new_pos, &placed1, &placed2)?
                 }
             } else {
                 matching.first().copied()

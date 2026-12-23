@@ -44,7 +44,10 @@
 //!   lies in the face, and where on that piece it passes through is not determined. An edge tangent
 //!   to the face at either point (`COINCIDENT_TANGENT_SINE`, the coincidence check's angle) runs in
 //!   the face there: those two points are the ends of a stretch the edge and the face share and
-//!   stay two.
+//!   stay two. The exception is a touch (solidcraft#38085): where the edge is parallel to the
+//!   face at one of the two points and leaves it at the other, the first is the touching point
+//!   and the second one of the crossings the overlap makes beside it
+//!   ([`ProtoTopologyManager::touch_definition`]).
 //! - **An edge lying in a face, off it by more than the system zone tolerance** (not
 //!   upstream, #17527). Two face pairs at an edge of one B-rep that lies within its tolerance
 //!   of a face of the other (a revolved tool's rim in a hole's wall, its axis 1.2e-5 off the
@@ -160,8 +163,8 @@ use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact,
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{
-    coincidence_reach_3d, contact_tol_3d, xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d,
-    USE_DEFAULT,
+    coincidence_reach_3d, contact_tol_3d, vertex_tol_covering_gap, xsect_tol3d,
+    xsect_tol_3d_from_zones, zone_tol3d, USE_DEFAULT,
 };
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
@@ -177,6 +180,7 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
+use crate::topology::brep::validation::GROWTH_PAST_RATIO;
 
 use super::p1::proto::{are_connected, can_imprint, find_position_from_pcs, topo_dimension};
 use super::p1::DeclaredContact;
@@ -3361,9 +3365,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
     ) -> Result<bool> {
-        let (on_edge, on_face, edge_side) = match (pc1.point_class(), pc2.point_class()) {
-            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2, 1),
-            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1, 2),
+        let (on_edge, on_face) = match (pc1.point_class(), pc2.point_class()) {
+            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2),
+            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1),
             _ => return Ok(false),
         };
         let (Some(edge), Some(face)) = (on_edge.object(), on_face.object()) else {
@@ -3375,9 +3379,98 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let Some(vd) = self.find_matching_vertex_definition(pv, pc1.object(), pc2.object())? else {
             return Ok(false);
         };
+        let stretch = self.edge_face_stretch(k, geometry, vd, (edge, on_edge), (face, on_face))?;
+        edge_piece_in_face_band(k, geometry, &stretch, [StretchEnd::Crossing; 2])
+    }
+
+    /// Not upstream (solidcraft#38085): the definition in `matching` (those of one proto vertex
+    /// on the edge and the face `pc1`, `pc2` lie on, in the order they were made) that stands
+    /// for the point `position` because the edge touches the face at one of the two points.
+    ///
+    /// An edge that reaches `h` past a face it runs parallel to at one point, `h` within the
+    /// tolerance, touches it there: the contact rule puts one point. The curves of the faces at
+    /// that edge still cross it where the surfaces do, `sqrt(2 rho h)` to either side (`rho` the
+    /// radius the two curve apart with). Kept as places of their own, the crossings pull the
+    /// vertex off the touching point, or leave it with ends it cannot take in.
+    ///
+    /// So the first definition stands for the point where
+    /// - the edge is parallel to the face at one of the two and leaves it at the other
+    ///   ([`StretchEnd`]). Two crossings with no touch between them are not that: they stay
+    ///   two (solidcraft#33617). A touch that arrives after the crossing takes its definition
+    ///   only while that is the one there: after both crossings, centring them is the touch;
+    /// - the edge stays in the face's band from one to the other
+    ///   ([`edge_piece_in_face_band`]);
+    /// - a vertex at the definition covers the point within the most the body check takes
+    ///   (`Test #82`, `GROWTH_PAST_RATIO` times the ratio limit).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`edge_piece_in_face_band`]; [`SolidError::InvalidInput`] for a deleted
+    /// definition.
+    pub(super) fn touch_definition(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        matching: &[VertexDefId],
+        position: Point3,
+        pc1: &PointClassification<O>,
+        pc2: &PointClassification<O>,
+    ) -> Result<Option<VertexDefId>> {
+        let Some(&vd) = matching.first() else {
+            return Ok(None);
+        };
+        let (on_edge, on_face) = match (pc1.point_class(), pc2.point_class()) {
+            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2),
+            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1),
+            _ => return Ok(None),
+        };
+        let (Some(edge), Some(face)) = (on_edge.object(), on_face.object()) else {
+            return Ok(None);
+        };
+        if !on_edge.are_parameters_set() || !on_face.are_parameters_set() {
+            return Ok(None);
+        }
+        let at = self
+            .vertex_def(vd)
+            .ok_or(dangling("vertex definition is deleted"))?
+            .position();
+        let cover = vertex_tol_covering_gap(position.distance(at), at);
+        let covered = cover < GROWTH_PAST_RATIO * self.wide_vertex_limit();
+        if !covered {
+            return Ok(None);
+        }
+        let stretch = self.edge_face_stretch(k, geometry, vd, (edge, on_edge), (face, on_face))?;
+        let touch_there = [StretchEnd::Touch, StretchEnd::Leaving];
+        let touch_here = [StretchEnd::Leaving, StretchEnd::Touch];
+        let touches = edge_piece_in_face_band(k, geometry, &stretch, touch_there)?
+            || (matching.len() == 1 && edge_piece_in_face_band(k, geometry, &stretch, touch_here)?);
+        Ok(touches.then_some(vd))
+    }
+
+    /// Not upstream (#17595): the stretch of `edge` from the definition `vd` to the point
+    /// `on_edge`, `on_face` classify on `edge` and `face`, the objects `vd` is on too, and the
+    /// band that puts a point of the face on the edge.
+    ///
+    /// # Errors
+    ///
+    /// Those of the edge's zone tolerance; [`SolidError::InvalidInput`] for a deleted
+    /// definition.
+    fn edge_face_stretch(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        vd: VertexDefId,
+        (edge, on_edge): (O, &PointClassification<O>),
+        (face, on_face): (O, &PointClassification<O>),
+    ) -> Result<EdgeFaceStretch<O>> {
         let there = self
             .vertex_def(vd)
             .ok_or(dangling("vertex definition is deleted"))?;
+        let edge_side = if there.src_topo(1) == Some(edge) {
+            1
+        } else {
+            2
+        };
         let piece = [there.brep_t_param(edge_side), on_edge.t_param()];
         // The band that puts a point of the face on the edge: the zone of what was classified
         // with the edge's zone, or with the gap at which either point was taken to be on the
@@ -3392,13 +3485,55 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 LOCAL_TOLERANCE_RATIO * zone,
             ),
         );
-        let band = xsect_tol_3d_from_zones(k, zone, width);
-        edge_piece_in_face_band(k, geometry, edge, piece, face, on_face.uv_param(), band)
+        Ok(EdgeFaceStretch {
+            edge,
+            piece,
+            face,
+            uv_guess: on_face.uv_param(),
+            band: xsect_tol_3d_from_zones(k, zone, width),
+        })
     }
 }
 
-/// Not upstream (#17595). Whether every point of `edge` between the parameters `piece` is
-/// proved to lie within `band` of `face`'s surface over the face's domain. With `band` the
+/// Not upstream (#17595): a stretch of an edge beside a face, for [`edge_piece_in_face_band`].
+struct EdgeFaceStretch<O> {
+    edge: O,
+    /// The edge's parameters at the stretch's two ends.
+    piece: [f64; 2],
+    face: O,
+    /// Where on the face a point near the stretch is looked for.
+    uv_guess: Point2,
+    band: f64,
+}
+
+/// Not upstream: how the edge must run against the face at an end of an [`EdgeFaceStretch`], by
+/// the sine of its tangent against the face's normal there.
+#[derive(Clone, Copy)]
+enum StretchEnd {
+    /// It crosses the face: at least [`COINCIDENT_TANGENT_SINE`].
+    Crossing,
+    /// It is parallel to the face, to [`EFF_ZERO_SQRT`] (the angle two circles' planes are
+    /// read as parallel to where they touch, [`touch_of_edges`]): a touching point.
+    Touch,
+    /// It is not parallel to the face, at however small an angle.
+    Leaving,
+}
+
+impl StretchEnd {
+    /// Whether an end with this sine is such an end (never for a NaN sine, from a vanishing
+    /// tangent).
+    fn admits(self, sine: f64) -> bool {
+        match self {
+            Self::Crossing => sine >= COINCIDENT_TANGENT_SINE,
+            Self::Touch => sine <= EFF_ZERO_SQRT,
+            Self::Leaving => sine > EFF_ZERO_SQRT,
+        }
+    }
+}
+
+/// Not upstream (#17595). Whether every point of the stretch's `edge` between the parameters
+/// `piece` is proved to lie within `band` of `face`'s surface over the face's domain, and the
+/// edge runs against the face at the piece's two ends as `ends` says. With `band` the
 /// intersection tolerance that puts a point of the face on the edge, the edge lies in the face
 /// there, and where between the two parameters it passes through the face is not determined. A
 /// point of a part of the piece is no farther from the surface than either end of the
@@ -3407,11 +3542,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 /// distance is that to the surface point a local solve finds from `uv_guess` (any surface
 /// point bounds the distance from above). A part not proved is halved, at most
 /// [`MAX_CROSSING_HALVINGS`] times, and a point found outside the band ends the proof; a
-/// piece not proved is not in the band. The edge must also cross the face at both ends of the
-/// piece: the sine of its tangent against the face's normal there at least
-/// [`COINCIDENT_TANGENT_SINE`]. Tangent to the face at an end (the coincidence check's
+/// piece not proved is not in the band. For one crossing the edge must cross the face at both
+/// ends ([`StretchEnd::Crossing`]). Tangent to the face at an end (the coincidence check's
 /// angle), the edge runs in the face there, and the two points are the ends of a stretch the
-/// two share, not one crossing.
+/// two share, not one crossing, unless one of them is where the two touch
+/// ([`ProtoTopologyManager::touch_definition`]).
 ///
 /// # Errors
 ///
@@ -3420,12 +3555,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 fn edge_piece_in_face_band<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
-    edge: O,
-    piece: [f64; 2],
-    face: O,
-    uv_guess: Point2,
-    band: f64,
+    stretch: &EdgeFaceStretch<O>,
+    ends: [StretchEnd; 2],
 ) -> Result<bool> {
+    let &EdgeFaceStretch {
+        edge,
+        piece,
+        face,
+        uv_guess,
+        band,
+    } = stretch;
     let curve = geometry
         .edge_curve(edge)
         .flatten()
@@ -3456,28 +3595,24 @@ fn edge_piece_in_face_band<O: ClassObject>(
         Ok(Some((point.distance(surface.evaluate_point(k, on)?), on)))
     };
 
-    let [a, b] = if piece[0] <= piece[1] {
-        piece
+    let ([a, b], [end_a, end_b]) = if piece[0] <= piece[1] {
+        (piece, ends)
     } else {
-        [piece[1], piece[0]]
+        ([piece[1], piece[0]], [ends[1], ends[0]])
     };
     let (Some(at_a), Some(at_b)) = (distance(a, uv_guess)?, distance(b, uv_guess)?) else {
         return Ok(false);
     };
 
-    // An edge tangent to the face at either end (within the coincidence check's angle) runs
-    // in the face there: the two points are the ends of a stretch the edge and the face
-    // share, not one crossing.
-    let crosses = |t: f64, on: Point2| -> Result<bool> {
+    let runs = |t: f64, on: Point2, end: StretchEnd| -> Result<bool> {
         let Some(tangent) = curve.evaluate(k, t, 1, true, true)?.get(1).copied() else {
             return Ok(false);
         };
         let normal = surface.evaluate_normal(k, on, Side::Right, Side::Right)?;
         let sine = (tangent.dot(normal) / tangent.length()).abs();
-        // (a NaN sine, from a vanishing tangent, is no crossing)
-        Ok(sine >= COINCIDENT_TANGENT_SINE)
+        Ok(end.admits(sine))
     };
-    if !crosses(a, at_a.1)? || !crosses(b, at_b.1)? {
+    if !runs(a, at_a.1, end_a)? || !runs(b, at_b.1, end_b)? {
         return Ok(false);
     }
     let mut parts = vec![(a, at_a, b, at_b, 0_u32)];

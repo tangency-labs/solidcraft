@@ -1,0 +1,1 @@
+blend: where an edge touches a curved face within the tolerance, its crossings beside the touching point are that point, so the vertex stays on the touching line and the cut is made instead of refused (#38085)

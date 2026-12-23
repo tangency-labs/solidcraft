@@ -18518,3 +18518,94 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }
+
+/// solidcraft#38085: a `40 x 30 x 20` block with a hole of radius `R = 5.55` straight down at
+/// `(23.68, 17.825)`, cut by a cylinder of radius `r = 2.875989` along `y` at `x = 27.528` whose
+/// top line lies `h` above the block's top face. `h` under the tolerance `1e-5` is a touch along
+/// that line, whatever the distance `2 sqrt(2 r h)` between the two lines the surfaces meet in.
+///
+/// The volume is `40*30*20 - 20 pi R^2 - (30 pi r^2 - V)` with `V` what the cylinder and the hole
+/// share. With `a = 27.528 - 23.68` and `x` measured from the hole's axis, a slice holds
+/// `2 sqrt(r^2 - (x - a)^2)` by `2 sqrt(R^2 - x^2)`, for `x` from `a - r` to `R` (`a + r > R`).
+/// `x = m + w sin(p)` over that range leaves a smooth periodic integrand,
+/// `4 w^2 cos^2(p) sqrt((a + r - x) (R + x))`, which the midpoint rule sums to rounding. The
+/// sliver above the top face, `(4/3) h sqrt(2 r h)` by at most 30, is under `1e-5`.
+///
+/// Every vertex the touch makes on the top face is on the touching line, `x = 27.528`, and the
+/// body has 9 faces: four sides, the bottom, the top in two along the line, the cylinder's wall,
+/// and the hole's wall, pinched at two points of its rim. Past the tolerance (`1.2e-5`) the two
+/// lines are apart, at `27.528 +- sqrt(2 r h)`, and the gap between them parts the hole's wall
+/// too: 10 faces.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytical volume oracle in test
+fn a_cylinder_a_hair_past_a_face_with_a_hole_touches_it() {
+    let (big, r, a) = (5.55_f64, 2.875_989_f64, 27.528 - 23.68);
+    let pi = core::f64::consts::PI;
+    let (m, w) = (0.5 * (big + a - r), 0.5 * (big - a + r));
+    let n = 400_u32;
+    let step = pi / f64::from(n);
+    let shared: f64 = (0..n)
+        .map(|i| {
+            let p = (f64::from(i) + 0.5) * step - 0.5 * pi;
+            let x = m + w * det::sin(p);
+            let c = w * det::cos(p);
+            4.0 * c * c * ((a + r - x) * (big + x)).sqrt() * step
+        })
+        .sum();
+    let want = 24_000.0 - 20.0 * pi * big * big - 30.0 * pi * r * r + shared;
+    assert!((want - 21_461.836_141).abs() < 1e-5, "by hand: {want:.9}");
+
+    for (h, faces) in [
+        (0.0, 9),
+        (3e-6, 9),
+        (4e-6, 9),
+        (5e-6, 9),
+        (7e-6, 9),
+        (9e-6, 9),
+        (1.2e-5, 10),
+    ] {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let hole = solidcore_ops::make_cylinder([23.68, 17.825, -1.0], big, 40.0).unwrap();
+        let block = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let cyl = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], r, 40.0).unwrap();
+        // Row vectors: z goes to y and x, where the seam is, to -z, away from the top face. The
+        // axis starts at (27.528, -1, 20 + h - r).
+        cyl.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [27.528, -1.0, 20.0 + h - r, 1.0],
+        ])
+        .unwrap();
+        let res = boolean(block, cyl, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("h={h:e}: subtract failed: {e:?}"))
+            .unwrap_or_else(|| panic!("h={h:e}: subtract returned empty"));
+        let report = res.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "h={h:e}: invalid body:\n{}", report.text);
+        {
+            let b = res.lock();
+            assert_eq!(b.face_list().len(), faces, "h={h:e}: faces");
+            let off = if faces == 9 {
+                0.0
+            } else {
+                (2.0 * r * h).sqrt()
+            };
+            let mut met = 0;
+            for v in b.vertices().ids() {
+                let p = b.vertex(v).unwrap().point;
+                let dx = (p.x - 27.528).abs();
+                if (p.z - 20.0).abs() < 1e-3 && dx < 0.1 {
+                    met += 1;
+                    assert!((dx - off).abs() < 1e-6, "h={h:e}: a vertex at {p:?}");
+                }
+            }
+            // the block's two edges and the hole's rim twice, on each line
+            assert_eq!(met, if faces == 9 { 4 } else { 8 }, "h={h:e}: vertices");
+        }
+        let got = res.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() < 1e-4,
+            "h={h:e}: {got:.9} against {want:.9}"
+        );
+    }
+}
