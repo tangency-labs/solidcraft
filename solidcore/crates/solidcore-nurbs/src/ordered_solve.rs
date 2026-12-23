@@ -450,11 +450,78 @@ impl Normal {
 
     /// Solve using the retained representation and deterministic reduction order.
     pub fn solve(self, b: Vec<f64>) -> Result<Vec<f64>> {
-        match self.0 {
-            Storage::Band(m) => m.factor_rows()?.substitute(b),
-            Storage::Dense(a, n) => cholesky(a, b, n),
-            Storage::Blocks(m) => m.solve(&b),
+        self.factor()?.solve(b)
+    }
+
+    /// Factor the matrix, to solve it for one right-hand side after another.
+    pub fn factor(self) -> Result<Factor> {
+        Ok(Factor(match self.0 {
+            Storage::Band(m) => Factored::Band(m.factor_rows()?),
+            Storage::Dense(a, n) => Factored::Dense(cholesky_factor(a, n)?, n),
+            Storage::Blocks(m) => Factored::Blocks(m.factor()?),
+        }))
+    }
+}
+
+/// A factored [`Normal`].
+pub struct Factor(Factored);
+
+enum Factored {
+    Band(Band),
+    Dense(Vec<f64>, usize),
+    Blocks(BlockFactor),
+}
+
+/// Most corrections [`Factor::refine`] makes.
+const MAX_CORRECTIONS: usize = 40;
+/// [`Factor::refine`] stops at a correction this small against the largest unknown.
+const SETTLED: f64 = 1e-8;
+
+impl Factor {
+    /// The solution of the factored equations with the right-hand side `b`.
+    pub fn solve(&self, b: Vec<f64>) -> Result<Vec<f64>> {
+        match &self.0 {
+            Factored::Band(m) => m.substitute(b),
+            Factored::Dense(a, n) => cholesky_substitute(a, b, *n),
+            Factored::Blocks(m) => m.solve(&b),
         }
+    }
+
+    /// Iterative refinement of `x`, a solution of least-squares normal equations.
+    /// `gradient(x)` is what the equations miss by at `x`, `Aᵀ(b − A·x)`, taken
+    /// from the rows `A` themselves: forming `AᵀA` squares their condition, so
+    /// where some unknowns are only weakly held, the rounding of the summed
+    /// matrix decides them in the first solve. Corrections are made while each
+    /// is smaller than the one before. A solution whose first correction is
+    /// already at rounding comes back as it was, as does one the corrections do
+    /// not bring together.
+    pub fn refine(
+        &self,
+        x: Vec<f64>,
+        mut gradient: impl FnMut(&[f64]) -> Vec<f64>,
+    ) -> Result<Vec<f64>> {
+        let largest = |v: &[f64]| v.iter().fold(0.0, |m: f64, a| m.max(a.abs()));
+        let mut refined = x.clone();
+        let mut last = f64::INFINITY;
+        for k in 0..MAX_CORRECTIONS {
+            let dx = self.solve(gradient(&refined))?;
+            let size = largest(&dx);
+            if size <= SETTLED * largest(&refined) {
+                break;
+            }
+            if size >= last {
+                // A second correction no smaller than the first: not converging.
+                if k == 1 {
+                    return Ok(x);
+                }
+                break;
+            }
+            for (a, d) in refined.iter_mut().zip(&dx) {
+                *a += d;
+            }
+            last = size;
+        }
+        Ok(refined)
     }
 }
 
@@ -473,9 +540,23 @@ struct BlockNormal {
     invalid_shape: bool,
 }
 
-/// One patch's factored interior block `A_kk`, with `g = A_kk⁻¹ b_k` and, for each shared
-/// column `j` coupled to the patch, `z_j = A_kk⁻¹ A_k,j`.
-type SolvedPart = (Band, Vec<f64>, Vec<(usize, Vec<f64>)>);
+/// One patch's factored interior block `A_kk`, with, for each shared column `j` coupled to
+/// the patch, `z_j = A_kk⁻¹ A_k,j`, and the coupling entries by shared column.
+struct SolvedPart {
+    band: Band,
+    z: Vec<(usize, Vec<f64>)>,
+    by_column: std::collections::BTreeMap<usize, Vec<(usize, f64)>>,
+}
+
+/// The factored block equations: the patches' parts and the shared unknowns' factored
+/// Schur complement.
+struct BlockFactor {
+    n: usize,
+    shared: Vec<usize>,
+    interior: Vec<Vec<usize>>,
+    parts: Vec<SolvedPart>,
+    schur: Vec<f64>,
+}
 
 impl BlockNormal {
     fn new(owner: Vec<Option<usize>>) -> Result<BlockNormal> {
@@ -500,12 +581,9 @@ impl BlockNormal {
         }
     }
 
-    fn solve(mut self, b: &[f64]) -> Result<Vec<f64>> {
+    fn factor(mut self) -> Result<BlockFactor> {
         let n = self.owner.len();
-        if self.invalid_shape
-            || b.len() != n
-            || self.entries.keys().any(|(r, c)| *r >= n || *c >= n)
-        {
+        if self.invalid_shape || self.entries.keys().any(|(r, c)| *r >= n || *c >= n) {
             return refuse(LinearSolveFailure::InvalidShape);
         }
         // A coordinate coupled to another patch's interior is shared too.
@@ -592,10 +670,6 @@ impl BlockNormal {
                 (None, Some(_)) => {}
             }
         }
-        let mut rhs: Vec<f64> = shared
-            .iter()
-            .map(|x| b.get(*x).copied().unwrap_or(0.0))
-            .collect();
         let mut solved_parts: Vec<SolvedPart> = Vec::new();
         for p in 0..patches {
             let ids = interior.get(p).map_or(&[][..], Vec::as_slice);
@@ -607,16 +681,15 @@ impl BlockNormal {
                 band.add(r, c, v);
             }
             if k == 0 {
-                solved_parts.push((band, Vec::new(), Vec::new()));
+                solved_parts.push(SolvedPart {
+                    band,
+                    z: Vec::new(),
+                    by_column: std::collections::BTreeMap::new(),
+                });
                 continue;
             }
             let band = band.factor_rows()?;
-            // g = A_kk⁻¹ b_k; per shared column j coupled to this patch, z_j = A_kk⁻¹ A_k,j.
-            let bk: Vec<f64> = ids
-                .iter()
-                .map(|x| b.get(*x).copied().unwrap_or(0.0))
-                .collect();
-            let g = band.substitute(bk)?;
+            // Per shared column j coupled to this patch, z_j = A_kk⁻¹ A_k,j.
             let mut columns: std::collections::BTreeMap<usize, Vec<f64>> =
                 std::collections::BTreeMap::new();
             for (&(r, j), &v) in couple.get(p).into_iter().flatten() {
@@ -631,7 +704,7 @@ impl BlockNormal {
             for (j, col) in columns {
                 z.push((j, band.substitute(col)?));
             }
-            // S −= A_Bk·Z, rhs −= A_Bk·g, A_Bk the transpose of the coupling.
+            // S −= A_Bk·Z, A_Bk the transpose of the coupling.
             let coupling = couple.get(p).cloned().unwrap_or_default();
             let mut by_column: std::collections::BTreeMap<usize, Vec<(usize, f64)>> =
                 std::collections::BTreeMap::new();
@@ -645,19 +718,71 @@ impl BlockNormal {
                         .map(|(r, v)| v * w.get(*r).copied().unwrap_or(0.0))
                         .sum::<f64>()
                 };
-                if let Some(x) = rhs.get_mut(*i) {
-                    *x -= dot(&g);
-                }
                 for (j, zj) in &z {
                     if let Some(x) = s_mat.get_mut(i * m + j) {
                         *x -= dot(zj);
                     }
                 }
             }
-            solved_parts.push((band, g, z));
+            solved_parts.push(SolvedPart { band, z, by_column });
+        }
+        let s_mat = if m > 0 {
+            cholesky_factor(s_mat, m)?
+        } else {
+            Vec::new()
+        };
+        Ok(BlockFactor {
+            n,
+            shared,
+            interior,
+            parts: solved_parts,
+            schur: s_mat,
+        })
+    }
+}
+
+impl BlockFactor {
+    fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let Self {
+            n,
+            shared,
+            interior,
+            parts,
+            schur,
+        } = self;
+        let (n, m) = (*n, shared.len());
+        if b.len() != n {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        let mut rhs: Vec<f64> = shared
+            .iter()
+            .map(|x| b.get(*x).copied().unwrap_or(0.0))
+            .collect();
+        // g = A_kk⁻¹ b_k per patch, and rhs −= A_Bk·g.
+        let mut gs: Vec<Vec<f64>> = Vec::new();
+        for (p, part) in parts.iter().enumerate() {
+            let ids = interior.get(p).map_or(&[][..], Vec::as_slice);
+            if ids.is_empty() {
+                gs.push(Vec::new());
+                continue;
+            }
+            let bk: Vec<f64> = ids
+                .iter()
+                .map(|x| b.get(*x).copied().unwrap_or(0.0))
+                .collect();
+            let g = part.band.substitute(bk)?;
+            for (i, entries) in &part.by_column {
+                if let Some(x) = rhs.get_mut(*i) {
+                    *x -= entries
+                        .iter()
+                        .map(|(r, v)| v * g.get(*r).copied().unwrap_or(0.0))
+                        .sum::<f64>();
+                }
+            }
+            gs.push(g);
         }
         let xs = if m > 0 {
-            cholesky(s_mat, rhs, m)?
+            cholesky_substitute(schur, rhs, m)?
         } else {
             Vec::new()
         };
@@ -667,11 +792,11 @@ impl BlockNormal {
                 *slot = xs.get(i).copied().unwrap_or(0.0);
             }
         }
-        for (p, (_, g, z)) in solved_parts.iter().enumerate() {
+        for (p, (part, g)) in parts.iter().zip(&gs).enumerate() {
             let ids = interior.get(p).map_or(&[][..], Vec::as_slice);
             for (r, id) in ids.iter().enumerate() {
                 let mut v = g.get(r).copied().unwrap_or(0.0);
-                for (j, zj) in z {
+                for (j, zj) in &part.z {
                     v -= zj.get(r).copied().unwrap_or(0.0) * xs.get(*j).copied().unwrap_or(0.0);
                 }
                 if let Some(slot) = x.get_mut(*id) {
@@ -686,10 +811,10 @@ impl BlockNormal {
     }
 }
 
-/// Solve the symmetric positive definite `a·x = b` (dense, `n × n`).
-fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+/// The Cholesky factor `L` (lower) of the symmetric positive definite `a` (dense, `n × n`).
+fn cholesky_factor(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>> {
     dimension(n)?;
-    if a.len() != n * n || b.len() != n {
+    if a.len() != n * n {
         return refuse(LinearSolveFailure::InvalidShape);
     }
     let at = |a: &[f64], r: usize, c: usize| a.get(r * n + c).copied().unwrap_or(0.0);
@@ -717,22 +842,32 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
             }
         }
     }
+    Ok(a)
+}
+
+/// Solve `L·Lᵀ·x = b` with a factor from [`cholesky_factor`].
+fn cholesky_substitute(a: &[f64], mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+    dimension(n)?;
+    if a.len() != n * n || b.len() != n {
+        return refuse(LinearSolveFailure::InvalidShape);
+    }
+    let at = |a: &[f64], r: usize, c: usize| a.get(r * n + c).copied().unwrap_or(0.0);
     for r in 0..n {
         let mut v = b.get(r).copied().unwrap_or(0.0);
         for k in 0..r {
-            v -= at(&a, r, k) * b.get(k).copied().unwrap_or(0.0);
+            v -= at(a, r, k) * b.get(k).copied().unwrap_or(0.0);
         }
         if let Some(x) = b.get_mut(r) {
-            *x = v / at(&a, r, r);
+            *x = v / at(a, r, r);
         }
     }
     for r in (0..n).rev() {
         let mut v = b.get(r).copied().unwrap_or(0.0);
         for k in r + 1..n {
-            v -= at(&a, k, r) * b.get(k).copied().unwrap_or(0.0);
+            v -= at(a, k, r) * b.get(k).copied().unwrap_or(0.0);
         }
         if let Some(x) = b.get_mut(r) {
-            *x = v / at(&a, r, r);
+            *x = v / at(a, r, r);
         }
     }
     if b.iter().any(|x| !x.is_finite()) {

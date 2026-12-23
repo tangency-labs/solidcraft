@@ -1972,7 +1972,10 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 }
 
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
-/// patches' energy, the loop's rows held: the normal equations, solved by Cholesky.
+/// patches' energy, the loop's rows held: the normal equations, solved by Cholesky, then
+/// refined against the rows themselves ([`solidcore_nurbs::ordered_solve::Factor::refine`]).
+/// Along an edge of many uneven knots some control points are held so weakly that the first
+/// solve leaves them to rounding, and the fill wrinkled or folded.
 ///
 /// The points are taken as offsets from `origin`, a point of the fill: rows of a position give
 /// theirs from it, and the other rows (of derivatives) and the energy do not change when every
@@ -1985,6 +1988,9 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
     let mut b = vec![0.0; dim];
     let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO) - origin;
     let mut condition_trace = 0.0;
+    // Each row on the unknowns, its right-hand side, and its squared weight: what the
+    // refinement reads the equations' misses from.
+    let mut kept: Vec<(Vec<(usize, f64)>, f64, f64)> = Vec::new();
     for r in rows {
         let mut unknown: Vec<(usize, f64)> = Vec::new();
         let mut known = 0.0;
@@ -2012,6 +2018,7 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
             }
             condition_trace += w2 * cx * cx;
         }
+        kept.push((unknown, rhs, w2));
     }
     // The energy decides what the rows leave free; with no rows it is all there is.
     let energy_trace: f64 = energy
@@ -2046,7 +2053,42 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
             }
         }
     }
-    let x = a.solve(b)?;
+    // `Aᵀ(b − A·x)` row by row, then the energy's share, term by term: not from the summed
+    // normal matrix, whose rounding is what the refinement takes out.
+    let gradient = |x: &[f64]| {
+        let at = |i: usize| x.get(i).copied().unwrap_or(0.0);
+        let mut out = vec![0.0; dim];
+        for (unknown, rhs, w2) in &kept {
+            let miss = unknown.iter().fold(*rhs, |miss, &(id, c)| miss - c * at(id));
+            for &(id, c) in unknown {
+                if let Some(cell) = out.get_mut(id) {
+                    *cell += w2 * c * miss;
+                }
+            }
+        }
+        for (p, entries) in energy.iter().enumerate() {
+            for &(f, g, e) in entries {
+                let Some(xs) = quilt.terms(p, f) else { continue };
+                let point = match quilt.terms(p, g) {
+                    Some(ys) => [0, 1, 2].map(|k| ys.iter().map(|&(y, cy)| cy * at(3 * y + k)).sum::<f64>()),
+                    None => {
+                        let fixed = value(p, g);
+                        [fixed.x, fixed.y, fixed.z]
+                    }
+                };
+                for &(id, cx) in &xs {
+                    for (k, v) in point.iter().enumerate() {
+                        if let Some(cell) = out.get_mut(3 * id + k) {
+                            *cell -= lambda * e * cx * v;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let factor = a.factor()?;
+    let x = factor.refine(factor.solve(b)?, gradient)?;
     Ok((0..quilt.unknowns)
         .map(|i| {
             origin

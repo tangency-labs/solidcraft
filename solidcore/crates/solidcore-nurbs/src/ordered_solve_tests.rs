@@ -87,3 +87,34 @@ fn a_band_that_is_not_definite_is_refused_over_threads_as_alone() {
         );
     }
 }
+
+/// `[[4, 1], [1, 3]]·x = [1, 2]` has `x = [1/11, 7/11]`. A factor of `[[5, 1], [1, 4]]` in its
+/// place leaves an error that shrinks by `M⁻¹` each correction (`M` that matrix, its eigenvalues
+/// `(9 ± √5) / 2 > 3`), so refinement against the true equations reaches the solution. With the
+/// identity's factor, from `x = [1, 2]` the first correction is `[−5, −5]` and the next
+/// `[20, 15]`: not converging, so the first solution comes back.
+#[test]
+fn refinement_reaches_the_equations_solution_or_keeps_the_first() {
+    let factor = |m: [[f64; 2]; 2]| {
+        let mut normal = Normal::new(2, 1).unwrap();
+        for (r, row) in m.iter().enumerate() {
+            for (s, v) in row.iter().enumerate() {
+                normal.add(r, s, *v);
+            }
+        }
+        normal.factor().unwrap()
+    };
+    let gradient = |x: &[f64]| vec![1.0 - 4.0 * x[0] - x[1], 2.0 - x[0] - 3.0 * x[1]];
+    let near = factor([[5.0, 1.0], [1.0, 4.0]]);
+    let x = near
+        .refine(near.solve(vec![1.0, 2.0]).unwrap(), gradient)
+        .unwrap();
+    assert!((x[0] - 1.0 / 11.0).abs() < 1e-7, "{x:?}");
+    assert!((x[1] - 7.0 / 11.0).abs() < 1e-7, "{x:?}");
+    let far = factor([[1.0, 0.0], [0.0, 1.0]]);
+    let x = far.refine(vec![1.0, 2.0], gradient).unwrap();
+    assert_eq!(
+        x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        [1.0_f64.to_bits(), 2.0_f64.to_bits()]
+    );
+}

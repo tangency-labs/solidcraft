@@ -722,3 +722,87 @@ fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner(
     assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
     assert!(!any_fold(&fill), "the cap folds");
 }
+
+/// The circle of radius `r` about the z axis lifted onto the cylinder x² + (z − R)² = R², as one
+/// closed cubic of Hermite spans (ends and end derivatives the curve's own), its knots tripled:
+/// twenty even spans in each quarter, the first of each cut again 0.06 of a span from its start,
+/// as a fitted intersection curve's knots are uneven. Moved `dx` along x.
+fn uneven_hole(r: f64, radius: f64, dx: f64) -> IsoEdge {
+    let at = |a: f64| {
+        let (x, y) = (r * a.det_cos(), r * a.det_sin());
+        let root = (radius * radius - x * x).sqrt();
+        (Vec3::new(x + dx, y, radius - root), Vec3::new(-y, x, -x * y / root))
+    };
+    let h = std::f64::consts::TAU / 80.0;
+    let mut breaks: Vec<f64> = (0..=80).map(|i| f64::from(i) * h).chain((0..4).map(|q| (f64::from(q) * 20.0 + 0.06) * h)).collect();
+    breaks.sort_by(f64::total_cmp);
+    let mut points = vec![at(0.0).0];
+    let mut knots = vec![0.0; 4];
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ((p, dp), (q, dq)) = (at(a), at(b));
+        points.extend([p + dp * ((b - a) / 3.0), q - dq * ((b - a) / 3.0), q]);
+        knots.extend([b; 3]);
+    }
+    // The end knot once more, on the last break to the bit.
+    knots.extend(breaks.last().copied());
+    IsoEdge { degree: 3, knots, points, weights: None }
+}
+
+/// The cylinder x² + (z − R)² = R², moved `dx` along x, met round a hole with continuity `order`
+/// (1 or 2): its normal, the way it leaves into the hole, and its jet.
+fn cylinder_beside(edges: &[IsoEdge], radius: f64, dx: f64, order: usize) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
+    let at = frame(Vec3::new(dx, 0.0, radius), Vec3::X, Vec3::Z);
+    let cylinder = ExactSurface::new(&Surface::Cylinder { frame: at, radius }).unwrap();
+    move |k, ts| {
+        let e = &edges[k];
+        ts.iter()
+            .map(|t| {
+                let p = eval_edge_h(e, *t).unwrap().project().unwrap();
+                let uv = cylinder.project(p, None, 1e-3).unwrap();
+                let (_, su, sv) = cylinder.derivs(uv[0], uv[1]).unwrap();
+                let normal = su.cross(sv).normalized().unwrap();
+                let leave = normal.cross(e.tangent(*t).unwrap()).normalized().unwrap();
+                let leave = if leave.dot(Vec3::new(dx - p.x, -p.y, 0.0)) > 0.0 { leave } else { leave * -1.0 };
+                let jet = (order >= 2).then(|| surface_jet(&Exact(&cylinder), uv, normal, leave, order).unwrap());
+                Ok(Some(Across { leave, normal, bend: None, jet }))
+            })
+            .collect()
+    }
+}
+
+/// A round hole in a gently curved sheet, on an edge of many uneven knots, filled G1 and G2: some
+/// control points are held so weakly that the normal equations' rounding decided them, and the
+/// fill wrinkled, or folded and was refused (#38015). R = (50² + 1.886²) / (2 · 1.886) = 663.72,
+/// a 100 wide arc rising 1.886, and the hole's radius is 17.885: its sag R − √(R² − r²) = 0.241
+/// is what a flat cap would leave the sheet by. The G1 fill stays within a tenth of it and the G2
+/// fill within a fifth. The same hole moved by 1e-13 is the same surface moved.
+#[test]
+fn a_hole_on_an_uneven_edge_is_filled_smooth_and_the_same_when_moved() {
+    let (r, radius, moved) = (17.885, 663.721_366_9, 1e-13);
+    let sag = radius - (radius * radius - r * r).sqrt();
+    let s = spec();
+    for (order, share) in [(1, 0.1), (2, 0.2)] {
+        let fill = |dx: f64| {
+            let edges = [uneven_hole(r, radius, dx)];
+            iso_fill(&edges, &mut cylinder_beside(&edges, radius, dx, order), &s).unwrap()
+        };
+        let (here, there) = (fill(0.0), fill(moved));
+        assert_eq!(here.patches.len(), 5, "the ring and the inner patch");
+        assert_eq!(there.patches.len(), 5, "the ring and the inner patch");
+        assert!(here.achieved.normal_excess <= s.angle_tol, "G{order}: {:?}", here.achieved);
+        assert!(!any_fold(&here), "G{order}: the fill folds");
+        for (k, (a, b)) in here.patches.iter().zip(&there.patches).enumerate() {
+            for i in 0..=20 {
+                for j in 0..=20 {
+                    let (u, v) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                    let p = a.surface.eval(u, v).unwrap();
+                    let off = (p.x.det_powi(2) + (p.z - radius).det_powi(2)).sqrt() - radius;
+                    assert!(off.abs() < sag * share, "G{order}: patch {k} at ({i}, {j}): {off} off the sheet");
+                    let q = b.surface.eval(u, v).unwrap() - Vec3::X * moved;
+                    assert!(q.dist(p) < 1e-6, "G{order}: patch {k} at ({i}, {j}) moved {}", q.dist(p));
+                }
+            }
+        }
+    }
+}
