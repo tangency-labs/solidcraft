@@ -2236,6 +2236,46 @@ fn a_cut_corner_a_hair_from_a_bend_line_refolds() {
     }
 }
 
+/// #35449: after unfolding a slanted-edge flange (`material_outside`, 5 mm sheet, R 20, K 0.44,
+/// 89.3°), cutting across the curved end of the bend zone and refolding must keep the 89.3° R20
+/// bend on one closed solid shell with the cut's material removed, instead of silently dropping
+/// the bend and leaving two flat shells.
+#[test]
+fn a_flat_cut_across_the_curved_bend_end_of_a_slanted_flange_refolds() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S5", "thickness": "5 mm", "k_factor": 0.44, "bend_radius": "20 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [-720.0, 0.0], [-720.0, 1290.3076], [-420.0, 1290.3076]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[-210.0, 645.1538, 5.0]], "height": "200 mm", "angle": "89.3 deg", "position": "material_outside"}),
+    );
+    let before_table = run(&mut s, "sheet.export_bend_table", json!({"format": "json"}));
+    assert_eq!(before_table["bends"].as_u64(), Some(1), "before cut: {before_table}");
+
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[-25.0, -2.0], [14.1144, 4.5943], [40.4511, 13.167], [155.4013, 54.9992], [600.0, 200.0], [600.0, -200.0], [-25.0, -200.0]], "closed": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "50 mm", "symmetric": true, "operation": "cut"}));
+    run(&mut s, "sheet.refold", json!({}));
+
+    let table = run(&mut s, "sheet.export_bend_table", json!({"format": "json"}));
+    let measure = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(table["bends"].as_u64(), Some(1), "refold must preserve the 89.3 deg R20 bend: table={table}, measure={measure}");
+    let state = s.model.state();
+    let body = state.bodies.first().expect("sheet body");
+    assert_eq!(body.body.shell_count(), 1, "refolded sheet must be one closed shell");
+    assert!(body.body.validity().is_empty(), "refolded sheet must be valid: {:?}", body.body.validity());
+}
+
 /// #7278 (#2009): a 40 mm inside wall on a 100 x 60 base, its top cut to a slant from z 40 at
 /// x 0 to z 20 at x 100, then a 20 mm edge flange picked on the slanted edge, inside and outside:
 /// the flange runs along that edge, end to end. T 1, R 1, K 0.5, so the folded volume is the flat
@@ -4254,6 +4294,31 @@ fn edge_flanges_on_either_side_of_a_notch_span_the_side_they_were_picked_on() {
     plate_with_a_cut(&mut s, [[-10.0, -10.0], [210.0, 30.0]]);
     let e = s.execute("sheet.flange", &json!({"edges": [[100, 0, 2]], "height": 40})).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("no free edge of the sheet lies at (100.000, 0.000, 2.000)"), "{e}");
+}
+
+/// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
+/// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
+/// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
+/// thickness, folded as flat.
+#[test]
+fn a_hole_that_only_just_crosses_a_bend_line_folds() {
+    for (radius, past) in [2.0, 4.0, 8.0].into_iter().flat_map(|r| [0.02, 0.04, 0.06, 0.1, 0.12, 0.2, 0.3].map(|d| (r, d))) {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "K half", "thickness": 2, "k_factor": 0.5, "bend_radius": 4, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        // Bent outside, the bend starts on the edge, x = 100.
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 40, "position": "outside"}));
+        let whole = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        let tool = json!({"radius": radius, "height": 20, "base": [100.0 - radius + past, 30, -10], "axis": "Z", "operation": "cut"});
+        run(&mut s, "solid.cylinder", tool);
+        run(&mut s, "sheet.refold", json!({}));
+        let left = whole - PI * radius * radius * 2.0;
+        assert!((volume(&mut s) - left).abs() < 1e-3, "Ø{} {past} past: {} for {left}", radius * 2.0, volume(&mut s));
+    }
 }
 
 #[test]
