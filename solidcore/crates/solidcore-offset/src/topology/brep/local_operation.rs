@@ -5975,6 +5975,100 @@ mod tests {
         assert!(found.get());
     }
 
+    /// The two pieces of a disc's top that meet at the hexagon boss's corner on the x axis, one
+    /// on each side of it, join into one face, and the corner's vertex parts in two
+    /// (solidcraft#23150). A failing run prints what the join reads of each piece: its loop
+    /// uses, their shells and how far the piece kept is from the other's corners.
+    #[test]
+    fn the_pieces_beside_a_hexagons_corner_on_the_rim_join() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_curves::create_regular_polygon;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::vertex_fans::join_faces_at_corner;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::vertex;
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let disc = create_cylinder(&mut k, Point3::ZERO, 50.0, 1.0).unwrap();
+        let curves: Vec<crate::curve::curve::Curve> =
+            create_regular_polygon(Point3::new(0.0, 0.0, 1.0), 6, 50.0)
+                .unwrap()
+                .into_iter()
+                .map(crate::curve::curve::Curve::from)
+                .collect();
+        let refs: Vec<Option<&crate::curve::curve::Curve>> = curves.iter().map(Some).collect();
+        let boss =
+            crate::sweep::api_brep::create_linear_sweep(&mut k, &refs, Vec3::Z, 1.0, true).unwrap();
+        let mut b = boolean_union(&mut k, disc, boss).unwrap();
+        let corner = Point3::new(50.0, 0.0, 1.0);
+        let v = b
+            .vertices()
+            .iter()
+            .find(|(_, d)| (d.point - corner).length() < 1e-6)
+            .map(|(v, _)| v)
+            .unwrap();
+        // the pieces of the top at the corner: the faces there with every vertex in z = 1
+        let mut pieces: Vec<FaceId> = vertex::faces(&b, v)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                face4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .all(|w| (vertex::point(&b, w).unwrap().z - 1.0).abs() < 1e-6)
+            })
+            .collect();
+        // the piece towards the next corner, on the side that moves, first: it is the one kept
+        pieces.sort_by_key(|&f| {
+            face4::vertices(&b, f, None, false, None)
+                .unwrap()
+                .into_iter()
+                .any(|w| vertex::point(&b, w).unwrap().y < -1e-6)
+        });
+        let mut read = Vec::new();
+        for &f in &pieces {
+            let fu = b.face(f).unwrap().faceuse.unwrap();
+            for lu in eu1::faceuse_loopuses(&b, fu, false, None).unwrap() {
+                let record = *b.loopuse(lu).unwrap();
+                let mate = b.loopuse(record.mate.unwrap()).unwrap().faceuse.unwrap();
+                read.push(format!(
+                    "{f:?} {lu:?} {:?} shells {:?} {:?}, {} edge uses",
+                    record.orientation,
+                    b.faceuse(fu).unwrap().shell,
+                    b.faceuse(mate).unwrap().shell,
+                    eu1::loopuse_edgeuses(&b, lu).unwrap().len()
+                ));
+            }
+        }
+        let &[keep, gone] = pieces.as_slice() else {
+            panic!("{read:?}");
+        };
+        let surface = face_ops::surface(&b, keep).unwrap().unwrap();
+        let whole = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        for w in face4::vertices(&b, gone, None, false, None).unwrap() {
+            let p = vertex::point(&b, w).unwrap();
+            let dropped = surface
+                .drop_point::<NoObject>(&k, p, &whole, &DropPointOptions::default())
+                .unwrap();
+            read.push(format!(
+                "{w:?} drops {} gap {:e}, tolerance {:e}",
+                dropped.success,
+                dropped.gap,
+                vertex::tolerance(&b, w).unwrap()
+            ));
+        }
+        let before = b.vertices().iter().count();
+        let joined = join_faces_at_corner(&k, &mut b, v, keep, gone).unwrap();
+        let after = b.vertices().iter().count();
+        assert!(
+            joined && after == before + 1,
+            "joined {joined}, vertices {before} then {after}\n{}",
+            read.join("\n")
+        );
+    }
+
     /// Runs `f` with throwaway notification stores keyed by entity id, as callers with no
     /// identities of their own do.
     fn with_notifications<R>(
