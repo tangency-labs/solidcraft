@@ -369,6 +369,9 @@ fn lay_out(
         }
     }
 
+    // two corners that are one point of all their surfaces become one, and the edge between them goes
+    join_corners(&mut chains, &mut sides, &pos, &faces_at, &surfaces, tol);
+
     // an edge whose ends their surfaces have put within the tolerance of each other (or that starts and ends at one
     // corner) has no extent left when the surfaces pinned two corners together (they are as close as their places
     // are known: a hundred times what `snap` leaves a corner off its surfaces, and a thousandth of their distance in
@@ -481,6 +484,102 @@ fn lay_out(
     Ok(Ok(Layout { surfaces, tri_face, pos, edges, known, on, ends, loops }))
 }
 
+/// Joins two corners an edge runs between where they are one point: where four faces or more touch at one (a side of
+/// a block, the rounds of its top and of its upright edge, and the ball between them, all tangent there), a mesh's
+/// facets part them into two corners of three, up to the width of the band where the faces are within the tolerance
+/// of each other. Their surfaces bring both back to the point, but the edge between them, where two tangent surfaces
+/// have no certain meeting, is left with no extent or running out along the band and back over itself. So the edge
+/// goes, and both corners' other edges end at the one of the two nearer all the surfaces.
+///
+/// Only where nothing of the shape goes with it: the corners are within the tolerance, the edge encloses nothing
+/// between them, every face there is on a surface, and all those surfaces hold the point far closer than the corners
+/// are apart (surfaces that cross tell two corners apart as far as they are). Each of the edge's faces keeps three
+/// edges or more, and no other face has both corners (it would touch itself there).
+fn join_corners(
+    chains: &mut Vec<Vec<usize>>,
+    sides: &mut Vec<(usize, usize)>,
+    pos: &[V3],
+    faces_at: &[Vec<usize>],
+    surfaces: &[Option<Surface>],
+    tol: f64,
+) {
+    let ends = |c: &[usize]| c.first().copied().zip(c.last().copied());
+    // each corner's chains and faces, as the joins so far leave them
+    let mut chains_at: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (e, c) in chains.iter().enumerate() {
+        if let Some((a, b)) = ends(c) {
+            chains_at.entry(a).or_default().push(e);
+            if b != a {
+                chains_at.entry(b).or_default().push(e);
+            }
+        }
+    }
+    let mut joined: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut gone = vec![false; chains.len()];
+    for e in 0..chains.len() {
+        let (fa, fb) = sides[e];
+        let Some((va, vb)) = ends(&chains[e]).filter(|(a, b)| a != b) else { continue };
+        let gap = norm(sub(pos[va], pos[vb]));
+        if !(gap <= tol) {
+            continue;
+        }
+        // an edge that goes round something on its way back (all but a whole rim) is part of the shape
+        let c = &chains[e];
+        let along: f64 = c.windows(2).map(|w| norm(sub(pos[w[1]], pos[w[0]]))).sum();
+        let twice_area = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(pos[w[0]], pos[va]), sub(pos[w[1]], pos[va])))));
+        if along > tol && !(twice_area < tol * along) {
+            continue;
+        }
+        let at = |v: usize| joined.get(&v).unwrap_or(&faces_at[v]);
+        let (at_a, at_b) = (at(va), at(vb));
+        if at_a.iter().any(|&f| f != fa && f != fb && at_b.contains(&f)) {
+            continue;
+        }
+        let mut faces = at_a.clone();
+        faces.extend(at_b.iter().copied().filter(|f| !at_a.contains(f)));
+        let on: Vec<Surface> = faces.iter().filter_map(|&f| surfaces[f]).collect();
+        if on.len() != faces.len() {
+            continue;
+        }
+        // how far the surfaces' common point is from a corner, where they have one that near
+        let near = (0.01 * gap).max(1e-3 * tol);
+        let off = |v: usize| snap(pos[v], &on, near, near).map(|x| norm(sub(x, pos[v])));
+        let (keep, other) = match (off(va), off(vb)) {
+            (Some(a), Some(b)) if b < a => (vb, va),
+            (Some(_), _) => (va, vb),
+            (None, Some(_)) => (vb, va),
+            (None, None) => continue,
+        };
+        // where face f's boundary goes on to from corner v, away from this edge: the one other edge it has there
+        let onward = |f: usize, v: usize| -> Option<usize> {
+            let mut next = chains_at.get(&v)?.iter().filter(|&&n| n != e && !gone[n] && (sides[n].0 == f || sides[n].1 == f));
+            let n = *next.next()?;
+            let (a, b) = ends(&chains[n])?;
+            (next.next().is_none() && a != b).then_some(if a == v { b } else { a })
+        };
+        let stays_open = |f: usize| onward(f, va).zip(onward(f, vb)).is_some_and(|(a, b)| a != b && a != vb && b != va);
+        if !(stays_open(fa) && stays_open(fb)) {
+            continue;
+        }
+        gone[e] = true;
+        let moved = chains_at.remove(&other).unwrap_or_default();
+        for &n in &moved {
+            let c = &mut chains[n];
+            for end in [0, c.len() - 1] {
+                if c[end] == other {
+                    c[end] = keep;
+                }
+            }
+        }
+        chains_at.entry(keep).or_default().extend(moved.into_iter().filter(|&n| n != e));
+        joined.insert(keep, faces);
+    }
+    let mut at = 0;
+    chains.retain(|_| (!gone[at], at += 1).0);
+    let mut at = 0;
+    sides.retain(|_| (!gone[at], at += 1).0);
+}
+
 /// The solid from its layout: each edge's curve and each face's surface placed, the vertices numbered as the edges
 /// first reach them.
 fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout, demoted: usize) -> Brep {
@@ -519,7 +618,8 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
                     })
                     .sum();
                 let pts: Vec<V3> = tris_of[f].iter().flat_map(|&t| corners(t)).collect();
-                (placed(&s, &pts), along >= 0.0)
+                let rim: Vec<V3> = l.loops[f].iter().flatten().flat_map(|&(e, _)| l.edges[e].iter().copied()).collect();
+                (placed(&s, &pts, &rim), along >= 0.0)
             }
             None => {
                 let [a, b, c] = corners(tris_of[f][0]);
@@ -866,8 +966,8 @@ fn refine(p: &[V3], on: &[Surface; 2], tol: f64) -> Option<Vec<V3>> {
 }
 
 /// A fitted surface placed: a cone at the face's mean height above its apex (`pts`: the face's points), where its
-/// radius is.
-fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
+/// radius is, a sphere turned to have its poles and seam clear of the face's edges (`rim`: their points).
+fn placed(s: &Surface, pts: &[V3], rim: &[V3]) -> FaceSurface {
     match *s {
         Surface::Plane { origin, normal } => FaceSurface::Plane { frame: Frame::new(origin, normal, perp(normal)) },
         Surface::Cylinder { axis, point, radius } => FaceSurface::Cylinder { frame: Frame::new(point, axis, perp(axis)), radius },
@@ -875,9 +975,49 @@ fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
             let h = pts.iter().map(|&p| dot(sub(p, apex), axis)).sum::<f64>() / pts.len().max(1) as f64;
             FaceSurface::Cone { frame: Frame::new(add(apex, scale(axis, h)), axis, perp(axis)), radius: h * half_angle.det_tan(), half_angle }
         }
-        Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), radius },
+        Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: sphere_frame(center, pts, rim), radius },
         Surface::Torus { axis, center, major, minor } => FaceSurface::Torus { frame: Frame::new(center, axis, perp(axis)), major, minor },
     }
+}
+
+/// The frame of a face's sphere about `center`. A sphere has no axis of its own, but its parameters have two poles
+/// and a seam (the half circle between them on the reference direction's side), and an edge that ends beside a pole,
+/// or runs along the seam, has no certain place in them: the round of a block's corner touches the flat top just
+/// where a sphere with its axis upright has its pole. So a face within a cap (every point under `CAP` from its
+/// middle) has the axis square to its middle, turned to keep the poles farthest from it, and the seam behind it. A
+/// larger face, which no axis may clear, keeps the upright axis where its edges stay clear of the poles, else has
+/// its middle for a pole if that is clearer (a half ball on the end of a lying rod).
+fn sphere_frame(center: V3, pts: &[V3], rim: &[V3]) -> Frame {
+    /// The cosine of the widest cap's half angle, 75 degrees: its poles are 15 degrees clear of it at least.
+    const CAP: f64 = 0.258_819_045_102_520_74;
+    /// The most of the poles' direction (a cosine) an edge of a larger face may have for the axis to stay: 10 degrees.
+    const CLEAR: f64 = 0.984_807_753_012_208;
+    /// The axes tried for a cap, evenly over a half turn (either end of an axis is a pole).
+    const TURNS: u32 = 12;
+    let upright = Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let toward = |q: &V3| normalize(sub(*q, center));
+    let sum = pts.iter().fold([0.0; 3], |s, q| add(s, toward(q)));
+    if rim.is_empty() || !(norm(sum) > 1e-9 * pts.len() as f64) {
+        return upright;
+    }
+    let middle = normalize(sum);
+    // how near an axis's poles come to the points: the largest cosine between them
+    let nearest = |axis: V3, of: &[V3]| of.iter().map(|q| dot(toward(q), axis).abs()).fold(0.0, f64::max);
+    if pts.iter().chain(rim).all(|q| dot(toward(q), middle) >= CAP) {
+        let (e1, e2) = (perp(middle), cross(middle, perp(middle)));
+        let (mut best, mut least) = (e1, f64::INFINITY);
+        for k in 0..TURNS {
+            let a = std::f64::consts::PI * f64::from(k) / f64::from(TURNS);
+            let axis = add(scale(e1, a.det_cos()), scale(e2, a.det_sin()));
+            let near = nearest(axis, pts).max(nearest(axis, rim));
+            if near < least {
+                (best, least) = (axis, near);
+            }
+        }
+        return Frame::new(center, best, neg(middle));
+    }
+    let near = nearest(upright.axis, rim);
+    if near > CLEAR && nearest(middle, rim) < near { Frame::new(center, middle, perp(middle)) } else { upright }
 }
 
 /// A known line or circle, run the way `p` goes along it, through both its end vertices exactly (they are on it to

@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct turns each ball to keep its poles and seam clear of the face's edges, and joins two corners that are one point of all their surfaces (#36883)

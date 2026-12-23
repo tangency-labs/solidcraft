@@ -220,3 +220,78 @@ fn a_rim_as_small_as_the_tolerance_that_its_surfaces_leave_alone_keeps_its_faces
     ]);
     assert_eq!((b.surface_faces(), b.facet_faces(), b.bodies), (3, 0, 1));
 }
+
+/// A box corner's round, a ball's eighth between three planes it touches: its three corners are on the ball's
+/// own x, y and z directions, so an upright axis has its pole on one of them and its seam along the edge from
+/// there to the x one. The ball is turned to keep both clear: its poles 15 degrees or more from every point of
+/// the face, and the seam's half of the ball behind it.
+#[test]
+fn a_corner_rounds_poles_and_seam_are_clear_of_its_face() {
+    let (n, centre, radius) = (8u32, [3.0, -2.0, 7.0], 5.0);
+    let at = |i: u32, j: u32| {
+        let p = [f64::from(i), f64::from(j), f64::from(n - i - j)];
+        geom::add(centre, geom::scale(geom::normalize(p), radius))
+    };
+    // the eighth's facets, and three flat sides from its edges to the ball's centre: a closed solid
+    let mut ball = Vec::new();
+    for i in 0..n {
+        for j in 0..n - i {
+            ball.push([at(i, j), at(i + 1, j), at(i, j + 1)]);
+            if i + j + 1 < n {
+                ball.push([at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+    }
+    let side = |from: &dyn Fn(u32) -> [f64; 3]| -> Vec<[[f64; 3]; 3]> { (0..n).map(|k| [centre, from(k + 1), from(k)]).collect() };
+    let (floor, left, front) = (side(&|k| at(n - k, k)), side(&|k| at(0, n - k)), side(&|k| at(k, 0)));
+    let plane = |normal: [f64; 3]| surface::Surface::Plane { origin: centre, normal };
+    let b = build_on_planes(&[
+        (&ball, surface::Surface::Sphere { center: centre, radius }),
+        (&floor, plane([0.0, 0.0, -1.0])),
+        (&left, plane([-1.0, 0.0, 0.0])),
+        (&front, plane([0.0, -1.0, 0.0])),
+    ]);
+    assert_eq!((b.surface_faces(), b.facet_faces()), (4, 0));
+    let frame = b.faces.iter().find_map(|f| match f.surface {
+        FaceSurface::Sphere { frame, .. } => Some(frame),
+        _ => None,
+    });
+    let frame = frame.unwrap();
+    assert!(geom::dot(frame.axis, frame.ref_dir).abs() < 1e-12);
+    for q in ball.iter().flatten() {
+        let d = geom::normalize(geom::sub(*q, centre));
+        let up = geom::dot(d, frame.axis).abs();
+        assert!(up <= 15f64.to_radians().det_cos(), "{up} from a pole");
+        assert!(geom::dot(d, frame.ref_dir) < 0.0, "on the seam's side");
+    }
+}
+
+/// A pyramid whose tip its mesh parts into two corners 0.02 mm apart, as a mesh parts the point where a block's
+/// side, two of its rounds and the ball between them touch. The four sides' planes meet in the tip alone, so both
+/// corners are that point: they become one vertex, the edge between them goes, and all five faces keep their
+/// planes, with a square pyramid's 5 vertices and 8 edges.
+#[test]
+fn two_corners_that_are_one_point_of_all_their_surfaces_become_one() {
+    let (b0, b1, b2, b3) = ([-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]);
+    let (tip, left_tip, right_tip) = ([0.0, 0.0, 10.0], [-0.01, 0.0, 10.0], [0.01, 0.0, 10.0]);
+    let base = [[b0, b3, b2], [b0, b2, b1]];
+    let front = [[b0, b1, right_tip], [b0, right_tip, left_tip]];
+    let back = [[b2, b3, left_tip], [b2, left_tip, right_tip]];
+    let right = [[b1, b2, right_tip]];
+    let left = [[b3, b0, left_tip]];
+    // a side rises 10 over 5: its normal leans up by 1 for each 2 out
+    let plane = |origin: [f64; 3], normal: [f64; 3]| surface::Surface::Plane { origin, normal: geom::normalize(normal) };
+    let b = build_on_planes(&[
+        (&base, plane(b0, [0.0, 0.0, -1.0])),
+        (&front, plane(tip, [0.0, -2.0, 1.0])),
+        (&back, plane(tip, [0.0, 2.0, 1.0])),
+        (&right, plane(tip, [2.0, 0.0, 1.0])),
+        (&left, plane(tip, [-2.0, 0.0, 1.0])),
+    ]);
+    assert_eq!((b.surface_faces(), b.facet_faces(), b.demoted), (5, 0, 0));
+    assert_eq!((b.vertices.len(), b.edges.len()), (5, 8));
+    assert_eq!(b.vertices.iter().filter(|v| geom::norm(geom::sub(**v, tip)) < 1e-9).count(), 1, "one tip");
+    let mut around: Vec<usize> = b.faces.iter().map(|f| f.loops.iter().map(Vec::len).sum()).collect();
+    around.sort_unstable();
+    assert_eq!(around, [3, 3, 3, 3, 4]);
+}
