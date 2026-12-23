@@ -1,0 +1,166 @@
+//! What the format registry says, written out in full: which files open as what, and the lists the
+//! hosts' dialogs show. The values were taken from the tables as they stood before each format got
+//! a reader of its own; a new format adds its lines here, and no line changes by accident.
+
+use super::*;
+
+/// What a file name is taken for: the row that reads it, then what it becomes.
+fn opens_as(path: &str) -> String {
+    let Some(row) = import_for_path(path) else { return "-".into() };
+    let Some(import) = row.import.as_ref() else { return "-".into() };
+    format!("{} {:?}", row.id, import.target)
+}
+
+/// The path checks that hold for a file name, by their short names.
+fn checks(path: &str) -> String {
+    let all = [
+        ("design", crate::is_design_path(path)),
+        ("drawing", crate::is_drawing_path(path)),
+        ("step", crate::is_step_path(path)),
+        ("iges", crate::is_iges_path(path)),
+        ("native", crate::is_native_cad_path(path)),
+        ("creo", crate::is_creo_path(path)),
+        ("freecad", crate::is_freecad_path(path)),
+        ("mesh", crate::is_mesh_path(path)),
+        ("gltf", crate::is_gltf_path(path)),
+        ("usd", crate::is_usd_path(path)),
+        ("cloud", crate::is_point_cloud_path(path)),
+        ("ply", crate::is_ply_path(path)),
+        ("kicad", crate::is_kicad_path(path)),
+    ];
+    all.iter().filter(|(_, holds)| *holds).map(|(name, _)| *name).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn every_file_name_opens_as_it_always_has() {
+    let expected = [
+        ("a.sc", "design Design", "design"),
+        ("a.scprt", "design Design", "design"),
+        ("a.scasm", "design Design", "design"),
+        ("a.solidcraft", "design Design", "design"),
+        ("a.json", "design Design", "design"),
+        ("a.scdwg", "drawing Drawing", "drawing"),
+        ("a.step", "step Brep", "step"),
+        ("a.stp", "step Brep", "step"),
+        ("a.igs", "iges Brep", "step iges"),
+        ("a.iges", "iges Brep", "step iges"),
+        ("a.fcstd", "fcstd Brep", "step native freecad"),
+        ("a.3dm", "3dm Brep", "step native"),
+        ("a.prt", "creo Brep", "step native creo"),
+        ("a.asm", "creo Brep", "step native creo"),
+        ("a.prt.3", "creo Brep", "step native creo"),
+        ("a.asm.12", "creo Brep", "step native creo"),
+        ("a.kicad_pcb", "kicad Kicad", "kicad"),
+        ("a.kicad_pro", "kicad Kicad", "kicad"),
+        ("a.stl", "stl Mesh", "mesh"),
+        ("a.3mf", "3mf Mesh", "mesh"),
+        ("a.obj", "obj Mesh", "mesh"),
+        ("a.glb", "gltf Mesh", "mesh gltf"),
+        ("a.gltf", "gltf Mesh", "mesh gltf"),
+        ("a.usd", "usd Mesh", "mesh usd"),
+        ("a.usda", "usd Mesh", "mesh usd"),
+        ("a.usdc", "usd Mesh", "mesh usd"),
+        ("a.usdz", "usd Mesh", "mesh usd"),
+        ("a.ply", "ply PointCloud", "cloud ply"),
+        ("a.pcd", "pcd PointCloud", "cloud"),
+        ("a.e57", "e57 PointCloud", "cloud"),
+        ("a.xyz", "xyz PointCloud", "cloud"),
+        ("a.pts", "pts PointCloud", "cloud"),
+        ("a.asc", "asc PointCloud", "cloud"),
+        ("a.dxf", "dxf-sketch Sketch", ""),
+        ("a.svg", "svg-sketch Sketch", ""),
+        // Written, never read.
+        ("a.urdf", "-", ""),
+        ("a.sdf", "-", ""),
+        ("a.xml", "-", ""),
+        // Not ours: another program's, no extension, or a version number that is not Creo's.
+        ("a.osd", "-", ""),
+        ("a.sldprt", "-", ""),
+        ("a.x_t", "-", ""),
+        ("a.sat", "-", ""),
+        ("a.jt", "-", ""),
+        ("a.catpart", "-", ""),
+        ("a.ipt", "-", ""),
+        ("a.png", "-", ""),
+        ("a.3", "-", ""),
+        ("a.step.2", "-", ""),
+        ("a.prt.bak", "-", ""),
+        ("step", "-", ""),
+    ];
+    for (path, opens, holds) in expected {
+        for name in [path.to_string(), path.to_uppercase(), format!("/tmp/some.step/{path}")] {
+            assert_eq!(opens_as(&name), opens, "{name} opens as");
+            assert_eq!(checks(&name), holds, "{name} is");
+        }
+    }
+    let listed = FORMATS.iter().filter(|f| f.import.is_some()).flat_map(|f| f.extensions.iter());
+    for e in listed {
+        assert!(expected.iter().any(|(path, ..)| *path == format!("a.{e}")), ".{e} is not in the list above");
+    }
+}
+
+#[test]
+fn the_open_and_import_lists_are_these() {
+    let import = "step stp igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
+    assert_eq!(open_extensions(true).join(" "), format!("sc scprt scasm solidcraft json scdwg {import} dxf svg"));
+    assert_eq!(import_extensions(true).join(" "), import);
+    let without = import.replace("fcstd 3dm prt asm ", "");
+    assert_eq!(open_extensions(false).join(" "), format!("sc scprt scasm solidcraft json scdwg {without} dxf svg"));
+    assert_eq!(import_extensions(false).join(" "), without);
+}
+
+#[test]
+fn the_open_dialogs_groups_are_these() {
+    let shown = |native: bool| import_filters(native).into_iter().map(|(label, exts)| format!("{label}: {}", exts.join(" "))).collect::<Vec<_>>();
+    let all = [
+        "SolidCraft design (container or JSON): sc scprt scasm solidcraft json",
+        "SolidCraft drawing: scdwg",
+        "STEP: step stp",
+        "IGES: igs iges",
+        "FreeCAD and Rhino: fcstd 3dm",
+        "Creo: prt asm",
+        "KiCad PCB: kicad_pcb kicad_pro",
+        "Mesh (3MF, STL, OBJ, glTF): stl 3mf obj glb gltf",
+        "OpenUSD: usd usda usdc usdz",
+        "Point cloud (PLY, PCD, E57, XYZ, PTS, ASC): ply pcd e57 xyz pts asc",
+        "Sketch drawings (DXF, SVG): dxf svg",
+    ];
+    assert_eq!(shown(true), all);
+    let without: Vec<&str> = all.into_iter().filter(|g| !g.starts_with("FreeCAD") && !g.starts_with("Creo")).collect();
+    assert_eq!(shown(false), without);
+}
+
+/// Each importing row: its label, and the options the import dialog offers for it.
+#[test]
+fn each_format_offers_these_options() {
+    let rows: Vec<String> = importable(true)
+        .map(|f| {
+            let options = f.import.as_ref().map(|i| i.options.iter().map(|o| o.param).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            format!("{} | {} | {options}", f.id, f.label)
+        })
+        .collect();
+    let expected = [
+        "design | SolidCraft design | ",
+        "drawing | SolidCraft drawing | ",
+        "step | STEP | up names split_to_files split_folder structure",
+        "iges | IGES | up names",
+        "fcstd | FreeCAD | up names history",
+        "3dm | Rhino | up names",
+        "creo | Creo | up names",
+        "kicad | KiCad PCB | components copper silkscreen holes color thickness component_bodies representation solder_mask",
+        "stl | STL | ",
+        "3mf | 3MF | ",
+        "obj | OBJ | ",
+        "gltf | glTF | up",
+        "usd | OpenUSD | geometry",
+        "ply | PLY point cloud | ",
+        "pcd | PCD point cloud | ",
+        "e57 | E57 point cloud | ",
+        "xyz | XYZ point cloud | ",
+        "pts | PTS point cloud | ",
+        "asc | ASC point cloud | ",
+        "dxf-sketch | DXF drawing | ",
+        "svg-sketch | SVG drawing | ",
+    ];
+    assert_eq!(rows, expected);
+}

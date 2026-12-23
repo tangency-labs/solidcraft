@@ -139,6 +139,11 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // A dropped file answers here too, as in [`Self::pick_open_filters`].
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, vec![path]);
+            return;
+        }
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
         let future = guard_picker(|| self.services.pick_open_many.as_ref().map(|pick| pick(&filters)));
         match future {
@@ -169,6 +174,8 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
+        *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
     }
 
