@@ -1086,8 +1086,8 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                 knots.extend(at.last().map(|(t, _)| *t));
                 Curve2::Spline { knots, points: at.iter().map(|(_, p)| *p).collect() }
             };
-            match side {
-                &IsoSide::Edge { edge: k, from, to, uv, ref via } => {
+            match *side {
+                IsoSide::Edge { edge: k, from, to, uv, ref via } => {
                     let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("side"))?;
                     let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
                     let [a, z] = edge.interval;
@@ -1122,7 +1122,7 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                     }
                     uses.push(PartUse { edge: id, forward: along, given: Some(line(&at)) });
                 }
-                &IsoSide::Spoke { spoke, forward, uv } => {
+                IsoSide::Spoke { spoke, forward, uv } => {
                     let id = match spoke_of.get(&spoke) {
                         Some(id) => *id,
                         None => {
