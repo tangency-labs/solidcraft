@@ -1107,9 +1107,30 @@ What the port does today:
   crescent). A torus's face between two of its circles may be either arc of the tube, so it
   must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
   30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
-  solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
-  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
-  circles the intersection does not find.
+  solid. Not yet: a ball against a torus whose crossing circles the intersection does not find.
+  A band can also come in pieces (`piece_witness`, `boolean/band_pieces.rs`). A torus's
+  seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there
+  the seam splits the thin band in two; and the seam of each wall is imprinted in the other
+  wall's band where the two seams lie apart, which splits it again. No piece has the two whole
+  circles for edges, every edge of every piece lies within the tolerance of the other wall, and
+  the radial sector read either side: an intersection kept the bands of both walls (the join of
+  their vertices then drew the two circles into one edge half the band's height wide), a cut
+  dropped both and came out empty. A face is read as such a piece where the other operand has a
+  face on a coaxial wall, one of the two meridians is a circle (a ball's or a torus's) and the
+  other a line or a circle, they part between their two crossings by more than the contact
+  tolerance and at most twice the intersection tolerance over a half chord c of at most half
+  the smaller radius, and every edge of the face, a circle about the axis or a line or arc from
+  one such circle to another, lies between the crossings on its own wall's short arc. A point of
+  the band midway between the face's outermost circles must classify into the face, and its foot
+  on the other wall into a face of that wall. The piece takes the class of the point three
+  intersection tolerances off it, away from the other wall (nearer than a strip's: the other
+  operand can be a thin pipe).
+  Two walls whose axes part by more than a hundredth of the contact tolerance over their own size
+  do not cross in circles and are left to the radial sector, and so is a ball whose poles are off
+  the axis (its seam runs at a slant past the other wall's).
+  Open: a cylinder and a torus with their seams at one angle, less than the intersection
+  tolerance past touching at the outer equator, share a stretch of the seam line, and the merge
+  refuses them.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
