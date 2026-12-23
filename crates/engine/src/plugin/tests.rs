@@ -2327,6 +2327,50 @@ mod native {
         assert_eq!(s.undo.len(), history);
     }
 
+    #[test]
+    fn plugin_surface_analysis_stays_on_after_the_run() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["inspect.draft"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to inspect.draft and return the command's reply.
+        let source = component_template()
+            .replace("solid.box", "inspect.draft")
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 13 local.get 2 local.get 3 i32.const 0 call $run\n");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Block"})).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert!(s.analysis.is_none());
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":{"pull":[0,0,1],"angle":0.5}})).unwrap();
+        assert!(matches!(s.analysis, Some(crate::SurfaceAnalysis::Draft { angle, .. }) if angle == 0.5), "{:?}", s.analysis);
+        assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
+    }
+
+    /// The same for a run that also changes the design, which is accepted on another path.
+    #[test]
+    fn plugin_surface_analysis_stays_on_after_a_run_that_adds_a_body() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["solid.box", "inspect.draft"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Make the box, then forward the entry's JSON argument to inspect.draft.
+        let source = component_template().replace("\"file.export\"", "\"inspect.draft\"").replace(
+            "      call $box\n      call $box\n",
+            "      call $box\n      i32.const 2048 i32.const 13 local.get 2 local.get 3 i32.const 0 call $run\n",
+        );
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":{"pull":[0,0,1],"angle":0.5}})).unwrap();
+        assert_eq!(s.doc.features.len(), 1, "the plugin's box is there");
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(matches!(s.analysis, Some(crate::SurfaceAnalysis::Draft { angle, .. }) if angle == 0.5), "{:?}", s.analysis);
+        assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
+    }
+
     /// A 0.41 plugin runs as before, alone and with a background shader added.
     #[test]
     fn a_commands_plugin_from_041_installs_and_runs_unchanged_beside_shaders() {
@@ -5158,6 +5202,42 @@ mod native {
         );
         assert_eq!(s.doc, after);
         assert_eq!(s.undo.len(), 1);
+    }
+
+    /// #35773: an undo puts back an older id counter, and the next edit raises it before it runs
+    /// (#28014). That is no change of the design: a form opened after the undo runs at once. One
+    /// opened before a real edit is reviewed once, and runs with the revision the review gave.
+    #[test]
+    fn a_form_opened_after_an_undo_runs_and_an_older_one_is_reviewed_once() {
+        let f = Fixture::new("call $box");
+        let approval = Session::default().execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let call = |s: &Session, revision: u64| json!({"path":f.path(),"approval":approval,"entry":"make","form_guard":{"document_id":s.document_id,"revision":revision}});
+        let plane = |s: &mut Session, offset: u32| s.execute("construct.plane.offset", &json!({"base":"XY","offset":offset})).unwrap();
+        let mut s = Session::default();
+        plane(&mut s, 10);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids, "the undo left the id counter behind");
+        let revision = s.design_revision();
+        s.execute("construct.plane.offset", &json!({"base":"No such plane","offset":10})).unwrap_err();
+        assert_eq!(s.design_revision(), revision, "a refused edit keeps the revision");
+        let args = call(&s, revision);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "nothing changed since the form opened: {reply}");
+        assert_ne!(s.design_revision(), revision, "the run's own edit is a new revision");
+
+        let mut s = Session::default();
+        let opened = s.design_revision();
+        plane(&mut s, 10);
+        plane(&mut s, 20);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let args = call(&s, opened);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert_eq!(reply["form_validation"]["changed"], true, "a real edit is reviewed: {reply}");
+        let checked = reply["form_validation"]["revision"].as_u64().unwrap();
+        assert_eq!(checked, s.design_revision(), "the review names the revision the design still has");
+        let args = call(&s, checked);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "reviewed once: {reply}");
     }
 
     #[test]

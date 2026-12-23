@@ -73,6 +73,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
+use crate::geom::certified::{next_down, next_up};
 use crate::geom::nurbs_enclosure::{knot_cuts, partials_over_piece, Shift};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1271,7 +1272,11 @@ fn strip_of(
         return Ok(None);
     };
     k.check_cancelled(OP)?;
-    let flat = patches_in(&band, Some(strip))?;
+    // the pole tests compare the strip's control points, so each span is restricted to the strip
+    let flat: Vec<Patch> = patches_in(&band, Some(strip))?
+        .iter()
+        .map(Piece::restricted)
+        .collect();
     // the strip as the pole tests read a net: `[iu][iv]`, one span deep
     let ps: Vec<Vec<Patch>> = match side {
         PoleSide::U0 | PoleSide::U1 => vec![flat],
@@ -3911,7 +3916,8 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+            wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
                 .ok_or_else(|| invalid("offset u Greville point"))?;
@@ -4045,6 +4051,10 @@ struct RegularityForms {
     x2: Bounded,
     /// Whether an order-1 pole factor `L` was factored out of `N' = L N_tilde`.
     pole_factored: bool,
+    /// The pole factor `L` left in the trace at a sharp pole ([`Self::new_cone`]), `None`
+    /// elsewhere: with `X' = L X` and `d H' = L^2 q1` there,
+    /// `2 X'^3 - d H' = L^2 (2 L X^3 - q1)`, where a smooth pole's `L^3` divides out whole.
+    trace: Option<Bounded>,
 }
 
 /// A patch's net and the form that bounds its tangents ([`Geometry::reach`]), for a region
@@ -4090,6 +4100,15 @@ impl Geometry {
             w: s.w.clone().map(Bounded::exact),
             frob,
         })
+    }
+
+    /// The geometry on `within` of its square, as [`RegularityForms::restricted`].
+    fn restricted(&self, within: [f64; 4]) -> Self {
+        Self {
+            p: self.p.each_ref().map(|c| restricted(c, within)),
+            w: self.w.as_ref().map(|w| restricted(w, within)),
+            frob: restricted(&self.frob, within),
+        }
     }
 
     /// The four quarters, in [`RegularityForms::quarters`]' order.
@@ -4266,6 +4285,7 @@ impl RegularityForms {
             q1,
             x2,
             pole_factored: false,
+            trace: None,
         })
     }
 
@@ -4520,6 +4540,7 @@ impl RegularityForms {
             q1: side.unmap_v1_bounded(&q1),
             x2: side.unmap_v1_bounded(&x2),
             pole_factored: true,
+            trace: None,
         }))
     }
 
@@ -4642,14 +4663,18 @@ impl RegularityForms {
             q1: side.unmap_v1_bounded(&q1),
             x2: side.unmap_v1_bounded(&x2),
             pole_factored: true,
+            trace: Some(side.unmap_v1_bounded(&l_fac)),
         }))
     }
 
-    /// Whether `Q > 0` is certified on the whole patch: by the coefficients' ranges, or
-    /// else by the tangent bound ([`Self::tangent_certified`]). Each form's coefficients
-    /// are widened by their rounding bound, and the comparison by `gamma(8)` of the
-    /// magnitudes it compares (the few roundings of the root, the products and the sums).
-    /// A form that is not finite certifies nothing.
+    /// Whether both principal factors `1 - d k1 > 0` and `1 - d k2 > 0` are certified on
+    /// the whole patch: `Q = q0 - X q1 > 0` (by the coefficients' ranges or by the tangent
+    /// bound, [`Self::tangent_certified`]) and `2 X^3 - q1 > 0` (`2 L X^3 - q1` at a sharp
+    /// pole, [`Self::trace`]; ruling out the doubly
+    /// inverted branch where both factors are negative and their product `Q` is positive
+    /// again, [`Self::not_inverted`]). Each form's coefficients are widened by their
+    /// rounding bound, and the comparisons by `gamma(8)` of the magnitudes compared. A form
+    /// that is not finite certifies nothing.
     ///
     /// # Errors
     ///
@@ -4665,6 +4690,9 @@ impl RegularityForms {
         let x_max = (self.x2.f.max_coefficient() + self.x2.err).sqrt();
         let x_min = x2_min.sqrt();
         let q1_max = self.q1.f.max_coefficient() + self.q1.err;
+        if !self.not_inverted(x2_min, x_min, q1_max) {
+            return Ok(false);
+        }
         // - X q1 >= - X_max q1_max where q1 may be positive, >= - X_min q1_max where not
         let worst = if q1_max > 0.0 {
             x_max * q1_max
@@ -4676,6 +4704,72 @@ impl RegularityForms {
             return Ok(true);
         }
         self.tangent_certified(b)
+    }
+
+    /// Whether `2 X^3 - q1 > 0` (equivalently `(1 - d k1) + (1 - d k2) > 0`) is certified
+    /// over the patch or at its interior midpoint `(0.5, 0.5)`. Together with `Q > 0` and
+    /// `X > 0` on the connected patch (so neither `1 - d k1` nor `1 - d k2` can cross
+    /// zero), proving their sum positive at one interior point rules out the doubly
+    /// inverted branch where both factors are negative. At a sharp pole the sum is
+    /// `2 L X^3 - q1` ([`Self::trace`]).
+    fn not_inverted(&self, x2_min: f64, x_min: f64, q1_max: f64) -> bool {
+        if q1_max <= 0.0 {
+            return true;
+        }
+        let l_min = self
+            .trace
+            .as_ref()
+            .map_or(1.0, |l| (l.f.min_coefficient() - l.err).max(0.0));
+        let range_lhs = 2.0 * x_min * x2_min * l_min;
+        if range_lhs - q1_max > gamma(8) * (range_lhs + q1_max) + f64::MIN_POSITIVE {
+            return true;
+        }
+        // `eval(0.5, 0.5)` runs `du + dv` de Casteljau halvings (the same rounding bound as
+        // `Bounded::quarter`), plus the form's carried `err` and subnormal halving slack.
+        let (x2_du, x2_dv) = self.x2.f.degrees();
+        let (q1_du, q1_dv) = self.q1.f.degrees();
+        let gx = gamma(x2_du + x2_dv + 4);
+        let gq = gamma(q1_du + q1_dv + 4);
+        if !(gx >= 0.0 && gx.is_finite() && gq >= 0.0 && gq.is_finite()) {
+            return false;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let x2_sub = (x2_du + x2_dv) as f64 * f64::MIN_POSITIVE;
+        #[allow(clippy::cast_precision_loss)]
+        let q1_sub = (q1_du + q1_dv) as f64 * f64::MIN_POSITIVE;
+        let x2_err =
+            (self.x2.err + gx * self.x2.f.max_abs_coefficient() + x2_sub) * (1.0 + gamma(4));
+        let q1_err =
+            (self.q1.err + gq * self.q1.f.max_abs_coefficient() + q1_sub) * (1.0 + gamma(4));
+        if !(x2_err.is_finite() && q1_err.is_finite()) {
+            return false;
+        }
+        let x2_mid = self.x2.f.eval(0.5, 0.5) - x2_err;
+        if !positive(x2_mid) {
+            return false;
+        }
+        let q1_mid = self.q1.f.eval(0.5, 0.5) + q1_err;
+        if q1_mid <= 0.0 {
+            return true;
+        }
+        let l_mid = match &self.trace {
+            None => 1.0,
+            Some(l) => {
+                let (du, dv) = l.f.degrees();
+                let gl = gamma(du + dv + 4);
+                if !(gl >= 0.0 && gl.is_finite()) {
+                    return false;
+                }
+                let err = (l.err + gl * l.f.max_abs_coefficient()) * (1.0 + gamma(4));
+                let l_mid = l.f.eval(0.5, 0.5) - err;
+                if !positive(l_mid) {
+                    return false;
+                }
+                l_mid
+            }
+        };
+        let lhs = 2.0 * x2_mid * x2_mid.sqrt() * l_mid;
+        lhs - q1_mid > gamma(8) * (lhs + q1_mid) + f64::MIN_POSITIVE
     }
 
     /// `Q > 0` on the whole patch from one polynomial, where `q1 >= 0`. The square root is
@@ -4739,10 +4833,17 @@ impl RegularityForms {
         Ok(least - r.err - slack > gamma(4) * (least.abs() + r.err + slack) + f64::MIN_POSITIVE)
     }
 
-    /// `Q` at the middle of the patch.
+    /// `min(Q, X (2 X^3 - q1))` at the middle of the patch: positive when both
+    /// `1 - d k1 > 0` and `1 - d k2 > 0`, negative when either principal factor is negative
+    /// (both singly and doubly inverted folds). At a sharp pole the sum is `2 L X^3 - q1`.
     fn middle(&self) -> f64 {
-        let x = self.x2.f.eval(0.5, 0.5).max(0.0).sqrt();
-        self.q0.f.eval(0.5, 0.5) - x * self.q1.f.eval(0.5, 0.5)
+        let x2 = self.x2.f.eval(0.5, 0.5).max(0.0);
+        let x = x2.sqrt();
+        let q1 = self.q1.f.eval(0.5, 0.5);
+        let q = self.q0.f.eval(0.5, 0.5) - x * q1;
+        let l = self.trace.as_ref().map_or(1.0, |l| l.f.eval(0.5, 0.5));
+        let sum = 2.0 * l * x2 * x2 - x * q1;
+        q.min(sum)
     }
 
     fn quarters(&self) -> [Self; 4] {
@@ -4751,6 +4852,7 @@ impl RegularityForms {
             q1: self.q1.quarter(upper_u, upper_v),
             x2: self.x2.quarter(upper_u, upper_v),
             pole_factored: self.pole_factored,
+            trace: self.trace.as_ref().map(|l| l.quarter(upper_u, upper_v)),
         };
         [
             r(false, false),
@@ -4766,6 +4868,7 @@ impl RegularityForms {
             q1: self.q1.half_u(upper),
             x2: self.x2.half_u(upper),
             pole_factored: self.pole_factored,
+            trace: self.trace.as_ref().map(|l| l.half_u(upper)),
         };
         [r(false), r(true)]
     }
@@ -4776,8 +4879,20 @@ impl RegularityForms {
             q1: self.q1.half_v(upper),
             x2: self.x2.half_v(upper),
             pole_factored: self.pole_factored,
+            trace: self.trace.as_ref().map(|l| l.half_v(upper)),
         };
         [r(false), r(true)]
+    }
+
+    /// The forms on `[s0, s1] x [t0, t1]` of their square ([`Bounded::restrict`]).
+    fn restricted(&self, [s0, s1, t0, t1]: [f64; 4]) -> Self {
+        Self {
+            q0: self.q0.restrict(s0, s1, t0, t1),
+            q1: self.q1.restrict(s0, s1, t0, t1),
+            x2: self.x2.restrict(s0, s1, t0, t1),
+            pole_factored: self.pole_factored,
+            trace: self.trace.as_ref().map(|l| l.restrict(s0, s1, t0, t1)),
+        }
     }
 
     /// Whether the carried rounding bounds of `x2`, `q0` or `q1` are large compared to this
@@ -4855,9 +4970,9 @@ impl RegularityForms {
 /// The outcome of [`certify_regular`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Regularity {
-    /// The offset is regular on the whole region (`(1 - k1 d)(1 - k2 d) > 0`).
+    /// The offset is regular on the whole region (`1 - k1 d > 0` and `1 - k2 d > 0`).
     Regular,
-    /// The offset folds: a point with `(1 - k1 d)(1 - k2 d) < 0` was proved; `largest` is
+    /// The offset folds: a point with `1 - k1 d < 0` or `1 - k2 d < 0` was proved; `largest` is
     /// the largest distance on that side that works (the smallest radius of curvature on
     /// the displaced side), finite, and less than `|d|`: the search for it also starts from
     /// the point where the fold is proved, whose radius on that side is less than `|d|`.
@@ -4875,9 +4990,89 @@ pub enum Regularity {
     NotCertified,
 }
 
-/// The patches of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the
-/// domain), each restricted to the box.
-fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
+/// One Bezier span of a surface over the part of a parameter box it holds: the span whole,
+/// and where the box cuts it.
+///
+/// The span is kept whole, not restricted to the box: a box that reaches a hair past a
+/// knot (a face's box padded by the reader) holds a sliver of the next span, and a net
+/// restricted to it is as wide as a few ulps of its coordinates allow, so its second
+/// derivatives are rounding, and the radius and the regularity read from them are noise.
+/// The wall search samples the span on the box's part of it exactly (`sampled`), and the proof
+/// restricts the span's forms to that part widened by a few ulps (`within`), with the
+/// restriction's rounding counted ([`Bounded::restrict`]).
+#[derive(Debug, Clone)]
+struct Piece {
+    /// The Bezier span whole.
+    span: Patch,
+    /// The part of the box in the span, `[u0, u1, v0, v1]` in the surface's domain.
+    range: [f64; 4],
+    /// `range` in the span's own parameters `[s0, s1, t0, t1]`, widened by a few ulps so
+    /// that the rounding of the map and of the restriction's split points stays inside it:
+    /// the proof's forms are restricted to it. `None` where the box holds the span whole.
+    within: Option<[f64; 4]>,
+    /// `range` in the span's own parameters as [`local`] maps it, not widened: where the wall
+    /// search samples, which proves nothing and must not read a radius off the box. `None`
+    /// where the box holds the span whole.
+    sampled: Option<[f64; 4]>,
+}
+
+impl Piece {
+    /// The span restricted to the box's part of it, as a net of its own ([`restrict3`]): for a
+    /// reader of the control points over the box itself, the pole tests' strip ([`strip_of`]),
+    /// which is half a span deep across its side. Not for a radius or a proof of regularity,
+    /// which read the span whole (see [`Piece`]).
+    fn restricted(&self) -> Patch {
+        let [s0, s1, t0, t1] = self.sampled.unwrap_or([0.0, 1.0, 0.0, 1.0]);
+        Patch {
+            range: self.range,
+            exact_bilinear_triangle: self.span.exact_bilinear_triangle,
+            p: restrict3(&self.span.p, s0, s1, t0, t1),
+            w: self.span.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+        }
+    }
+
+    /// How far past `range` (in the surface's parameters, u then v) the proof's forms may
+    /// reach: their domain, `within`, and every part split off it end within `WITHIN_SLACK`
+    /// plus the map's few ulps of the box's, in the span's parameters, so twice
+    /// `WITHIN_SLACK` of the span's sides. Nothing where the forms are the span's own.
+    fn slack(&self) -> [f64; 2] {
+        let [a, b, c, e] = self.span.range;
+        match self.within {
+            Some(_) => [2.0 * WITHIN_SLACK * (b - a), 2.0 * WITHIN_SLACK * (e - c)],
+            None => [0.0, 0.0],
+        }
+    }
+}
+
+/// `range` widened by `slack` (u then v), rounded outwards: the parameter box an entry of
+/// [`certify_regular_counted`] is placed against the face with, so that it holds its forms'
+/// domain ([`Piece::slack`]).
+fn placed(range: [f64; 4], [su, sv]: [f64; 2]) -> [f64; 4] {
+    if su == 0.0 && sv == 0.0 {
+        return range;
+    }
+    let [u0, u1, v0, v1] = range;
+    [
+        next_down(u0 - su),
+        next_up(u1 + su),
+        next_down(v0 - sv),
+        next_up(v1 + sv),
+    ]
+}
+
+/// `c` on `[s0, s1] x [t0, t1]` of its square ([`Bounded::restrict`]).
+fn restricted(c: &Bounded, [s0, s1, t0, t1]: [f64; 4]) -> Bounded {
+    c.restrict(s0, s1, t0, t1)
+}
+
+/// How far [`Piece::within`] reaches past the box, in the span's parameters (`[0, 1]`): the
+/// map's two roundings and the split points' of [`Bernstein2::restrict`] are each a few ulps
+/// of one.
+const WITHIN_SLACK: f64 = 16.0 * f64::EPSILON;
+
+/// The spans of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the domain),
+/// each with where the box cuts it ([`Piece`]).
+fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
     let (_, _, ps) = patches(s)?;
     let mut out = Vec::new();
     for patch in ps.into_iter().flatten() {
@@ -4887,13 +5082,25 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         if !positive(hi_u - lo_u) || !positive(hi_v - lo_v) {
             continue;
         }
-        let (s0, t0) = local(patch.range, lo_u, lo_v);
-        let (s1, t1) = local(patch.range, hi_u, hi_v);
-        out.push(Patch {
+        let whole = lo_u <= a && hi_u >= b && lo_v <= c && hi_v >= e;
+        let sampled = (!whole).then(|| {
+            let (s0, t0) = local(patch.range, lo_u, lo_v);
+            let (s1, t1) = local(patch.range, hi_u, hi_v);
+            [s0, s1, t0, t1]
+        });
+        let within = sampled.map(|[s0, s1, t0, t1]| {
+            [
+                (s0 - WITHIN_SLACK).max(0.0),
+                (s1 + WITHIN_SLACK).min(1.0),
+                (t0 - WITHIN_SLACK).max(0.0),
+                (t1 + WITHIN_SLACK).min(1.0),
+            ]
+        });
+        out.push(Piece {
+            span: patch,
             range: [lo_u, hi_u, lo_v, hi_v],
-            exact_bilinear_triangle: patch.exact_bilinear_triangle,
-            p: restrict3(&patch.p, s0, s1, t0, t1),
-            w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+            within,
+            sampled,
         });
     }
     Ok(out)
@@ -4977,8 +5184,9 @@ impl FaceRegion for WholeBox {
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms, local net (for
 /// rebuilding forms when carried rounding drowns a sub-patch), geometry, parameter box,
-/// whether it lies on the face whole, its forms' larger parameter side, and the narrow patch
-/// it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+/// whether it lies on the face whole, its forms' larger parameter side, the narrow patch it is
+/// a half of (its count of splits in [`certify_regular_counted`]), if any, and how far its
+/// forms may reach past its box ([`Piece::slack`]).
 type RegularityEntry = (
     f64,
     RegularityForms,
@@ -4988,6 +5196,7 @@ type RegularityEntry = (
     bool,
     f64,
     Option<usize>,
+    [f64; 2],
 );
 
 /// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
@@ -4996,7 +5205,7 @@ type RegularityEntry = (
 /// # Errors
 ///
 /// `InvalidInput` where a run is not a part of `patches` (never).
-fn runs_of(patches: &[Patch]) -> Result<Vec<&[Patch]>> {
+fn runs_of<T>(patches: &[T]) -> Result<Vec<&[T]>> {
     let mut runs = Vec::new();
     let mut first = 0;
     while first < patches.len() {
@@ -5077,6 +5286,26 @@ pub fn certify_regular_on(
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
 
+/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget
+/// spent before it gives up: it goes on past a point where the normal vanishes (#3767), so it
+/// names a fold elsewhere on the face that [`certify_regular_on`] leaves unnamed there. Seconds,
+/// not milliseconds, on such a face: for a caller whose answer turns on whether the face folds
+/// (solidcraft#36479).
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_in_full(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: Option<&dyn FaceRegion>,
+) -> Result<Regularity> {
+    let face = face.unwrap_or(&WholeBox);
+    certify_regular_giving_up(k, s, d, uv_box, face, None, &mut 0, usize::MAX)
+}
+
 /// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
 /// the work spent next to a point the parameters cannot split.
 fn certify_regular_counted(
@@ -5087,6 +5316,25 @@ fn certify_regular_counted(
     face: &dyn FaceRegion,
     least: Option<LeastWall>,
     examined: &mut usize,
+) -> Result<Regularity> {
+    certify_regular_giving_up(k, s, d, uv_box, face, least, examined, MAX_FEW_STEP_BOXES)
+}
+
+/// [`certify_regular_counted`], giving up after `few_step_boxes` boxes a few steps of the
+/// parameters across once a box is left uncertified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "certify_regular_on's six, the count and the cap"
+)]
+fn certify_regular_giving_up(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<LeastWall>,
+    examined: &mut usize,
+    few_step_boxes: usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -5104,37 +5352,58 @@ fn certify_regular_counted(
     // each entry with, for a patch of the surface's own, whether its forms certify it, worked
     // out with the forms (`None` for a part split off one, judged when it is taken)
     let mut stack: Vec<(RegularityEntry, Option<Result<bool>>)> = Vec::new();
-    let patches = patches_in(s, uv_box)?;
-    // each patch's forms, its local net, its geometry and whether its forms certify it, a run
-    // of patches per item (on threads beside each other: a big net has hundreds of thousands)
-    let runs = runs_of(&patches)?;
+    let pieces = patches_in(s, uv_box)?;
+    // each piece's forms, its local net, its geometry and whether its forms certify it, a run
+    // of pieces per item (on threads beside each other: a big net has hundreds of thousands)
+    let runs = runs_of(&pieces)?;
     let prepared = each_beside(k, runs.len(), |wk, run| -> Result<Vec<PreparedPatch>> {
         let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         mine.iter()
-            .map(|patch| {
+            .map(|piece| {
                 wk.check_cancelled(OP)?;
-                let forms = RegularityForms::new(patch, d, &b)?;
-                let local_net = if forms.pole_factored {
+                let span = &piece.span;
+                let mut forms = RegularityForms::new(span, d, &b)?;
+                let mut local_net = if forms.pole_factored {
                     None
                 } else {
-                    Some(own_frame(patch)?)
+                    Some(own_frame(span)?)
                 };
-                let geometry = if keep {
-                    Some(Geometry::of(patch, &b)?)
+                let mut geometry = if keep {
+                    Some(Geometry::of(span, &b)?)
                 } else {
                     None
                 };
+                // the span's forms restricted to the box: their derivatives stay in the span's
+                // parameters, so the reach is scaled by the span's side
+                if let Some(within) = piece.within {
+                    forms = forms.restricted(within);
+                    local_net = local_net.map(|(p, w)| {
+                        (
+                            p.each_ref().map(|c| restricted(c, within)),
+                            w.map(|w| restricted(&w, within)),
+                        )
+                    });
+                    geometry = geometry.map(|g| g.restricted(within));
+                }
                 let certified = forms.certified(&b);
                 Ok((forms, local_net, geometry, certified))
             })
             .collect()
     })?;
-    for (patch, (forms, local_net, geometry, certified)) in
-        patches.into_iter().zip(prepared.into_iter().flatten())
+    for (piece, (forms, local_net, geometry, certified)) in
+        pieces.into_iter().zip(prepared.into_iter().flatten())
     {
-        let [u0, u1, v0, v1] = patch.range;
+        let [u0, u1, v0, v1] = piece.span.range;
         let scale = (u1 - u0).max(v1 - v0);
-        let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
+        // Placed with the box widened to hold the forms' domain: the forms are restricted to
+        // `within`, a few ulps wider than the box, and each split halves the forms' domain and
+        // the box apart, so a part's box and its forms' domain differ at an end by up to that
+        // margin ([`Piece::slack`]). A part is dropped only where its widened box, and so its
+        // forms' domain, holds no point of the face; the forms' domains tile `within`, so every
+        // point of the face in the box lies in the domain of forms that are kept and proved.
+        let slack = piece.slack();
+        let inside = match face.place(placed(piece.range, slack), &reach(&forms, &geometry, scale))
+        {
             Place::Outside => continue,
             Place::Inside => true,
             Place::Unknown => false,
@@ -5145,14 +5414,15 @@ fn certify_regular_counted(
                 forms,
                 local_net,
                 geometry,
-                patch.range,
+                piece.range,
                 inside,
                 scale,
                 None,
+                slack,
             ),
             Some(certified),
         ));
-        region.push((patch, inside));
+        region.push((piece, inside));
     }
     // the search's budget: each of the surface's patches whole, and the splits past them
     let budget = (*examined)
@@ -5169,8 +5439,10 @@ fn certify_regular_counted(
     let mut narrow_splits: Vec<usize> = Vec::new();
     // the boxes a few steps of the parameters across searched since a box was left uncertified
     let mut few_steps_searched = 0usize;
-    while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
-        stack.pop()
+    while let Some((
+        (middle, forms, local_net, geometry, range, inside, scale, patch, slack),
+        certified,
+    )) = stack.pop()
     {
         k.check_cancelled(OP)?;
         *examined += 1;
@@ -5200,12 +5472,12 @@ fn certify_regular_counted(
         // the normal vanishes, every box for thousands of steps of the parameters about it is too
         // small for its forms to part the normal's length from zero, and none proves a fold: split
         // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
-        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // worth of boxes a few steps across (`few_step_boxes`) has been searched with
         // nothing found, the search is making no progress, and its answer is the one a spent
         // budget gives.
         if unsplittable && within_few_steps(range) {
             few_steps_searched += 1;
-            if few_steps_searched > MAX_FEW_STEP_BOXES {
+            if few_steps_searched > few_step_boxes {
                 return Ok(Regularity::NotCertified);
             }
         }
@@ -5314,7 +5586,7 @@ fn certify_regular_counted(
             let place = if inside {
                 Place::Inside
             } else {
-                face.place(r, &reach(&q, &g, child_scale))
+                face.place(placed(r, slack), &reach(&q, &g, child_scale))
             };
             if place != Place::Outside {
                 quarters.push((
@@ -5326,6 +5598,7 @@ fn certify_regular_counted(
                     place == Place::Inside,
                     child_scale,
                     patch,
+                    slack,
                 ));
             }
         }
@@ -5438,9 +5711,11 @@ fn ivl_cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
 }
 
 /// Whether the offset of the face `net` by `d` is proved to fold at `(u, v)`: its point and
-/// partials there enclosed from the net, `|N|^2` proved positive and
-/// `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K` proved negative (module docs). An
-/// enclosure that fails proves nothing.
+/// partials there enclosed from the net, `|N|^2` proved positive, and either
+/// `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K` or
+/// `tr(I - d W) |N|^3 = 2 |N|^3 - d H` proved negative (the second catches the doubly
+/// inverted case where both `1 - d k1 < 0` and `1 - d k2 < 0` make `det(I - d W) > 0`).
+/// An enclosure that fails proves nothing.
 fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     let Ok(p) = nurbs_partials_over_box(net, u, u, v, v, 2, 0) else {
         return false;
@@ -5458,8 +5733,10 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     let h = e * nn + g * l - Ivl::from(2.0) * f * m;
     let k = l * nn - m * m;
     let di = Ivl::from(d);
-    let q = x2 * x2 - di * x2.sqrt() * h + di * di * k;
-    q.hi < 0.0
+    let x = x2.sqrt();
+    let q = x2 * x2 - di * x * h + di * di * k;
+    let sum = Ivl::from(2.0) * x2 * x - di * h;
+    q.hi < 0.0 || sum.hi < 0.0
 }
 
 /// The normal numerator `S_u x S_v` of `s` at `(u, v)` on the spans `sides` picks, where it is
@@ -5653,6 +5930,8 @@ pub fn singular_at(radius: f64, d: f64, resolution: f64) -> Option<Singular> {
 /// A patch's derivative nets up to second order, built once and evaluated at many
 /// `(s, t)`: the wall search samples each patch at 81 points, and one at up to 240 more.
 struct Derivatives {
+    /// Where the piece lies in the span, not widened ([`Piece::sampled`]).
+    sampled: Option<[f64; 4]>,
     p: Bernstein3,
     pu: Bernstein3,
     pv: Bernstein3,
@@ -5664,7 +5943,8 @@ struct Derivatives {
 }
 
 impl Derivatives {
-    fn of(patch: &Patch) -> Self {
+    fn of(piece: &Piece) -> Self {
+        let patch = &piece.span;
         let p = match detect_pole(patch)
             .and_then(|(side, pole)| shift_and_zero_pole(patch, side, pole).ok())
         {
@@ -5674,6 +5954,7 @@ impl Derivatives {
         let pu = deriv_u3(&p);
         let pv = deriv_v3(&p);
         Self {
+            sampled: piece.sampled,
             p,
             puu: deriv_u3(&pu),
             puv: deriv_v3(&pu),
@@ -5735,8 +6016,13 @@ impl Derivatives {
     }
 
     /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
-    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
+    /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
+    /// away or the normal vanishes.
+    fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
+        let (s, t) = match self.sampled {
+            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
+            None => (a, b),
+        };
         match self.principal_curvatures(s, t) {
             Some((k1, k2)) => {
                 let k = (k1 * side).max(k2 * side);
@@ -5754,7 +6040,7 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
+fn largest_wall(k: &Kernel, region: &[Piece], side: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
@@ -5805,27 +6091,27 @@ fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -
 /// none of them is on the face (a sliver between the samples), the search starts from
 /// `fold`, the point of the face where a fold was proved.
 fn largest_wall_on(
-    region: &[(Patch, bool)],
+    region: &[(Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
 ) -> Result<LeastWall> {
-    let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
+    let patches: Vec<(&Piece, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
     largest_wall_among(&patches, side, face, Some(fold))
 }
 
 fn largest_wall_among(
-    region: &[(&Patch, bool)],
+    region: &[(&Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     seed: Option<[f64; 2]>,
 ) -> Result<LeastWall> {
     // whether the point (s, t) of a patch is on the face
-    let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
+    let on = |patch: &Piece, inside: bool, s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
     };
-    let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
+    let mut best: Option<(f64, Derivatives, &Piece, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
         let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
@@ -5860,7 +6146,7 @@ fn largest_wall_among(
 /// radius it reaches, and the parameter point where it reaches it.
 fn descend(
     nets: &Derivatives,
-    patch: &Patch,
+    patch: &Piece,
     inside: bool,
     face: &dyn FaceRegion,
     side: f64,
@@ -5896,7 +6182,7 @@ fn descend(
 /// offset is proved to fold), over the points on `face`, and where it reaches it; infinite at
 /// `fold` where no patch holds it.
 fn wall_from(
-    region: &[(Patch, bool)],
+    region: &[(Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
@@ -6543,6 +6829,7 @@ mod tests {
             q1: form(1.0, 0.0),
             x2: form((1.0 - margin) * (1.0 - margin), 0.0),
             pole_factored: false,
+            trace: None,
         };
         assert!(!forms(1e-12, 1e-10).certified(&b).unwrap());
         assert!(forms(1e-8, 1e-10).certified(&b).unwrap());
@@ -6584,6 +6871,176 @@ mod tests {
                 panic!("an inset past the radius folds ({far})");
             };
             assert!((largest - 10.0).abs() < 1e-3, "{largest} {far}");
+        }
+    }
+
+    /// The ellipse with semi-axes 0.2 and 0.12 about `(ox, oy)`, rational quadratic in four
+    /// quarter spans (`u` in `[0, 4]`, knots at 1, 2, 3, counter-clockwise from `(0.2, 0)`),
+    /// extruded 20 along z (`v` in `[0, 1]`); normal outward. Its least radius of curvature is
+    /// `0.12^2 / 0.2 = 0.072`, at the ends of the long axis (`u` = 0, 2, 4).
+    fn extruded_ellipse_at(ox: f64, oy: f64) -> Nurb {
+        extruded_halves_at(ox, oy, 0.2)
+    }
+
+    /// [`extruded_ellipse_at`] with the half on the positive x side (the first and last
+    /// quarters) a quarter ellipse of semi-axes `right` and 0.12: its radius at `u` = 0 and 4
+    /// is `0.12^2 / right`, and the left half's quarters keep theirs.
+    fn extruded_halves_at(ox: f64, oy: f64, right: f64) -> Nurb {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let (a, b) = (0.2, 0.12);
+        let net = [
+            (right, 0.0, 1.0),
+            (right, b, c),
+            (0.0, b, 1.0),
+            (-a, b, c),
+            (-a, 0.0, 1.0),
+            (-a, -b, c),
+            (0.0, -b, 1.0),
+            (right, -b, c),
+            (right, 0.0, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| {
+            let (x, y) = (x + ox, y + oy);
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 20.0 * w, w),
+            ]
+        })
+        .collect();
+        let u = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
+        Nurb::new(net, 2, 1, u, vec![0., 0., 1., 1.]).unwrap()
+    }
+
+    /// #34654: a face on the second quarter of [`extruded_ellipse_at`] has its parameter box
+    /// padded past both knots, as the STEP reader pads a face's box (`1e-6 (1 + width)`), so
+    /// the box holds a sliver 2e-6 wide of each neighbouring span. The wall search and the
+    /// regularity proof read the slivers from their whole spans, so the face's least radius
+    /// is the ellipse's 0.072 and an inset short of it is proved regular, far from the origin
+    /// as at it; past it, the inset folds and names that radius. A neighbouring span's part
+    /// outside the box does not count: with the first quarter's radius down to 0.048, the
+    /// box's least stays 0.072. (A sliver's net restricted to it is as wide as the rounding
+    /// of its coordinates: it read 0.0719983 at the origin and 0.0584 at 10,000 from it, where
+    /// the insets by 0.06 and 0.0719 were not proved.)
+    #[test]
+    fn an_ellipse_boxed_past_its_knots_keeps_its_least_radius_far_from_the_origin() {
+        let k = Kernel::default();
+        let pad = 1e-6 * (1.0 + 1.0) + 1e-9 * 2.0;
+        let uv_box = Some([1.0 - pad, 2.0 + pad, 0.0, 1.0]);
+        let small_box = Some([1.9 - 0.5e-5, 1.9 + 0.5e-5, 0.25, 0.75]);
+        let origin_small_least = least_wall(&k, &extruded_ellipse_at(0.0, 0.0), -0.04, small_box)
+            .unwrap()
+            .unwrap();
+        for (ox, oy) in [(0.0, 0.0), (3000.0, -3000.0), (1e4, -1e4)] {
+            let s = extruded_ellipse_at(ox, oy);
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                let least = least_wall(&k, &s, d, uv_box).unwrap().unwrap();
+                assert!((least - 0.072).abs() < 1e-9, "{least} {d} at {ox}");
+                assert_eq!(
+                    certify_regular(&k, &s, d, uv_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} at {ox}"
+                );
+            }
+            for d in [-0.0721, -0.0725] {
+                let Regularity::Folds { largest, .. } = certify_regular(&k, &s, d, uv_box).unwrap()
+                else {
+                    panic!("an inset past the least radius folds ({d} at {ox})");
+                };
+                assert!((largest - 0.072).abs() < 1e-9, "{largest} {d} at {ox}");
+            }
+            // a box 1e-5 of the span wide, well inside it, reads the same least radius here as
+            // at the origin, and the same verdicts; built from a net restricted to the box first
+            // it read 0.0776 here for 0.0761
+            let small_least = least_wall(&k, &s, -0.04, small_box).unwrap().unwrap();
+            assert!(
+                (small_least - origin_small_least).abs() < 1e-9,
+                "{small_least} at {ox}"
+            );
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, small_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} in the small box at {ox}"
+                );
+            }
+            // the box's own part of a neighbouring span counts, not the whole span: with the
+            // first quarter's radius at u = 0 down to 0.048, the box still holds 0.072 at its
+            // least, and an inset of 0.06 is proved regular
+            let s = extruded_halves_at(ox, oy, 0.3);
+            assert!((least_wall(&k, &s, -0.06, None).unwrap().unwrap() - 0.048).abs() < 1e-9);
+            let least = least_wall_at(&k, &s, -0.06, uv_box).unwrap().unwrap();
+            assert!((least.radius - 0.072).abs() < 1e-9, "{least:?} at {ox}");
+            assert!((least.at[0] - 2.0).abs() <= pad, "{least:?} at {ox}");
+            assert_eq!(
+                certify_regular(&k, &s, -0.06, uv_box).unwrap(),
+                Regularity::Regular,
+                "at {ox}"
+            );
+        }
+    }
+
+    /// The wall search reads the box, not the few ulps past it that the proof's forms reach. On
+    /// `S(u, v) = (u / h, u^2 / (2 h^2), v)` with `h = 2^-52` the radius of curvature is
+    /// `(1 + (u / h)^2)^(3/2)`: 1 at u = 0 and `2^(3/2)` at u = h, the least over the box
+    /// `[h, 2h]`. The proof's forms reach 16 ulps of the span past the box, down to u = 0,
+    /// where a search over them read the radius 1 and named it at u = h.
+    #[test]
+    fn a_narrow_box_reads_its_least_radius_on_itself_not_past_it() {
+        let h = f64::EPSILON;
+        let net = [(0.0, 0.0), (0.5 / h, 0.0), (1.0 / h, 0.5 / (h * h))]
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 1.0, NOW)])
+            .collect();
+        let s = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        let want = det::powf(2.0f64, 1.5);
+        let least = least_wall_at(&k, &s, -0.5, Some([h, 2.0 * h, 0.0, 1.0]))
+            .unwrap()
+            .unwrap();
+        assert!((least.radius - want).abs() < 1e-9, "{least:?}");
+        assert!(least.at[0] >= h && least.at[0] <= 2.0 * h, "{least:?}");
+    }
+
+    /// The proof's forms are restricted a few ulps past the box, and each split halves the
+    /// forms' domain and the box apart: every part's box, placed with [`Piece::slack`], holds
+    /// its forms' whole domain, so a part dropped off the face drops no forms that hold a point
+    /// of it. Boxes inside the span and at its end (where `within` is clipped to it), every
+    /// part down to eight splits.
+    #[test]
+    fn every_part_of_a_boxed_span_is_placed_with_its_forms_domain() {
+        let s = parabola(false);
+        for uv_box in [
+            [0.25, 0.75, 0.0, 1.0],
+            [0.0, 0.3, 0.0, 1.0],
+            [0.1, 0.1 + 1e-6, 0.0, 1.0],
+        ] {
+            let pieces = patches_in(&s, Some(uv_box)).unwrap();
+            let [piece] = pieces.as_slice() else {
+                panic!("one span");
+            };
+            let within = piece.within.unwrap();
+            let slack = piece.slack();
+            // (the part's box, its forms' domain), the span being [0, 1] in both
+            let mut parts = vec![([piece.range[0], piece.range[1]], [within[0], within[1]])];
+            for _ in 0..8 {
+                let mut next = Vec::new();
+                for ([u0, u1], [s0, s1]) in parts {
+                    let p = placed([u0, u1, 0.0, 1.0], slack);
+                    assert!(p[0] <= s0 && s1 <= p[1], "{u0} {u1} {s0} {s1} {p:?}");
+                    let (um, sm) = (0.5 * (u0 + u1), 0.5 * (s0 + s1));
+                    next.push(([u0, um], [s0, sm]));
+                    next.push(([um, u1], [sm, s1]));
+                }
+                parts = next;
+            }
         }
     }
 
@@ -7086,6 +7543,7 @@ mod tests {
             q1,
             x2: along_u(0.86 * 0.86, 1.12 * 1.12),
             pole_factored: false,
+            trace: None,
         };
         assert!(figure(one(0)).tangent_certified(&b).unwrap());
         assert!(figure(one(0)).certified(&b).unwrap());
@@ -7095,6 +7553,7 @@ mod tests {
             q1: along_u(-1.0, -1.0),
             x2: along_u(0.01, 4.0),
             pole_factored: false,
+            trace: None,
         };
         assert!(!saddle.certified(&b).unwrap());
     }
@@ -7729,6 +8188,63 @@ mod tests {
         }
     }
 
+    /// solidcraft#36479: the plane patch above with a strip bent up along its far side, whose
+    /// offset past its bend folds. The patch is searched first, and the short search gives up at
+    /// its corner, where the normal vanishes; the search in full goes on and names the strip's
+    /// fold, where the parameters are coarse enough beside the corner for its budget. It never
+    /// answers less than the short one.
+    #[test]
+    fn a_fold_past_a_vanishing_normal_is_named_by_the_search_in_full() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let at = |i: usize, j: usize| [square[i] - square[j], 2.0 * linear[i] * linear[j]];
+        let k = Kernel::default();
+        let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+        let mut only_in_full = Vec::new();
+        // of 0 to 44 halvings the two differ at the last only, towards the bend
+        for halvings in [0, 44] {
+            let w = det::powi(0.5, halvings);
+            // the strip's two rows, then the patch's from its far side to the corner's
+            let net: Vec<Vec<CPoint>> = (0..5)
+                .map(|row| {
+                    (0..3)
+                        .map(|j| {
+                            let [x, y] = at(4_usize.saturating_sub(row).min(2), j);
+                            let (out, up) = match row {
+                                0 => (0.3, 0.5),
+                                1 => (0.3, 0.0),
+                                _ => (0.0, 0.0),
+                            };
+                            CPoint::new(x + out, y + 0.5 * out, up, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let (m, e) = (1.0 + w, 1.0 + 2.0 * w);
+            let us = vec![1.0, 1.0, 1.0, m, m, e, e, e];
+            let vs = vec![1.0, 1.0, 1.0, m, m, m];
+            let surface = Nurb::new(net, 2, 2, us, vs).unwrap();
+            for d in [3.0, -3.0] {
+                let started = std::time::Instant::now();
+                let short = certify_regular(&k, &surface, d, None).unwrap();
+                let full = certify_regular_in_full(&k, &surface, d, None, None).unwrap();
+                println!(
+                    "2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}",
+                    started.elapsed()
+                );
+                match short {
+                    Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
+                    Regularity::NotCertified => {}
+                    Regularity::Folds { .. } => {
+                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}");
+                    }
+                    Regularity::Regular => assert_eq!(full, Regularity::Regular),
+                }
+            }
+        }
+        assert_eq!(only_in_full, [(44, -3.0)]);
+    }
+
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
     /// still proves `Regular`, as on `main`. Its forms prove positive only once split in u,
     /// while its middle in v rounds to an end; its quarters keep its range in v, and their
@@ -8012,6 +8528,181 @@ mod tests {
         let frustum = Nurb::new(frustum_net, 2, 1, ku, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
+    }
+
+    /// #33140: an offset inset past both principal radii has `(1 - d k1) < 0` and
+    /// `(1 - d k2) < 0`, so their product `Q = (1 - d k1)(1 - d k2)` turns positive again
+    /// while the offset sheet is inverted inside out. Both general and pole-factored
+    /// regularity proofs must refuse it as folding (naming the smallest principal radius)
+    /// rather than certifying it regular, while outward and sub-radius offsets stay regular.
+    #[test]
+    fn issue_33140_inset_past_both_principal_radii_is_not_certified_regular() {
+        let k = Kernel::default();
+        let b = Binomials::new();
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+
+        // Synthetic doubly-inverted form: d k1 = d k2 = 2, X = 1 ->
+        // q0 = 1 + 4 = 5, q1 = 4, Q = 5 - 4 = +1 > 0, but 2 X^3 - q1 = -2 < 0.
+        let inverted = RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(5.0)),
+            q1: Bounded::exact(Bernstein2::constant(4.0)),
+            x2: Bounded::exact(Bernstein2::constant(1.0)),
+            pole_factored: false,
+            trace: None,
+        };
+        assert!(
+            !inverted.certified(&b).unwrap(),
+            "doubly-inverted regularity form must not certify as regular"
+        );
+        // At a sharp pole the trace keeps a factor `L = 1 - v`: with X = 1, q1 = 1.5 and
+        // q0 = 2, Q = +0.5 everywhere, but 2 L X^3 - q1 = -0.5 at the middle (2 X^3 - q1 would
+        // be +0.5). With q1 = 0.5 the trace is +0.5 there and the patch is regular.
+        let sharp = |q1: f64| RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(2.0)),
+            q1: Bounded::exact(Bernstein2::constant(q1)),
+            x2: Bounded::exact(Bernstein2::constant(1.0)),
+            pole_factored: true,
+            trace: Some(Bounded::exact(Bernstein2::one_minus_v())),
+        };
+        assert!(
+            !sharp(1.5).certified(&b).unwrap() && sharp(1.5).middle() < 0.0,
+            "a doubly-inverted form at a sharp pole must not certify as regular"
+        );
+        assert!(sharp(0.5).certified(&b).unwrap() && sharp(0.5).middle() > 0.0);
+        // Its quarters away from the pole and at it carry the factor with them.
+        assert!(sharp(1.5)
+            .quarters()
+            .iter()
+            .filter(|q| q.trace.as_ref().unwrap().f.eval(0.5, 0.5) < 0.5)
+            .all(|q| !q.certified(&b).unwrap()));
+
+        // Regular form with varying X where coarse range `2 x_min^3 - q1_max` is negative
+        // (0.25 - 0.5 = -0.25) while Q > 0 everywhere and `2 X^3 - q1 > 0` at the midpoint:
+        // must still certify regular on the connected patch without subdividing.
+        let varying_regular = RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(1.0)),
+            q1: Bounded::exact(Bernstein2::constant(0.5)),
+            x2: Bounded::exact(Bernstein2::new(1, 0, vec![0.25, 2.25]).unwrap()),
+            pole_factored: false,
+            trace: None,
+        };
+        assert!(
+            varying_regular.certified(&b).unwrap(),
+            "regular form with positive Q and positive midpoint trace must certify"
+        );
+
+        // 1. Exact rational biquadratic octant of a sphere of radius R = 5 (outward normal
+        //    S_u x S_v points away from origin, so inset is d < 0, outward is d > 0).
+        //    Pole at v = 1 exercises RegularityForms::new_pole.
+        let r = 5.0_f64;
+        let horiz = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let merid = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let sphere_net: Vec<Vec<CPoint>> = horiz
+            .iter()
+            .map(|&(hx, hy, hw)| {
+                merid
+                    .iter()
+                    .map(|&(mr, mz, mw)| pt(r * hx * mr, r * hy * mr, r * mz, hw * mw))
+                    .collect()
+            })
+            .collect();
+        let quad_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let polar_octant =
+            Nurb::new(sphere_net, 2, 2, quad_knots.clone(), quad_knots.clone()).unwrap();
+
+        // Check orientation: outward offset (+10) and sub-radius inset (-2) are regular;
+        // inset past both principal radii (-10 = -2R) must fold with largest ~ R = 5.
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, None).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, None).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!((largest - r).abs() < 1e-6, "polar octant largest={largest}");
+            }
+            other => panic!("polar octant inset -10 (2R) expected Folds, got {other:?}"),
+        }
+        // Exact collapse at d = -R (1 - d k1 = 1 - d k2 = 0) must not certify regular or fold.
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -5.0, None).unwrap(),
+            Regularity::NotCertified
+        );
+        // Direct fold witness on the sphere: doubly inverted (-10) folds; collapse (-5),
+        // valid inset (-2), and outward (+10) do not.
+        let sphere_witness = witness_net(&polar_octant).unwrap();
+        assert!(proved_fold(&sphere_witness, -10.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, -5.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, -2.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, 10.0, 0.5, 0.25));
+
+        // 2. Non-polar sub-patch of the same sphere (v in [0, 0.5], no pole): exercises the
+        //    general RegularityForms::new path.
+        let sub_box = Some([0.0, 1.0, 0.0, 0.5]);
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, sub_box).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!(
+                    (largest - r).abs() < 1e-6,
+                    "non-polar sphere largest={largest}"
+                );
+            }
+            other => panic!("non-polar sphere inset -10 (2R) expected Folds, got {other:?}"),
+        }
+
+        // 3. Polynomial dome z = -(x^2 / 4 + y^2 / 10) over [-0.5, 0.5]^2: principal radii
+        //    at the apex are R1 = 2 and R2 = 5 (outward normal +Z, so inset is d < 0).
+        //    Singly inverted (-3: R1 < |d| < R2) and doubly inverted (-10: |d| > R2) must
+        //    both report Folds with largest ~ R1 = 2; outward (+10) and inset (-1) stay Regular.
+        let xs = [-0.5_f64, 0.0, 0.5];
+        let ys = [-0.5_f64, 0.0, 0.5];
+        // For quadratic f(x) = -a x^2 on [-h, h], Bezier control values are [-a h^2, +a h^2, -a h^2].
+        let bz = |h: f64, a: f64| [-a * h * h, a * h * h, -a * h * h];
+        let zx = bz(0.5, 0.25);
+        let zy = bz(0.5, 0.10);
+        let dome_net: Vec<Vec<CPoint>> = xs
+            .iter()
+            .zip(zx.iter())
+            .map(|(&x, &zxi)| {
+                ys.iter()
+                    .zip(zy.iter())
+                    .map(|(&y, &zyj)| pt(x, y, zxi + zyj, 1.0))
+                    .collect()
+            })
+            .collect();
+        let dome = Nurb::new(dome_net, 2, 2, quad_knots.clone(), quad_knots).unwrap();
+        assert_eq!(
+            certify_regular(&k, &dome, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &dome, -1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        // Singly inverted (-3: R1 < |d| < R2), mixed fold/collapse (-5: |d| = R2 > R1),
+        // and doubly inverted (-10: |d| > R2) must all report Folds with largest ~ R1 = 2.
+        for d in [-3.0, -5.0, -10.0] {
+            match certify_regular(&k, &dome, d, None).unwrap() {
+                Regularity::Folds { largest, .. } => {
+                    assert!(
+                        (largest - 2.0).abs() < 1e-4,
+                        "dome d={d} expected largest ~ 2.0, got {largest}"
+                    );
+                }
+                other => panic!("dome d={d} expected Folds, got {other:?}"),
+            }
+        }
     }
 
     /// The Bezier profile `(x, r)` turned by `angle` about the x axis in `arcs` equal rational
@@ -9016,6 +9707,31 @@ mod tests {
         }
     }
 
+    /// #33140 at a sharp pole: an ogive, the profile `(2t, 1 - t^2)` turned a quarter about x,
+    /// pointed at `t = 1`. The profile's radius of curvature is `2 (1 + t^2)^1.5`, 2 to
+    /// 5.66, and the circles' is less, so inset by 10 both principal factors are negative all
+    /// over and their product positive. Outward it stays regular.
+    #[test]
+    fn issue_33140_a_pointed_net_inset_past_both_radii_is_not_certified_regular() {
+        let k = Kernel::default();
+        let ogive = turned(
+            &[(0.0, 1.0), (1.0, 1.0), (2.0, 0.0)],
+            core::f64::consts::FRAC_PI_2,
+            1,
+        );
+        assert_eq!(
+            certify_regular(&k, &ogive, 1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        for uv_box in [None, Some([0.0, 1.0, 0.0, 0.5]), Some([0.0, 1.0, 0.5, 1.0])] {
+            assert_ne!(
+                certify_regular(&k, &ogive, -10.0, uv_box).unwrap(),
+                Regularity::Regular,
+                "{uv_box:?}"
+            );
+        }
+    }
+
     /// #32854: a rational cone frustum tapering to a tiny tip circle (radius 2e-5) far from
     /// the origin has `x2` spanning ~11 orders of magnitude across `v`; rebuilding
     /// [`RegularityForms`] on the recentered sub-patch net while bisecting along `v` certifies
@@ -9100,5 +9816,51 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn offset_net_polls_cancel_per_v_patch_and_grid_row() {
+        use crate::kernel::CancelToken;
+        // 1 u-span x 6 v-spans cubic-linear curved surface: only 1 outer u row (`gp.len() == 1`),
+        // so polling only once per u row would miss all 6 inner v patches and the Greville grid.
+        let ku = vec![0.0, 0.0, 1.0, 1.0];
+        let kv = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+        ];
+        let v_pts: [(f64, f64); 9] = [
+            (0.0, 0.0),
+            (1.0, 0.6),
+            (2.0, 1.4),
+            (3.0, 1.8),
+            (4.0, 1.5),
+            (5.0, 0.9),
+            (6.0, 0.3),
+            (7.0, 0.1),
+            (8.0, 0.0),
+        ];
+        let row = |x: f64| -> Vec<CPoint> {
+            v_pts
+                .iter()
+                .map(|&(y, z)| CPoint::new(x, y, z, 1.0))
+                .collect()
+        };
+        let s = Nurb::new(vec![row(0.0), row(10.0)], 1, 3, ku, kv).unwrap();
+
+        let probe = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::default();
+        k.set_cancel_token(probe.clone());
+        let built = certified_offset(&k, &s, 0.25, 1e-3).unwrap();
+        assert!(built.bound <= 1e-3);
+        let total_polls = probe.polls().unwrap();
+        // Round 0 alone has 1 round poll + >=4 Greville u-rows + >=6 v-patches = >=11 polls.
+        assert!(
+            total_polls >= 11,
+            "expected per-row and per-v-patch cancel polling, saw only {total_polls} polls"
+        );
+
+        let cut = CancelToken::after_polls(4);
+        k.set_cancel_token(cut);
+        let err = certified_offset(&k, &s, 0.25, 1e-3).unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
     }
 }
