@@ -16032,3 +16032,66 @@ fn a_cut_beside_a_bend_end_keeps_the_strip_it_leaves() {
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", cut, 2, ["inside", "outside"]);
 }
+
+/// The same cut made first, and the flange put on the edge beside it (#37295): the plate less 50 x
+/// 18 x 2 mm, the flange, and its two 2 mm reliefs, which at the cut find only the 1 mm strip. The
+/// strip is a loose piece past the relief, as in 0.69.0. 0.70.0 dropped it without a word: a design it
+/// saved opens as saved, says it came out differently, and Undo shows it with the strip.
+#[test]
+fn a_flange_beside_a_cut_keeps_the_strip_past_its_bends_end() {
+    let plate = |outline: Value, setback: f64, cut: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        run(&mut s, "sketch.line", json!({"points": outline}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+        if cut {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, -38], "p1": [260, -20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "operation": "cut", "distance": 5, "direction": "negative"}));
+        }
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, -39, -2]], "height": 12, "position": "material_outside", "start_setback": setback, "end_setback": setback}),
+        );
+        s
+    };
+    let square = json!([[-250, -39], [250, -39], [250, 39], [-250, 39], [-250, -39]]);
+    let holds = |s: &mut Session, when: &str, expected: f64, shells: usize| {
+        let got = volume(s);
+        assert!((got - expected).abs() < 1e-3, "{when}: volume {got}, expected {expected}");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), shells, "{when}");
+    };
+    // The relief beside the cut takes 2 x 1 mm less of the plate, which the cut had taken.
+    let cut = volume(&mut plate(square.clone(), 50.0, false)) - 2.0 * (50.0 * 18.0 - 2.0 * 1.0);
+    let mut s = plate(square, 50.0, true);
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    holds(&mut s, "cut first", cut, 2);
+    let f = flat(&mut s);
+    assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
+
+    for (version, saved, shells) in [("0.69.0", cut, 2), ("0.70.0", cut - 48.0 * 2.0, 1)] {
+        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-cut-{version}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("came out differently"), shells == 1, "{version}: {said:?}");
+        holds(&mut s, &format!("{version}, kept as saved"), saved, shells);
+        if shells == 1 {
+            run(&mut s, "edit.undo", json!({}));
+            holds(&mut s, "rebuilt", cut, 2);
+        }
+    }
+
+    // The corners of a plate that widens towards the bend are still cut away past its ends, but the
+    // flange says so.
+    let s = plate(json!([[-250, -39], [250, -39], [172, 39], [-172, 39], [-250, -39]]), 3.0, false);
+    assert_eq!(s.model.state().bodies[0].body.shell_count(), 1);
+    let said = format!("{:?}", s.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+    assert_eq!(said.matches("the corner past the bend's end at").count(), 2, "{said}");
+}

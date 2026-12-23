@@ -2425,35 +2425,41 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
 
 /// What bounds a panel's material past a bend's end, in the band the bend takes there.
 struct Overhang {
-    /// It is a strip with an end of its own: an edge of the panel's own outline runs across it with
-    /// both ends in the band, as beside a cut-out next to the bend (#37295). A corner that widens
-    /// towards the bend has none: its side runs on into the panel.
+    /// It is a strip with an end of its own: an edge runs across it with both ends in the band, as
+    /// beside a cut-out next to the bend (#37295). A corner that widens towards the bend has none:
+    /// its side runs on into the panel.
     strip: bool,
-    /// An edge that a rip gave the panel bounds it: a corner closed against another flange.
+    /// An edge that a rip gave the panel bounds it towards the panel: a corner closed against
+    /// another flange. Such a corner is no strip, whatever its edges further out are (a flange set
+    /// outside the edge carries the panel on square past the corner).
     by_rip: bool,
 }
 
 impl Overhang {
     /// Of `region` (its outer loop's edges from `origins`) past `u` the way of `out_dir`, between
-    /// the two lines `band` across the bend.
+    /// the two lines `band` across the bend, the one on the panel's side first.
     fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), u: f64, out_dir: f64) -> Self {
-        let (lo, hi) = (band.0.min(band.1) - EDGE_TOL, band.0.max(band.1) + EDGE_TOL);
-        let mut found = Self { strip: false, by_rip: false };
+        let depth = (band.0 - band.1).abs();
+        // How far into the band a place across the bend lies, from the line away from the panel.
+        let inward = |v: f64| (v - band.1) * (band.0 - band.1).signum();
+        let within = |d: f64| (-EDGE_TOL..=depth + EDGE_TOL).contains(&d);
+        let past = |x: f64| (x - u) * out_dir > EDGE_TOL;
+        let mut ends = false;
+        // How far in the panel's own edges reach, and those a rip made.
+        let (mut own, mut rip) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (k, s) in region.outer.segs.iter().enumerate() {
             let s = place.seg(s);
             let ((ua, va), (ub, vb)) = (frame.coords(s.start()), frame.coords(s.end()));
-            let past = |x: f64| (x - u) * out_dir > EDGE_TOL;
-            let across = (va - vb).abs() > EDGE_TOL && va.max(vb) >= lo && va.min(vb) <= hi;
-            if !across || !(past(ua) || past(ub)) {
+            let (da, db) = (inward(va), inward(vb));
+            if !(past(ua) || past(ub)) || da.max(db) < -EDGE_TOL || da.min(db) > depth + EDGE_TOL {
                 continue;
             }
-            if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) {
-                found.by_rip = true;
-            } else if (lo..=hi).contains(&va) && (lo..=hi).contains(&vb) {
-                found.strip = true;
-            }
+            ends |= (da - db).abs() > EDGE_TOL && within(da) && within(db);
+            let reach = if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) { &mut rip } else { &mut own };
+            *reach = reach.max(da.max(db).min(depth));
         }
-        found
+        let by_rip = rip > own + EDGE_TOL;
+        Self { strip: ends && !by_rip, by_rip }
     }
 }
 
