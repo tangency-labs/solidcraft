@@ -711,8 +711,10 @@ fn run_meets_picked(b: &Brep, run: &[Foot], f: FaceId, picked: &[EdgeId]) -> Res
     Ok(false)
 }
 
-/// Whether every edge of `picked` on face `f` is straight: its middle on the chord between its
-/// ends, to 1e-9 of the chord.
+/// Whether every edge of `picked` on face `f` is straight: every control point of its curve
+/// over its interval on the chord between its ends, to 1e-9 of the chord. The curve lies in the
+/// hull of its control points, so none between them is further off; an edge that waves about
+/// its chord and crosses it in the middle is not straight.
 fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
     for &q in picked {
         if !edge::faces(b, q, None)?.contains(&f) {
@@ -720,12 +722,18 @@ fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> 
         }
         let a = edge_point(k, b, q, 0.0)?;
         let z = edge_point(k, b, q, 1.0)?;
-        let mid = edge_point(k, b, q, 0.5)?;
         let chord = (z - a).length();
         let Ok(d) = (z - a).unitize() else {
             return Ok(false);
         };
-        if ((mid - a) - d * (mid - a).dot(d)).length() > 1e-9 * chord.max(1.0) {
+        let Some(WallPiece::Nurbs { points, .. }) = nurbs_of(k, b, q, false)? else {
+            return Ok(false);
+        };
+        let on_chord = points.iter().all(|&[x, y, z, w]| {
+            let v = Point3::new(x, y, z) - a;
+            w > 0.0 && (v - d * v.dot(d)).length() <= 1e-9 * chord.max(1.0)
+        });
+        if !on_chord {
             return Ok(false);
         }
     }

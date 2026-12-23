@@ -7060,6 +7060,74 @@ fn two_window_rounds_across_a_thin_web_are_refused_not_built_in_part() {
     }
 }
 
+/// [`wall_with_window`] with straight sides, its outer face waving by about `wave` along y with
+/// a period of 30 (x = wave sin(pi y / 15)), so the middle of the window's top edge lies on the
+/// line between its ends.
+fn waving_wall_with_window(wave: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    // a cubic whose points stand at their own knots' averages: y runs evenly along it
+    let spans = 24_u32;
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=spans).map(|i| f64::from(i) / f64::from(spans)));
+    knots.extend([1.0; 3]);
+    let points: Vec<[f64; 4]> = (0..knots.len() - 4)
+        .map(|i| {
+            let y = -30.0 + 60.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+            let x = wave * det::sin(std::f64::consts::PI * y / 15.0);
+            [x, y, 0.0, 1.0]
+        })
+        .collect();
+    let ends = [points[0], points[points.len() - 1]].map(|[x, y, z, _]| [x, y, z]);
+    let far = [[WALL, 30.0, 0.0], [WALL, -30.0, 0.0]];
+    let line = |start, end| Curve::Line { start, end };
+    let outline = [
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        },
+        line(ends[1], far[0]),
+        line(far[0], far[1]),
+        line(far[1], ends[0]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&outline, up, 60.0, 0.0, DraftCorner::default(), true).unwrap();
+    let window = window_cutter(0.0, CORNER_CUT_AT, 0.0);
+    boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The outer top edge of a window in a face that waves is no straight edge, though its middle
+/// lies on the line between its ends: its round is refused, as without the build between square
+/// walls, and the part untouched. Taken for straight, the round stopped short of one of the
+/// window's sides (found in the review of solidcraft#34873). With no wave the same wall's round
+/// builds, cut off by the window's walls.
+#[test]
+fn a_round_along_a_waving_edge_is_not_built_as_a_straight_one() {
+    fixes();
+    let r = 2.8;
+    for wave in [0.0, 0.01, 0.05] {
+        let b = waving_wall_with_window(wave);
+        let before = b.volume(1e-10).unwrap();
+        let mids = [[0.0, 0.0, CEILING]];
+        let what = format!("wave {wave}");
+        let got = window_blends_removed(&b, &mids, Blend::Round, r, true, &what);
+        println!("{what}: {got:?}");
+        if wave > 0.0 {
+            assert!(got.is_err(), "{what}: {got:?}");
+            assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9, "{what}");
+            continue;
+        }
+        let expected = window_blend_cut_off_removed(0.0, CORNER_CUT_AT, r, |x: f64| {
+            r - (r * r - (r - x) * (r - x)).max(0.0).sqrt()
+        });
+        let removed = got.unwrap();
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{what}: {removed}, expected {expected}"
+        );
+    }
+}
+
 /// The window's whole rim, top, bottom and both sides, 2.8 on each edge. Chamfered in one
 /// feature it takes the ring's closed form: `120 d^2 / 2` over the four edges' 120 and
 /// `4 d^3 / 3` at the four corners, where the chamfers meet in a mitre. Rounded in one feature
