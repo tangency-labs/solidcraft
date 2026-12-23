@@ -617,6 +617,16 @@ pub(crate) fn toggle_mode_key(app: &mut SolveApp, ctx: &egui::Context, key: egui
     true
 }
 
+/// FreeCAD's right click with a modifier starts pointer navigation until the keys
+/// are released. A custom right-button mapping keeps its own clicks and drags.
+pub(crate) fn freecad_right_motion(app: &SolveApp, mods: egui::Modifiers) -> Option<NavMode> {
+    use crate::prefs::{FREECAD_NAV, NavButton, nav_choice, nav_mode};
+    if app.preferences.nav != FREECAD_NAV || mods.alt || nav_choice(&app.preferences, NavButton::Right).is_some() {
+        return None;
+    }
+    nav_mode(app, NavButton::Right, mods)
+}
+
 /// Modifier-only navigation never borrows pointer movement from another widget or gesture.
 /// Tool fields keep keyboard focus without blocking motion over the exposed viewport.
 pub(crate) fn modifier_motion(
@@ -627,8 +637,11 @@ pub(crate) fn modifier_motion(
     mods: egui::Modifiers,
     picking: bool,
 ) -> Option<(NavMode, egui::Vec2)> {
+    let right = freecad_right_motion(app, mods);
+    let start =
+        right.is_some() && app.viewport.nav_toggle.is_none() && !app.viewport.right_chord_press && ui.input(|i| i.pointer.secondary_clicked());
     let owns = inside
-        && ui.input(|i| i.focused && !i.pointer.any_down() && !i.pointer.any_released() && !i.pointer.any_pressed())
+        && ui.input(|i| i.focused && !i.pointer.any_down() && (start || (!i.pointer.any_released() && !i.pointer.any_pressed())))
         && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && !crate::dim_view::editing()
         && app.viewport.context_menu.is_none()
@@ -642,9 +655,13 @@ pub(crate) fn modifier_motion(
         // Pan, Orbit and Zoom Mode go on over the navigation bar, as its own tools' drags do.
         && (app.viewport.nav_toggle.is_some()
             || !hover.is_some_and(|p| app.viewport.layout.as_ref().is_some_and(|l| l.navigation.contains(p))));
-    let wanted = app.viewport.nav_toggle.or_else(|| crate::prefs::nav_preset(&app.preferences.nav).motion_mode(mods));
-    let next = wanted.zip(hover.filter(|p| owns && p.is_finite()));
     let previous = app.viewport.modifier_nav;
+    let wanted = app
+        .viewport
+        .nav_toggle
+        .or_else(|| crate::prefs::nav_preset(&app.preferences.nav).motion_mode(mods))
+        .or_else(|| right.filter(|mode| start || previous.is_some_and(|(m, _)| m == *mode)));
+    let next = wanted.zip(hover.filter(|p| owns && p.is_finite()));
     if previous.map(|(m, _)| m) != next.map(|(m, _)| m) {
         app.viewport.orbit_pivot = None;
         app.viewport.orbit_pivot_at = None;
@@ -1417,6 +1434,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 && (crate::prefs::nav_mode(app, *nav, mods).is_some() || app.viewport.button_nav.is_some_and(|held| held.button == *nav))
         })
         .map(|(_, nav)| nav);
+    // egui clears its shared press origin when middle goes up. Keep the captured right
+    // button, including when the hand switches buttons before moving the pointer at all.
+    let continue_right = !middle
+        && secondary_down
+        && !ui.input(|i| i.pointer.secondary_pressed())
+        && app.preferences.nav == crate::prefs::FREECAD_NAV
+        && app.viewport.button_nav.is_some_and(|held| held.continue_right);
+    let right_drag = right_drag || continue_right;
     let side_drag = right_drag || extra_drag.is_some();
     let delta = match travel {
         Some(travel) if side_drag && !app.viewport.right_drag && !middle && travel.is_finite() => travel,
@@ -1471,10 +1496,21 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     } else if chord.is_some() || tapped {
         app.viewport.chord_latched = true;
     }
-    let chord = chord.or(release.filter(|_| app.viewport.chord_latched));
+    // A FreeCAD side tap zooms. Letting go after actually dragging returns to pan.
+    if app.preferences.nav == crate::prefs::FREECAD_NAV
+        && chord.is_none()
+        && ui.input(|i| {
+            [egui::PointerButton::Primary, egui::PointerButton::Secondary]
+                .into_iter()
+                .any(|b| i.pointer.button_released(b) && !i.pointer.button_clicked(b))
+        })
+    {
+        app.viewport.chord_latched = false;
+    }
+    let chord = chord.or(release.filter(|_| app.viewport.chord_latched)).or(continue_right.then_some(NavMode::Orbit));
     let captured =
         button.is_some_and(|button| app.viewport.orbit_from.is_some() || app.viewport.button_nav.is_some_and(|held| held.button == button));
-    let dragging = captured || (press_in_view && (resp.dragged() || (inside && (button.is_some() || (space_pan && primary_down)))));
+    let dragging = continue_right || captured || (press_in_view && (resp.dragged() || (inside && (button.is_some() || (space_pan && primary_down)))));
     // A middle or right drag keeps the mode it started with until its button is released, as a
     // left one does (`primary_nav`): letting go of Shift partway through a Shift+middle orbit
     // doesn't turn the rest into a pan (#9557). If the press began while the window was unfocused,
@@ -1495,8 +1531,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 app.viewport.orbit_from = None;
                 app.viewport.orbit_free = None;
             }
+            let continue_right =
+                continue_right || (app.preferences.nav == crate::prefs::FREECAD_NAV && middle && secondary_down && chord == Some(NavMode::Orbit));
             app.viewport.button_nav =
-                Some(crate::viewport::ButtonNav { button: b, mode, focused: previous.is_some_and(|held| held.focused) || focused });
+                Some(crate::viewport::ButtonNav { button: b, mode, focused: previous.is_some_and(|held| held.focused) || focused, continue_right });
             chord.or(mode)
         }
         Some(_) => None,
@@ -6372,6 +6410,108 @@ mod tests {
         press(&mut h, Secondary, true);
         press(&mut h, Secondary, false);
         assert!(h.app.viewport.context_menu.is_some(), "a plain right click opens the menu");
+    }
+
+    #[test]
+    fn freecad_middle_click_centres_and_a_side_tap_zooms_without_selecting() {
+        use crate::prefs::{choose_nav_preset, nav_preset};
+        use egui::{
+            Event::*,
+            Modifiers,
+            PointerButton::{Middle, Primary, Secondary},
+            vec2,
+        };
+        for side in [Primary, Secondary] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            choose_nav_preset(&mut h.app.preferences, nav_preset("freecad"));
+            h.app.run("solid.box", serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
+            h.settle();
+            let at = h.app.viewport.rect.unwrap().center() + vec2(30.0, 0.0);
+            let button = |button, pressed| PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![PointerMoved(at)]);
+            let before = h.app.cam;
+            h.frame_with(vec![button(Middle, true)]);
+            h.frame_with(vec![button(Middle, false)]);
+            assert_ne!(h.app.cam.target, before.target);
+            assert_eq!(h.app.viewport.centred_pivot, Some(h.app.cam.target));
+            h.frames(40);
+            h.frame_with(vec![button(Middle, true)]);
+            h.frame_with(vec![button(side, true)]);
+            h.frame_with(vec![button(side, false)]);
+            h.frame_with(vec![PointerMoved(at - vec2(0.0, 40.0))]);
+            assert!(h.app.cam.distance < before.distance, "{side:?} tap zooms in");
+            assert_eq!(h.app.cam.back(), before.back());
+            assert!(h.app.session.selection.is_empty());
+            assert!(h.app.viewport.context_menu.is_none());
+            h.frame_with(vec![PointerMoved(at + vec2(0.0, 40.0))]);
+            assert!(h.app.cam.distance > before.distance, "dragging down zooms out");
+        }
+    }
+
+    #[test]
+    fn freecad_releasing_middle_first_continues_the_right_orbit_releasing_right_first_pans() {
+        use egui::{
+            Event::*,
+            Modifiers,
+            PointerButton::{Middle, Secondary},
+            vec2,
+        };
+        for middle_first in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("freecad"));
+            h.frames(3);
+            let at = h.app.viewport.rect.unwrap().center();
+            let button = |pos, button, pressed| PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![PointerMoved(at)]);
+            h.frame_with(vec![button(at, Middle, true)]);
+            h.frame_with(vec![button(at, Secondary, true)]);
+            let start = h.app.cam;
+            let turn = at + vec2(30.0, 0.0);
+            h.frame_with(vec![PointerMoved(turn)]);
+            let turned = h.app.cam;
+            assert_ne!(turned.back(), start.back());
+            h.frame_with(vec![button(turn, if middle_first { Middle } else { Secondary }, false)]);
+            let end = turn + vec2(40.0, 20.0);
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_eq!(h.app.cam.distance, turned.distance);
+            assert_eq!(h.app.cam.back() != turned.back(), middle_first);
+            if !middle_first {
+                assert_ne!(h.app.cam.target, turned.target);
+            }
+            h.frame_with(vec![button(end, if middle_first { Secondary } else { Middle }, false)]);
+            assert!(h.app.viewport.context_menu.is_none());
+            assert!(h.app.viewport.button_nav.is_none());
+        }
+    }
+
+    #[test]
+    fn freecad_modified_right_click_moves_only_until_the_keys_are_released() {
+        use crate::viewport::NavMode::{Orbit, Pan, Zoom};
+        use egui::{Event::*, Modifiers, PointerButton::Secondary, vec2};
+        for (mods, mode) in [(Modifiers::CTRL, Pan), (Modifiers::SHIFT, Orbit), (Modifiers::CTRL | Modifiers::SHIFT, Zoom)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("freecad"));
+            h.frames(3);
+            let at = h.app.viewport.rect.unwrap().center();
+            let click = |pressed| PointerButton { pos: at, button: Secondary, pressed, modifiers: mods };
+            h.frame_with_modifiers(vec![PointerMoved(at)], mods);
+            h.frame_with_modifiers(vec![click(true)], mods);
+            h.frame_with_modifiers(vec![click(false)], mods);
+            assert!(h.app.viewport.context_menu.is_none());
+            let before = h.app.cam;
+            h.frame_with_modifiers(vec![PointerMoved(at + vec2(30.0, -20.0))], mods);
+            let moved = h.app.cam;
+            assert_eq!(moved.back() != before.back(), mode == Orbit);
+            assert_eq!(moved.distance < before.distance, mode == Zoom);
+            if mode == Pan {
+                assert_ne!(moved.target, before.target);
+            }
+            h.frame_with_modifiers(vec![PointerMoved(at)], Modifiers::NONE);
+            assert_eq!(h.app.cam, moved);
+        }
     }
 
     /// CATIA (#14589): each view keeps its own middle-click centre, unless the views' orientations
