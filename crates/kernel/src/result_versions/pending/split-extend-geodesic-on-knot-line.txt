@@ -1,1 +1,1 @@
-split: a sheet trimmed within its surface that Surface Trim or Mutual Trim extends to its tool is carried on along geodesics that start on a knot line of its surface, where a rounding made it refuse or left a corner off (#37096)
+split: a sheet trimmed within its surface that Surface Trim, Mutual Trim, Surface Fillet or Surface Chamfer extends to its tool is carried on along geodesics that start on a knot line of its surface, where a rounding made it refuse or left a corner off (#37096)

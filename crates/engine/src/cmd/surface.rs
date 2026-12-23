@@ -7491,18 +7491,84 @@ mod tests {
     /// 1e-8. The middle extension by 6.5 mm is 937.2584522495124.
     #[test]
     fn a_loft_s_side_is_extended_all_along_at_every_distance() {
-        for (d, want) in [(5.2, Some(911.1269041176)), (6.1, None), (6.4, Some(935.1480520594)), (6.5, Some(937.1502112416)), (6.6, None)] {
+        for (d, want) in [(5.2, 911.1269041176), (6.1, 929.141956924), (6.4, 935.1480520594), (6.5, 937.1502112416), (6.6, 939.152435615)] {
             let mut s = bowed_loft();
             let reply = run(&mut s, "surface.extend", json!({"body": "SheetA", "edges": [[0, 0, 10]], "mode": "natural", "distance": d}));
             assert!(reply["warning"].is_null(), "{d} mm: {reply}");
-            if let Some(want) = want {
-                assert!((area(&s, "SheetA") - want).abs() < 1e-6, "{d} mm: {}", area(&s, "SheetA"));
-            }
+            assert!((area(&s, "SheetA") - want).abs() < 1e-6, "{d} mm: {}", area(&s, "SheetA"));
         }
         let mut s = bowed_loft();
         let reply = run(&mut s, "surface.extend", json!({"body": "SheetA", "edges": [[20, 3, 0], [0, 0, 10]], "mode": "natural", "distance": 6.5}));
         assert!(reply["warning"].is_null(), "two sides: {reply}");
         assert!((area(&s, "SheetA") - 1243.6864033).abs() < 1e-5, "two sides: {}", area(&s, "SheetA"));
+    }
+
+    /// #37096: two opposite sides of a finer loft (nine points a section, planes z = 3, 11.5 and
+    /// 20) together. By 11 mm 0.69.2 left a stray edge 0.0016 mm long at one corner, unsaid: the
+    /// geodesic that carries a side on ended that far off. By 10.25 it met one side at its middle
+    /// only and by 10.75 it refused. Each side adds its moved edge's two ends: 8 edges, not 9. The
+    /// area is the polynomial through 0.69.2's own at the eight distances from 9.5 to 12.25 where
+    /// it left 8 edges; without either end one it gives the same to 1e-7.
+    #[test]
+    fn a_loft_s_two_sides_extended_leave_no_stray_edge() {
+        let mut s = Session::default();
+        let rise = [0.0, 0.4375, 0.75, 0.9375, 1.0, 0.9375, 0.75, 0.4375, 0.0];
+        for (i, h) in [3.0, 2.0, 1.0].into_iter().enumerate() {
+            let name = format!("S{}", i + 1);
+            let plane = json!({"origin": [3.0, 0.0, 3.0 + 8.5 * i as f64], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"name": name, "plane": plane}));
+            let points: Vec<[f64; 2]> = rise.iter().enumerate().map(|(k, r)| [4.625 * k as f64, h * r]).collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (1..=3).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "SheetA"}));
+        for (d, want) in [(10.25, None), (10.75, None), (11.0, Some(1011.37589))] {
+            let reply =
+                run(&mut s, "surface.extend", json!({"body": "SheetA", "edges": [[3, 0, 11.5], [40, 0, 11.5]], "mode": "natural", "distance": d}));
+            assert!(reply["warning"].is_null(), "{d} mm: {reply}");
+            assert_eq!(s.world_state().unwrap().body("SheetA").unwrap().body.edge_count(), 8, "{d} mm");
+            if let Some(want) = want {
+                assert!((area(&s, "SheetA") - want).abs() < 1e-5, "{d} mm: {}", area(&s, "SheetA"));
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// Two edges of [`fit_point_loft`] picked together, the far one (y = 120) and one beside it
+    /// (x = 100) or opposite it (y = 0). Met all along, the far one leaves a face trimmed within
+    /// its surface, whose side is then refused. 0.69.2 built these only because the far one fell
+    /// back to its middle, a rounding off the seam (#37096), and refused the distances where it did
+    /// not (Curvature by 12). They still build, that edge at its middle and said so; for Tangent by
+    /// 5 and 12 mm it is 0.69.2's own sheet. Tangent stays flat, also past opposite edges, where
+    /// flat strips off both are not one chain and the surface's own bend was the only other way.
+    #[test]
+    fn two_edges_of_a_loft_extend_together_where_one_met_all_along_would_stop_the_other() {
+        let (far, side, near) = ([30.0, 120.0, 10.0], [100.0, 60.0, 0.5], [30.0, 0.0, 0.0]);
+        for (mode, d, other, want) in [
+            ("tangent", 5, side, Some(14070.034978)),
+            ("tangent", 12, side, Some(16112.774853)),
+            ("tangent", 12, near, None),
+            ("curvature", 12, side, None),
+            ("curvature", 16, side, None),
+            ("curvature", 20, side, None),
+            ("natural", 5, side, None),
+        ] {
+            let mut s = fit_point_loft();
+            let old = area(&s, "Sheet");
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [far, other], "mode": mode, "distance": d}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            let what = format!("{mode} {d} {other:?}");
+            assert!(said.contains("the edge at [30, 120, 10] is extended") && said.contains("at its middle only"), "{what}: {reply}");
+            assert!(!said.contains("does not settle"), "{what}: {said}");
+            assert!(!said.contains("follows the surface and bends"), "{what}: {said}");
+            let got = area(&s, "Sheet");
+            match want {
+                Some(want) => assert!((got - want).abs() < 1e-3, "{what}: {got}"),
+                // both grown: the far one, 100 long, alone adds about 100 d, the two 200 d or more
+                None => assert!(got > old + 190.0 * f64::from(d), "{what}: {got} from {old}"),
+            }
+        }
     }
 
     /// `extend-loft-side-knot-line-0.69.2.sc` was saved by the SolidCraft 0.69.2 release CLI from

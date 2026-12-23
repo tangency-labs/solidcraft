@@ -264,8 +264,9 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     // flat run-off itself: one face, as natural grows it. Where it bends across them, the flat
     // run-off is built from the edges themselves, the law strip at 0° (tangent to the surface,
     // square to the edge), sewn on. Where no such strip can be built (strips off a corner whose
-    // far edges don't meet), the trim is grown along the surface, as it was before tangent ran
-    // off flat, so a design that built then still builds; the note says it bends.
+    // far edges don't meet), nor flat past some of several edges at their middle, the trim is
+    // grown along the surface, as it was before tangent ran off flat, so a design that built then
+    // still builds; the note says it bends.
     match out {
         Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
             let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
@@ -293,6 +294,23 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                 _ => Err(KernelError::Invalid(m.clone())),
             };
             strip.or_else(|_| {
+                // Still flat with some of the edges met at their middle: tangent, as asked. A
+                // failure of that too is not said: the extension along the surface says its own.
+                if let (ExtendLimit::Distance(d), 1, true) = (opts.limit, body.face_count(), at.len() > 1) {
+                    let flat = one_face_some_at_middle(body, at, d, opts.mode).map_err(KernelError::from).and_then(|(out, said)| {
+                        let unchecked = runs_back_through_nothing(body, &out, &picked, opts.mode)?;
+                        Ok((out, unchecked, said))
+                    });
+                    match flat {
+                        Ok((out, unchecked, said)) => {
+                            notes.extend(unchecked);
+                            notes.extend(said);
+                            return Ok(alone(out));
+                        }
+                        Err(e) if halts(&e) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
                 let out = grown(notes)?;
                 notes.push(ExtendNote::TangentFollowsSurface);
                 Ok(out)
@@ -408,7 +426,8 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// run past that face's edge before it is trimmed, and is refused as not supported yet.
 ///
 /// A single face extended by its own distance (`exact`) meets it all along the side
-/// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]); one built long to be
+/// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]), also where only another
+/// edge picked with it stands in the way ([`one_face_some_at_middle`]); one built long to be
 /// trimmed back, and each of several faces, meets its length at the middle of its side
 /// ([`Measure::AtMiddle`]), with no note.
 ///
@@ -429,7 +448,16 @@ fn continued(
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
-        let (out, notes) = one_face(body, at, distance, mode, measure)?;
+        let made = match one_face(body, at, distance, mode, measure) {
+            // several edges asked all along: what builds with one of them met at its middle builds
+            // (a flat run-off refused is the caller's first: strips off the edges, then this)
+            Err(r) if exact && at.len() > 1 && !r.halts() && !flat_run_off_refused(&r) => match one_face_some_at_middle(body, at, distance, mode) {
+                Err(again) if !again.halts() => Err(r),
+                made => made,
+            },
+            made => made,
+        };
+        let (out, notes) = made?;
         return Ok((out, vec![0], BTreeSet::new(), notes));
     }
     let r = body.record();
@@ -1460,31 +1488,95 @@ fn edge_middle(r: &brep::Brep, e: usize) -> Result<Vec3> {
 /// the edge runs along, for a face that is that whole box). With a note for each edge whose
 /// distance, asked all along it, is met at the middle only.
 fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: Measure) -> Attempted<(Body, Vec<ExtendNote>)> {
+    one_face_measured(body, at, distance, mode, measure, None).map_err(|(_, r)| r)
+}
+
+/// [`one_face`] all along the edges, where an edge met all along would leave no way to extend one
+/// picked after it: the face it leaves is trimmed within its surface, and the next edge's own
+/// extension of a trimmed face is refused where that of a whole one builds. The edges before a
+/// refused one are met at their middle then, each with a note where that is not all along it, and
+/// the refused one as before. Refused as the first refusal says where that does not build either.
+fn one_face_some_at_middle(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Attempted<(Body, Vec<ExtendNote>)> {
+    // how many of the edges are met at their middle, and the refusal that made them
+    let mut middle: Option<(usize, String)> = None;
+    let mut first: Option<Refusal> = None;
+    loop {
+        let (i, refused) = match one_face_measured(body, at, distance, mode, Measure::AllAlong, middle.as_ref()) {
+            Ok(made) => return Ok(made),
+            Err(e) => e,
+        };
+        // each round meets more of the edges at their middle than the last: at most one for each
+        if refused.halts() || i <= middle.as_ref().map_or(0, |(n, _)| *n) {
+            return Err(if refused.halts() { refused } else { first.unwrap_or(refused) });
+        }
+        let because = match refused.clone().error() {
+            KernelError::Invalid(m) => m,
+            e => e.to_string(),
+        };
+        middle = Some((i, format!("met all along, it leaves no way to extend an edge picked after it: {because}")));
+        first = first.or(Some(refused));
+    }
+}
+
+/// Whether `r` refuses the flat run-off of an edge trimmed within a curved surface, which is built
+/// from the edges themselves instead.
+fn flat_run_off_refused(r: &Refusal) -> bool {
+    matches!(r, Refusal::Other(KernelError::Invalid(m)) if m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE))
+}
+
+/// [`one_face`], the first `middle` edges met at their middle where that is another extension
+/// than all along them, each then noted with the reason given. A refusal comes with the place in
+/// `at` of the edge refused (0 for one of the body itself).
+fn one_face_measured(
+    body: &Body,
+    at: &[Vec3],
+    distance: f64,
+    mode: ExtendMode,
+    measure: Measure,
+    middle: Option<&(usize, String)>,
+) -> std::result::Result<(Body, Vec<ExtendNote>), (usize, Refusal)> {
+    let whole = |e: KernelError| (0, Refusal::from(e));
     let how = match mode {
         ExtendMode::Natural => Continuation::Natural,
         // Tangent goes on flat, straight along the surface's tangent across the edge: the
         // mirrored run-off (SMLib's Tangent) bends back the way the surface came.
         ExtendMode::Tangent => Continuation::Ruled,
         ExtendMode::Curvature => Continuation::Curvature,
-        ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation").into()),
+        ExtendMode::Law => return Err(whole(failed("extend", "a law extension is built from its edges, not by SMLib's continuation"))),
     };
     let reach = body.size() * 0.05 + 1e-6;
-    let (sb, ob) = smlib_operand_ordered(body)?;
-    let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
+    let (sb, ob) = smlib_operand_ordered(body).map_err(whole)?;
+    let mut sheet = sb.tagged(0).map_err(|e| whole(failed("tag", e)))?;
     let mut notes = Vec::new();
-    for p in at {
-        let (next, note) = sheet.extend_sheet_measured([p.x, p.y, p.z], reach, distance, how, measure).map_err(|e| match e {
-            // too far for the surface: the kernel's reason and the longest that works, kept
-            // whole for a search for a length, worded where it is said ([`Refusal::error`])
-            solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
-            e => Refusal::Other(one_face_error(e, *p, distance)),
-        })?;
+    for (i, p) in at.iter().enumerate() {
+        let extended = |measure| {
+            sheet.extend_sheet_measured([p.x, p.y, p.z], reach, distance, how, measure).map_err(|e| {
+                let refused = match e {
+                    // too far for the surface: the kernel's reason and the longest that works, kept
+                    // whole for a search for a length, worded where it is said ([`Refusal::error`])
+                    solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
+                    e => Refusal::Other(one_face_error(e, *p, distance)),
+                };
+                (i, refused)
+            })
+        };
+        let (mut next, note) = extended(measure)?;
+        let mut note = note.and_then(|n| said(n, *p));
+        if let (Some((_, why)), None) = (middle.filter(|(n, _)| i < *n), &note) {
+            let (at_middle, _) = extended(Measure::AtMiddle)?;
+            let record = |b: &solidcraft_smlib::Brep| b.to_native_ordered().map(|(r, _)| r).map_err(|e| whole(failed("extend", e)));
+            // the same where one step of the surface is one distance all along the edge
+            if record(&at_middle)? != record(&next)? {
+                next = at_middle;
+                note = Some(ExtendNote::MiddleOnly { at: *p, uniform_up_to: None, why: why.clone() });
+            }
+        }
         sheet = next;
-        notes.extend(note.and_then(|n| said(n, *p)));
+        notes.extend(note);
     }
-    let (out, order) = body_from_smlib_ordered(&sheet)?;
+    let (out, order) = body_from_smlib_ordered(&sheet).map_err(whole)?;
     let history = match (ob, order) {
-        (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
+        (Some(ob), Some(or)) => sheet.history().map_err(|e| whole(failed("history", e)))?.history(&[ob], &or).ok().map(|mut h| {
             // The extended face is the face it was, bounded differently.
             for f in &mut h.faces {
                 if f.origins.contains(&FaceOrigin::Face { operand: 0, face: 0 }) {

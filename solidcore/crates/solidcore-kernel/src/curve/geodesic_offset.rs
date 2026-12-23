@@ -635,9 +635,11 @@ struct Line {
 /// the state's own (du/ds, dv/ds), is kept between the longest length found short of the line and
 /// the shortest found past it, and halves between them where it would leave them (a geodesic
 /// running along the line, whose rate across it is a rounding off zero and can point either way)
-/// or has not landed in [`NEWTON_CUTS`]. `None` where the step does not meet the line by `far`:
-/// it was looked for past the step's own end (`beyond`), where only the step's straight way says
-/// it goes, and turns back before it.
+/// or has not landed in [`NEWTON_CUTS`]. `None` where a length tried runs out of the box, or
+/// where the step does not meet the line by `far`: it was looked for past the step's own end
+/// (`beyond`), where only the step's straight way says it goes, and turns back before it. The
+/// step is then taken whole; one that crossed the line uncut differs from the finer steps, and
+/// the doubling goes on.
 fn meets(
     step: impl Fn(f64) -> Result<Option<[f64; 4]>>,
     line: Line,

@@ -231,8 +231,9 @@ pub enum ExtendNote {
     /// The distance is met at the middle of the side the edge runs along only, not all along the
     /// edge: the face is its surface's whole box, its rows across that side are not one row
     /// moved, and the edge's offset across the surface could not be built at that distance (it
-    /// folds over itself, leaves the surface, or the surface cannot be continued under it), so the
-    /// surface grew past the side by one step, as before.
+    /// folds over itself, leaves the surface, or the surface cannot be continued under it), or would
+    /// leave no way to extend an edge picked after it, so the surface grew past the side by one
+    /// step, as before.
     MiddleOnly {
         /// The picked point of the edge.
         at: Vec3,

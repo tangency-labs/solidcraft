@@ -650,7 +650,7 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     let old = along_edge(&sheet, edge, 4000);
     let far_of = |out: &Body| along_edges_where(out, |p| p[1] > 121.0, 40);
     for d in [10.0, 20.0] {
-        for how in HOWS {
+        for how in HOWS.into_iter().chain([Continuation::Ruled]) {
             let (out, note) =
                 extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
@@ -751,7 +751,7 @@ fn a_fit_point_loft_is_extended_the_distance_across_its_knot_lines() {
     let old = along_edge(&sheet, edge, 4000);
     let far_of = |out: &Body| along_edges_where(out, |p| p[1] > 121.0, 40);
     for d in [10.0, 20.0] {
-        for how in HOWS {
+        for how in HOWS.into_iter().chain([Continuation::Ruled]) {
             let (out, note) =
                 extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
