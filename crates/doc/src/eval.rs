@@ -304,14 +304,53 @@ mod plane_surely_new_tests {
         let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let cut = kernel::boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
-        assert!(a_plane_surely_new(&block, &cut), "the pocket's walls are new planes");
+        assert!(a_plane_surely_new(&block, &cut, &[]), "the pocket's walls are new planes");
         assert!(!cut.has_cached_exact_bounds(), "the proof measured the cut body's exact box");
-        assert!(new_surface_faces(&block, &cut).into_iter().any(|f| f));
+        assert!(new_surface_faces(&block, &cut, &[]).into_iter().any(|f| f));
         let split = kernel::boolean(&block, &touching, BoolOp::Cut).unwrap().unwrap_or_else(|| block.clone());
-        assert!(!a_plane_surely_new(&block, &split));
-        assert!(!new_surface_faces(&block, &split).into_iter().any(|f| f));
-        assert!(!a_plane_surely_new(&block, &block));
-        assert!(!has_a_new_surface(&block, &block));
+        assert!(!a_plane_surely_new(&block, &split, &[]));
+        assert!(!new_surface_faces(&block, &split, &[]).into_iter().any(|f| f));
+        assert!(!a_plane_surely_new(&block, &block, &[]));
+        assert!(!has_a_new_surface(&block, &block, &[]));
+    }
+
+    /// Hints only order the comparisons ([`has_a_new_surface`]): with no hints, with each
+    /// face's own face, with every face pointed at face 0, or at faces past the end, the answers
+    /// are the same, for cuts that leave new planes, a new cylinder, or nothing new.
+    #[test]
+    fn hints_do_not_change_which_faces_are_new() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let hole = |at: f64| kernel::cylinder(Vec3::new(at, 15.0, -1.0), Vec3::Z, 3.0, 22.0).unwrap();
+        let cut = |a: &Body, b: &Body| kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap_or_else(|| a.clone());
+        let one_hole = cut(&block, &hole(10.0));
+        let pairs = [
+            (block.clone(), cut(&block, &pocket)),
+            (block.clone(), cut(&block, &touching)),
+            (block.clone(), one_hole.clone()),
+            (one_hole.clone(), cut(&one_hole, &hole(28.0))),
+            (one_hole.clone(), one_hole.clone()),
+        ];
+        for (old, new) in &pairs {
+            let n = new.face_count();
+            let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
+            let region = old.exact_bounds().unwrap().union(&new.exact_bounds().unwrap());
+            let own: Vec<Option<usize>> = (0..n)
+                .map(|fi| {
+                    let s = kernel::face_surface(new, fi)?;
+                    (0..old.face_count()).find(|&o| kernel::face_surface(old, o).is_some_and(|o| kernel::same_surface(&o, &s, tol, &region)))
+                })
+                .collect();
+            assert!(own.iter().any(Option::is_some));
+            let want = (a_plane_surely_new(old, new, &[]), new_surface_faces(old, new, &[]), has_a_new_surface(old, new, &[]));
+            for hints in [own, vec![Some(0); n], vec![Some(old.face_count() + 5); n], vec![None; n]] {
+                let got = (a_plane_surely_new(old, new, &hints), new_surface_faces(old, new, &hints), has_a_new_surface(old, new, &hints));
+                assert_eq!(got, want, "{hints:?}");
+            }
+        }
+        assert!(has_a_new_surface(&block, &pairs[0].1, &[]) && has_a_new_surface(&one_hole, &pairs[3].1, &[]));
+        assert!(!has_a_new_surface(&block, &pairs[1].1, &[]) && !has_a_new_surface(&one_hole, &one_hole, &[]));
     }
 }
 
@@ -4725,6 +4764,16 @@ impl FeatureResult {
         self.hole_start_distance().map(|d| format!("Start moved {} mm to the first face along the axis.", show_mm(d)))
     }
 
+    /// [`FeatureResult::hole_start_note`] with the distance in `doc`'s own length unit: `1 in` in an inch design. A
+    /// millimetre design reads exactly as that note does.
+    pub fn hole_start_note_in(&self, doc: &Document) -> Option<String> {
+        let d = self.hole_start_distance()?;
+        match doc.design_length(d) {
+            (unit, shown) if unit != "mm" => Some(format!("Start moved {shown} to the first face along the axis.")),
+            _ => self.hole_start_note(),
+        }
+    }
+
     /// Informational message for a cut that split a body: each piece with its volume.
     pub fn cut_split_note(&self) -> Option<String> {
         if self.skipped || self.error.is_some() {
@@ -4744,9 +4793,9 @@ impl FeatureResult {
         Some(format!("{cells} cells: cutting more than {} takes a while", cell_grid::SLOW_CUT_CELLS))
     }
 
-    /// Everything the feature's timeline row says that is not a warning.
-    pub fn info_note(&self) -> Option<String> {
-        [self.hole_start_note(), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
+    /// Everything the feature's timeline row says that is not a warning, with lengths in `doc`'s own unit.
+    pub fn info_note(&self, doc: &Document) -> Option<String> {
+        [self.hole_start_note_in(doc), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
     }
 
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
@@ -5140,6 +5189,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // without slicing a loose piece off a mitred corner (#34871) rebuild once, so a design
         // that comes out differently says so.
         "sheet-mitred-flange-overhang-34871".hash(&mut h);
+        // So do the features after them saved by 0.70.0, where a cut beside a bend's end lost the
+        // strip it left there (#37295).
+        "sheet-cut-beside-bend-end-37295".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
@@ -6465,7 +6517,12 @@ fn chain_fingerprint(
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+    let fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
+    // A thread with chamfered ends cut by their cone (`cone_tip`) no longer leaves a ring ledge
+    // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
+    // without chamfered ends or without `cone_tip` keeps the key it had.
+    if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp }
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -6473,6 +6530,20 @@ fn chain_fingerprint(
 pub fn exact_face_lookup_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "exact-face-lookup-33041".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Thread whose chamfered ends are cut by their cone: the only threads the
+/// countersink rule of #33713 reaches.
+fn thread_has_cone_tips(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Thread { cone_tip: true, tip, .. } if *tip != crate::thread_forms::ThreadTip::None)
+}
+
+/// The salt a Thread with `cone_tip` and chamfered ends adds to its fingerprint (a saved model's
+/// old fingerprint is the new one XOR this; a test in this crate reads it).
+fn thread_cone_tip_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "thread-cone-tip-countersink-33713".hash(&mut h);
     h.finish()
 }
 
@@ -10214,7 +10285,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceLoft { sections, rails, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, centerline, .. } => {
             for sec in sections {
                 match &sec.body {
                     // A section's edges are taken where the body is shown from the loft's part,
@@ -10223,7 +10294,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
-            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+            for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
@@ -15643,12 +15714,18 @@ pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String
     if have <= had { Vec::new() } else { grown }
 }
 
-/// Selected profiles form one machining tool, including disconnected tool material: their
-/// union in one kernel call.
-fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+/// Bound the work before any cuts or union of a group of tools.
+fn check_tool_budget(tools: &[Traced]) -> Result<()> {
     if tools.len() > 1000 || tools.iter().fold(0usize, |n, t| n.saturating_add(t.body.face_count())) > 16_384 {
         return Err(DocError::Invalid("intersection tools exceed the bounded geometry budget".into()));
     }
+    Ok(())
+}
+
+/// Selected profiles form one machining tool, including disconnected tool material: their
+/// union in one kernel call.
+fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+    check_tool_budget(&tools)?;
     if tools.len() < 2 {
         return Ok(tools);
     }
@@ -15709,14 +15786,15 @@ fn apply_beside_sheet_cut(
     let effective = if targets.is_empty() { &f.participants } else { targets };
     let all = effective.len() == 1 && effective.first().is_some_and(|t| t == "*");
     // Some sheet solids have already been cut, possibly by another pattern group. Preserve
-    // automatic surfaces before passing the rest as names, which would otherwise refuse them.
-    let skip_surfaces = op == Operation::Cut && (all || effective.is_empty());
+    // automatic surfaces and meshes (#33717) before passing the rest as names, which would
+    // otherwise refuse them.
+    let automatic = op == Operation::Cut && (all || effective.is_empty());
     let rest: Vec<String> = st
         .bodies
         .iter()
         .filter(|b| {
             !handled.contains(&b.name)
-                && (!skip_surfaces || !b.is_surface())
+                && !(automatic && (b.is_surface() || b.body.is_mesh()))
                 && (if all {
                     !b.envelope
                 } else if effective.is_empty() {
@@ -15731,6 +15809,31 @@ fn apply_beside_sheet_cut(
         return Ok(());
     }
     apply_traced(doc, st, f, tools, op, &rest)
+}
+
+/// Why a cut that names no body may have removed nothing: a mesh body it would take were it a
+/// solid, whose box its tools come into, and which such a cut leaves alone (#615). Only the boxes
+/// are compared, so it says the cut comes near the mesh, not that it meets it. `None` when it
+/// comes near none, or names its bodies.
+fn mesh_left_alone(state: &ModelState, f: &Feature, targets: &[String], tools: &[Traced]) -> Option<String> {
+    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    let every = match targets {
+        [] => false,
+        [all] if all == "*" => true,
+        _ => return None,
+    };
+    let taken = |b: &ModelBody| if every { !b.envelope } else { b.in_default_scope(f) };
+    let mesh = state.bodies.iter().filter(|b| b.body.is_mesh() && taken(b)).find(|b| {
+        let (bounds, frame) = (b.body.outline_bounds(), tool_frame(&b.name));
+        tools.iter().any(|t| tool_in(t, frame).is_ok_and(|t| t.body.outline_bounds().meets(&bounds)))
+    })?;
+    Some(format!("it comes near a mesh, which it leaves alone: {}", mesh_refusal(&mesh.name, Operation::Cut)))
+}
+
+/// What a cut or intersect says of the mesh body `name`, with the way to make it a solid.
+fn mesh_refusal(name: &str, op: Operation) -> String {
+    let verb = if op == Operation::Cut { "a cut" } else { "an intersect" };
+    format!("{name} is a mesh body, and {verb} needs a solid: use Convert Mesh to make it a solid first")
 }
 
 fn apply_op(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Body>, op: Operation, targets: &[String]) -> Result<()> {
@@ -16555,8 +16658,7 @@ fn apply_traced_with(
         if op == Operation::Cut && !named && target_idx.iter().any(solid) {
             target_idx.retain(|i| !mesh(i));
         } else if let Some(b) = target_idx.iter().copied().find(|i| mesh(i)).and_then(|i| state.bodies.get(i)) {
-            let verb = if op == Operation::Cut { "a cut" } else { "an intersect" };
-            return Err(DocError::Invalid(format!("{} is a mesh body, and {verb} needs a solid: use Convert Mesh to make it a solid first", b.name)));
+            return Err(DocError::Invalid(mesh_refusal(&b.name, op)));
         }
     }
     // A surface body is no solid to cut or intersect, including automatic targets (#17587).
@@ -17599,6 +17701,45 @@ fn nearest_surface(st: &ModelState, tied: &[usize], p: Vec3, box_gap: f64) -> Op
 /// How far from a face of `b` a Shell pick may lie and still pick that face, by exact distance.
 fn shell_pick_reach(b: &ModelBody) -> f64 {
     b.body.size() * 1e-3 + 1e-6
+}
+
+/// Refuses a Shell pick that is on no face of `b` before anything is built (#14741): the mouth an
+/// earlier shell opened has no face left to open. Both moved every wall first, so such a pick was
+/// refused for how the walls met. The reach is the kernel's own for picked faces, twice Shell's.
+fn shell_picks_have_faces(b: &ModelBody, picks: &[Vec3]) -> Result<()> {
+    // A mesh body has no faces: the shell's own refusal says so.
+    if b.body.is_mesh() {
+        return Ok(());
+    }
+    let reach = 2.0 * shell_pick_reach(b);
+    for &p in picks {
+        if b.body.face_within(p, reach)?.is_none() {
+            return Err(DocError::Invalid(format!(
+                "no face at {p} to open: an earlier shell or cut may have removed it; pick a face the body still has, or shell before that feature"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a Both shell whose inside half, a wall of `half`, does not fit in `b`. Moving the
+/// faces in gives `error`, which knows no wall; an Inside shell of that half is refused for the
+/// same reason and names the limit, so its words are the ones said (#14741). Where Inside builds
+/// that wall, or fails without a reason in the walls, `error` stays. The failure's code is kept.
+/// At exactly half the width between two faces those words also offer a slightly thicker wall.
+/// Inside builds it, Both did not on any shape tried, so the refusal says to go thinner.
+fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::KernelError) -> kernel::KernelError {
+    let code = kernel::failure::code_for(&error);
+    let why = match kernel::shell(&b.body, open, half) {
+        Err(kernel::KernelError::Invalid(why)) => why,
+        Err(fold @ kernel::KernelError::WallFolds { .. }) => fold.to_string(),
+        _ => return kernel::failure::with_code(error, code),
+    };
+    let said = format!(
+        "direction Both puts half the thickness inside the body, and an inside shell of that half is refused: {why} \
+         (a wall named here is an inside wall: for Both, enter twice as much, and go thinner, not thicker)"
+    );
+    kernel::failure::with_code(kernel::KernelError::Invalid(said), code)
 }
 
 /// Shell's refusal when its picks lie on faces of more than one body, naming those bodies in
@@ -19482,6 +19623,17 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
         "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet); a point on {each}: {}{more}",
         shown.join("; ")
     ))
+}
+
+impl ModelBody {
+    /// All common boundary edges of two faces, including inner loops.
+    pub fn shared_edges(&self, a: usize, b: usize) -> Vec<usize> {
+        let topology = self.body.topology();
+        let boundary = |face| {
+            topology.face_edge_loops(face).into_iter().flatten().flatten().map(|(edge, _)| edge as usize).collect::<std::collections::BTreeSet<_>>()
+        };
+        boundary(a).intersection(&boundary(b)).copied().collect()
+    }
 }
 
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
@@ -24602,7 +24754,7 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?, !*measured_spacing)?
+                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start, false)?, !*measured_spacing)?
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
@@ -24714,6 +24866,10 @@ fn feature_tools_with_constructor(
                 return Err(DocError::Invalid("pipe diameter must be positive".into()));
             }
             let region = pipe_region(vals, r, wall)?;
+            let bore = match wall {
+                Some(w) => Some(r - val(vals, w, Kind::Length)?),
+                None => None,
+            };
             // Its faces are named as a sweep's caps and a cylinder's wall are (#14897).
             let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len());
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
@@ -24735,7 +24891,8 @@ fn feature_tools_with_constructor(
                         let (a, leaving) = start_of_path(&along)?;
                         let t = leaving.normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
                         let plane = Plane::from_normal(a, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
-                        return Ok(vec![tool(kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default())?)]);
+                        let swept = kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default());
+                        return Ok(vec![tool(swept.map_err(|e| pipe_sweep_error(e, bore))?)]);
                     }
                     path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                 }
@@ -24744,7 +24901,7 @@ fn feature_tools_with_constructor(
             let start = first.start();
             let (t, _) = first.tangents().ok_or_else(|| DocError::Invalid("path direction".into()))?;
             let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
-            Ok(vec![tool(kernel::sweep(&plane, &region, &segs)?)])
+            Ok(vec![tool(kernel::sweep(&plane, &region, &segs).map_err(|e| pipe_sweep_error(e, bore))?)])
         }
         FeatureKind::SolidSweep { .. } => Ok(unnamed(vec![solid_sweep::tool(doc, vals, f, st)?])),
         FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
@@ -24894,7 +25051,19 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
 
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's
 /// curves, from the end nearest `start` (the first section's middle).
-fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail, consumer: u64, start: Vec3) -> Result<Vec<kernel::PathSeg>> {
+///
+/// With `exact_space`, curves of a 3D sketch are taken as the curves they are (a 3D line or arc
+/// exactly, a spline as its exact cubic spans), and a 3D curve known only as its points is
+/// refused by name. Without it (the solid Loft, as main builds it) a chain through 3D sketch
+/// curves is followed as the polyline through their points.
+pub(crate) fn centerline_segments(
+    doc: &Document,
+    st: &ModelState,
+    line: &crate::SweepRail,
+    consumer: u64,
+    start: Vec3,
+    exact_space: bool,
+) -> Result<Vec<kernel::PathSeg>> {
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
@@ -24909,7 +25078,11 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
             (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
         })
         .collect::<Result<Vec<String>>>()?;
-    let mut segs = path_segments(mapped.as_ref(), &ids, start)?;
+    let exact = if exact_space { exact_space_centerline(mapped.as_ref(), &ids, start)? } else { None };
+    let mut segs = match exact {
+        Some(segs) => segs,
+        None => path_segments(mapped.as_ref(), &ids, start)?,
+    };
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
     if let (Some(first), Some(last)) = (segs.first(), segs.last())
@@ -24918,6 +25091,25 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         segs = segs.into_iter().rev().map(|seg| seg.reversed()).collect();
     }
     Ok(segs)
+}
+
+/// A centerline chain through 3D sketch curves as the curves themselves: each piece's exact
+/// spans ([`kernel::path_segs`]), from the end nearest `start`. A 3D curve held only as its
+/// points (a projected or iso curve) is refused by name, rather than followed as the polyline
+/// through them. `None` when the chain is all planar curves.
+fn exact_space_centerline(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Option<Vec<kernel::PathSeg>>> {
+    for id in ids {
+        let Some(wire) = ps.sketch.wire_index(id).and_then(|wi| ps.sketch.wires.get(wi)) else { continue };
+        // A drawn 3D line (two fit points) is its two points exactly.
+        let drawn_line = wire.link.is_none() && wire.fit.len() == 2 && wire.arc.is_none() && wire.control.is_none();
+        if matches!(wire_piece(wire)?, kernel::PointPiece::Polyline(_)) && !drawn_line {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: a loft's centerline through the 3D curve `{id}`, which is known only as its points: use a drawn 3D line, arc or spline, or a sketch curve"
+            )));
+        }
+    }
+    let Some(path) = path_points(&curves_in(ps, ids), start)? else { return Ok(None) };
+    Ok(Some(kernel::path_segs(&path)?))
 }
 
 /// Where a path through 3D sketch curves starts and the direction it leaves in (of any length): the first curve's own
@@ -24953,6 +25145,34 @@ fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr
         None => Vec::new(),
     };
     Ok(Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes })
+}
+
+/// A pipe's failed sweep. A bore of radius 1e-6 mm or less fails along lines and arcs with a bare status, so the refusal names the
+/// wall and the limit. It only rewords a failure: what the kernel does build, along a spline, is kept, and so is a refusal that already
+/// says what is wrong (a path of too many segments).
+fn pipe_sweep_error(e: kernel::KernelError, bore: Option<f64>) -> DocError {
+    // The slack covers the rounding of the radius less the wall.
+    match e {
+        kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_) | kernel::KernelError::Invalid(_) => e.into(),
+        _ if bore.is_some_and(|b| b <= 1.000_001e-6) => DocError::Invalid(
+            "the wall must be thinner than the radius by more than 0.000001 mm: the bore it leaves is too small to build along this path".into(),
+        ),
+        _ => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod pipe_sweep_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_bore_does_not_replace_a_refusal_that_names_its_cause() {
+        let thin = Some(5e-7);
+        let path = pipe_sweep_error(kernel::KernelError::Invalid("the path needs 1…1000 segments".into()), thin).to_string();
+        assert!(path.contains("1…1000 segments"), "{path}");
+        let bare = pipe_sweep_error(kernel::KernelError::Failed("status 1001".into()), thin).to_string();
+        assert!(bare.contains("the wall must be thinner than the radius"), "{bare}");
+    }
 }
 
 pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
@@ -25836,7 +26056,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
             crate::plain(targets),
         ),
         FeatureKind::LivingHinge { targets, .. } => (Operation::Cut, crate::plain(targets)),
-        FeatureKind::Rib { .. } => (Operation::Join, Vec::new()),
+        FeatureKind::Rib { new_body, .. } => (if *new_body { Operation::NewBody } else { Operation::Join }, Vec::new()),
         _ => (Operation::NewBody, Vec::new()),
     }
 }
@@ -27126,9 +27346,7 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                // A rib is built against the bodies its sketch's frame shows, as its copies are.
-                let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_source_tools(vals, st, src)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -28348,8 +28566,38 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
 /// its tool touches them (#18825) leaves none. It is a quick test, not a proof: a cut whose new
 /// faces all lie on surfaces the body had already (a thin wall cut away between two pockets)
 /// leaves none either, so the caller compares volumes when it finds none.
-fn has_a_new_surface(old: &Body, new: &Body) -> bool {
-    a_plane_surely_new(old, new) || new_surface_faces(old, new).into_iter().any(|f| f)
+///
+/// `hints` names, for each face of `new` in face order, a face of `old` to compare it with first
+/// ([`own_face_hints`]). A hint only orders the comparisons: a face on its hinted face's surface
+/// lies on a surface of `old`, which the full scan would also find, and a face that is not is
+/// compared with every face of `old` as before. So the answer is
+/// the same for any hints; with good ones, a cut that splits many faces of a large body compares
+/// each split face once instead of with every face of the body (#35894).
+fn has_a_new_surface(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
+    a_plane_surely_new(old, new, hints) || new_surface_faces(old, new, hints).into_iter().any(|f| f)
+}
+
+/// For each face of `mb` (in face order), a face of the body `mb` was before its feature that
+/// the feature's history traces it to, if any: a face split or trimmed from that face, so most
+/// likely on its surface. Empty when the history does not trace `mb` face for face.
+fn own_face_hints(mb: &ModelBody) -> Vec<Option<usize>> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let crate::lineage::Made::Traced(lineage) = &mb.made else { return Vec::new() };
+    if lineage.history.faces.len() != mb.body.face_count() {
+        return Vec::new();
+    }
+    let own: Vec<bool> = lineage.operands.iter().map(|op| matches!(op.as_ref(), crate::lineage::Operand::Body(n) if *n == mb.name)).collect();
+    lineage
+        .history
+        .faces
+        .iter()
+        .map(|face| {
+            face.origins.iter().find_map(|origin| match *origin {
+                FaceOrigin::Face { operand, face } if own.get(operand) == Some(&true) => Some(face),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// Whether a flat face of `new` lies on no surface a face of `old` lies on, proved without the
@@ -28359,7 +28607,9 @@ fn has_a_new_surface(old: &Body, new: &Body) -> bool {
 /// box differ inside any box holding it (the test reads the box's corners), and a plane is no
 /// other kind of surface; so a face new here is new there too. `false` proves nothing: the
 /// caller asks [`new_surface_faces`]. Only bodies this kernel holds, not meshes.
-fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn a_plane_surely_new(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
     use kernel::FaceSurface as S;
     if old.is_mesh() || new.is_mesh() || old.held_body().is_some() || new.held_body().is_some() {
         return false;
@@ -28379,23 +28629,37 @@ fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
     }
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    let differs = |o: &Option<S>, plane: &S| match o {
+        Some(o @ S::Plane { .. }) => {
+            #[cfg(test)]
+            cost_tests::count(|c| c.surface_compares += 1);
+            !kernel::same_surface(o, plane, tol, &corners)
+        }
+        _ => true,
+    };
     (0..new.face_count()).any(|fi| match kernel::face_surface(new, fi) {
-        Some(plane @ S::Plane { .. }) => olds.iter().all(|o| match o {
-            Some(o @ S::Plane { .. }) => !kernel::same_surface(o, &plane, tol, &corners),
-            _ => true,
-        }),
+        Some(plane @ S::Plane { .. }) => {
+            let hinted = hints.get(fi).copied().flatten().and_then(|h| olds.get(h));
+            hinted.is_none_or(|o| differs(o, &plane)) && olds.iter().all(|o| differs(o, &plane))
+        }
         _ => false,
     })
 }
 
 /// For each face of `new`, whether it lies on a surface no face of `old` lies on, compared as
 /// [`has_a_new_surface`] compares them, inside the two bodies' box ([`kernel::same_surface`]).
-fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
     use kernel::FaceSurface as S;
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
-    let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
+    let same = |a: &S, b: &S| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.surface_compares += 1);
+        kernel::same_surface(a, b, tol, &region)
+    };
     // A lemon (a turned barrel's side, #34092) counts as one with no analytic surface, as before
     // it was read as a torus.
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi).filter(|s| !s.is_lemon())).collect();
@@ -28403,11 +28667,22 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     // only then (a body another kernel holds gives both itself).
     let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
     (0..new.face_count())
-        .map(|fi| match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
-            Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
-            None => {
-                let old_exacts = old_exacts.get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect());
-                new.face_exact(fi).is_some_and(|f| !old_exacts.iter().any(|o| kernel::same_exact_surface(o, &f, tol)))
+        .map(|fi| {
+            let hint = hints.get(fi).copied().flatten().filter(|&h| h < old.face_count());
+            match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
+                Some(surface) => {
+                    let on = |o: &Option<S>| o.as_ref().is_some_and(|o| same(o, &surface));
+                    !(hint.and_then(|h| olds.get(h)).is_some_and(on) || olds.iter().any(on))
+                }
+                None => new.face_exact(fi).is_some_and(|f| {
+                    // The hinted face's exact surface is one of `old_exacts`, so finding it there
+                    // first settles the face without asking the old body for all of them.
+                    !(hint.and_then(|h| old.face_exact(h)).is_some_and(|o| kernel::same_exact_surface(&o, &f, tol))
+                        || old_exacts
+                            .get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect())
+                            .iter()
+                            .any(|o| kernel::same_exact_surface(o, &f, tol)))
+                }),
             }
         })
         .collect()
@@ -28436,7 +28711,7 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
         old.same(&b.body)
             || (!b.body.is_mesh()
                 && !old.is_mesh()
-                && !has_a_new_surface(old, &b.body)
+                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
                 && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
                     || same_volume(old, &b.body)))
     })
@@ -28633,7 +28908,7 @@ fn copies_cut_by_history(
         if copy_of.iter().all(Option::is_none) {
             continue;
         }
-        let fresh = new_surface_faces(&old.body, &now.body);
+        let fresh = new_surface_faces(&old.body, &now.body, &[]);
         for (face, fresh) in lineage.history.faces.iter().zip(fresh) {
             for origin in &face.origins {
                 if let FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } = *origin
@@ -30180,8 +30455,9 @@ fn pattern_tool_positions(
             })
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
-            tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
+            let tools = more::rib_source_tools(vals, st, src)?;
+            let keys = pattern_members::tool_keys(st, src, &tools);
+            tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -31434,11 +31710,16 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // A separate rib or web makes one fitted tool, even for crossing walls.
+            // Reserve its slot even when all placements of this source are skipped.
+            if *new_body {
+                tools_per_placement = 1;
+            }
             // Which way its two-sided walls narrow is the rib's own, as it was built.
             let narrows = if more::rib_narrows_from_bodies(src) {
                 more::rib_narrows(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
@@ -31446,10 +31727,20 @@ fn replay_planned(
                 Vec::new()
             };
             for placement in placements {
+                if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
                 let m = transform(placement)?;
                 for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
+                    let source = if *new_body {
+                        output_slots.push(placement.index);
+                        output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());
+                        made_names.first().map(String::as_str)
+                    } else {
+                        None
+                    };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
+                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
                 }
             }
         } else {
@@ -35849,12 +36140,16 @@ fn eval_feature_kind(
             // they are only compared when the body shows no such face.
             let before: Option<Vec<Body>> =
                 matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+            let mesh = if *operation == Operation::Cut { mesh_left_alone(st, f, targets, &tools) } else { None };
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
                 if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
                     if *operation == Operation::Join {
                         append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
                     } else {
                         append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                        if let Some(why) = &mesh {
+                            append_warning(warning, why.clone());
+                        }
                     }
                 }
             };
@@ -36039,6 +36334,7 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+                let mesh = mesh_left_alone(st, f, &[], &tools);
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
@@ -36053,6 +36349,9 @@ fn eval_feature_kind(
                     (0, _) => {}
                     (_, 1) => append_warning(warning, "the hole removes no material".into()),
                     _ => append_warning(warning, format!("{missed} of {total} holes remove no material")),
+                }
+                if removed_nothing && let Some(why) = mesh {
+                    append_warning(warning, why);
                 }
                 // A hole wider than the part takes all of it away (#10702): almost never what a
                 // hole means, so it says which bodies are gone.
@@ -36151,6 +36450,7 @@ fn eval_feature_kind(
             // The shell, the operands of the operation that made it, and where it left the wall
             // thicker than asked.
             let build = || -> Result<_> {
+                shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
@@ -36163,6 +36463,13 @@ fn eval_feature_kind(
                         if !(t > 1e-6) {
                             return Err(DocError::Invalid("shell thickness must be positive".into()));
                         }
+                        // An opened face is pushed out by twice the wall and 1 mm, within the kernel's 1e6 mm. Checked before
+                        // the walls are offset, which would report the looser limit first.
+                        if !open.is_empty() && t > 499_999.5 {
+                            return Err(DocError::Invalid(
+                                "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick".into(),
+                            ));
+                        }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
                         let samples = face_samples(&mb);
                         // Each pick's face found once, not again for every sample (#28161: up to
@@ -36174,7 +36481,12 @@ fn eval_feature_kind(
                         let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
+                        let cavity = if inn > 0.0 {
+                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
+                            Traced::step(moved, &[&inner])
+                        } else {
+                            inner
+                        };
                         // The open faces pushed out of the way (none: the cavity stays sealed inside).
                         let cavity = if open.is_empty() {
                             cavity

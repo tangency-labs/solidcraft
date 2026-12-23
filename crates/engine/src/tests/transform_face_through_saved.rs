@@ -21,6 +21,67 @@ fn a_pocket_floor_0_69_0_moved_through_the_underside_is_a_through_hole_when_open
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// Offset Face on a pocket's floor that breaks through into a pocket below, on a body with a
+/// separate cube beside the block (#37077): the cube stays wherever it stands. The block is
+/// 60 x 50 x 20 less the 10 x 10 pocket down to z 2 and the 8 x 6 x 3 one from below, which
+/// overlap in 4 x 3 x 1; the cube is 5 a side: 60000 - 1800 - 144 + 12 + 125 = 58193. Where the
+/// two pockets' overlap closed inside the merge, the block's material was taken for the outside,
+/// and the cube at x 80, which no ray from it finds the block from, went with it.
+#[test]
+fn a_pocket_floor_that_breaks_through_keeps_a_separate_piece() {
+    for at in [-20.0, 80.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 20, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [16, 15, 8], "length": 10, "width": 10, "height": 30, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.box", json!({"corner": [22, 12, -1], "length": 8, "width": 6, "height": 4, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.box", json!({"corner": [at, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "join", "targets": ["P"]}));
+        assert!(rel(volume(&mut s), 58781.0) < 1e-9, "before, cube at {at}: {}", volume(&mut s));
+        run(&mut s, "solid.offset_face", json!({"faces": [[18, 22, 8]], "distance": -6, "body": "P"}));
+        assert!(rel(volume(&mut s), 58193.0) < 1e-9, "cube at {at}: {}", volume(&mut s));
+    }
+}
+
+/// Shell 1 mm, open at the top, of a block with a pocket from above and one from below whose walls
+/// meet inside it, and a separate 6 mm cube (#37077): the block was left solid. The block's
+/// inside, 58 x 48 x 19, loses each pocket grown by the wall (`above` and `below`, which share
+/// `both`), and the cube is hollowed to 4 a side.
+#[test]
+fn a_shell_beside_a_separate_piece_hollows_the_block_too() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 70, 0], "length": 6, "width": 6, "height": 6, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"corner": [30.64, 17, 11.3], "length": 8.46, "width": 6.23, "height": 40, "operation": "cut", "targets": ["P"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [34.18, 12.46, -5], "length": 7.66, "width": 10.45, "height": 15.49, "operation": "cut", "targets": ["P"]}),
+    );
+    let block = 60000.0 - 8.46 * 6.23 * 8.7 - 7.66 * 10.45 * 10.49;
+    assert!(rel(volume(&mut s), block + 216.0) < 1e-9, "before: {}", volume(&mut s));
+    run(&mut s, "solid.shell", json!({"faces": [[1, 1, 20]], "thickness": 1, "body": "P"}));
+    let (above, below, both) = (10.46 * 8.23 * 9.7, 9.66 * 12.45 * 10.49, 6.92 * 7.91 * 1.19);
+    let want = block - (58.0 * 48.0 * 19.0 - above - below + both) + 216.0 - 64.0;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} not {want}", volume(&mut s));
+}
+
+/// `offset-face-loses-a-piece-0.69.0.sc`, saved by SolidCraft 0.69.0: the part of
+/// [`a_pocket_floor_that_breaks_through_keeps_a_separate_piece`] with its cube at x 80, which
+/// 0.69.0 lost, 58193 - 125 = 58068. It opens as saved, the rebuild says it came out
+/// differently, and Undo shows the part with its cube.
+#[test]
+fn a_piece_0_69_0_lost_beside_a_moved_floor_is_back_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-loses-a-piece-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 58068.0) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), 58068.0) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 58193.0) < 1e-9, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// `transform-face-hollow-left-0.69.0.sc`, saved by SolidCraft 0.69.0: the block with a pocket, a
 /// bore through the pocket's floor and a ball-shaped hollow of radius 0.45 under it, and a
 /// Transform Face that turns the floor and moves it past the hollow. 0.69.0 lost the block and

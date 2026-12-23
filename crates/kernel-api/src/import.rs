@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Which reading of a STEP file an import asks for. A design keeps what each of its imports was
 /// made with, so that reading its text again builds the bodies it was saved with; a new import
 /// takes the default, everything on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepReadMode {
     /// Closed-shell `SHELL_BASED_SURFACE_MODEL`s come in as closed surface bodies, not solids.
     pub closed_surface_models: bool,
