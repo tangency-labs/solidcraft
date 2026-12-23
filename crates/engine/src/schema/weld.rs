@@ -307,6 +307,27 @@ mod tests {
         assert_eq!((s.doc.welds[0].settings.size_by_leg, s.doc.welds[0].settings.size.get("a").copied()), (false, Some(5.0)), "and its throat");
         assert_eq!(s.doc.welds.iter().map(|w| w.symbol.clone()).collect::<Vec<_>>(), symbol_before, "and its symbol");
     }
+    /// #37634: a new weld the design's standard has no symbol for is refused as the switch to that
+    /// standard is, and nothing is saved; a size it draws is taken.
+    #[test]
+    fn an_aws_design_refuses_a_new_deep_penetration_fillet() {
+        let mut s = Session::default();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let mut p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"5 mm","s":"7 mm"}}));
+        let undo = s.undo.len();
+        let refused = s.execute("weld.create", &p);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("aws_a2_4_2020 has no symbol for this weld")), "{refused:?}");
+        assert_eq!((s.undo.len(), s.doc.welds.len()), (undo, 0), "nothing is saved");
+        p["size"] = json!({"a":"5 mm"});
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(s.doc.welds.len(), 1, "a plain throat is sized by its leg");
+        // ISO 2553 draws the deep throat.
+        let mut s = Session::default();
+        s.execute("weld.standard", &json!({"standard":"iso2553_2019_b"})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"5 mm","s":"7 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(s.doc.welds.len(), 1);
+    }
     /// AlexanderMech and the review on #29347: under AWS a throat becomes the leg that keeps it at the
     /// weld's own joint angle and with its own face, on a switch and for a new weld; joints at
     /// different angles, which no one leg serves, refuse the switch by the weld's name.
