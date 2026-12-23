@@ -1056,8 +1056,17 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
         s
     };
     let (whole, cut) = (design(false), design(true));
-    let mut saved = whole.model.saved(&whole.doc).unwrap();
-    saved.bodies = cut.model.saved(&cut.doc).unwrap().bodies;
+    // Saved by a build whose box came out cut: the box's record holds the cut state, and a build
+    // that makes another body of the same feature numbers its results otherwise.
+    let mut saved = cut.model.saved(&cut.doc).unwrap();
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let split = features.pop().unwrap();
+    assert_eq!(features.len(), 1, "the box alone is left");
+    features[0]["state"] = split["state"].clone();
+    for number in features[0]["results"].as_object_mut().unwrap().values_mut() {
+        *number = json!(number.as_u64().unwrap() + 1);
+    }
+    assert_eq!(saved.final_state().unwrap().bodies[0].body.face_count(), 7, "the cut block is saved");
     let dir = tempfile::tempdir().unwrap();
     let front = Vec3::new(15.0, 0.0, 4.0);
     let at = |x: f64, z: f64| Vec3::new(x, 0.0, z);
