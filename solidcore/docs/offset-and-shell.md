@@ -1165,6 +1165,12 @@ local operation.
 
 ## 10. If you're stuck
 
+  A gap within ten times the edges' tolerance is left, and the corner's tolerance grows over it.
+  Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
+  one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
+  edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
+  solid, the first refusal stands. Test: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
 - **Reproduce at the face.** Take the failing face's surface and call `create_offset_surface`
   (`primitive/api_surface_ops.rs`, `create_offset_surface`) or `certified_offset` on it alone. A
   face whose offset is right puts the defect in the mitre, the merge or the boolean.
