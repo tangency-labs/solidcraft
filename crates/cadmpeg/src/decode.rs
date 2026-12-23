@@ -96,13 +96,23 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
+}
+
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError) -> ExchangeError {
+    use cadmpeg_core::decode::{ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+    {
+        return ExchangeError::ImportMemory { detail, required: limit.used.saturating_add(limit.additional) };
+    }
+    ExchangeError::Unreadable(detail)
 }
 
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference

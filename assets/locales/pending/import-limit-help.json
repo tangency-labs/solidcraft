@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.import_memory_limit": "SolidCraft reached the import memory limit. Increasing the STEP and import limit may help.",
+    "prefs.open_import_settings": "Open import settings"
+  },
+  "de": {
+    "prefs.import_memory_limit": "Das Speicherlimit für den Import ist erreicht. Ein höherer Wert für „STEP und Import“ kann helfen.",
+    "prefs.open_import_settings": "Importeinstellungen öffnen"
+  },
+  "ar": {
+    "prefs.import_memory_limit": "بلغ SolidCraft حد الذاكرة المخصّصة للاستيراد. قد تساعد زيادة حد STEP والاستيراد.",
+    "prefs.open_import_settings": "فتح إعدادات الاستيراد"
+  },
+  "he": {
+    "prefs.import_memory_limit": "SolidCraft הגיע למגבלת הזיכרון לייבוא. ייתכן שהגדלת המגבלה של STEP וייבוא תעזור.",
+    "prefs.open_import_settings": "פתיחת הגדרות הייבוא"
+  },
+  "ja": {
+    "prefs.import_memory_limit": "インポート時のメモリ上限に達しました。「STEP とインポート」の上限を上げると解決する場合があります。",
+    "prefs.open_import_settings": "インポート設定を開く"
+  },
+  "ko": {
+    "prefs.import_memory_limit": "가져오기 메모리 한도에 도달했습니다. STEP 및 가져오기 한도를 높이면 도움이 될 수 있습니다.",
+    "prefs.open_import_settings": "가져오기 설정 열기"
+  },
+  "vi": {
+    "prefs.import_memory_limit": "SolidCraft đã đạt giới hạn bộ nhớ khi nhập. Tăng giới hạn cho STEP và nhập tệp có thể giúp ích.",
+    "prefs.open_import_settings": "Mở cài đặt nhập tệp"
+  },
+  "zh": {
+    "prefs.import_memory_limit": "导入时已达到内存上限。提高“STEP 和导入”的限制可能会有帮助。",
+    "prefs.open_import_settings": "打开导入设置"
+  }
+}

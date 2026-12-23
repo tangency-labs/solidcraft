@@ -252,7 +252,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Preferences › General › Largest file to open (#4086): the STEP/import and design file limits,
+/// Preferences › General › File size limits (#4086): the STEP/import and design file limits,
 /// in MB. The browser keeps its limits, so there it is a note instead.
 fn file_size_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     use solidcraft_engine::io::limits;

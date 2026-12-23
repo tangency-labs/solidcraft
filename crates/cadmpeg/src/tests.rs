@@ -2,6 +2,20 @@
 #![cfg(feature = "cadir")]
 use super::*;
 
+#[test]
+fn only_a_retained_byte_budget_refusal_identifies_the_import_memory_limit() {
+    use cadmpeg_core::decode::{ResourceDimension, ResourceFailure, ResourceLimit};
+    let failure = |dimension, reason| {
+        let limit = ResourceLimit::new(dimension, reason, 536_870_912, 259_805_351, 360_854_798, "read");
+        decode::decode_error("part.FCStd", "fcstd", cadmpeg_core::CodecError::ResourceLimit(limit))
+    };
+    let error = failure(ResourceDimension::RetainedBytes, ResourceFailure::BudgetExceeded);
+    assert!(matches!(error, ExchangeError::ImportMemory { required: 620_660_149, .. }));
+    assert!(error.to_string().contains("RetainedBytes: BudgetExceeded"));
+    assert!(matches!(failure(ResourceDimension::RetainedBytes, ResourceFailure::AllocationFailed), ExchangeError::Unreadable(_)));
+    assert!(matches!(failure(ResourceDimension::RecursionDepth, ResourceFailure::BudgetExceeded), ExchangeError::Unreadable(_)));
+}
+
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// The same box as a Rhino 7 file, its object named "Block" (`fixtures/make_block_3dm.py`).
