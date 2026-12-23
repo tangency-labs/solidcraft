@@ -1938,8 +1938,8 @@ fn a_domed_peg_whose_domes_rim_is_written_the_wrong_way_keeps_its_dome() {
 fn a_ball_face_with_a_point_beside_its_outline_is_read_whole() {
     use std::f64::consts::PI;
     for text in [
-        include_str!("../../../../tests/step-regressions/ball_joined_with_a_point_off_its_poles_122.step"),
-        include_str!("../../../../tests/step-regressions/ball_joined_with_a_point_off_its_poles_448.step"),
+        include_str!("../../../../tests/step-regressions/ball_point_off_its_poles_two_faces.step"),
+        include_str!("../../../../tests/step-regressions/ball_point_off_its_poles_three_faces.step"),
     ] {
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
