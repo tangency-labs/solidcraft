@@ -189,7 +189,7 @@ pub enum ExtendLimit<'a, B> {
     Distance(f64),
     /// To where it meets a plane, or the surface of a face (extended).
     UpTo(&'a crate::SplitTool<'a, B>),
-    /// To where it first runs into a whole body (natural or law): its faces as they are where they
+    /// To where it first runs into a whole body: its faces as they are where they
     /// stop all of the extension; where the body is smaller than the extension, the surfaces of
     /// the faces it meets first, extended (as up to one face). An extension that meets no face of
     /// the body from in front, or runs on past those surfaces too, is refused.

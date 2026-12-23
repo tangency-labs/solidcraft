@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface, continued as `mode` says, first runs into any of its faces; a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1487,9 +1487,6 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(v) => Some(ExtendTo::Plane(plane_param(s, Some(v), cmd)?)),
     };
-    if matches!(up_to, Some(ExtendTo::Body(_))) && !matches!(mode, ExtendMode::Natural | ExtendMode::Law) {
-        return Err(bad(cmd, "only a natural or law extension goes up to a whole body (give a `point` on a face of it)"));
-    }
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
     }
@@ -6856,7 +6853,7 @@ mod tests {
     /// Extend up to a whole body: the sheet 0…10 × 0…10 extended in x under two blocks made one
     /// body, whose near faces are at x = 15 (y up to 5) and x = 18 (y from 5): it stops on both,
     /// 5 · 15 + 5 · 18 = 165. A face of the same body alone takes its one plane: 150. Reopening
-    /// gives the same; a tangent extension is refused. A body covering half the edge stops it
+    /// gives the same; up to itself, in any mode, is refused. A body covering half the edge stops it
     /// on its near face's plane, extended (#31077): 10 · 30.
     #[test]
     fn extend_up_to_a_whole_body() {
@@ -6873,7 +6870,7 @@ mod tests {
         for p in [
             json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Sheet"}}),
             json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Step", "point": "near"}}),
-            json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Step"}, "mode": "tangent"}),
+            json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Sheet"}, "mode": "tangent"}),
         ] {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
         }
@@ -6888,6 +6885,51 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Half"}}));
         assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+    }
+
+    /// The script of #34037: a quarter cylinder sheet (r 10, from (10, 0) to (0, 10), 20 high),
+    /// its end edge at (0, 10) extended up to the whole box whose near face is x = -15. Tangent
+    /// runs off along -x: a 15 × 20 strip, 100π + 300 = 614.159, ending at x = -15 and staying at
+    /// y = 10, the same up to that face alone and reopened. A circle keeping its curvature is
+    /// itself, so Curvature goes on round the cylinder: up to a nearer box (x = -4), and to that
+    /// box's face alone, it adds 10 · 20 · asin(0.4), and the box at x = -15 it can never reach
+    /// (it turns back at x = -10), which is refused, the design as it was.
+    #[test]
+    fn extend_tangent_and_curvature_up_to_a_whole_body() {
+        let quarter = 100.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let made = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+        let arc = made["created"]["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc], "distance": 20, "body_name": "QC"}));
+        run(&mut s, "solid.box", json!({"corner": [-20, 0, -5], "length": 5, "width": 20, "height": 30, "body_name": "Box"}));
+        run(&mut s, "solid.box", json!({"corner": [-9, 0, -5], "length": 5, "width": 20, "height": 30, "body_name": "Near", "operation": "new"}));
+        let ask = |mode: &str, up_to: Value| json!({"body": "QC", "edges": [[0, 10, 10]], "mode": mode, "up_to": up_to});
+        for up_to in [json!({"body": "Box"}), json!({"body": "Box", "point": [-15, 10, 10]})] {
+            let reply = run(&mut s, "surface.extend", ask("tangent", up_to.clone()));
+            assert!(reply["warning"].is_null(), "{reply}");
+            let a = area(&s, "QC");
+            assert!((a - quarter - 300.0).abs() < 1e-3, "{up_to}: {a}");
+            let bb = bbox(&s, "QC");
+            assert!((bb.min.x + 15.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{up_to}: {bb:?}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "QC") - a).abs() < 1e-6, "{up_to}: reopened");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let round = quarter + 200.0 * 0.4f64.det_asin();
+        for up_to in [json!({"body": "Near"}), json!({"body": "Near", "point": [-4, 10, 10]})] {
+            run(&mut s, "surface.extend", ask("curvature", up_to.clone()));
+            assert!((bbox(&s, "QC").min.x + 4.0).abs() < 1e-6, "{up_to}: {:?}", bbox(&s, "QC"));
+            let a = area(&s, "QC");
+            assert!((a - round).abs() < 1e-3, "{up_to}: {a} vs {round}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &ask("curvature", json!({"body": "Box"}))).unwrap_err().to_string();
+        assert!(e.contains("body"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "QC") - quarter).abs() < 1e-3);
     }
 
     /// The script of #31077: the sheet 0…20 × 0…20 extended up to the whole box `Stop` (x 30…34,
@@ -7843,8 +7885,8 @@ mod tests {
     /// #30989: a trimmed edge of a curved sheet extends up to a target too. The half cylinder
     /// cut flat at z = 15, its top extended up to the plane z = 25, to a face of a block whose
     /// underside is z = 25 (its plane), and to the whole block: each the half cylinder 25 high,
-    /// π · 10 · 25 = 250π, one face. The plane and the face in every mode (the cylinder continued
-    /// along its rulings is itself); the whole body Natural only, as for any edge.
+    /// π · 10 · 25 = 250π, one face, in every mode: the cylinder continued along its rulings is
+    /// itself (#34037 for the whole block, Tangent and Curvature).
     #[test]
     fn extend_a_trimmed_edge_of_a_half_cylinder_up_to_a_target() {
         let want = 250.0 * std::f64::consts::PI;
@@ -7863,8 +7905,8 @@ mod tests {
         for mode in ["natural", "tangent", "curvature"] {
             asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"origin": [0, 0, 25], "normal": [0, 0, 1]}}));
             asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"body": "Lid", "point": [0, 0, 25]}}));
+            asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"body": "Lid"}}));
         }
-        asks.push(json!({"body": "Half", "edges": [top], "up_to": {"body": "Lid"}}));
         for ask in asks {
             run(&mut s, "surface.extend", ask.clone());
             let a = area(&s, "Half");

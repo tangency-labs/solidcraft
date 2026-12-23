@@ -1610,11 +1610,11 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
 }
 
 /// [`extend_surface`] up to a whole body, with the target body's faces grown to meet it: the
-/// extended surface and the grown target.
+/// extended surface, the grown target and the extension's notes.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Option<Body>)> {
+pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Option<Body>, Vec<crate::ExtendNote>)> {
     refused("extend surface growing its target")
 }
 

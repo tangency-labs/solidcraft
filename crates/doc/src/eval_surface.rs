@@ -593,13 +593,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
                     let (own, shown, placed) = target(name)?;
-                    if *extend_target {
+                    let (out, notes) = if *extend_target {
                         // The target's faces the extension stops on grow to meet it (#31077): the
                         // target is changed in place, under its name, and the grown body goes back
                         // into its own frame.
                         let j = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                         let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
-                        let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
+                        let (out, grown, notes) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
                             let grown = match placed {
                                 Some(m) => {
@@ -613,10 +613,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                                 *slot = own.remade(Traced::step(grown, &[&own.traced()]));
                             }
                         }
-                        (out, Vec::new())
+                        (out, notes)
                     } else {
-                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
+                        kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
+                    };
+                    // Never silent: a tangent or curvature extension, stopped at the body, that could
+                    // not be checked for running back through its own face.
+                    for said in notes.iter().filter_map(self_crossing_unchecked) {
+                        super::append_warning(warning, said);
                     }
+                    (out, notes)
                 }
                 Some(crate::ExtendTo::Face(t)) => {
                     let (own, shown, placed) = target(&t.body)?;
