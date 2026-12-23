@@ -52,6 +52,29 @@ pub fn creo_unversioned(file: &str) -> String {
     }
 }
 
+/// What a file dialog with wildcards lists for the extension `ext`, given as a pattern after `*.`:
+/// itself, and for a Creo one each version of a file too (`prt.1*` to `prt.9*`: `part.prt.12`). A
+/// version starts with a digit, so `part.prt.bak` is not listed.
+pub fn dialog_patterns(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 9 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|digit| format!("{ext}.{digit}*"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog without wildcards (a browser's): the extension, and for a Creo
+/// one its first 99 versions (`prt.1` to `prt.99`). Later ones are under the dialog's "All files".
+pub fn dialog_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version| format!("{ext}.{version}"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
+/// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
+/// `part.prt.12`. It lists other files ending in such a number too; opening one says what it is not.
+pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
+}
+
 /// Is this a FreeCAD, Rhino or Creo file name (any case, a Creo version number allowed)?
 pub fn is_native_cad_path(path: &str) -> bool {
     cad_extension(path).is_some_and(|e| NATIVE_CAD_EXTS.contains(&e.as_str()))
@@ -515,14 +538,18 @@ pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Strin
     if !NATIVE_CAD_EXTS.contains(&ext.as_str()) {
         return Err(format!("{name}: not supported (FreeCAD .FCStd, Rhino .3dm and Creo .prt and .asm only)"));
     }
-    let format = match solidcraft_cadmpeg::detect(bytes) {
+    let detected = solidcraft_cadmpeg::detect(bytes);
+    let format = match detected {
         Some(f @ (Format::FreeCad | Format::Rhino | Format::Creo)) => f,
         _ if ext == "fcstd" => Format::FreeCad,
         _ if CREO_EXTS.contains(&ext.as_str()) => Format::Creo,
         _ => Format::Rhino,
     };
     let options = solidcraft_cadmpeg::ImportOptions { siblings: creo_siblings(file), ..cadmpeg_options(&name) };
-    solidcraft_cadmpeg::import(bytes, format, &options).map(records_read).map_err(|e| e.to_string())
+    solidcraft_cadmpeg::import(bytes, format, &options).map(records_read).map_err(|e| {
+        // Other programs save parts and assemblies under the same extensions.
+        if format == Format::Creo && detected.is_none() { format!("{name}: not a Creo file, though it is named like one") } else { e.to_string() }
+    })
 }
 
 /// Where a Creo assembly at `file` reads the parts it places: the files in its folder, matched by
