@@ -141,6 +141,9 @@ pub struct MeetRead {
     /// The first joint's length along its own curve, between [`MeetRead::ends`]: where a part
     /// ends first, only the stretch the faces meet along.
     pub length: f64,
+    /// The first joint's points from its start to its end, at `solidcore-ops`' `JOINT_STEPS`
+    /// equal steps of its parameter, for placing along it (`chain_point`, `chain_place`).
+    pub points: Vec<[f64; 3]>,
     /// How many joints the faces meet along: more than one where an edge meets the other face
     /// along several stretches (an opening in a plate under a web), or along several edges.
     pub joints: usize,
