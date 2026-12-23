@@ -721,9 +721,7 @@ pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
     if !crate::render_workspace::active(app) {
         v.push(Item::heading(tr!(app, "prefs.toolbar_tabs")));
         let mut tabs: Vec<&str> = crate::workspace::choosable_tabs().collect();
-        tabs.extend(
-            app.plugin_menu.listed.iter().filter(|p| p.ribbon_tab.is_some() && crate::plugin_menu::shown(app, p)).map(|p| p.ribbon_tab_key.as_str()),
-        );
+        tabs.extend(crate::plugin_menu::declared_tabs(app));
         for tab in tabs {
             let on = crate::workspace::tab_turned_on(app, tab);
             // The row reads as the tab does, in every language.

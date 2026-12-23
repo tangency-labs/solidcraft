@@ -500,7 +500,8 @@ Add required capability `tools@0.1` and one optional `runtime.ribbon_tab`:
 `after` names a Design tab, ignoring case; omission, unknown names and hidden anchors append
 after the last visible built-in tab. Optional `icon` uses the same package-relative SVG
 rules as entry icons; missing or invalid artwork uses the plugin badge. The host shows plugin
-identity beside the label. Disabling the plugin hides its tab. Drawing and Render do not show it.
+identity beside the label. Disabling the plugin hides its tab. A person can also hide it from the
+toolbar's menu or in Preferences › Layout, like any other tab. Drawing and Render do not show it.
 Use `ribbon_groups` as below; do not mix entries for different tabs in one group.
 There is one tab, at most 32 groups and 32 entries per plugin. Bad declarations refuse installation.
 Without `ribbon_tab`, placement stays unchanged (this host draws fallback entries in Model’s

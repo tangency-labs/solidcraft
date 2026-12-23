@@ -774,10 +774,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                for tab in crate::workspace::choosable_tabs() {
+                let mut tabs: Vec<String> = crate::workspace::choosable_tabs().map(str::to_owned).collect();
+                tabs.extend(crate::plugin_menu::declared_tabs(app).map(str::to_owned));
+                for tab in &tabs {
                     let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);
-                    if ui_kit::settings_tab_chip(ui, tab, &label, crate::workspace::tab_icon(tab), on) {
+                    let icon = crate::plugin_menu::tab_icon(app, tab).unwrap_or_else(|| crate::workspace::tab_icon(tab));
+                    if ui_kit::settings_tab_chip(ui, tab, &label, icon, on) {
                         crate::workspace::set_tab_shown(app, tab, !on);
                     }
                 }

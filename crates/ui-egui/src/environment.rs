@@ -341,7 +341,7 @@ pub(crate) fn for_feature(kind: &FeatureKind) -> Option<&'static dyn ContextualE
 
 /// Add the environments' tabs to the tab row: a kept tab right after MODEL (the first tab while
 /// MODEL is hidden), an open one at the end, in [`ENVIRONMENTS`] order.
-pub(crate) fn push_tabs(app: &SolveApp, tabs: &mut Vec<&'static str>) {
+pub(crate) fn push_tabs<'a>(app: &SolveApp, tabs: &mut Vec<&'a str>) {
     for env in ENVIRONMENTS {
         if env.tab_kept(app) {
             let at = tabs.iter().position(|t| *t == "MODEL").map_or(0, |i| i + 1);

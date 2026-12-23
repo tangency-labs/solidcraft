@@ -5103,13 +5103,19 @@ fn limit_disabled_plugins(mut p: Prefs) -> Prefs {
     p
 }
 
-/// Keep only known hidden tabs, each once, so a hand-edited preferences
+/// The most plugin tabs the hidden list can hold, besides SolidCraft's own.
+const MAX_HIDDEN_PLUGIN_TABS: usize = 256;
+
+/// Keep only known hidden tabs and plugins' own tabs, each once, so a hand-edited preferences
 /// file cannot carry a huge or nonsense list. `set` still refuses those instead of dropping them.
 fn limit_toolbar_tabs(mut p: Prefs) -> Prefs {
     fn known_once(list: Vec<String>, allowed: &[&str]) -> Vec<String> {
         let mut kept: Vec<String> = Vec::new();
+        let mut plugins = 0;
         for tab in list {
-            if allowed.contains(&tab.as_str()) && !kept.contains(&tab) {
+            let builtin = allowed.contains(&tab.as_str());
+            if (builtin || (plugins < MAX_HIDDEN_PLUGIN_TABS && crate::plugin_menu::is_tab_key(&tab))) && !kept.contains(&tab) {
+                plugins += usize::from(!builtin);
                 kept.push(tab);
             }
         }
@@ -5546,11 +5552,17 @@ fn prepare_preferences(
         })?;
     }
     let once = |list: &[String], allowed: &[&str]| {
-        list.len() <= allowed.len() && list.iter().all(|tab| allowed.contains(&tab.as_str()) && list.iter().filter(|t| *t == tab).count() == 1)
+        list.len() <= allowed.len() + MAX_HIDDEN_PLUGIN_TABS
+            && list
+                .iter()
+                .all(|tab| (allowed.contains(&tab.as_str()) || crate::plugin_menu::is_tab_key(tab)) && list.iter().filter(|t| *t == tab).count() == 1)
     };
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     if !once(&new.hidden_toolbar_tabs, &allowed) {
-        return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
+        return Err(format!(
+            "`hidden_toolbar_tabs` lists toolbar tabs, each once: {}, or a plugin's own tab as `<label> · <plugin-id>`",
+            allowed.join(", ")
+        ));
     }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());

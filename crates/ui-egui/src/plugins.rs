@@ -312,7 +312,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
-        plugin.ribbon_tab_key = runtime.ribbon_tab.as_ref().map(|tab| format!("{} · {}", tab.name.trim(), plugin.id)).unwrap_or_default();
+        plugin.ribbon_tab_key = runtime.ribbon_tab.as_ref().map(|tab| crate::plugin_menu::tab_key(&tab.name, &plugin.id)).unwrap_or_default();
         plugin.ribbon_tab = runtime.ribbon_tab;
         plugin.groups = runtime.permissions.command_groups;
     }

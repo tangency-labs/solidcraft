@@ -6550,8 +6550,40 @@ fn own_tabs_follow_visible_anchors_and_disabled_plugins_disappear() {
     crate::workspace::set_tab_shown(&mut h.app, "Joinery · joinery", true);
     h.app.preferences.disabled_plugins.insert("joinery".into());
     assert!(!crate::workspace::visible_tabs(&h.app).contains(&"Joinery · joinery"));
+    h.app.preferences.disabled_plugins.clear();
+    // In the person's own order the tab still follows the one it names.
+    h.app.toolbar_custom.load(&json!({"version": 4, "tab_order": ["WELDMENTS", "MODEL"]}));
+    assert_eq!(crate::workspace::visible_tabs(&h.app)[..3], ["WELDMENTS", "Joinery · joinery", "MODEL"]);
+    h.app.toolbar_custom.tab_order.clear();
     h.app.plugin_menu.listed.clear();
     assert_eq!(crate::workspace::visible_tabs(&h.app), original.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// A hidden plugin tab stays hidden after a restart, other preferences can still be changed, and
+/// Preferences offers the tab so it can come back.
+#[test]
+fn a_hidden_plugin_tab_is_kept_with_the_preferences() {
+    const TAB: &str = "Joinery · joinery";
+    let mut h = Harness::new();
+    let mut plugin = listed("joinery", vec![entry("mortise", "edit", json!([{"kind":"ribbon","name":"Joinery"}]))]);
+    plugin.ribbon_tab = Some(serde_json::from_value(json!({"name":"Joinery"})).unwrap());
+    plugin.ribbon_tab_key = tab_key("Joinery", "joinery");
+    assert_eq!(plugin.ribbon_tab_key, TAB);
+    h.app.plugin_menu.listed = vec![plugin];
+    h.app.plugin_menu.loaded = true;
+    crate::workspace::set_tab_shown(&mut h.app, TAB, false);
+    let reply = h.call("ui.prefs", json!({"zoom_reverse": true}));
+    assert!(reply["error"].is_null(), "{reply}");
+    let mut restarted = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    restarted.load_prefs(&h.app.prefs());
+    assert_eq!(restarted.preferences.hidden_toolbar_tabs, [TAB]);
+    h.call("ui.prefs", json!({"open": "Layout"}));
+    crate::prefs::reveal_preference(&mut h, &format!("prefs:toolbar_tab:{TAB}"));
+    h.step(&json!({"click": {"handle": format!("prefs:toolbar_tab:{TAB}")}})).unwrap();
+    assert!(h.app.preferences.hidden_toolbar_tabs.is_empty());
+    for bad in ["Joinery", " · joinery", "Joinery · ", "Join\nery · joinery", "Joinery · Not An Id"] {
+        assert!(!is_tab_key(bad), "{bad:?}");
+    }
 }
 
 /// Original Joinery package: its three sample joints make a rectangular blank through the

@@ -1607,13 +1607,15 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&str> {
 /// [`visible_tabs`] in the person's order (`toolbar.tab_order`): the tabs it lists first, in its
 /// order, then the others in their usual order. SKETCH, kept shown, stays right after MODEL (the
 /// first tab while MODEL is hidden); opened by a sketch, it comes after the others, and so does
-/// Assemble mode's tab. Hidden tabs stay hidden; a listed tab this version lacks is passed over.
-fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
+/// Assemble mode's tab. A plugin's own tab follows the tab it names, wherever that now is. Hidden
+/// tabs stay hidden; a listed tab this version lacks is passed over.
+fn ordered_tabs<'a>(app: &'a crate::SolveApp, order: &[String]) -> Vec<&'a str> {
     let rank = |tab: &str| order.iter().position(|t| t == tab).unwrap_or(order.len());
-    let mut tabs: Vec<&'static str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
+    let mut tabs: Vec<&'a str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
     // A stable sort: tabs the order leaves out keep their usual order after the listed ones.
     tabs.sort_by_key(|tab| rank(tab));
     crate::environment::push_tabs(app, &mut tabs);
+    crate::plugin_menu::insert_tabs(app, &mut tabs);
     tabs
 }
 

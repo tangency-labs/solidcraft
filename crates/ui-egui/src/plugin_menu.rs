@@ -1122,12 +1122,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             if entry.host_ui == Some(false) {
                 continue;
             }
-            let own_tab = plugin.ribbon_tab.as_ref().is_some_and(|tab| {
-                entry
-                    .slots
-                    .iter()
-                    .any(|slot| matches!(slot, solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(tab.name.trim())))
-            });
+            let own_tab = plugin.ribbon_tab.as_ref().is_some_and(|tab| on_own_tab(tab, entry));
             if (grouped || (!own_tab && !entry_shows_in_model_group(entry)) || !listed_in_menus(plugin, entry))
                 && !individually_pinned(app, plugin, entry)
             {
@@ -4035,9 +4030,35 @@ fn selection_row(
     }
 }
 
-#[cfg(test)]
-#[path = "plugin_menu_tests.rs"]
-pub(crate) mod tests;
+/// Whether one of the entry's ribbon slots names the plugin's own tab.
+fn on_own_tab(tab: &solidcraft_engine::plugin::RibbonTab, entry: &solidcraft_engine::plugin::Entry) -> bool {
+    entry
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(tab.name.trim())))
+}
+
+/// The key of a plugin's own tab: what the ribbon, the control channel and the preferences call it.
+pub(crate) fn tab_key(name: &str, plugin: &str) -> String {
+    format!("{} · {plugin}", name.trim())
+}
+
+/// Whether `key` has the form [`tab_key`] gives. Saved preferences are read before the plugins are
+/// listed, and they keep the choice for a plugin that is off or not installed at the moment.
+pub(crate) fn is_tab_key(key: &str) -> bool {
+    key.rsplit_once(" · ").is_some_and(|(name, id)| {
+        !name.is_empty()
+            && name.trim() == name
+            && name.chars().count() <= 80
+            && !name.chars().any(char::is_control)
+            && solidcraft_engine::plugin::valid_id(id)
+    })
+}
+
+/// The tabs that plugins switched on declare, shown or hidden, in inventory order.
+pub(crate) fn declared_tabs(app: &SolveApp) -> impl Iterator<Item = &str> {
+    app.plugin_menu.listed.iter().filter(move |p| p.ribbon_tab.is_some() && shown(app, p)).map(|p| p.ribbon_tab_key.as_str())
+}
 
 /// Insert enabled plugin tabs only into Design's existing visible row. Hidden anchors do not
 /// become visible; absent or unknown anchors append after the last built-in tab.
@@ -4068,13 +4089,7 @@ pub(crate) fn ribbon_buttons_for_tab(app: &SolveApp, tab: &str) -> Vec<RibbonBut
             };
             let Some(plugin) = app.plugin_menu.listed.iter().find(|p| p.id == id) else { return false };
             let Some(declared) = &plugin.ribbon_tab else { return tab == "MODEL" };
-            let targets = |name: &str| {
-                plugin.entries.iter().find(|e| e.name == name).is_some_and(|e| {
-                    e.slots
-                        .iter()
-                        .any(|slot| matches!(slot, solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(declared.name.trim())))
-                })
-            };
+            let targets = |name: &str| plugin.entries.iter().find(|e| e.name == name).is_some_and(|e| on_own_tab(declared, e));
             let belongs = if button.id.starts_with(RIBBON_GROUP_PREFIX) {
                 entry.parse::<usize>().ok().and_then(|i| plugin.ribbon_groups.get(i)).is_some_and(|g| g.entries.iter().any(|e| targets(e)))
             } else {
@@ -4096,3 +4111,7 @@ pub(crate) fn tab_icon<'a>(app: &'a SolveApp, key: &str) -> Option<&'a str> {
             .map_or(crate::plugin_images::GENERIC, String::as_str),
     )
 }
+
+#[cfg(test)]
+#[path = "plugin_menu_tests.rs"]
+pub(crate) mod tests;
