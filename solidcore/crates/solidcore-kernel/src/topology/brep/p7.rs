@@ -1298,6 +1298,7 @@ pub fn make_face_with_curve_owners(
         this_face,
         &[],
         false,
+        &[],
         curve_owners,
         env,
     )
@@ -1325,6 +1326,11 @@ pub fn make_face_with_curve_owners(
 /// instead of having them dropped again later, which at a pole can end them at another
 /// parameter than the given one (every parameter there lifts to the one point).
 ///
+/// (not upstream) At each point in `apart` every pass of a loop has a vertex of its own: a
+/// curve starts at the vertex the one before it ends at, and ends there at a new vertex,
+/// except where it closes the loop or comes back to its own start. A loop that passes such
+/// a point twice therefore keeps two vertices, where the search by distance makes one.
+///
 /// # Errors
 /// As [`make_face_with_curves`].
 #[allow(clippy::too_many_arguments)]
@@ -1340,6 +1346,7 @@ pub fn make_face_with_curve_owners_at_vertices(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     vertex_slots: &[usize],
     keep_uv_curves: bool,
+    apart: &[Point3],
     curve_owners: &mut Vec<Option<EdgeId>>,
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<NewFace> {
@@ -1357,6 +1364,7 @@ pub fn make_face_with_curve_owners_at_vertices(
         this_face,
         vertex_slots,
         keep_uv_curves,
+        apart,
         curve_owners,
         &mut ed::NotifyState::from_env(env),
         &mut out,
@@ -1452,6 +1460,7 @@ fn make_face_with_curves_impl(
         this_face,
         &[],
         false,
+        &[],
         curve_owners,
         state,
         &mut out,
@@ -1491,6 +1500,7 @@ pub(crate) fn make_face_with_curves_strict(
         this_face,
         &[],
         false,
+        &[],
         &mut Vec::new(),
         &mut ed::NotifyState::from_env(env),
         &mut out,
@@ -1527,6 +1537,7 @@ pub fn make_face_with_curves_transfer(
         this_face,
         &[],
         false,
+        &[],
         &mut Vec::new(),
         &mut ed::NotifyState::from_env(env),
         out,
@@ -1577,6 +1588,7 @@ fn make_face_with_curves_transfer_impl(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     vertex_slots: &[usize],
     keep_uv_curves: bool,
+    apart: &[Point3],
     curve_owners: &mut Vec<Option<EdgeId>>,
     state: &mut ed::NotifyState<'_>,
     out: &mut NewFace,
@@ -1757,6 +1769,7 @@ fn make_face_with_curves_transfer_impl(
         return Err(null("loop counts exceed the curves"));
     }
 
+    let at_apart = |p: Point3| apart.iter().any(|q| q.distance(p) <= 2.0 * zone_tol);
     // make the wire edges and vertices of every loop
     let mut sorted_loops: Vec<usize> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
@@ -1799,7 +1812,7 @@ fn make_face_with_curves_transfer_impl(
 
             // find or make the start vertex (after a vertex slot, the last edge's end)
             let start_pt = curve.evaluate_point(k, start_param)?;
-            let joined = if jj > 0 && is_vertex_slot(slot - 1) {
+            let joined = if jj > 0 && (is_vertex_slot(slot - 1) || at_apart(start_pt)) {
                 last_end
             } else {
                 None
@@ -1864,6 +1877,13 @@ fn make_face_with_curves_transfer_impl(
             let mut me = if closes_at_vertex {
                 VertexMatch {
                     found: true,
+                    index: 0,
+                    distance: 0.0,
+                }
+            } else if jj + 1 < n && at_apart(end_pt) && start_pt.distance(end_pt) > 2.0 * zone_tol {
+                // (not upstream) another pass of the loop through the point: its own vertex
+                VertexMatch {
+                    found: false,
                     index: 0,
                     distance: 0.0,
                 }
@@ -3527,6 +3547,7 @@ mod tests {
                 &face_ref,
                 vertex_slots,
                 false,
+                &[],
                 &mut owners,
                 &mut env,
             )

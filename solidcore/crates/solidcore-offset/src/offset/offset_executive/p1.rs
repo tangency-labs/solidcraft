@@ -286,6 +286,9 @@ pub struct OffsetExecutive {
     join_parted_corners: bool,
     /// (not upstream) Whether it found such faces to join.
     parted_corner_found: bool,
+    /// (not upstream) Where it split a corner's vertex in two: the face kept passes each such
+    /// point twice, and its copy has to keep the two vertices apart.
+    parted_points: Vec<Vec3>,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -460,6 +463,7 @@ impl OffsetExecutive {
             blunt_end_made: false,
             join_parted_corners: false,
             parted_corner_found: false,
+            parted_points: Vec::new(),
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1164,6 +1168,11 @@ impl OffsetExecutive {
 
     pub(super) fn note_parted_corner(&mut self) {
         self.parted_corner_found = true;
+    }
+
+    /// (not upstream) Records that the vertex at `point` was split in two.
+    pub(super) fn note_parted_point(&mut self, point: Vec3) {
+        self.parted_points.push(point);
     }
 
     /// Whether [`Self::set_join_parted_corners`] found faces to join: the body built is then
@@ -3687,6 +3696,13 @@ impl OffsetExecutive {
         // Only success continues; a failed constructor leaves no face to relate (upstream
         // ignores its status), but a defect is passed on, never read as no face.
         // The surface moves into the face constructor and is dropped on failure.
+        // Not upstream (solidcraft#23150): a face that stays keeps apart the two vertices
+        // its loop has at a corner parted by the join.
+        let apart: &[Vec3] = if keeps_uv_curves {
+            &self.parted_points
+        } else {
+            &[]
+        };
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
             kernel,
@@ -3700,6 +3716,7 @@ impl OffsetExecutive {
             &this_face,
             &vertex_slots,
             keeps_uv_curves,
+            apart,
             &mut owners,
             &mut offset_env(notifications, offset_key_of),
         ) {

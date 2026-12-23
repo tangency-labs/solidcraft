@@ -3685,11 +3685,13 @@ impl OffsetExecutive {
                 continue;
             };
             self.note_parted_corner();
+            let point = crate::topology::vertex::point(original, v)?;
             if !crate::topology::brep::vertex_fans::join_faces_at_corner(
                 kernel, original, v, keep, gone,
             )? {
                 continue;
             }
+            self.note_parted_point(point);
             let of = |f| Some((notifications.original_key_of)(EntityRef::Face(f)));
             crate::geom::a_object::notify(
                 &mut *notifications.attributes,
