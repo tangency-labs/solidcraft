@@ -59,6 +59,7 @@ pub mod loop_lines;
 pub mod mass;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod narrow_bump;
 pub mod numbered;
 pub mod offset_ends;
 pub mod path;
