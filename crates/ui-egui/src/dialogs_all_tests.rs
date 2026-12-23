@@ -1926,6 +1926,79 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     assert_eq!(state(&h), (0, 1), "a stored direction is left alone");
 }
 
+/// #37557: the starting direction looks at every picked profile, whatever their order, at a body
+/// picked as its feature, and at a plate thinner than a tenth of a millimetre. Choosing the
+/// direction that is already shown sets it.
+#[test]
+fn cell_grid_direction_looks_at_every_profile_and_target() {
+    // A box above the sketch plane and one below it.
+    let mut h = Harness::new();
+    for (x, distance) in [(0, 10), (60, -10)] {
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 40, 40]})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": distance, "operation": "new"})).unwrap();
+    }
+    let below = h.app.session.doc.features.iter().rev().find(|f| f.name.starts_with("Extrude")).unwrap().id;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    for x in [5, 65] {
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 5], "p1": [x + 30, 35]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    assert_eq!(drawn.len(), 2);
+    let open = |h: &mut Harness, profiles: &[Sel], bodies: Vec<Sel>, mode: usize| {
+        h.app.dialog = None;
+        h.step(&json!({"start": "solid.cell_grid"})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = profiles.to_vec();
+        d.inputs[1].items = bodies;
+        if let Kind::CellGrid(c) = &mut d.kind {
+            c.mode = mode;
+        }
+        h.frames(3);
+    };
+    let direction = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::CellGrid(c)) => c.direction,
+        other => panic!("cell grid dialog: {other:?}"),
+    };
+    let turned = [drawn[1].clone(), drawn[0].clone()];
+    for mode in [0, 1] {
+        let alone = [0, 1].map(|i| {
+            open(&mut h, &drawn[i..=i], Vec::new(), mode);
+            direction(&h)
+        });
+        assert_ne!(alone[0], alone[1], "mode {mode}: one profile on each side");
+        for profiles in [&drawn[..], &turned[..]] {
+            open(&mut h, profiles, Vec::new(), mode);
+            assert_eq!(direction(&h), 0, "mode {mode}: material on both sides");
+        }
+    }
+    // Only the lower box, picked as its feature: a cut goes down into it.
+    open(&mut h, &drawn, vec![Sel::Feature { id: below }], 0);
+    assert_eq!(direction(&h), 1, "the target is picked as its feature");
+    h.step(&json!({"click": {"handle": "dialog:Direction"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction:Reversed"}})).unwrap();
+    h.frames(3);
+    if let Some(Kind::CellGrid(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        c.mode = 1;
+    }
+    h.frames(3);
+    assert_eq!(direction(&h), 1, "chosen, though it was shown already");
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 0.05})).unwrap();
+    let plane = json!({"origin": [0, 0, 0.05], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let sketch = h.app.run("sketch.create", json!({"plane": plane})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [35, 35]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    open(&mut h, &drawn, Vec::new(), 0);
+    assert_eq!(direction(&h), 1, "a plate 0.05 mm thick");
+}
+
 /// Cell Grid fills one sketch: a box over two sketches keeps the last sketch's profiles, as
 /// Extrude does, and profiles of two sketches in the input are refused, not dropped.
 #[test]
