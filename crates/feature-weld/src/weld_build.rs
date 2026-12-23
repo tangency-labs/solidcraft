@@ -4755,6 +4755,78 @@ fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
     })
 }
 
+/// Size a fillet given by its throat by the equal leg that keeps that throat, so its bead stays
+/// the same: AWS A2.4 calls a fillet out by its leg (#24180 W42). The leg is worked out at the
+/// joint's own angle, on every side and joint the weld is laid, and with its own face. The other
+/// side's own weld is sized so too. Another weld, a fillet already sized by its legs and one of
+/// deep penetration are left as they are.
+///
+/// # Errors
+/// In words, with `settings` left as they were: a joint whose angle cannot be read, or joints at
+/// different angles, where no one leg keeps the throat.
+pub fn size_by_leg(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<(), String> {
+    let own = leg_of_throat(settings, parts)?;
+    let other = settings.other_settings().map(|other| leg_of_throat(&other, parts)).transpose()?.flatten();
+    let sized = |size: &mut std::collections::BTreeMap<String, f64>, by_leg: &mut bool, leg: f64| {
+        size.remove("a");
+        size.insert("z".into(), leg);
+        *by_leg = true;
+    };
+    if let Some(leg) = own {
+        sized(&mut settings.size, &mut settings.size_by_leg, leg);
+    }
+    if let (Some(leg), Some(other)) = (other, settings.other_side.as_mut()) {
+        sized(&mut other.size, &mut other.size_by_leg, leg);
+    }
+    Ok(())
+}
+
+/// The equal leg that keeps the throat of the fillet `s` ([`size_by_leg`]); `None` for a weld that
+/// is not a fillet sized by its throat.
+fn leg_of_throat(s: &WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<Option<f64>, String> {
+    if s.weld_type != "fillet" || s.size.contains_key("s") {
+        return Ok(None);
+    }
+    let Ok(FilletSize::Throat(throat)) = fillet_size(s) else { return Ok(None) };
+    if let Some(bent) = bends_for_face(s, parts) {
+        return leg_of_throat(&bent, parts);
+    }
+    let angles = if s.picks.get("line").is_none_or(Vec::is_empty) {
+        // on no part: its own angle, 90° where none is given
+        vec![[s.angle.unwrap_or(90.0).to_radians(); 2]]
+    } else {
+        fillet_angles(s, parts).map_err(|why| format!("the angle of its joint cannot be read: {why}"))?
+    };
+    let (face, second) = fillet_faces(s);
+    crate::weld_fillet::leg_for_throat(throat, face, second, &angles)
+        .map(Some)
+        .ok_or_else(|| format!("no one leg keeps its throat of {throat:.1} mm at the angles its faces meet at"))
+}
+
+/// The least and the greatest angle at each joint the fillet `s` is laid on, on each of its sides.
+fn fillet_angles(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<[f64; 2]>> {
+    let around = if s.all_around { around_picks(s, parts) } else { None };
+    let picks = match around {
+        Some(around) => around,
+        None => fillet_joints(&picked(s, "line", parts)?, parts).0,
+    };
+    if picks.is_empty() {
+        return Err(WeldBuildRefusal::Picks("a fillet needs an edge, or the two faces that meet in its corner"));
+    }
+    let bodies: Vec<&Body> = parts.iter().map(|(_, body)| *body).collect();
+    let mut angles = Vec::new();
+    if s.both_sides || s.side != "other" {
+        angles.extend(crate::weld_fillet::joint_angles(&bodies, &picks, false)?);
+    }
+    if s.both_sides || s.side == "other" {
+        for pick in &picks {
+            let (pick, other_side) = far_pick(pick, parts).map_or((*pick, true), |far| (far, false));
+            angles.extend(crate::weld_fillet::joint_angles(&bodies, &[pick], other_side)?);
+        }
+    }
+    Ok(angles)
+}
+
 /// A fillet's face, its height `h` (else [`FACE_HEIGHT`]); the first half's where it has two
 /// ([`fillet_faces`]).
 fn fillet_face(s: &WeldSettings) -> FilletFace {
