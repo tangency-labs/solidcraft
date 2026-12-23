@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A union of solids whose result leaves the vertex `at` of an operand outside its
+    /// material, though a union holds all of both: the result lost material of that operand,
+    /// and an intersection of the operands was missed (#35905).
+    UnionLostMaterial {
+        /// The operand's vertex the result must hold.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -184,6 +191,11 @@ pub enum Error {
     FaceClosesToPoint {
         /// The vertex's point, where the kernel's session notes it.
         at: Option<[f64; 3]>,
+        /// Where that face lies between two walls that touch along a line through the vertex
+        /// (a rib's end face tangent to a boss), the widest the face gets beside the blend: the
+        /// walls pinch it to nothing at the line, so no size fits, and the remedy is in the
+        /// model (make the walls overlap, or part them).
+        walls_gap: Option<f64>,
     },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
@@ -765,6 +777,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -891,6 +904,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::UnionLostMaterial { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1893,6 +1907,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
             ),
+            Error::UnionLostMaterial { at: [x, y, z] } => write!(
+                f,
+                "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
@@ -1975,7 +1993,19 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size",
+                        Length(*gap)
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -3349,6 +3379,8 @@ mod remedy_tests {
             (Error::Empty, None),
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::UnionLostMaterial { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -3429,7 +3461,20 @@ mod remedy_tests {
                 },
                 UNSUPPORTED,
             ),
-            (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: None,
+                },
+                None,
+            ),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: Some(0.15),
+                },
+                None,
+            ),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
@@ -3995,7 +4040,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 77);
+        assert_eq!(variants.len(), 78);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
