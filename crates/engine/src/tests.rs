@@ -2283,6 +2283,7 @@ mod gltf_import;
 mod graze_side_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
+mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
 mod kernel_pool;
@@ -2299,7 +2300,9 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2311,12 +2314,14 @@ mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
 mod primitive_points;
+mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
@@ -2332,6 +2337,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod window_round_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -6274,6 +6280,48 @@ fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
+}
+
+/// A size past what SMLib builds was refused with its own "invalid argument for SMLib" (Thicken, Shell) or a bare "status 1001"
+/// (a pipe wall a hair under the radius). The refusal names the option and the limit, and the design is left as it was.
+#[test]
+fn a_size_past_the_kernels_limit_is_refused_naming_the_limit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [30, 50]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.features.len();
+    let thick = "the thickness must be at most 1000000 mm either way";
+    let shelled = "shell: the thickness must be at most 1000000 mm";
+    let bore = "the wall must be thinner than the radius by more than 0.000001 mm";
+    let mut wrong = Vec::new();
+    for (command, params, want) in [
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": 1000001}), thick),
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": -2e6, "symmetric": true}), thick),
+        ("solid.shell", json!({"faces": [], "body": "B", "thickness": 1000001}), shelled),
+        ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2e6}), shelled),
+        // The diameter 8 makes the radius 4.
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.9999995 mm"}), bore),
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.99999999 mm"}), bore),
+    ] {
+        match s.execute(command, &params) {
+            Ok(_) => wrong.push(format!("{command} {params}: was accepted")),
+            Err(e) if e.to_string().contains(want) => {}
+            Err(e) => wrong.push(format!("{command} {params}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(s.doc.features.len(), before);
+    // A spline path builds a bore this small, and still does.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 90], [54, 101], [108, 90]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Curve", "path": ["s1"], "diameter": 8, "wall": "3.9999995 mm"}));
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box
