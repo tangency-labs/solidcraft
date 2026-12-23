@@ -405,6 +405,30 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
         FilletOverflowScope
     }
 }
+/// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;
+/// What [`kept_rounds_scope`] holds (the stub build rolls no round again).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct KeptRoundsScope;
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
+/// them where it can (#30685). With none held, the rounds it rolls again roll past.
+#[must_use = "the rounds are named only while the scope is kept"]
+pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRoundsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::kept_rounds_scope(faces)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = faces;
+        KeptRoundsScope
+    }
+}
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;

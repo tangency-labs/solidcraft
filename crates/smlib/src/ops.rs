@@ -870,7 +870,13 @@ impl Brep {
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<Brep> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(Brep::made_core);
+        self.offset_faces_keeping_rounds(faces, &[], distance)
+    }
+
+    /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
+    /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
+    pub fn offset_faces_keeping_rounds(&self, faces: &[usize], rounds: &[usize], distance: f64) -> Result<Brep> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(Brep::made_core);
         trace::made("offset_faces", &[self], &r, || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }

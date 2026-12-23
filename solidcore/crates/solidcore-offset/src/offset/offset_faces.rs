@@ -260,6 +260,10 @@ const MARK_STANDS: i64 = -4;
 /// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
 /// faces are off.
 const MARK_PICKED: i64 = -5;
+/// Not in the fork (tangency-labs/solidcraft#30685): a round made keeping the far edges of the
+/// faces it is bigger than ([`FilletSession::set_keep_edges`]), put back keeping them. The
+/// caller marks its face before the move: the face itself does not say how it was made.
+pub const MARK_KEEP_EDGES: i64 = -6;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -575,6 +579,9 @@ pub struct Followed {
     pub solver: FilletSolverType,
     /// `dSize`: the radius, or the chord.
     pub size: f64,
+    /// (not in the fork) Put back keeping the far edges of faces it is bigger than: its face
+    /// was marked [`MARK_KEEP_EDGES`].
+    pub keep_edges: bool,
     /// `sFaceAttrs`: the blend face's attributes, kept.
     pub face_attrs: Vec<Attribute>,
     /// `aRailAttrs`.
@@ -901,6 +908,11 @@ impl OffsetFacesExecutive {
                 rail_pieces,
                 solver,
                 size,
+                keep_edges: FollowedBlendMark::has(
+                    b,
+                    Some(EntityRef::Face(blend)),
+                    MARK_KEEP_EDGES,
+                ),
                 face_attrs: Vec::new(),
                 rail_attrs: [Vec::new(), Vec::new()],
                 seam_attrs: Vec::new(),
@@ -3885,6 +3897,7 @@ impl OffsetFacesExecutive {
         let mut sections = Vec::new();
         let mut solvers = Vec::new();
         let mut sizes = Vec::new();
+        let mut keeps = Vec::new();
         let all = crate::topology::brep::p1::edges(b, None)?;
         for (ii, rb) in blends.iter().enumerate() {
             if !which.contains(&ii) {
@@ -3932,6 +3945,7 @@ impl OffsetFacesExecutive {
                 sections.push(FilletSurfaceGeneratorType::Circular);
                 solvers.push(rb.solver);
                 sizes.push(rb.size);
+                keeps.push(rb.keep_edges);
             }
             if found == 0 {
                 return Err(self.refuse(
@@ -3967,26 +3981,83 @@ impl OffsetFacesExecutive {
         } else {
             Vec::new()
         };
+        // (not in the fork, tangency-labs/solidcraft#30685) a round made keeping edges is put
+        // back keeping them, in a session of its own: a session keeps them only for a round
+        // that is alone in it
+        let alone = rounds_alone(b, &edges, &keeps)?;
+        // one session for the edges not in `keeping`, then one for each of those
+        let put =
+            |k: &mut Kernel, b: &mut Brep, keep: bool, keeping: &[usize]| -> Result<PutBack> {
+                let together: Vec<usize> =
+                    (0..edges.len()).filter(|i| !keeping.contains(i)).collect();
+                let groups = core::iter::once((together, false))
+                    .chain(keeping.iter().map(|&i| (vec![i], true)));
+                let mut made = PutBack {
+                    status: Ok(()),
+                    code: 0,
+                    comment: String::new(),
+                    lost: None,
+                };
+                for (group, keep_edges) in groups {
+                    if group.is_empty() && !keeping.is_empty() {
+                        continue;
+                    }
+                    let on: Vec<EdgeId> = group
+                        .iter()
+                        .filter_map(|&i| edges.get(i).copied())
+                        .collect();
+                    let at: Vec<f64> = group
+                        .iter()
+                        .filter_map(|&i| sizes.get(i).copied())
+                        .collect();
+                    let by: Vec<_> = group
+                        .iter()
+                        .filter_map(|&i| solvers.get(i).copied())
+                        .collect();
+                    let shapes: Vec<_> = group
+                        .iter()
+                        .filter_map(|&i| sections.get(i).copied())
+                        .collect();
+                    let mut session = FilletSession::new(k, b)?;
+                    session.set_keep_edges(keep_edges);
+                    made.status = session
+                        .prepare_per_edge_solvers(k, &on, &at, &shapes, &by, 1, 1.0)
+                        .and_then(|()| {
+                            session.set_keep_features_in_fills(keep);
+                            session.do_fillet(k)
+                        });
+                    let info = session.error_info();
+                    (made.code, made.comment) = (info.code, info.comment.clone());
+                    drop(session);
+                    if made.status.is_err() {
+                        break;
+                    }
+                    stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
+                }
+                Ok(made)
+            };
         let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
-            let mut session = FilletSession::new(k, b)?;
-            let status = session
-                .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| {
-                    session.set_keep_features_in_fills(keep);
-                    session.do_fillet(k)
-                });
-            let info = session.error_info();
-            let (code, comment) = (info.code, info.comment.clone());
-            drop(session);
-            if status.is_ok() {
-                stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
+            if alone.is_empty() {
+                return put(k, b, keep, &[]);
             }
-            Ok(PutBack {
-                status,
-                code,
-                comment,
-                lost: None,
-            })
+            let before = b.snapshot()?;
+            match put(k, b, keep, &alone) {
+                Ok(made) => {
+                    let done = match &made.status {
+                        Ok(()) => !closed || crate::topology::brep::p2::is_closed_manifold(b)?,
+                        Err(e) => e.is_unported_or_cancelled(),
+                    };
+                    if done {
+                        return Ok(made);
+                    }
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {}
+            }
+            // edges that cannot be kept so: the rounds roll past them
+            *b = Brep::default();
+            b.restore(before);
+            put(k, b, keep, &[])
         };
         let made = if watched.is_empty() && !open {
             blend(k, b, false)?
@@ -4050,6 +4121,31 @@ impl OffsetFacesExecutive {
         }
         Ok(())
     }
+}
+
+/// (not in the fork, tangency-labs/solidcraft#30685) The indices in `edges` of those marked in
+/// `keeps` that share no vertex with another of `edges`: rounds put back keeping their edges.
+/// Rounds that meet are put back together, rolling past, as one fillet of several edges rolls.
+///
+/// # Errors
+/// Those of the vertex queries.
+fn rounds_alone(b: &Brep, edges: &[EdgeId], keeps: &[bool]) -> Result<Vec<usize>> {
+    let mut alone = Vec::new();
+    for (i, (&e, &keep)) in edges.iter().zip(keeps).enumerate() {
+        if !keep {
+            continue;
+        }
+        let (a, z) = edge::start_end_vertices(b, e)?;
+        let mut meets = false;
+        for &other in edges.iter().filter(|&&other| other != e) {
+            let (c, d) = edge::start_end_vertices(b, other)?;
+            meets |= [c, d].iter().any(|v| v.is_some() && (*v == a || *v == z));
+        }
+        if !meets {
+            alone.push(i);
+        }
+    }
+    Ok(alone)
 }
 
 /// What one put-back of the followed blends came to ([`OffsetFacesExecutive::reblend`]).
@@ -6742,6 +6838,7 @@ mod tests {
             rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 2.0,
+            keep_edges: false,
             face_attrs: vec![Attribute::long(20001, 7, Behavior::Copy)],
             rail_attrs: [Vec::new(), Vec::new()],
             seam_attrs: Vec::new(),
@@ -6788,6 +6885,7 @@ mod tests {
             rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
+            keep_edges: false,
             face_attrs: Vec::new(),
             rail_attrs: [Vec::new(), Vec::new()],
             seam_attrs: Vec::new(),
@@ -6849,6 +6947,7 @@ mod tests {
             rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
+            keep_edges: false,
             face_attrs: Vec::new(),
             rail_attrs: [Vec::new(), Vec::new()],
             seam_attrs: Vec::new(),
@@ -6902,6 +7001,7 @@ mod tests {
             rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 3.5,
+            keep_edges: false,
             face_attrs: Vec::new(),
             rail_attrs: [Vec::new(), Vec::new()],
             seam_attrs: Vec::new(),
