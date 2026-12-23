@@ -618,6 +618,38 @@ fn triangles_standing_across_a_curved_sheet_are_flipped_along_it() {
     assert!(after < 0.5 * before, "{before} -> {after}");
 }
 
+/// #33085: a flank turned round its axis (a cone near flat, its normal near the axis) bounded
+/// outside by a circle of radius 3. A side of 0.4 rad of that circle has its chord 3 (1 - cos 0.2)
+/// = 0.060 mm inside the circle, across the face, so a node inside the face closer to the circle
+/// than that lies beyond the chord, and the triangle on the side turns over against the surface
+/// (the ball screw's journal end: a node 0.017 mm inside a sag of 0.041 mm). That side, and only
+/// it, is asked to be halved; with the node clear of the chord (0.1 mm in), nothing is.
+#[test]
+fn a_boundary_side_whose_chord_passes_a_node_inside_is_asked_to_be_halved() {
+    let face = poles::Face::new(
+        EvalSurface::Revolved {
+            profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 0.05, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        },
+        1e-6,
+    );
+    // u along the profile (radius 2 + u), v the angle; the side from angle 0 to 0.4 on radius 3.
+    let point = |u: f64, v: f64| face.derivs(u, v).expect("evaluates").0;
+    let (a, b) = (point(1.0, 0.0), point(1.0, 0.4));
+    let plan = |inner: f64| FacePlan { uv: vec![[1.0, 0.0], [1.0, 0.4], [inner, 0.2]], fixed: vec![a.into(), b.into()], triangles: vec![[0, 1, 2]], ..Default::default() };
+    // Radius 2.99, beyond the chord at 3 cos 0.2 = 2.940: the side is asked to be halved.
+    let sides = turned_sides(&face, &plan(0.99));
+    assert_eq!(sides.len(), 1, "one side asked for");
+    let side = sides.first().expect("a side");
+    assert!((side.from, side.to) == (a, b) || (side.from, side.to) == (b, a), "the boundary side");
+    assert_eq!(side.at, vec![0.5]);
+    // Radius 2.9, short of the chord: the triangle keeps its turn, and nothing is asked.
+    assert!(turned_sides(&face, &plan(0.9)).is_empty());
+}
+
 /// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
 /// triangles each (#13266), at the display and the export tolerance alike.
 #[test]
@@ -635,17 +667,56 @@ fn a_box_is_two_triangles_a_face() {
 /// the display and export tolerances: the triangle counts pin the planner, and no face is named
 /// over its tolerance. Its longest side is a fifth of its extent over its vertices and its edges' points
 /// (57.3 mm); its two vertices alone, the coil's ends, lie 20.4 mm apart.
+/// (#33085) Its long boundaries go in in a randomized order: where four nodes lie on one
+/// circle the Delaunay triangulation is not unique, and the export plan now ends 6 triangles
+/// lower (30 672 against 30 678), every face within its tolerance.
 #[test]
 fn the_spline_coil_keeps_its_triangles() {
     let name = "smlib_coil_lower_half";
     let (b, size) = (crate::fixtures::fixture(name), crate::fixtures::size_of(name));
-    for (t, want) in [(crate::MeshTolerance::display_of(size), 15_392), (crate::MeshTolerance::export_of(size), 30_678)] {
+    for (t, want) in [(crate::MeshTolerance::display_of(size), 15_392), (crate::MeshTolerance::export_of(size), 30_672)] {
         let Ok((p, stats)) = plan(&b, &t, size) else { panic!("plans") };
         assert_eq!(p.evaluate().0.triangles.len(), want);
         assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);
     }
 }
 
+
+/// A narrow band's finer sampling replaces an edge's first nodes only when no bound stopped it
+/// (#33085 review): a capped pass with more nodes than the first is still coarser at its tail, so
+/// the first nodes and parameters stay; an uncapped pass with as many nodes or more replaces them,
+/// and one with fewer never does. The capped pass is reported, so the unmet target is not lost.
+#[test]
+fn a_finer_band_pass_a_bound_stopped_leaves_the_first_nodes() {
+    let nodes = |n: usize, capped: Option<(crate::EdgeCap, f64, f64)>, tol: f64| edges::Nodes {
+        points: (0..n).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect(),
+        params: (0..n).map(|i| i as f64).collect(),
+        capped,
+        tol,
+        ..Default::default()
+    };
+    let mut first = nodes(5, None, 0.1);
+    let why = take_finer(&mut first, nodes(9, Some((crate::EdgeCap::Nodes, 0.2, 2.0)), 0.01));
+    assert_eq!((first.points.len(), first.params.len(), first.capped, first.tol), (5, 5, None, 0.1), "a capped pass is dropped");
+    assert!(why.as_deref().is_some_and(|w| w.contains("Nodes bound")), "and the unmet target is named: {why:?}");
+    assert_eq!(take_finer(&mut first, nodes(4, None, 0.01)), None, "a pass with fewer nodes is dropped without a report");
+    assert_eq!(first.points.len(), 5, "a pass with fewer nodes is dropped");
+    assert_eq!(take_finer(&mut first, nodes(9, None, 0.01)), None);
+    assert_eq!((first.points.len(), first.tol), (9, 0.01), "a whole finer pass replaces the first nodes");
+}
+
+/// A capped edge sampled to a narrow band's finer tolerance is judged against that tolerance, not
+/// the plan's: a sag of 0.005 mm on an edge sampled to 0.001 mm is past it (#33085 review), though
+/// within a plan tolerance of 0.01 mm. Judged against the plan's it would read as within.
+#[test]
+fn a_capped_edge_is_judged_against_its_own_tolerance() {
+    let n = edges::Nodes { capped: Some((crate::EdgeCap::Depth, 0.005, 5.0)), tol: 0.001, ..Default::default() };
+    let Some(c) = capped_edge(3, &n) else { panic!("a capped edge is named") };
+    assert_eq!((c.edge, c.cap, c.tol), (3, crate::EdgeCap::Depth, 0.001), "{c:?}");
+    assert!(!c.within, "0.005 mm is past the edge's own 0.001 mm: {c:?}");
+    let uncapped = edges::Nodes { tol: 0.001, ..Default::default() };
+    assert!(capped_edge(3, &uncapped).is_none());
+}
 
 mod refusals {
     use crate::fixtures::{fixture, size_of};
@@ -1130,7 +1201,11 @@ fn a_thin_half_torus_is_sized_by_its_edges_not_its_vertices() {
         let (p, stats) = plan(&b, &t, size).expect("planned");
         assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
         let (tol, _) = t.rules(size);
-        // The chord that sags the tolerance on the smaller circle (radius 499.5).
+        // The flat face is a ring 1 mm wide (radius 499.5 to 500.5): where that is narrower than
+        // twice the tolerance (the display's), its circles keep their chords within half the
+        // width (#33086), so the two circles' chords can't cross.
+        let tol = if 1.0 < 2.0 * tol { (1.0f64 / 2.0).max(tol / 16.0) } else { tol };
+        // The chord that sags that tolerance on the smaller circle (radius 499.5).
         let chord = (8.0 * 499.5 * tol).sqrt();
         let circles: Vec<(f64, usize)> = p
             .edges
@@ -1513,4 +1588,143 @@ fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
     ];
     let pt = interior_point(&recess).expect("non-convex recess must produce an interior witness");
     assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
+}
+
+/// #35050: a long helical pipe (disc of radius 1 swept along a helix of radius 10 and pitch 5,
+/// 40 turns) meshed at a fine chord (2.5e-4 mm) must stay closed and hold the body's volume to
+/// 1e-3, without depth-first bisection starving the later turns of edge nodes or grid lines.
+#[test]
+fn issue_35050_forty_turn_helical_pipe_holds_volume_at_fine_chord() {
+    use std::collections::{HashMap, HashSet};
+    use solidcore_ops::sweep::{Curve, screw_sweep};
+
+    let tangent = Vec3::new(0.0, std::f64::consts::TAU * 10.0, 5.0).normalized().unwrap();
+    let circle = Curve::Arc {
+        center: [10.0, 0.0, 0.0],
+        axis: [tangent.x, tangent.y, tangent.z],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    for turns in [3.0, 40.0] {
+        let pipe = screw_sweep(std::slice::from_ref(&circle), [0.0; 3], [0.0, 0.0, 1.0], 5.0, turns, None, 5e-4).unwrap();
+        let exact_vol = pipe.volume(1e-6).unwrap();
+        let (rec, _) = pipe.to_record().unwrap();
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for v in &rec.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.point[k]);
+                hi[k] = hi[k].max(v.point[k]);
+            }
+        }
+        let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let diag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(200.0);
+        let tol = (diag * 5e-5).clamp(1e-5, 2.5e-4);
+        let (p, stats) = plan(&rec, &crate::MeshTolerance::chord(tol), diag).unwrap();
+        assert!(stats.unmeshed.is_empty(), "{turns} turns: unmeshed {:?}", stats.unmeshed);
+        let (m, refused) = p.evaluate();
+        assert!(refused.is_empty(), "{turns} turns: refused {refused:?}");
+
+        let mut id: HashMap<[u64; 3], usize> = HashMap::new();
+        let ids: Vec<usize> = m
+            .positions
+            .iter()
+            .map(|q| {
+                let n = id.len();
+                *id.entry([q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).or_insert(n)
+            })
+            .collect();
+        let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut seen: HashSet<[usize; 3]> = HashSet::new();
+        let mut degenerate = 0usize;
+        let mut vol = 0.0;
+        let o = m.positions.first().copied().unwrap_or(solidcore_record::Vec3::ZERO);
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| ids[i as usize]);
+            let mut sorted = [a, b, c];
+            sorted.sort_unstable();
+            if a == b || b == c || a == c || !seen.insert(sorted) {
+                degenerate += 1;
+                continue;
+            }
+            for e in [(a, b), (b, c), (c, a)] {
+                *uses.entry(e).or_default() += 1;
+            }
+            let [pa, pb, pc] = t.map(|i| m.positions[i as usize] - o);
+            vol += (pa.x * (pb.y * pc.z - pb.z * pc.y) - pa.y * (pb.x * pc.z - pb.z * pc.x) + pa.z * (pb.x * pc.y - pb.y * pc.x)) / 6.0;
+        }
+        let open = uses.iter().filter(|&(&(i, j), &n)| n != 1 || uses.get(&(j, i)).copied() != Some(1)).count();
+        let rel = (vol - exact_vol).abs() / exact_vol;
+        assert_eq!((open, degenerate), (0, 0), "{turns} turns: mesh not closed (open={open}, degenerate={degenerate})");
+        assert!(rel <= 1e-3, "{turns} turns: mesh volume {vol:.2} vs exact {exact_vol:.2} (rel {rel:.4})");
+        for edge in &stats.edges_capped {
+            assert!(edge.sag <= 1e-2, "{turns} turns: capped edge {} sag {}", edge.edge, edge.sag);
+        }
+    }
+}
+
+/// The chord index finds every chord near a point, also one too long to file in each cell it
+/// crosses: a 10 km chord among 50,000 short ones (so its cells are about 200 m and it would need
+/// 100,000 of them, past the 4,096 filed) answers a point 0.5 off its middle with 0.5, as the
+/// distance to every chord measured directly does. Filed at 4,096 places only, 12 cells apart,
+/// it lay outside the two cells searched around the point, and the gap came back as the reach.
+#[test]
+fn the_chord_index_finds_a_chord_too_long_to_file_everywhere() {
+    let long = edges::Nodes { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0e7, 0.0, 0.0)], ..Default::default() };
+    let short = edges::Nodes { points: (0..=50_000).map(|i| Vec3::new(f64::from(i) * 1.0e-3, 1.0e6, 0.0)).collect(), ..Default::default() };
+    let nodes = [long, short];
+    let reach = 1.0;
+    let index = ChordIndex::new(&[0, 1], &nodes, reach);
+    let direct = |p: Vec3| {
+        let mut gap = reach;
+        for n in &nodes {
+            for w in n.points.windows(2) {
+                if let [a, b] = w {
+                    let d = *b - *a;
+                    let along = (p - *a).dot(d) / d.dot(d);
+                    let at = if along <= 0.0 {
+                        *a
+                    } else if along >= 1.0 {
+                        *b
+                    } else {
+                        *a + d * along
+                    };
+                    gap = gap.min((at - p).length());
+                }
+            }
+        }
+        gap
+    };
+    for x in [1220.0, 5.0e6, 9.9999e6] {
+        let p = Vec3::new(x, 0.5, 0.0);
+        let found = index.nearest(&[p], reach, |_| true);
+        assert!((found - direct(p)).abs() < 1e-9, "at x = {x}: index {found}, direct {}", direct(p));
+        assert!((found - 0.5).abs() < 1e-9, "at x = {x}: {found}");
+    }
+}
+
+/// Each rule of a stopped chord shows in its excess alone: a chord within every other rule that
+/// breaks just one has an excess above 1 from that rule, and below 1 with it left out. Here the
+/// direction across the chord (0.75 quarter turn against half a quarter turn: 1.5), the bend past
+/// the facet angle (0.3 rad against 0.1: 3), and the turn across the chord past the facet angle
+/// (0.3 rad against 0.1: 3), each with every other measure well inside its limit.
+#[test]
+fn a_stopped_chords_excess_counts_each_rule_on_its_own() {
+    use super::edges::{Chord, excess};
+    use super::size::Turn;
+    let quiet = Chord { length: 0.1, sag: 1e-4, bend: 0.0, across: 0.0, across_sag: 0.0 };
+    let angle = Some(Turn { angle: 0.1, floor: 1e-6 });
+    let (tol, h) = (0.01, 1.0);
+    assert!(excess(angle, tol, h, quiet) < 0.2, "{}", excess(angle, tol, h, quiet));
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let direction = Chord { across: 0.75 * quarter, ..quiet };
+    assert!((excess(None, tol, h, direction) - 1.5).abs() < 1e-6, "{}", excess(None, tol, h, direction));
+    let bent = Chord { bend: 0.3, ..quiet };
+    assert!((excess(angle, tol, h, bent) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, bent));
+    assert!(excess(None, tol, h, bent) < 1.0, "without the facet angle the bend is inside its quarter turn");
+    let across = Chord { across: 0.3, across_sag: 1e-3, ..quiet };
+    assert!((excess(angle, tol, h, across) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, across));
+    assert!(excess(None, tol, h, across) < 1.0, "without the facet angle the turn is inside half a quarter turn");
 }

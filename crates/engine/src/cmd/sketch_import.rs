@@ -75,13 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The sketch import command for a drawing file name, regardless of extension case.
 pub fn drawing_import_command(path: &str) -> Option<&'static str> {
-    let ext = std::path::Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dxf") {
-        Some("sketch.insert_dxf")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("sketch.insert_svg")
-    } else {
-        None
+    match solidcraft_io::formats::import_for_path(path)?.id {
+        "dxf-sketch" => Some("sketch.insert_dxf"),
+        "svg-sketch" => Some("sketch.insert_svg"),
+        _ => None,
     }
 }
 
@@ -269,10 +266,15 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 None
             }
         };
-        if let Some(kind) = made
-            && let Ok(c) = sk.add_curve(kind, None)
-        {
-            curves.push(c);
+        if let Some(kind) = made {
+            match sk.add_curve(kind, None) {
+                Ok(c) => curves.push(c),
+                // A full sketch is an error, so the insert is undone: carrying on would leave a
+                // part of the drawing with no word of the rest (#32879).
+                Err(e @ solidcraft_sketch::SketchError::TooLarge) => return Err(e.into()),
+                // An entity that is no curve (a radius of 0, a flat conic) is left out.
+                Err(_) => {}
+            }
         }
     }
     Ok((curves, texts))
@@ -350,6 +352,15 @@ fn dpi_of(p: &Value, cmd: &str, svg: bool) -> Result<f64> {
     v.as_f64().filter(|d| (1.0..=10000.0).contains(d)).ok_or_else(|| bad(cmd, "`dpi` must be a number from 1 to 10000 (dots per inch)"))
 }
 
+/// Entity kinds with their counts, as words: `2 HATCH and 1 SOLID`.
+fn entity_list(kinds: &[(String, usize)]) -> String {
+    let parts: Vec<String> = kinds.iter().map(|(name, n)| format!("{n} {name}")).collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.join(""),
+    }
+}
+
 fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let text = source_text(p, cmd, svg)?;
     let dpi = dpi_of(p, cmd, svg)?;
@@ -357,7 +368,18 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
         solidcraft_io::read_svg_drawing_at(&text, dpi)
             .map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).chain(d.left_out.warnings()).collect()))
     } else {
-        solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new()))
+        let noted = |(g, left_out): (Vec<_>, Vec<(String, usize)>)| {
+            let note = (!left_out.is_empty())
+                .then(|| format!("{} entities are not read (a flat import takes lines, arcs, circles, polylines, ellipses, splines, points and text in model space)", entity_list(&left_out)));
+            (g, note.into_iter().collect::<Vec<String>>())
+        };
+        solidcraft_io::read_dxf_counting(&text).map(noted).or_else(|e| {
+            // Long splines kept whole carry more than thinned ones, and an INSERT array repeats
+            // it, so a drawing can pass the reader's work limit only for that: read it thinned.
+            let Ok((g, mut warnings)) = solidcraft_io::read_dxf_thinned(&text).map(noted) else { return Err(e) };
+            warnings.push(thinned_note("read", &e.to_string()));
+            Ok((g, warnings))
+        })
     }
     .map_err(|e| drawing_error(p, svg, e.to_string()))?;
     let Some(bounds) = bounds_of(&geom) else {
@@ -365,6 +387,14 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
         return Err(drawing_error(p, svg, why));
     };
     Ok((geom, bounds, text, warnings))
+}
+
+/// The warning for a DXF whose long splines were thinned because it could not be `done` ("read",
+/// "added") with them whole, and `why`.
+fn thinned_note(done: &str, why: &str) -> String {
+    format!(
+        "the drawing could not be {done} with its long SPLINEs kept whole ({why}), so each SPLINE with more than 500 control points was thinned to 500, as before"
+    )
 }
 
 /// The box around a drawing, as the reply describes it: `min`, `max` and the span between them.
@@ -580,7 +610,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             }
             geom3.retain(|g| keep.contains(&g.layer));
         }
-        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+        let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
         };
         // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
@@ -597,25 +627,24 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         };
         let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        // `at_z` moves the placed drawing up or down, as `at` moves it across.
+        let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
+        // The pivot's height stays 0, so `center` brings the middle of the box to the origin in X and
+        // Y only and both keep the file's own heights (scaled); `at_z` is what moves them.
         let pivot = match str_(p, "align") {
-            None | Some("origin") => [0.0, 0.0],
-            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            None | Some("origin") => [0.0, 0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0],
             Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
-        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y, at_z]);
         let flatten = num_any(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         let mut notes: Vec<String> = Vec::new();
         if !skipped.is_empty() {
-            let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
-            let list = match parts.split_last() {
-                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-                _ => parts.join(""),
-            };
-            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+            notes.push(format!("{} entities are not read in 3D (only lines, polylines and points are)", entity_list(&skipped)));
         }
         if flattened + left > 0 {
             notes.push(format!(
@@ -704,72 +733,96 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     // A dense SVG/DXF (a floorplan) can yield far more entities than a sketch takes; refuse
     // before adding so the message names the cap and what reduces it (#10874). Scale alone does
     // not shrink the count; `simplify` does.
-    let limit = solidcraft_sketch::limits::max_points();
-    // A group adds its axis: one line and its two points.
-    let axis = if group { 2 } else { 0 };
-    if geom.len() + axis > limit {
-        // Not a parameter's fault: the drawing itself is too dense (and `simplify`, a parameter,
-        // is what brings it under the cap), so the message stands on its own.
-        return Err(EngineError::Other(format!(
-            "the drawing has {} curves{}, and a sketch takes at most {limit} points or curves: insert it with `simplify` (mm, the Simplify field) so the drawing is followed with fewer edges, split it across sketches or raise Preferences > Sketch > Largest sketch (up to {}); changing scale does not reduce how many curves it has",
-            geom.len(),
-            if group { " and a group's axis" } else { "" },
-            solidcraft_sketch::limits::CEILING_POINTS
-        )));
-    }
     let fixed = bool_(p, "fixed").unwrap_or(false);
-    // `sketch::edit`, but keeping the solve as a typed value for the reply.
-    let target = sketch_store::target(s, p, cmd)?;
-    let ((curves, texts, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
-        let first = sk.points.len();
-        let (cs, texts) = add_geometry(sk, &geom, &f, k, tol)?;
-        let added = first..sk.points.len();
-        let ids = ids_of(sk, &cs);
-        // As a group: the curves keep their shape about an origin where the placement puts the
-        // file's origin (or the drawing's middle), its axis along the insert angle.
-        if group && !ids.is_empty() {
-            let (points, curves) = (solidcraft_sketch::limits::max_points(), solidcraft_sketch::limits::max_curves());
-            if sk.points.len() + 2 > points || sk.curves.len() + 1 > curves {
-                return Err(EngineError::Other(format!(
-                    "the drawing fills the sketch ({points} points, {curves} curves at most), which leaves no room for a group's axis line: insert it without Insert as group (`group`), with Simplify, or raise Preferences > Sketch > Largest sketch"
-                )));
+    let place = |s: &mut Session, geom: &[Geom2]| -> Result<_> {
+        let limit = solidcraft_sketch::limits::max_points();
+        // A group adds its axis: one line and its two points.
+        let axis = if group { 2 } else { 0 };
+        if geom.len() + axis > limit {
+            // Not a parameter's fault: the drawing itself is too dense (and `simplify`, a parameter,
+            // is what brings it under the cap), so the message stands on its own.
+            return Err(EngineError::Other(format!(
+                "the drawing has {} curves{}, and a sketch takes at most {limit} points or curves: insert it with `simplify` (mm, the Simplify field) so the drawing is followed with fewer edges, split it across sketches or raise Preferences > Sketch > Largest sketch (up to {}); changing scale does not reduce how many curves it has",
+                geom.len(),
+                if group { " and a group's axis" } else { "" },
+                solidcraft_sketch::limits::CEILING_POINTS
+            )));
+        }
+        // `sketch::edit`, but keeping the solve as a typed value for the reply.
+        let target = sketch_store::target(s, p, cmd)?;
+        edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
+            let first = sk.points.len();
+            let (cs, texts) = add_geometry(sk, geom, &f, k, tol)?;
+            let added = first..sk.points.len();
+            let ids = ids_of(sk, &cs);
+            // As a group: the curves keep their shape about an origin where the placement puts the
+            // file's origin (or the drawing's middle), its axis along the insert angle.
+            if group && !ids.is_empty() {
+                let (points, curves) = (solidcraft_sketch::limits::max_points(), solidcraft_sketch::limits::max_curves());
+                if sk.points.len() + 2 > points || sk.curves.len() + 1 > curves {
+                    return Err(EngineError::Other(format!(
+                        "the drawing fills the sketch ({points} points, {curves} curves at most), which leaves no room for a group's axis line: insert it without Insert as group (`group`), with Simplify, or raise Preferences > Sketch > Largest sketch"
+                    )));
+                }
+            }
+            let made = if group && !ids.is_empty() {
+                Some(sk.make_group_at(&ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
+            } else {
+                None
+            };
+            // Fixed where it is put: a Fix constraint on every point the drawing added (a circle's
+            // or ellipse's radius stays free); for a group, on its axis ends and on the points no
+            // member holds. Refused as a whole when the constraints would not fit.
+            let to_fix: Vec<usize> = match (&made, fixed) {
+                (_, false) => Vec::new(),
+                (None, true) => added.collect(),
+                (Some(m), true) => {
+                    let Some(CurveKind::Line { a, b }) = sk.curve_index(&m.axis).and_then(|i| sk.curves.get(i)).map(|c| &c.kind) else {
+                        return Err(bad(cmd, "the group has no axis to fix"));
+                    };
+                    let members: std::collections::HashSet<&str> =
+                        sk.groups.iter().find(|b| b.id == m.group).map(|b| b.points.iter().map(|(id, _)| id.as_str()).collect()).unwrap_or_default();
+                    let loose = added.filter(|q| sk.points.get(*q).is_some_and(|pt| !members.contains(pt.id.as_str())));
+                    [*a, *b].into_iter().chain(loose).collect()
+                }
+            };
+            let limit = solidcraft_sketch::limits::max_constraints();
+            if !to_fix.is_empty() && sk.constraints.len() + to_fix.len() > limit {
+                return Err(bad(cmd, format!("fixing the drawing's points needs more than the sketch's {limit} constraints")));
+            }
+            // A batch finds each Fix's id, and any Fix the sketch already has, without searching
+            // every constraint and id for each point.
+            if !to_fix.is_empty() {
+                let mut batch = sk.batch();
+                for q in &to_fix {
+                    batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
+                }
+            }
+            Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+        })
+    };
+    let ((curves, texts, n_fixed, made), report) = match place(s, &geom) {
+        // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
+        // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
+        // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
+        // thinned to the cap, and added instead; what that gives, an import or its error, is the answer.
+        // A drawing that fails for a reason the thinned read cannot cure is read and added twice before
+        // that error comes back.
+        Err(e) if !svg => {
+            let thin = solidcraft_io::read_dxf_thinned(&text)
+                .ok()
+                .map(|(g, _)| if simplify > 0.0 { simplify_lines(&g, simplify.min(drawing_span * 0.01), tol / k).0 } else { g });
+            match thin.filter(|g| *g != geom) {
+                Some(g) => {
+                    let done = place(s, &g)?;
+                    warnings.push(thinned_note("added", &e.to_string()));
+                    done
+                }
+                None => return Err(e),
             }
         }
-        let made = if group && !ids.is_empty() {
-            Some(sk.make_group_at(&ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
-        } else {
-            None
-        };
-        // Fixed where it is put: a Fix constraint on every point the drawing added (a circle's
-        // or ellipse's radius stays free); for a group, on its axis ends and on the points no
-        // member holds. Refused as a whole when the constraints would not fit.
-        let to_fix: Vec<usize> = match (&made, fixed) {
-            (_, false) => Vec::new(),
-            (None, true) => added.collect(),
-            (Some(m), true) => {
-                let Some(CurveKind::Line { a, b }) = sk.curve_index(&m.axis).and_then(|i| sk.curves.get(i)).map(|c| &c.kind) else {
-                    return Err(bad(cmd, "the group has no axis to fix"));
-                };
-                let members: std::collections::HashSet<&str> =
-                    sk.groups.iter().find(|b| b.id == m.group).map(|b| b.points.iter().map(|(id, _)| id.as_str()).collect()).unwrap_or_default();
-                let loose = added.filter(|q| sk.points.get(*q).is_some_and(|pt| !members.contains(pt.id.as_str())));
-                [*a, *b].into_iter().chain(loose).collect()
-            }
-        };
-        let limit = solidcraft_sketch::limits::max_constraints();
-        if !to_fix.is_empty() && sk.constraints.len() + to_fix.len() > limit {
-            return Err(bad(cmd, format!("fixing the drawing's points needs more than the sketch's {limit} constraints")));
-        }
-        // A batch finds each Fix's id, and any Fix the sketch already has, without searching
-        // every constraint and id for each point.
-        if !to_fix.is_empty() {
-            let mut batch = sk.batch();
-            for q in &to_fix {
-                batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
-            }
-        }
-        Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
-    })?;
+        r => r?,
+    };
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
@@ -847,7 +900,8 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     for t in texts {
         let Geom2::Text { text, at, height, angle: own } = t else { continue };
         let mark = sk.added_mark();
-        let source = LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+        let source =
+            LinkSource::Text { text, at, height, angle: own + angle, font: None, color: None, style: Default::default(), exprs: Default::default() };
         if super::sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
             n += 1;
         } else {
@@ -1536,6 +1590,23 @@ mod tests {
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
     }
 
+    /// A flat DXF import says which entity kinds it left out, as the 3D import and the SVG import
+    /// do: ones a sketch has no curve for, and paper space (here the second LINE).
+    #[test]
+    fn a_flat_dxf_import_names_the_entity_kinds_it_leaves_out() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n\
+                   0\nHATCH\n10\n0\n20\n0\n0\nSOLID\n10\n0\n20\n0\n11\n1\n21\n0\n12\n0\n22\n1\n0\nSOLID\n10\n5\n20\n5\n\
+                   0\nLINE\n67\n1\n10\n0\n20\n0\n11\n3\n21\n3\n0\nENDSEC\n0\nEOF\n";
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("1 HATCH, 1 LINE and 2 SOLID entities are not read")), "{words:?}");
+        // A drawing that leaves nothing out has no such note.
+        let plain = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": plain})).unwrap();
+        assert!(r.get("warnings").and_then(|w| w.as_array()).is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().contains("not read"))), "{r}");
+    }
+
     /// Arcs, circles and the curved segments of polylines come in as true 3D arcs.
     #[test]
     fn arcs_circles_and_bulges_come_in_as_3d_arcs() {
@@ -1590,6 +1661,47 @@ mod tests {
         assert_eq!(arcs.len(), 2);
         let arcs = arcs_of("0\nARC\n10\n0\n20\n0\n30\n0\n40\n3\n50\n40\n51\n40\n");
         assert_eq!(arcs.len(), 2);
+    }
+
+    /// Place by Middle centres the drawing in X and Y only, as before; both Place by choices keep
+    /// the file's own heights (scaled about 0), and `at_z` moves them.
+    #[test]
+    fn place_by_middle_keeps_the_heights_and_at_z_moves_them() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nENDSEC\n0\nEOF\n";
+        let ends = |extra: serde_json::Value| {
+            let mut params = json!({"text": dxf, "three_d": true, "by_layer": false});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+            let w = sk.wires.iter().find(|w| w.fit.len() == 2).expect("the line is a 3D wire");
+            (w.fit[0], w.fit[1])
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        let (a, b) = ends(json!({"align": "origin"}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({"align": "center"}));
+        near(a.x, -5.0);
+        near(a.y, -5.0);
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        // At twice the size the heights scale about 0, as they always did.
+        let (a, b) = ends(json!({"align": "center", "scale": 2}));
+        near(a.z, 3960.0);
+        near(b.z, 4000.0);
+        // `at_z` moves the placed heights, whichever Place by is chosen.
+        let (a, b) = ends(json!({"align": "center", "at_z": -1980}));
+        near(a.z, 0.0);
+        near(b.z, 20.0);
+        let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
+        near(a.z, 1985.0);
+        near(b.z, 2005.0);
     }
 
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is
@@ -1866,8 +1978,335 @@ EOF
         assert!(matches!(&decreasing[..], [(pts, 2, None)] if pts.len() == 6), "{decreasing:?}");
     }
 
+    /// #10875: a SPLINE with more control points than a sketch spline holds comes in whole, on
+    /// the file's own curve, as several splines that each fit. A drawing program writes an
+    /// outline as one SPLINE of Bézier pieces (each interior knot three times); here a 600-sided
+    /// polygon, 1801 control points. It was thinned to 500 of its points over evenly spaced
+    /// knots, which pulled the outline off its sides and rounded its corners.
+    #[test]
+    fn a_spline_past_the_point_cap_comes_in_on_its_own_curve() {
+        let cap = solidcraft_sketch::MAX_SPLINE_POINTS;
+        let sides = 600usize;
+        let corner = |i: usize| {
+            let a = std::f64::consts::TAU * (i % sides) as f64 / sides as f64;
+            Vec2::new(40.0 * a.det_cos(), 40.0 * a.det_sin())
+        };
+        let mut ctrl = vec![corner(0)];
+        for i in 0..sides {
+            let (a, b) = (corner(i), corner(i + 1));
+            ctrl.extend([a + (b - a) / 3.0, a + (b - a) * (2.0 / 3.0), b]);
+        }
+        let mut knots = vec![0.0; 4];
+        for i in 1..sides {
+            knots.extend([i as f64; 3]);
+        }
+        knots.extend([sides as f64; 4]);
+        let ctrl_xy: Vec<(f64, f64)> = ctrl.iter().map(|q| (q.x, q.y)).collect();
+        let entity = spline_dxf(9, 3, &ctrl_xy, &knots, &[]);
+        let splines = imported_splines(&entity);
+        assert!(splines.len() >= 4, "{} splines", splines.len());
+        for spline in &splines {
+            assert!(spline.0.len() <= cap && spline.2.is_some(), "{} points, knots kept: {}", spline.0.len(), spline.2.is_some());
+            for s in 0..=200 {
+                // Every point drawn lies on the side of the polygon it is beside.
+                let q = at(spline, f64::from(s) / 200.0);
+                let side = ((q.y.det_atan2(q.x).rem_euclid(std::f64::consts::TAU)) / std::f64::consts::TAU * sides as f64) as usize;
+                let off = (0..2)
+                    .map(|d| {
+                        let (a, b) = (corner(side + sides - 1 + d), corner(side + d));
+                        ((q - a).cross(b - a) / (b - a).len()).abs()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-9, "{q:?} is {off} off the polygon");
+            }
+        }
+        // And all of it: one closed profile with the polygon's area.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": format!("0\nSECTION\n2\nENTITIES\n{entity}0\nENDSEC\n0\nEOF\n")})).unwrap();
+        let sk = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
+        let want = 0.5 * sides as f64 * 1600.0 * (std::f64::consts::TAU / sides as f64).det_sin();
+        assert_eq!(sk.profiles.len(), 1, "{r}");
+        assert!((sk.profiles[0].area - want).abs() < want * 1e-6, "{} vs {want}", sk.profiles[0].area);
+
+        // With no knots of its own, past the cap, it is the evenly spaced spline over its points:
+        // split into pieces on that same curve.
+        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        let all: Vec<Vec2> = ctrl.iter().map(|(x, y)| Vec2::new(*x, *y)).collect();
+        // Weights that come without valid knots describe no curve: they are left out, and so are
+        // broken ones (a zero weight, a wrong count) rather than sending the spline back to thinning.
+        let weights: Vec<f64> = (0..1200).map(|i| 1.0 + f64::from(i % 5)).collect();
+        let splines = imported_splines(&spline_dxf(8, 3, &ctrl, &[], &weights));
+        assert_eq!(splines.len(), imported_splines(&spline_dxf(8, 3, &ctrl, &[], &[])).len());
+        let broken = imported_splines(&spline_dxf(8, 3, &ctrl, &[], &[0.0; 7]));
+        assert!(broken.len() >= 3, "{} pieces with broken weights", broken.len());
+        assert!(splines.len() >= 3, "{} splines", splines.len());
+        let mut from = 0.0;
+        for spline in &splines {
+            let nurbs = spline.2.as_ref().unwrap();
+            assert!(spline.0.len() <= cap);
+            let (lo, hi) = (nurbs.knots[3], nurbs.knots[nurbs.knots.len() - 4]);
+            assert!((lo - from).abs() < 1e-12, "pieces follow on: {lo} after {from}");
+            from = hi;
+            for s in 0..=20 {
+                let t = f64::from(s) / 20.0;
+                let want = solidcraft_sketch::spline_point(&all, true, 3, lo + (hi - lo) * t);
+                assert!(at(spline, t).dist(want) < 1e-9, "{:?} vs {want:?}", at(spline, t));
+            }
+        }
+        assert!((from - 1.0).abs() < 1e-12, "the last piece ends at the end: {from}");
+    }
+
+    /// #10875 (rational): a circle written as 300 rational quadratic arcs (601 control points, inner knots
+    /// doubled) is past the point cap: it comes in as pieces that keep their weights and stay on the circle.
+    #[test]
+    fn a_rational_spline_past_the_point_cap_stays_on_its_circle() {
+        let (arcs, r) = (300usize, 20.0f64);
+        let th = std::f64::consts::TAU / arcs as f64;
+        let mut ctrl: Vec<(f64, f64)> = Vec::new();
+        let mut weights: Vec<f64> = Vec::new();
+        for k in 0..arcs {
+            let (a, m) = (th * k as f64, th * (k as f64 + 0.5));
+            let rm = r / (th / 2.0).det_cos();
+            ctrl.push((r * a.det_cos(), r * a.det_sin()));
+            weights.push(1.0);
+            ctrl.push((rm * m.det_cos(), rm * m.det_sin()));
+            weights.push((th / 2.0).det_cos());
+        }
+        ctrl.push((r, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0; 3];
+        for i in 1..arcs {
+            knots.extend([i as f64; 2]);
+        }
+        knots.extend([arcs as f64; 3]);
+        let entity = spline_dxf(8, 2, &ctrl, &knots, &weights);
+        let splines = imported_splines(&entity);
+        assert!(splines.len() >= 2, "{} splines", splines.len());
+        for spline in &splines {
+            assert!(spline.0.len() <= solidcraft_sketch::MAX_SPLINE_POINTS && spline.2.is_some());
+            for s in 0..=50 {
+                let q = at(spline, f64::from(s) / 50.0);
+                assert!((q.len() - r).abs() < 1e-9, "{q:?} is {} from the circle", (q.len() - r).abs());
+            }
+        }
+    }
+
     /// The sketch limit is process-wide: the tests that depend on it take turns.
     static SKETCH_LIMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A cubic SPLINE of `pieces` straight Bezier pieces along a wavy line (3 * pieces + 1 control
+    /// points, inner knots tripled).
+    fn bezier_chain(pieces: usize) -> String {
+        let at = |i: usize| (i as f64 * 0.5, f64::from((i % 7) as u32) * 0.3);
+        let mut ctrl = vec![at(0)];
+        for i in 0..pieces {
+            let (a, b) = (at(i), at(i + 1));
+            ctrl.extend([(a.0 + (b.0 - a.0) / 3.0, a.1 + (b.1 - a.1) / 3.0), (a.0 + (b.0 - a.0) * 2.0 / 3.0, a.1 + (b.1 - a.1) * 2.0 / 3.0), b]);
+        }
+        let mut knots = vec![0.0; 4];
+        for i in 1..pieces {
+            knots.extend([i as f64; 3]);
+        }
+        knots.extend([pieces as f64; 4]);
+        spline_dxf(8, 3, &ctrl, &knots, &[])
+    }
+
+    fn insert_text(entity: &str, group: bool) -> crate::Result<(serde_json::Value, Vec<usize>)> {
+        insert_counting(entity, group).map(|(r, sizes, _)| (r, sizes))
+    }
+
+    /// As [`insert_text`], also giving how many points the sketch holds afterwards.
+    fn insert_counting(entity: &str, group: bool) -> crate::Result<(serde_json::Value, Vec<usize>, usize)> {
+        let mut s = Session::default();
+        let dxf = format!("0\nSECTION\n2\nENTITIES\n{entity}0\nENDSEC\n0\nEOF\n");
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "group": group}))?;
+        let sk = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
+        let sizes = sk
+            .sketch
+            .curves
+            .iter()
+            .filter_map(|c| match &c.kind {
+                solidcraft_sketch::CurveKind::Spline { pts, .. } => Some(pts.len()),
+                _ => None,
+            })
+            .collect();
+        Ok((r, sizes, sk.sketch.points.len()))
+    }
+
+    /// #10875: a drawing whose split splines would pass the sketch's size limit is not refused (main
+    /// imports it): its long SPLINEs come in thinned to the point cap, as before, and the reply says so.
+    #[test]
+    fn splines_that_kept_whole_pass_the_sketch_limit_come_in_thinned_as_before() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 6,667 pieces: 20,002 control points, two past the default limit of 20,000.
+        let (reply, sizes) = insert_text(&bezier_chain(6667), false).unwrap();
+        assert_eq!(sizes, vec![solidcraft_sketch::MAX_SPLINE_POINTS], "{reply}");
+        let warnings = reply["warnings"].to_string();
+        assert!(warnings.contains("thinned to 500"), "{warnings}");
+        // The reason the whole import failed is in the warning, not hidden behind a general sentence.
+        assert!(warnings.contains("sketch is too large"), "{warnings}");
+    }
+
+    /// #10875: a drawing that fits the sketch with its splines whole keeps their full shape, with no warning.
+    #[test]
+    fn splines_that_fit_the_sketch_limit_keep_their_full_shape() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 6,333 pieces: 19,000 control points, comfortably inside 20,000.
+        let (reply, sizes) = insert_text(&bezier_chain(6333), false).unwrap();
+        assert!(sizes.len() >= 38 && sizes.iter().all(|n| *n <= solidcraft_sketch::MAX_SPLINE_POINTS), "{} splines", sizes.len());
+        assert!(sizes.iter().sum::<usize>() >= 19_000, "{} points", sizes.iter().sum::<usize>());
+        assert!(reply.get("warnings").is_none(), "{reply}");
+    }
+
+    /// #10875: whatever main imports, the head imports, with or without Insert as group. A chain of 19,990
+    /// control points plus `m` loose points is 19,990 + `m` sketch points kept whole; main's thinned
+    /// import of it is about 500 + `m`, which always fits. Around the limit (20,000 points) the
+    /// drawing must therefore always come in: whole when the sketch has room for it (and for a group's two
+    /// axis points), otherwise thinned with a warning.
+    #[test]
+    fn the_drawing_comes_in_around_the_sketch_limit_whatever_main_imports() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = solidcraft_sketch::limits::max_points();
+        let loose = |m: usize| -> String { (0..m).map(|i| format!("0\nPOINT\n10\n{}\n20\n-50\n", 1000 + i * 10)).collect() };
+        // The points the sketch holds with no loose point: its own and the chain's.
+        let (_, _, held) = insert_counting(&format!("{}{}", bezier_chain(6663), loose(6)), false).unwrap();
+        let base = held - 6;
+        assert!((19_990..limit).contains(&base), "{base} points");
+        for group in [false, true] {
+            for m in 6..=11usize {
+                let (reply, sizes, _) = insert_counting(&format!("{}{}", bezier_chain(6663), loose(m)), group)
+                    .unwrap_or_else(|e| panic!("group {group}, {m} points: refused: {e}"));
+                let whole_fits = base + m + if group { 2 } else { 0 } <= limit;
+                let warned = reply.get("warnings").is_some_and(|w| w.to_string().contains("thinned to 500"));
+                assert_eq!(!warned, whole_fits, "group {group}, {m} points: {reply}");
+                // Room for the points but not for a group's axis: the warning says that, not that the sketch is full.
+                if group && !whole_fits && base + m <= limit {
+                    assert!(reply["warnings"].to_string().contains("no room for a group's axis"), "{m} points: {reply}");
+                }
+                assert_eq!(sizes.len() == 1, !whole_fits, "group {group}, {m} points: {} splines", sizes.len());
+                assert_eq!(reply["group"].is_object(), group, "group {group}, {m} points");
+            }
+        }
+    }
+
+    /// #32879: a sketch with room for one more curve takes a long spline thinned to one, with the
+    /// warning; it does not keep the first of its pieces and drop the others. With no room at all the
+    /// insert is refused and the sketch stays as it was.
+    #[test]
+    fn a_long_spline_into_a_nearly_full_sketch_comes_in_whole_or_not_at_all() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        let dxf = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", spline_dxf(8, 3, &ctrl, &[], &[]));
+        for room in [0usize, 1, 2, 3] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let id = s.active_sketch.unwrap();
+            let full = solidcraft_sketch::limits::max_curves();
+            {
+                let sk = s.doc_mut().sketch_mut(id).unwrap();
+                let c = sk.add_point(Vec2::new(-50.0, -50.0), None).unwrap();
+                let mut batch = sk.batch();
+                while batch.sketch().curves.len() + room < full {
+                    batch.add_curve(solidcraft_sketch::CurveKind::Circle { c, r: 1.0 }, None).unwrap();
+                }
+            }
+            let before = super::sketch_store::read(&s.doc, id).unwrap().points.len();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf}));
+            let sk = super::sketch_store::read(&s.doc, id).unwrap();
+            let splines: Vec<usize> = sk
+                .curves
+                .iter()
+                .filter_map(|c| if let solidcraft_sketch::CurveKind::Spline { pts, .. } = &c.kind { Some(pts.len()) } else { None })
+                .collect();
+            if room == 0 {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("sketch is too large"), "{e}");
+                assert_eq!((splines.len(), sk.points.len()), (0, before), "nothing is left of a refused insert");
+                continue;
+            }
+            let reply = r.unwrap();
+            let warned = reply.get("warnings").is_some_and(|w| w.to_string().contains("thinned to 500"));
+            if room < 3 {
+                assert!(warned, "room for {room}: {reply}");
+                assert_eq!(splines, vec![solidcraft_sketch::MAX_SPLINE_POINTS], "room for {room}: one spline over the whole drawing");
+            } else {
+                assert!(!warned && splines.len() == 3, "room for {room}: {} splines, {reply}", splines.len());
+            }
+        }
+    }
+
+    /// #32879: a long spline with evenly spaced knots and fit points is drawn through its fit points,
+    /// as a short one is. Knots that never rise are no knots: without fit points the spline is the
+    /// evenly spaced one, split, not thinned.
+    #[test]
+    fn a_long_spline_with_fit_points_uses_them_and_flat_knots_count_as_none() {
+        let n = 601usize;
+        let ctrl: Vec<(f64, f64)> = (0..n).map(|i| (i as f64, f64::from((i % 5) as u32))).collect();
+        let mut even = vec![0.0; 4];
+        even.extend((1..n - 3).map(|i| i as f64));
+        even.extend([(n - 3) as f64; 4]);
+        let fit = "11\n0\n21\n0\n11\n300\n21\n40\n11\n600\n21\n0\n";
+        for knots in [&even[..], &[], &[0.0; 605]] {
+            let entity = format!("{}{fit}", spline_dxf(8, 3, &ctrl, knots, &[]));
+            let mut s = Session::default();
+            s.execute("sketch.insert_dxf", &json!({"text": format!("0\nSECTION\n2\nENTITIES\n{entity}0\nENDSEC\n0\nEOF\n")})).unwrap();
+            let sk = super::sketch_store::read(&s.doc, s.active_sketch.unwrap()).unwrap();
+            let drawn: Vec<(usize, bool)> = sk
+                .curves
+                .iter()
+                .filter_map(
+                    |c| if let solidcraft_sketch::CurveKind::Spline { pts, control, .. } = &c.kind { Some((pts.len(), *control)) } else { None },
+                )
+                .collect();
+            assert_eq!(drawn, vec![(3, false)], "{} knots, the first {:?}: through its 3 fit points", knots.len(), knots.get(4));
+        }
+        let flat = imported_splines(&spline_dxf(8, 3, &ctrl, &[0.0; 605], &[]));
+        assert!(flat.len() >= 2 && flat.iter().all(|sp| sp.2.is_some()), "{} splines", flat.len());
+        assert_eq!(flat.len(), imported_splines(&spline_dxf(8, 3, &ctrl, &[], &[])).len());
+    }
+
+    /// #32879: an INSERT array of a block with a long spline can pass the reader's work limit with
+    /// the spline kept whole and not with it thinned: it is read thinned, with the warning. `zero`
+    /// spacing puts every copy on the same points, so the sketch takes them.
+    #[test]
+    fn a_drawing_only_readable_thinned_is_read_thinned() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        let dxf = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n2000\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
+            spline_dxf(8, 3, &ctrl, &[], &[])
+        );
+        assert!(solidcraft_io::read_dxf(&dxf).is_err() && solidcraft_io::read_dxf_thinned(&dxf).is_ok(), "the case this test is about");
+        let mut s = Session::default();
+        let reply = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(warnings.contains("could not be read") && warnings.contains("thinned to 500"), "{warnings}");
+        assert!(s.execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).is_ok());
+    }
+
+    /// #10875: valid knots with weights that are wrong (the wrong count, a zero, a negative one) are no
+    /// curve: the SPLINE comes in thinned as before, with no error.
+    #[test]
+    fn valid_knots_with_broken_weights_come_in_thinned() {
+        let n = 601usize;
+        let ctrl: Vec<(f64, f64)> = (0..n).map(|i| (i as f64, f64::from((i % 5) as u32))).collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n - 3).map(|i| i as f64));
+        knots.extend([(n - 3) as f64; 4]);
+        let good: Vec<f64> = vec![1.0; n];
+        let mut zero = good.clone();
+        zero[17] = 0.0;
+        let mut negative = good.clone();
+        negative[n - 1] = -2.0;
+        for weights in [vec![1.0; n - 1], zero, negative, vec![1.0; n + 3]] {
+            let splines = imported_splines(&spline_dxf(8, 3, &ctrl, &knots, &weights));
+            assert_eq!(splines.len(), 1, "{} weights", weights.len());
+            assert!(splines[0].0.len() <= solidcraft_sketch::MAX_SPLINE_POINTS && splines[0].2.is_none());
+        }
+        // The same SPLINE with sound weights is split on its own knots.
+        let splines = imported_splines(&spline_dxf(8, 3, &ctrl, &knots, &good));
+        assert!(splines.len() >= 2 && splines.iter().all(|sp| sp.2.is_some()), "{} splines", splines.len());
+    }
 
     /// #10874: a drawing with more entities than a sketch can hold is refused with the point
     /// cap and that scale alone does not help (a floorplan SVG often hits this).
@@ -1925,8 +2364,16 @@ EOF
                 design_copies::record();
                 let mut doc = (*s.doc).clone();
                 let mut sk = sketch_store::read(&doc, id).unwrap().clone();
-                let source =
-                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                let source = LinkSource::Text {
+                    text,
+                    at,
+                    height,
+                    angle: own + angle,
+                    font: None,
+                    color: None,
+                    style: Default::default(),
+                    exprs: Default::default(),
+                };
                 if sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
                     sketch_store::write(&mut doc, id, sk).unwrap();
                     *s.doc_mut() = doc;
