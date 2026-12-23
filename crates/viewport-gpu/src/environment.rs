@@ -1,5 +1,5 @@
 //! The studio the modeling viewport lights finished faces with: dark walls, a lighter floor, a
-//! softbox over the part and two upright strip lights ([`studio`]), drawn once on the CPU and
+//! softbox over the part and two upright strip lights ([`studio_radiance`]), drawn once on the CPU and
 //! prefiltered for image-based lighting (split-sum): a specular map whose mip `k` is the studio
 //! seen through a GGX lobe of perceptual roughness `k / (SPECULAR_LEVELS - 1)`, and a small diffuse
 //! irradiance map (cosine-weighted), plus the GGX environment-BRDF table (`dfg`) the shader weights
