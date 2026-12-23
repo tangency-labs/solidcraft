@@ -711,6 +711,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         outputs: vec![out_id],
         distance: -2.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -942,6 +943,7 @@ fn halves_of_a_projected_circle_an_offset_follows_stay_halves() {
         outputs: outputs.clone(),
         distance: 1.0,
         closed: true,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -2090,7 +2092,16 @@ fn renewing_a_face_link_refuses_curves_made_construction_or_followed_by_a_text()
             sk.curves.get_mut(first).unwrap().construction = true;
         } else {
             let style = crate::TextStyle { path: Some(sk.curves[first].id.clone()), ..Default::default() };
-            let text = LinkSource::Text { text: "O".into(), at: Vec2::ZERO, height: 1.0, angle: 0.0, font: None, style, exprs: Default::default() };
+            let text = LinkSource::Text {
+                text: "O".into(),
+                at: Vec2::ZERO,
+                height: 1.0,
+                angle: 0.0,
+                font: None,
+                color: None,
+                style,
+                exprs: Default::default(),
+            };
             sk.add_link(LinkKind::Text, text, &[LinkGeom::Circle(Vec2::new(30.0, 0.0), 0.5)]).unwrap();
         }
         let before = sk.clone();
@@ -2314,6 +2325,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
         outputs: vec![out_id],
         distance: 1.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     osk.refresh_offsets().unwrap();
