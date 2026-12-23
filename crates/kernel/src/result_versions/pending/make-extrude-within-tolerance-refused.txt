@@ -1,1 +1,1 @@
-make: a straight extrusion or a drafted circle shorter than the kernel's tolerance (1e-5 mm) is refused by name, where it was a body of its two caps with every side missing; a straight extrusion of lines up to twice the tolerance long passes the check (#37262)
+make: a straight extrusion or a drafted circle no longer than the kernel's tolerance (1e-5 mm) is refused by name, where it was a body of its two caps with every side missing; a straight extrusion of lines up to twice the tolerance long passes the check (#37262)

@@ -495,7 +495,7 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
-    /// A capped extrusion, straight or drafted, whose sides are shorter than the kernel's
+    /// A capped extrusion, straight or drafted, whose sides are no longer than the kernel's
     /// tolerance (the kernel's `PrimitiveFailure::SweepDistanceTooSmall`): its two caps would
     /// be taken as one and its sides dropped (#37262). Status `SM_ERR`.
     SweepDistanceTooSmall {

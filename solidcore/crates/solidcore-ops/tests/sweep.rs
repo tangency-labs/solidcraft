@@ -6568,7 +6568,7 @@ fn thin_profiles() -> [(&'static str, Vec<Curve>, usize); 5] {
     ]
 }
 
-/// #37262: a capped extrusion shorter than the kernel's tolerance (1e-5 mm) came back as its
+/// #37262: a capped extrusion no longer than the kernel's tolerance (1e-5 mm) came back as its
 /// two caps glued to each other, every side missing, its volume right or negated. No body with
 /// its sides exists within the tolerance, so it is refused with the distance and the tolerance.
 /// The distances over it still build every side, with the volume of the profile's area times
@@ -6581,7 +6581,7 @@ fn an_extrusion_shorter_than_the_tolerance_is_refused_and_a_longer_one_keeps_its
             .unwrap()
             .volume(1e-8)
             .unwrap();
-        for distance in [2e-9, 1e-6, 2e-6, 9e-6, 9.99e-6] {
+        for distance in [2e-9, 1e-6, 2e-6, 9e-6, 9.99e-6, 1e-5] {
             let e = extrude(&profile, Z, distance, 0.0, DraftCorner::Tangent, true).unwrap_err();
             assert_eq!(
                 e,
@@ -6645,11 +6645,11 @@ fn a_drafted_circle_shorter_than_the_tolerance_is_refused() {
     }
 }
 
-/// #37262: at the tolerance itself the rounding of the ends' coordinates decides whether the
+/// #37262: a hair over the tolerance, the rounding of the ends' coordinates decides whether the
 /// caps are closer than it. The square is built with all its six faces or refused, wherever it
 /// lies and whichever way it goes, never built with sides missing.
 #[test]
-fn an_extrusion_of_the_tolerance_itself_never_loses_its_sides() {
+fn an_extrusion_a_hair_over_the_tolerance_never_loses_its_sides() {
     rig_fixes();
     let mut built = 0;
     for z in [0.0, 0.1, 1.0, 7.3, 100.0, 1234.567, -99.9, 54321.1] {
@@ -6658,7 +6658,14 @@ fn an_extrusion_of_the_tolerance_itself_never_loses_its_sides() {
             let profile = polygon(&[at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)]);
             for side in [1.0, -1.0] {
                 let direction = [0.0, -n * side, y * side];
-                let made = extrude(&profile, direction, 1e-5, 0.0, DraftCorner::Tangent, true);
+                let made = extrude(
+                    &profile,
+                    direction,
+                    1.00000001e-5,
+                    0.0,
+                    DraftCorner::Tangent,
+                    true,
+                );
                 match made {
                     Ok(b) => {
                         assert_eq!(faces(&b), 6, "z {z}, normal {direction:?}");
@@ -6672,7 +6679,7 @@ fn an_extrusion_of_the_tolerance_itself_never_loses_its_sides() {
             }
         }
     }
-    assert!(built > 0, "the tolerance itself still builds");
+    assert!(built > 0, "a hair over the tolerance still builds");
 }
 
 /// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole

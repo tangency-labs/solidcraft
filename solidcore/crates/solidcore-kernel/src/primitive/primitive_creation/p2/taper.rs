@@ -28,7 +28,7 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
-//! A capped draft whose walls are shorter than the B-rep's tolerance is refused (#37262).
+//! A capped draft whose walls are no longer than the B-rep's tolerance is refused (#37262).
 //! A wall of the offset method whose generator rail is its generator refined onto the
 //! offset's knots has the generator itself as its edge on the profile plane (#26829;
 //! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
@@ -383,7 +383,7 @@ fn taper(
     // so it closed the caps on each other and dropped the walls (a drafted circle came back
     // as its two discs).
     let slant = det::hypot(height, offset);
-    if end_caps != 0 && slant < brep_tol {
+    if end_caps != 0 && slant <= brep_tol {
         return Err(SolidError::primitive(
             OP,
             PrimitiveFailure::SweepDistanceTooSmall {

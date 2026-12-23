@@ -278,7 +278,7 @@ pub enum PrimitiveFailure {
         /// circle builder's `CONIC_ANGLE_TOL_DEG`, below which its arcs are full turns).
         minimum: f64,
     },
-    /// The walls of the caller's capped straight or drafted sweep are shorter than the
+    /// The walls of the caller's capped straight or drafted sweep are no longer than the
     /// B-rep's tolerance, so the stitch takes each profile edge and its copy on the far cap
     /// as one edge and drops the wall between them (not upstream, SolidCraft #37262).
     /// [`ErrorKind::InvalidInput`], status `SM_ERR`.
