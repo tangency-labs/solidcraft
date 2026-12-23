@@ -1053,7 +1053,8 @@ fn places(s: &Session) -> Vec<(i64, [i64; 6])> {
 
 /// `Parent` holds `A`, with `Bar` and its mirrored copy, and `B`, turned, and is placed twice, so the
 /// world shows the copy twice. Parted from its body the mirror can make its copy for one placement
-/// only: the move is refused rather than losing the other copy (#37336). Together they move.
+/// only: the move is refused rather than losing the other copy (#37336). Together they move. With
+/// the first `Parent` suppressed the refusal is the same.
 #[test]
 fn move_features_refuses_to_lose_the_second_showing_of_a_mirrored_copy() {
     let mut s = Session::default();
@@ -1071,14 +1072,24 @@ fn move_features_refuses_to_lose_the_second_showing_of_a_mirrored_copy() {
     let before = places(&s);
     let bar = |x: i64| (1_000_000, [x, 0, 0, x + 20_000, 10_000, 5_000]);
     assert_eq!(before, [bar(-20_000), bar(0), bar(80_000), bar(100_000)], "each Bar and its copy");
-    let doc = s.doc.to_json();
-    for moved in ["Box1", "P"] {
-        let e = s.execute("component.move_features", &json!({"features": [moved], "component": b})).unwrap_err().to_string();
-        assert!(e.contains("moving would shift the body Bar (2), which P makes"), "{moved}: {e}");
-        assert_eq!(s.doc.to_json(), doc, "{moved}: nothing changed");
-    }
+    let refuses = |s: &mut Session, what: &str| {
+        let doc = s.doc.to_json();
+        for moved in ["Box1", "P"] {
+            let e = s.execute("component.move_features", &json!({"features": [moved], "component": b})).unwrap_err().to_string();
+            assert!(e.contains("moving would shift the body Bar (2), which P makes"), "{what}, {moved}: {e}");
+            assert_eq!(s.doc.to_json(), doc, "{what}, {moved}: nothing changed");
+        }
+    };
+    refuses(&mut s, "both shown");
+    suppress_placement(&mut s, &parent["occurrence"]);
+    assert_eq!(places(&s), [bar(80_000), bar(100_000)], "the second Parent alone");
+    refuses(&mut s, "first suppressed");
     run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": b}));
-    assert_eq!(places(&s), before, "moved together");
+    assert_eq!(places(&s), [bar(80_000), bar(100_000)], "moved together");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": b}));
+    assert_eq!(places(&s), before, "moved together, both shown");
 }
 
 /// `Parent` holds `A`, with `Bar`, and `B`, turned, and is placed twice. A root mirror joins its copy
@@ -1103,6 +1114,30 @@ fn move_features_keeps_a_mirror_joined_at_a_second_placement_in_place() {
     assert_eq!(places(&s), [joined(0), joined(100_000)], "before the move");
     run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": b["component"]}));
     assert_eq!(places(&s), [joined(0), joined(100_000)], "after the move");
+}
+
+/// Suppresses `occurrence` in a new configuration, and switches to it.
+fn suppress_placement(s: &mut Session, occurrence: &Value) {
+    let key = format!("suppress_occurrence:{occurrence}");
+    run(s, "config.configure", json!({"occurrences": [occurrence]}));
+    run(s, "config.row", json!({"name": "Without", "values": {key: true}}));
+    run(s, "config.activate", json!({"row": "Without"}));
+}
+
+/// Moved into a component whose only placement is suppressed, `Bar` would leave the world: the move
+/// is refused, says so, and changes nothing.
+#[test]
+fn move_features_refuses_a_component_that_is_not_shown() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+    suppress_placement(&mut s, &dest["occurrence"]);
+    let (doc, before) = (s.doc.to_json(), places(&s));
+    assert_eq!(before.len(), 1);
+    let params = json!({"features": ["Box1"], "component": dest["component"]});
+    let e = s.execute("component.move_features", &params).unwrap_err().to_string();
+    assert!(e.contains("every placement of the target component is suppressed"), "{e}");
+    assert_eq!((s.doc.to_json(), places(&s)), (doc, before), "nothing changed");
 }
 
 /// A rectangular pattern of a body keeps its copies in place when only the body's feature moves.

@@ -52,6 +52,11 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if !sources.iter().all(|c| one_frame(*c)) {
         return Err(bad(cmd, "a component placed more than once can't take part in this move"));
     }
+    // Every placement of the target can be suppressed: what moves there would leave the world.
+    let placed: BTreeSet<u64> = s.doc.placements().into_iter().map(|(component, _, _)| component).collect();
+    if !placed.contains(&dest) && sources.iter().any(|c| placed.contains(c)) {
+        return Err(bad(cmd, "every placement of the target component is suppressed, so what moves there would no longer be shown"));
+    }
     if moved.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })) {
         return Err(bad(cmd, "a recorded body transfer can't be moved"));
     }
@@ -357,7 +362,7 @@ fn pin_split_mirrors(s: &Session, doc: &mut Document, moved_bodies: &BTreeSet<St
                     (s.doc.model_body_component(body), body_frame(&s.doc, body))
                 };
                 split |= !same_frame(&after, &frame);
-                Some(doc.first_path(owner))
+                Some(doc.first_placed_path(owner))
             })
             .collect();
         if let Some(paths) = paths.filter(|_| split) {
@@ -377,20 +382,24 @@ fn pin_split_mirrors(s: &Session, doc: &mut Document, moved_bodies: &BTreeSet<St
 fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
     let (old, new) = (before.model.state(), after.model.state());
     let compared: Vec<&ModelBody> = old.bodies.iter().filter(|b| !errors.get(&b.feature).copied().unwrap_or(false)).collect();
+    // How many placements show each component, and the frame of the first of them.
     let shown = |doc: &Document| {
-        let mut times: BTreeMap<u64, usize> = BTreeMap::new();
-        for (component, _, _) in doc.placements() {
-            *times.entry(component).or_default() += 1;
+        let mut shown: BTreeMap<u64, (usize, Mat)> = BTreeMap::new();
+        for (component, _, frame) in doc.placements_as_designed() {
+            shown.entry(component).or_insert((0, frame)).0 += 1;
         }
-        times
+        shown
     };
     let (old_shown, new_shown) = (shown(&before.doc), shown(&after.doc));
+    let place = |doc: &Document, shown: &BTreeMap<u64, (usize, Mat)>, body: &ModelBody| {
+        let (times, frame) = shown.get(&doc.model_body_component(body)).copied()?;
+        Some((times, doc.model_body_offset(body).map_or(frame, |offset| mat_mul(&frame, offset))))
+    };
     let stays = |a: &&ModelBody| {
-        new.body(&a.name).is_some_and(|b| {
-            let (was, is) = (old_shown.get(&before.doc.model_body_component(a)), new_shown.get(&after.doc.model_body_component(b)));
-            // A component that no placement shows has no number to compare.
-            (was.is_none() || is.is_none() || was == is)
-                && super::super::component_link::same_shape(a, &body_frame(&before.doc, a), b, &body_frame(&after.doc, b)).unwrap_or(true)
+        new.body(&a.name).is_some_and(|b| match (place(&before.doc, &old_shown, a), place(&after.doc, &new_shown, b)) {
+            (Some((was, from)), Some((is, to))) => was == is && super::super::component_link::same_shape(a, &from, b, &to).unwrap_or(true),
+            // A body that no placement showed before the move has no place in the world to keep.
+            (was, _) => was.is_none(),
         })
     };
     let kept = solidcraft_kernel::map_on_threads(&compared, 16, stays);
