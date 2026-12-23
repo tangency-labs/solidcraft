@@ -99,16 +99,30 @@ fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
 /// (13022.707 for the block moved in by 1.5, where the top sliced off is 12978.987).
 #[test]
 fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
-    for (pocket, side, top, moves) in
-        [(false, 4.5, 3.0, vec![-1.5, -0.3]), (false, 1.5, 1.0, vec![-0.3]), (true, 4.5, 3.0, vec![-0.9, -1.5]), (true, 3.0, 1.0, vec![-0.3])]
-    {
+    for (side, top, moves) in [(4.5, 3.0, vec![-1.5, -0.3]), (1.5, 1.0, vec![-0.3])] {
         for d in moves {
-            let mut s = rounded_all_round(pocket, side, top);
+            let mut s = rounded_all_round(false, side, top);
             let before = volume(&mut s);
-            let (face, up) = if pocket { ([0.0, 0.0, -8.0], -d) } else { ([15.0, 12.0, 20.0], d) };
-            let e = s.execute("solid.transform_face", &json!({"face": face, "translate": [0, 0, up]}));
-            assert!(e.is_err(), "pocket {pocket}, rounds {side} and {top}, moved {d}: {}", volume(&mut s));
-            assert!(rel(volume(&mut s), before) < 1e-12, "pocket {pocket}, rounds {side} and {top}, moved {d}");
+            let e = s.execute("solid.transform_face", &json!({"face": [15.0, 12.0, 20.0], "translate": [0, 0, d]}));
+            assert!(e.is_err(), "rounds {side} and {top}, moved {d}: {}", volume(&mut s));
+            assert!(rel(volume(&mut s), before) < 1e-12, "rounds {side} and {top}, moved {d}");
         }
+    }
+}
+
+/// #37981: a pocket's floor moved up, out of the body, takes the fillets all round it along, their
+/// corners with them, where the move was refused (#36429). The pocket's outline is 30 x 24 with
+/// corners of radius `side`; `s` inside it, its area is `30 x 24 - (4 - pi) side^2 - (108 - 2 (4 -
+/// pi) side) s + pi s^2`, and over a fillet of radius `foot` the inset is `s = foot - sqrt(foot^2 -
+/// z^2)`, which sums to `(1 - pi/4) foot^2`, and squared to `(5/3 - pi/2) foot^3`.
+#[test]
+fn a_pocket_s_floor_moved_up_takes_the_fillets_all_round_it_along() {
+    for (side, foot, up) in [(4.5, 3.0, 0.9), (4.5, 3.0, 1.5), (3.0, 1.0, 0.3)] {
+        let mut s = rounded_all_round(true, side, foot);
+        run(&mut s, "solid.transform_face", json!({"face": [0.0, 0.0, -8.0], "translate": [0, 0, up]}));
+        let pocket = (720.0 - (4.0 - PI) * side * side) * (8.0 - up) - (108.0 - 2.0 * (4.0 - PI) * side) * (1.0 - PI / 4.0) * foot * foot
+            + PI * (5.0 / 3.0 - PI / 2.0) * foot * foot * foot;
+        let (got, want) = (volume(&mut s), 192_000.0 - pocket);
+        assert!(rel(got, want) < 1e-9, "rounds {side} and {foot}, floor up {up}: {got} not {want}");
     }
 }
