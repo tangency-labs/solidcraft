@@ -1,0 +1,1 @@
+make: a loft whose rail or smooth start runs just beside a vertex of a section starts at the vertex, so its walls stay whole (#17241)

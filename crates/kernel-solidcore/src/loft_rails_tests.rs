@@ -1171,6 +1171,92 @@ fn sections_alike_within_a_millionth_share_their_knots_and_build() {
     assert_eq!(knot_lines(&b), 5);
 }
 
+/// A solid loft of three closed splines along one rail drawn through each one's first point
+/// (#17241): a rail is followed along a polyline within 0.01 mm of its curve, so it crosses the
+/// middle section's plane up to that far from the point it was drawn through. Wherever in that
+/// reach it crosses, the section is met at that vertex: one wall and two ends, and one volume.
+/// Taken as an exact point beside the vertex, it left a piece 0.00009 mm long, and the loft came
+/// out as three walls, with its volume 0.2 % off, or was refused as no closed solid.
+#[test]
+fn a_rail_a_little_beside_a_sections_vertex_builds_one_wall() {
+    let standing = |y: f64| Plane { origin: Vec3::new(0.0, y, 0.0), x: Vec3::X, y: Vec3::Z };
+    let ring = |p: &[[f64; 2]]| Loop2 { segs: fit_cubics(&p.iter().map(|q| Vec2::new(q[0], q[1])).collect::<Vec<_>>(), true) };
+    let middle = [[0.0, 12.2], [-7.0, 6.2], [-6.85, 0.0], [-4.4, -4.3], [0.0, -6.7], [5.1, -3.75], [6.85, 0.0], [6.4, 9.2]];
+    let sections = [
+        (standing(0.0), ring(&[[0.0, 4.5], [-5.0, 0.0], [0.0, -3.5], [5.0, 0.0]])),
+        (standing(53.5), ring(&middle)),
+        (standing(72.5), ring(&[[0.0, -5.65], [-2.05, 0.0], [0.0, 7.5], [2.05, 0.0]])),
+    ];
+    // Each ring is one drawn curve, smooth at its first point too, as the app says of a closed spline.
+    let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| vec![true; l.segs.len()]).collect();
+    // The rail through the three points, `beside` off the middle one along the plane's height.
+    let built = |beside: f64| {
+        let through = [[0.0, 4.5], [11.5, 9.5], [15.8, 15.8], [31.0, 17.0], [53.5, 12.2 + beside], [72.5, 7.5]].map(|q| Vec2::new(q[0], q[1]));
+        let spans = fit_cubics(&through, false);
+        let mut rail: Vec<Vec3> =
+            spans.iter().flat_map(|s| (0..200).map(|i| s.point_at(f64::from(i) / 200.0))).map(|q| Vec3::new(0.0, q.x, q.y)).collect();
+        rail.push(Vec3::new(0.0, 72.5, 7.5));
+        crate::loft_with_rails_joined(&sections, &joins, &[rail], RailFit::Scale).unwrap()
+    };
+    let exact = built(0.0);
+    assert_eq!(exact.face_count(), 3);
+    let (volume_exact, area) = (volume(&exact), measure(&exact).unwrap().area);
+    // A rail drawn `beside` off moves the wall it leads by no more than that, so the volume moves
+    // by no more than `beside` times the area: 30 mm^3 at 0.009 mm. The wall in three pieces was
+    // 50 mm^3 off.
+    let mut wrong = Vec::new();
+    for beside in [-9e-3_f64, -3e-3, -1.1e-3, -5e-4, 5e-4, 1.1e-3, 3e-3, 9e-3] {
+        let b = built(beside);
+        let (moved, most) = ((volume(&b) - volume_exact).abs(), beside.abs() * area);
+        if b.face_count() != 3 || moved > most {
+            wrong.push(format!("{beside}: {} faces, the volume {moved:.3} mm^3 off, at most {most:.3}", b.face_count()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A loft of three rings along an arc rail drawn exactly through the first point of each, the
+/// middle ring at several places, 86 mm long and then two, four and ten times smaller (#17241).
+/// The rail is followed within 0.01 mm at every size, and what a rail may be off its section goes
+/// with the loft's size: most of the small ones were refused, "a guide rail crosses section 2's
+/// plane 0.008 mm from its curves". Every size builds, and the volume goes with the cube of the
+/// size. A rail drawn 0.1 mm beside the middle ring is still refused.
+#[test]
+fn a_small_loft_follows_its_arc_rail() {
+    // The circle through (0, 6), (40, 18) and (86, 9), as (along y, along z).
+    let (cy, cz, r) = (45.848_684_210_526, -74.162_280_701_754, 92.347_675_071_674);
+    let on = |y: f64| cz + (r * r - (y - cy) * (y - cy)).sqrt();
+    let built = |s: f64, middle: f64, lift: f64| {
+        let ring = |y: f64, low: f64, half: f64, n: usize, lift: f64| {
+            let top = on(y) + lift;
+            let point = |k: usize| {
+                let a = PI / 2.0 + 2.0 * PI * k as f64 / n as f64;
+                let across = if k == 0 { 0.0 } else { half * a.det_cos() };
+                Vec2::new(across, f64::midpoint(top, low) + (top - low) / 2.0 * a.det_sin()) * s
+            };
+            let plane = Plane { origin: Vec3::new(0.0, y * s, 0.0), x: Vec3::X, y: Vec3::Z };
+            (plane, Loop2 { segs: fit_cubics(&(0..n).map(point).collect::<Vec<_>>(), true) })
+        };
+        let sections = [ring(0.0, -5.0, 7.0, 4, 0.0), ring(middle, -8.0, 12.0, 8, lift), ring(86.0, -7.0, 3.0, 4, 0.0)];
+        let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| vec![true; l.segs.len()]).collect();
+        let (a, center) = (Vec3::new(0.0, 0.0, on(0.0)) * s, Vec3::new(0.0, cy, cz) * s);
+        let turn = |y: f64| (on(y) - cz).det_atan2(y - cy);
+        let arc = crate::PathSeg::Arc { a, center, axis: Vec3::X, angle: turn(86.0) - turn(0.0) };
+        crate::loft_with_rails_joined(&sections, &joins, &[crate::path_polyline(&[arc]).unwrap()], RailFit::Scale)
+    };
+    for middle in [49.0, 50.5, 52.0, 53.5, 55.5] {
+        let whole = volume(&built(1.0, middle, 0.0).unwrap());
+        for s in [0.5, 0.25, 0.1] {
+            let b = built(s, middle, 0.0).unwrap_or_else(|e| panic!("{middle} at {s}: {e}"));
+            assert_eq!(b.face_count(), 3, "{middle} at {s}");
+            assert!(close(volume(&b), whole * s * s * s, 0.02), "{middle} at {s}: {} against {}", volume(&b), whole * s * s * s);
+        }
+    }
+    // 0.108 mm: the ring's 0.1 mm and what the polyline runs inside the arc there.
+    let beside = built(0.1, 52.0, 1.0).unwrap_err();
+    assert!(beside.to_string().contains("crosses section 2's plane 0.108 mm from its curves"), "{beside}");
+}
+
 /// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
 /// `la` and `lb` long, bending by `bend` (the design study's shapes).
 fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {

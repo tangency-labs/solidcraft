@@ -7,7 +7,7 @@
 //! path segment is it. The code moved here from the adapter unchanged, operation for operation,
 //! so its results are bit-identical (pinned in the tests below).
 
-use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3, MAX_BEZIER_CTRL};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::sketch::{
@@ -459,6 +459,19 @@ impl PathSpan {
     }
 }
 
+/// How far from where a curve crosses a plane its polyline may cross it, along the plane: the
+/// polyline's chord `a`..`b` crosses there and lies within `tol` of the curve
+/// ([`PathSpan::points_after_start`]), so it is `tol` over the sine of the angle between the chord
+/// and the plane of normal `normal` (within the curve's own bend over that length). A chord that
+/// all but runs along the plane is taken at ten times `tol`, and so is one with no direction.
+#[must_use]
+pub fn crossing_reach(tol: f64, a: Vec3, b: Vec3, normal: Vec3) -> f64 {
+    let square = unit3(b - a)
+        .zip(unit3(normal))
+        .map_or(0.0, |(d, n)| crate::vector::dot(n.into(), d.into()).abs());
+    tol / square.max(0.1)
+}
+
 /// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
 /// every span ([`PathSpan::along`]), its direction of travel is within `tol` (the sine of the
 /// angle) of square to the normal. `false` for an empty path, a zero normal, or a span that does
@@ -482,6 +495,19 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A polyline within 0.01 crosses a plane up to 0.01 away where its chord is square to it,
+    /// twice that at 30 degrees, and ten times at most: along the plane, or with no direction.
+    #[test]
+    fn a_slanted_chord_crosses_farther_along_the_plane() {
+        let up = Vec3::new(0.0, 0.0, 2.0);
+        let reach = |x: f64, z: f64| crossing_reach(0.01, Vec3::ZERO, Vec3::new(x, 0.0, z), up);
+        assert!((reach(0.0, -3.0) - 0.01).abs() < 1e-15);
+        assert!((reach(3.0_f64.sqrt(), 1.0) - 0.02).abs() < 1e-12);
+        for (x, z) in [(1.0, 0.0), (1.0, 1e-9), (0.0, 0.0)] {
+            assert!((reach(x, z) - 0.1).abs() < 1e-12, "{x} {z}");
+        }
+    }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
     /// runs square to a zero normal, and an empty path runs nowhere.

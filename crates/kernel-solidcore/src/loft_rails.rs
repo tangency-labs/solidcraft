@@ -26,6 +26,7 @@ use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
 
+use crate::build::PATH_CHORD;
 use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
@@ -231,12 +232,14 @@ pub(crate) fn unified(sections: &[Section]) -> Result<Vec<Section>> {
 
 /// Where a rail meets a section: the point of the section it guides (as a wire parameter: the
 /// curve's index plus how far along its parameter range), that point, the nudge onto it from where
-/// the rail meets the section's plane, and how far along the rail that is (segment and fraction).
+/// the rail meets the section's plane, how far along the rail that is (segment and fraction), and
+/// how far from there the rail's own curve may meet the section ([`PATH_CHORD`]).
 struct Anchor {
     g: f64,
     on: Vec3,
     nudge: Vec3,
     at: (usize, f64),
+    reach: f64,
 }
 
 /// A rail as a polyline from the first section, and where it meets each section.
@@ -684,6 +687,11 @@ pub(crate) fn section_normals(sections: &[Section], direction: impl Fn(f64) -> O
 /// a point of its curves ([`opened`]), and it meets every section, the last too, at the first
 /// crossing after the section before: the ring is followed the way it runs from there (the other
 /// way when that misses a section, as for any rail).
+///
+/// A rail meets a section within `tol`, or within what its polyline may be off its curve there
+/// ([`Anchor`]'s reach) where that is more: `tol` goes with the loft's size and the polyline's
+/// error does not, so a small loft's rail drawn exactly through its sections was refused as
+/// crossing beside them (#17241, pinned by `a_small_loft_follows_its_arc_rail`).
 fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
     let not_reached = |i: usize| {
         KernelError::Invalid(format!(
@@ -723,15 +731,18 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                     };
                     cursor = at;
                     let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| KernelError::Failed("loft rails: section".into()))?;
-                    if d > tol {
+                    let chord = points.get(at.0).zip(points.get(at.0 + 1));
+                    let reach = chord.map_or(PATH_CHORD, |(a, b)| cad_geom::path::crossing_reach(PATH_CHORD, *a, *b, plane.normal()));
+                    if d > tol.max(reach) {
                         return Err(KernelError::Invalid(format!(
                             "a guide rail crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
                             i + 1
                         )));
                     }
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
+                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach });
                 }
                 None => {
+                    let tol = tol.max(PATH_CHORD);
                     let (hit, at, g, on) = if i + 1 == sections.len() && !closed {
                         let back: Vec<Vec3> = points.iter().rev().copied().collect();
                         let (hit, (k, u), g, on) = rail_curve_hit(&back, &section.curves, (0, 0.0), tol).ok_or_else(|| not_reached(i))?;
@@ -744,7 +755,7 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                         rail_curve_hit(points, &section.curves, cursor, tol).ok_or_else(|| not_reached(i))?
                     };
                     cursor = at;
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
+                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach: PATH_CHORD });
                 }
             }
         }
@@ -763,7 +774,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
 /// segments, in loft order): the section's piece and the fraction of that piece's own parameter
 /// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail
 /// crosses the section's plane, and the section's point nearest that), read onto the segments as
-/// given by solidcore ([`crate::loft_section_point`]),
+/// given by solidcore, a vertex of the section as near as the rail's points are to its curve
+/// ([`Anchor`]'s reach) being the point ([`crate::loft_shape::loft_section_point_within`]),
 /// so a loft's matching can take them before it cuts anything (#16528). A rail that does not meet
 /// a section is [`rail`]'s error.
 pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
@@ -792,7 +804,7 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
                 .map(|(a, (plane, segs))| {
                     // The anchor's parameter on its record curve is not the segment's own: the
                     // point is read onto the section's segments.
-                    crate::loft_section_point(plane, segs, a.on)?.map(|(point, _)| point).ok_or_else(|| fail("sections"))
+                    crate::loft_shape::loft_section_point_within(plane, segs, a.on, a.reach)?.ok_or_else(|| fail("sections"))
                 })
                 .collect::<Result<Vec<_>>>()
         })
