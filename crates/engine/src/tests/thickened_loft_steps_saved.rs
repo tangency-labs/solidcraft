@@ -67,8 +67,8 @@ fn as_the_app(f: impl FnOnce()) {
 }
 
 /// A tube lofted through three closed splines, `tall` times as high as drawn here, split along its
-/// sides by z = `height` and thickened 3.2 mm.
-fn split_thickened_tube(tall: f64, height: f64) -> Session {
+/// sides by z = `height` and thickened by `thickness`.
+fn split_thickened_tube(tall: f64, height: f64, thickness: f64) -> Session {
     let mut s = Session::default();
     for (y, points) in [
         (-50, [[-30.0, 0.0], [0.0, -20.0], [30.0, 0.0], [0.0, 20.0]]),
@@ -83,26 +83,48 @@ fn split_thickened_tube(tall: f64, height: f64) -> Session {
     run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
     let plane = json!({"origin": [0, 0, height], "normal": [0, 0, 1]});
     run(&mut s, "solid.split_face", json!({"body": "Body1", "faces": ["F4:face:0"], "plane": plane}));
-    run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": 3.2, "symmetric": false}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": thickness, "symmetric": false}));
     s
 }
 
 /// Chamfers and a round of 0.4 mm on the end rims of a split, thickened tube, each picked at one
 /// edge and run round the rim across the seams between the split faces. The volumes are 0.69.0's.
-/// Where two of the blends meet at a seam, the corner they share lies 8.3e-5 mm off one of them:
-/// within the tolerance the seam's edge gives them, so a seam fitted tighter loses the blend.
+/// Where two of the blends meet at a seam, the corner they share lies 8.3e-5 mm off one of them,
+/// a little more than the tolerance they are first built to: they build at the second, looser one.
 #[test]
 fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
     as_the_app(|| {
         for (tall, height, command, size, pick, want) in [
             (1.4, 10.0, "solid.fillet", "radius", [-32.34014469330711, -50.90357015115314, 5.82478882292982], 71194.9328748061),
+            (1.4, 12.0, "solid.fillet", "radius", [-0.0032110967011914782, -50.774590612943925, 31.104836260714187], 71194.93208854926),
             (1.0, 12.0, "solid.chamfer", "distance", [-30.628451796328797, -50.86517537950814, 8.070931709862721], 61880.187218363244),
             (1.0, 15.0, "solid.chamfer", "distance", [0.0011786991940496764, -50.56035857016774, 23.150555213645085], 61880.19101167747),
         ] {
-            let mut s = split_thickened_tube(tall, height);
+            let mut s = split_thickened_tube(tall, height, 3.2);
             run(&mut s, command, json!({"edges": [pick], size: 0.4, "body": "Body2"}));
             last_body(&mut s, "Body2", "volume_mm3", want, 13);
         }
+    });
+}
+
+/// Offset Surface on a face of a tube split along its sides and thickened 2 mm inwards, where
+/// 0.69.0 refused it: the seam is fitted tightly enough for the offset's proof. The areas are
+/// 0.70.0's, which also saved the design; its rebuild on this thread builds every feature anew.
+#[test]
+fn an_offset_of_a_split_thickened_lofts_face_builds_as_in_0_70_0() {
+    as_the_app(|| {
+        let area = 6460.727;
+        let mut s = split_thickened_tube(1.2, 13.0, -2.0);
+        let face = json!([10.930892334451565, 47.7666405510921, 18.73657032031797]);
+        run(&mut s, "surface.offset", json!({"faces": [face], "distance": -0.6, "body": "Body2"}));
+        last_body(&mut s, "Body3", "area_mm2", area, 1);
+        let mut s = open("split-thickened-loft-offset-surface-0.70.0.sc");
+        last_body(&mut s, "Body3", "area_mm2", area, 1);
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+        run(&mut s, "parameters.change", json!({"name": "lift", "expression": "-0.5 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        last_body(&mut s, "Body3", "area_mm2", area - 21.333605, 1);
     });
 }
 

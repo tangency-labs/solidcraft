@@ -510,6 +510,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave_overflow_trim: true,
             keep_edges: false,
             split_ends_at_notches: false,
+            tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
             overflow_edges: Vec::new(),
             mitred_edges: Vec::new(),
