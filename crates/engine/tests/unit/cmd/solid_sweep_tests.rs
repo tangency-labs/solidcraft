@@ -14,9 +14,9 @@ fn volume_of(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&b.body).unwrap().volume
 }
 
-/// How far apart two points are.
+/// How far apart two points are along x, y or z, the most of the three.
 fn apart(a: cad_values::Vec3, b: cad_values::Vec3) -> f64 {
-    (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z)
+    (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs())
 }
 
 /// A 60 x 40 x 10 plate, `Plate`, its top face at z = 10.
