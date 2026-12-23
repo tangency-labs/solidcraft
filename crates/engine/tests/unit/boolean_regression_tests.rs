@@ -233,9 +233,9 @@ fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
 }
 
 /// #32254: a hole of radius r = 0.0001 through a 6 x 6 x 6.8 box at (4997, 29997, 0), far from
-/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The hole's
-/// edges read 0.000015 off the cylinder written, past their tolerance, so its wall stays as its
-/// NURBS form.
+/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The check
+/// refused it ("Edge/Surface gap" of 0.000015) while the reader ran its seam tests on the body it
+/// returned instead of on a copy.
 #[test]
 fn a_very_thin_hole_far_from_the_origin_is_a_checked_solid() {
     let script = json!({"commands": [

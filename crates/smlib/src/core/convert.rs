@@ -2966,7 +2966,16 @@ pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool)
 fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
     let (mut data, offered) = flat_to_brep_data(k, f, s, &[])?;
     let mut b = brep_from_data(k, f, &mut data)?;
-    let failing = faces_failing_seam_tests(k, &mut b, &offered)?;
+    // The tests leave UV curves, caches, and raised tolerances on the B-rep they run on, so they
+    // run on a copy: where no face fails them, the B-rep returned is the one built from the first
+    // readings, untouched. With the tests run on that B-rep itself, the check refused very thin
+    // holes far from the origin that build without them (#32254).
+    let failing = if offered.is_empty() {
+        Vec::new()
+    } else {
+        let mut probe = b.clone_for_trial().map_err(sc("SmBrep::Copy"))?;
+        faces_failing_seam_tests(k, &mut probe, &offered)?
+    };
     if !failing.is_empty() {
         let (mut data, _) = flat_to_brep_data(k, f, s, &failing)?;
         b = brep_from_data(k, f, &mut data)?;
@@ -2999,8 +3008,7 @@ fn faces_failing_seam_tests(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result
 
 /// Which of the `faces`, now on their second reading, can stay on it: those that pass the seam
 /// tests and whose edges lie on the surface within their tolerances, as the body's check measures
-/// both. The others go back to the first: a very thin hole far from the origin reads its edges
-/// 0.000015 off the written cylinder, past their tolerance, and not off its NURBS form.
+/// both. The others go back to the first.
 fn faces_sound(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
     let mut sound = Vec::new();
     for &i in faces {
