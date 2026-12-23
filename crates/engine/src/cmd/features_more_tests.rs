@@ -11453,34 +11453,58 @@ fn a_nut_chamfer_revolved_about_any_origin_on_the_prisms_axis_cuts_the_same_body
     }
 }
 
-/// The review's script on #36376: a hexagonal prism at (1000, 250), its corners typed to three
-/// decimals so that its slanted flats lie 7e-6 inside the cone's circle, joined with that cone.
-/// The first version of #36333's fix refused it by a rounding error in the last digit. The volume
-/// is integrated in `solidcore-ops`'s
-/// `a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin`.
+/// The review of #36376: hexagonal prisms far from the origin, their corners typed to three or
+/// four decimals so that the slanted flats lie 7e-6 or 8e-6 inside the cone's circle, joined
+/// with that cone (the review's script) or chamfered by it. The first version of #36333's fix
+/// refused both by a rounding error in the last digit ("Bad Gap: Vertex/Face gap across Edgeuse
+/// end larger than tol"). The volumes are integrated from these numbers: the prism's, and over
+/// the cone's height the disc's part outside the hexagon, or less the hexagon's outside the disc.
 #[test]
-fn a_cone_joins_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin() {
-    let mut s = Session::default();
-    for (command, params) in [
-        ("sketch.create", json!({"plane": "XY", "name": "Hexagon"})),
-        (
-            "sketch.line",
-            json!({"points": [[1020.0, 261.547], [1000.0, 273.094], [980.0, 261.547], [980.0, 238.453], [1000.0, 226.906], [1020.0, 238.453], [1020.0, 261.547]]}),
-        ),
-        ("sketch.finish", json!({})),
-        ("solid.extrude", json!({"sketch": "Hexagon", "distance": 9.096, "operation": "new", "body_name": "N"})),
-        ("sketch.create", json!({"plane": {"origin": [1000, 250, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"})),
-        ("sketch.line", json!({"points": [[0, 0], [20, 0], [23.096317477, 3.09631748], [0, 3.09631748], [0, 0]]})),
-        ("sketch.finish", json!({})),
-        (
-            "solid.revolve",
-            json!({"sketch": "Profile", "axis": {"origin": [1000, 250, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "operation": "join", "targets": ["N"]}),
-        ),
-    ] {
-        run(&mut s, command, params);
+fn a_cone_joins_or_cuts_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin() {
+    let join = (
+        json!([[1020.0, 261.547], [1000.0, 273.094], [980.0, 261.547], [980.0, 238.453], [1000.0, 226.906], [1020.0, 238.453], [1020.0, 261.547]]),
+        9.096,
+        json!([1000.0, 250.0, 0.0]),
+        json!([[0, 0], [20, 0], [23.096_317_477, 3.096_317_48], [0, 3.096_317_48], [0, 0]]),
+        "join",
+        12_958.145_587_897,
+    );
+    let cut = (
+        json!([
+            [1942.0, -1124.0983],
+            [1920.0, -1111.3966],
+            [1898.0, -1124.0983],
+            [1898.0, -1149.5017],
+            [1920.0, -1162.2034],
+            [1942.0, -1149.5017],
+            [1942.0, -1124.0983]
+        ]),
+        9.567,
+        json!([1920.0, -1136.8, 0.0]),
+        json!([[22, 0], [28.806_824, 0], [28.806_824, 3.929_921_67], [22, 0]]),
+        "cut",
+        15_947.796_293_255,
+    );
+    for (hexagon, height, origin, profile, operation, want) in [join, cut] {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Hexagon"})),
+            ("sketch.line", json!({"points": hexagon})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Hexagon", "distance": height, "operation": "new", "body_name": "N"})),
+            ("sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"})),
+            ("sketch.line", json!({"points": profile})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Profile", "axis": {"origin": origin, "dir": [0, 0, 1]}, "angle": "360 deg", "operation": operation, "targets": ["N"]}),
+            ),
+        ] {
+            run(&mut s, command, params);
+        }
+        let v = volume(&mut s);
+        assert!(rel(v, want) < 1e-9, "{operation}: {v}");
     }
-    let v = volume(&mut s);
-    assert!(rel(v, 12_958.145_587_897) < 1e-7, "{v}");
 }
 
 /// The bodies of #28150: `post` (radius 8, z -3..9) shown, with `bottom_plate` (60 x 60 x 5, z

@@ -362,8 +362,10 @@ The check holds a vertex's gap to exactly half its tolerance, and reads the gap 
 another copy of the body (its record read back, a move of it), where the same distance comes out
 some rounding larger. So the vertex's half tolerance covers the gap and that rounding, `γ_32` of
 the body's largest coordinate (`rounding_of_copies`, `geom/tol.rs`, rounded up to a power of two),
-and a vertex whose tolerance leaves less room is grown too: a vertex 7e-6 off a cone at
-(1000, 250) got twice the gap as it was read once and was refused by its last digit (#36333).
+and a vertex whose tolerance leaves less room is grown too: a boolean's imprint covers a
+contact's gap with its rounding where the operands lie then, moved to the origin, so a vertex
+7e-6 off a cone at (1000, 250) was refused by its last digit once the result was moved back and
+read back (#36333).
 The offset executive calls it (`offset/offset_executive/p2.rs`); with `validate_only` it is the
 tolerance pass of `AssertValid`.
 

@@ -1395,7 +1395,7 @@ mod tests {
 
     /// #36333: a vertex 7e-6 off its faces and edges, `(x, y)` from the origin, gets a tolerance
     /// whose half covers that gap and the rounding of reading it off another copy of the body, not
-    /// the gap as the update read it; the update then finds nothing more to grow, and a tolerance
+    /// just the gap as the update read it; the update then finds nothing more to grow, and a tolerance
     /// that covers the gap without that room (as an imprint sets it near the origin) is given it.
     #[test]
     fn a_raised_vertex_tolerance_has_room_for_the_gaps_rounding() {

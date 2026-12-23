@@ -781,9 +781,10 @@ fn validate_and_update_body(
     // Not upstream (#36333): with it, the rounding a raised vertex's tolerance has room for.
     // The check reads a gap again, off another copy of the body: a record of it read back, a
     // move of it, a trim the vertex's foot is solved from remade. The distance is the same but
-    // for rounding, `rounding_of_copies` of the body's largest coordinate; a tolerance of twice
-    // the gap as it was read here was refused by the last digit, 1000 from the origin. Rounded
-    // up to a power of two, so that a part that grows a little keeps its pairs' digests, which
+    // for rounding, `rounding_of_copies` of the body's largest coordinate; a tolerance that
+    // covered the gap as it was read here was refused by the last digit, 1000 from the origin:
+    // 6.9937530472e-6 for a gap of 6.9937530301e-6 here, 6.9937530547e-6 read back. Rounded up
+    // to a power of two, so that a part that grows a little keeps its pairs' digests, which
     // name the room as the pairs' tests read it.
     let (size, room) = if validate_only {
         (0.0, 0.0)
@@ -803,9 +804,9 @@ fn validate_and_update_body(
     // Not upstream (WR-679): a gap is bad past half the vertex tolerance, as the report
     // below checks them; upstream takes the whole tolerance, so it reports gaps between
     // the two as bad and never fixes them.
-    // Fixing, it is bad too where it has no room for its rounding under that half: whatever
-    // set the tolerance (an imprint's cover near the origin, before the result moved back)
-    // covered the gap as it was read there.
+    // Fixing, it is bad too where it has no room for its rounding under that half: the
+    // imprint sizes a contact's vertex (`certified_vertex_gaps`) with room for the rounding
+    // where the operands lie then, moved to the origin, not where the result ends.
     let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g + room > tol / 2.0);
 
     // the marked edge uses (an unlocked mark): flat arena mask + overflow set

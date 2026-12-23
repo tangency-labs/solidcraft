@@ -17513,79 +17513,124 @@ fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// `points` closed into a polygon of lines.
+fn closed_polygon(points: &[[f64; 3]]) -> Vec<Curve> {
+    let next = points.iter().cycle().skip(1);
+    points
+        .iter()
+        .zip(next)
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect()
+}
+
+/// The prism on `corners` about (x, y), `height` high from z = 0, joined with the frustum of a
+/// 45 degree cone from `radius` at z = 0 to `radius + rise` at z = `rise`: checked as it is and
+/// read back from its record, as the app keeps it. What is wrong with it, if anything.
+fn prism_joined_with_cone(
+    corners: &[[f64; 2]],
+    height: f64,
+    [radius, rise]: [f64; 2],
+    [x, y]: [f64; 2],
+    want: f64,
+) -> Option<String> {
+    let up = [0.0, 0.0, 1.0];
+    let outline: Vec<[f64; 3]> = corners.iter().map(|[a, b]| [x + a, y + b, 0.0]).collect();
+    let outline = closed_polygon(&outline);
+    let prism = extrude(&outline, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+    let section = [
+        [0.0, 0.0],
+        [radius, 0.0],
+        [radius + rise, rise],
+        [0.0, rise],
+    ];
+    let section = closed_polygon(&section.map(|[a, h]| [x + a, y, h]));
+    let cone = revolve(&section, [x, y, 0.0], up, TAU, true).unwrap();
+    let joined = match boolean(prism, cone, BooleanOp::Union) {
+        Ok(Some(joined)) => joined,
+        other => return Some(format!("at {x}, {y}: {other:?}")),
+    };
+    let report = joined.check(CheckLevel::All).unwrap();
+    let v = joined.volume(1e-12).unwrap();
+    let (record, _) = joined.to_record().unwrap();
+    let (again, _) = Body::from_record(&record, true).unwrap();
+    let read_back = again.check(CheckLevel::All).unwrap();
+    let right = report.is_valid()
+        && read_back.is_valid()
+        && joined.solid_count().unwrap() == 1
+        && (v - want).abs() <= 1e-5;
+    (!right).then(|| {
+        format!(
+            "at {x}, {y}: {v} for {want}, {}, read back: {}",
+            report.text, read_back.text
+        )
+    })
+}
+
 /// The review's part on tangency-labs/solidcraft#36376: a hexagonal prism, its corners typed to
 /// three decimals so that its slanted flats lie 7e-6 inside the circle of radius 20, joined with
-/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. The vertex
-/// at a flat's touch lies 7e-6 off the cone, past half the body's tolerance, so the boolean's
-/// tolerance update raises it to twice that gap; the check of the body read back from its
-/// record, as the app keeps it, measured the gap a last digit larger and refused it ("Bad Gap:
-/// Vertex/Face gap across Edgeuse end larger than tol"). So the joined body is checked as it is
-/// and read back. The volume is the prism's and, over the cone's height, the disc's part outside
-/// the hexagon, integrated from these numbers: 12958.145587897.
+/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. A guard:
+/// the refusal there (a vertex gap past its half tolerance by the last digit, read off the app's
+/// copy of the body) shows in the engine's
+/// `a_cone_joins_or_cuts_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin`, not on these
+/// bodies, whose roundings fall the other way. The volume is the prism's and, over the cone's
+/// height, the disc's part outside the hexagon, integrated from these numbers.
 #[test]
 fn a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin() {
     all_fixes();
-    let polygon = |p: &[[f64; 3]]| -> Vec<Curve> {
-        (0..p.len())
-            .map(|i| Curve::Line {
-                start: p[i],
-                end: p[(i + 1) % p.len()],
-            })
-            .collect()
-    };
-    let mut failed = Vec::new();
-    for [x, y] in [
+    let hexagon = [
+        [20.0, 11.547],
+        [0.0, 23.094],
+        [-20.0, 11.547],
+        [-20.0, -11.547],
+        [0.0, -23.094],
+        [20.0, -11.547],
+    ];
+    let failed: Vec<String> = [
         [1000.0, 250.0],
         [0.0, 0.0],
         [250.0, 1000.0],
         [-730.5, 410.25],
         [3000.0, -2000.0],
         [-5000.0, -5000.0],
-    ] {
-        let hexagon = polygon(
-            &[
-                [20.0, 11.547],
-                [0.0, 23.094],
-                [-20.0, 11.547],
-                [-20.0, -11.547],
-                [0.0, -23.094],
-                [20.0, -11.547],
-            ]
-            .map(|[a, b]| [x + a, y + b, 0.0]),
-        );
-        let up = [0.0, 0.0, 1.0];
-        let prism = extrude(&hexagon, up, 9.096, 0.0, DraftCorner::Curvature, true).unwrap();
-        let section = polygon(
-            &[
-                [0.0, 0.0],
-                [20.0, 0.0],
-                [23.096_317_477, 3.096_317_48],
-                [0.0, 3.096_317_48],
-            ]
-            .map(|[a, h]| [x + a, y, h]),
-        );
-        let cone = revolve(&section, [x, y, 0.0], up, TAU, true).unwrap();
-        match boolean(prism, cone, BooleanOp::Union) {
-            Ok(Some(joined)) => {
-                let report = joined.check(CheckLevel::All).unwrap();
-                let v = joined.volume(1e-12).unwrap();
-                let (record, _) = joined.to_record().unwrap();
-                let (again, _) = Body::from_record(&record, true).unwrap();
-                let read_back = again.check(CheckLevel::All).unwrap();
-                if !read_back.is_valid() {
-                    failed.push(format!("at {x}, {y}, read back: {}", read_back.text));
-                }
-                if !report.is_valid()
-                    || joined.solid_count().unwrap() != 1
-                    || (v - 12_958.145_587_897).abs() > 1e-3
-                    || v.is_nan()
-                {
-                    failed.push(format!("at {x}, {y}: {v}, {}", report.text));
-                }
-            }
-            other => failed.push(format!("at {x}, {y}: {other:?}")),
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|at| {
+        prism_joined_with_cone(
+            &hexagon,
+            9.096,
+            [20.0, 3.096_317_48],
+            at,
+            12_958.145_587_897,
+        )
+    })
+    .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #36333: a prism of seven sides whose corner on the cone's seam lies the contact tolerance
+/// (1e-5) outside the cone's far rim, its two flats there 6.8e-6 inside the near one. The flats'
+/// sections with the cone ended up to 1.6e-5 short of where the flats meet the far rim, so the
+/// corner, the rim and the sections had vertices that were neither one nor apart, and the join
+/// was refused ("no radial sector lies between the faces"). The volume is
+/// integrated as above.
+#[test]
+fn a_cone_joined_on_a_prism_whose_corner_lies_the_tolerance_past_its_far_rim_builds() {
+    all_fixes();
+    let corners = [
+        [26.638, 0.0],
+        [16.6085, 20.8264],
+        [-5.9275, 25.9701],
+        [-24.0, 11.5578],
+        [-24.0, -11.5578],
+        [-5.9275, -25.9701],
+        [16.6085, -20.8264],
+    ];
+    let failed: Vec<String> = [[0.0, 0.0], [500.0, 0.0], [-2651.258, 52.0]]
+        .into_iter()
+        .filter_map(|at| {
+            prism_joined_with_cone(&corners, 4.246, [24.0, 2.637_99], at, 8_544.753_005_767)
+        })
+        .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
 

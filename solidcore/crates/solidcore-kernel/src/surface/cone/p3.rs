@@ -358,9 +358,13 @@ fn sweep_end_on_the_lens(
 /// lens, it met each edge where the rounding put the solve (at the touch, at a crossing or
 /// past it, one point per edge, 2e-5 apart for a prism's flat 2.4e-10 inside a cone ring's
 /// rim of radius 8), and the merge related an edge to a vertex that is not its end. There
-/// the section is taken of the cone moved along its axis by `lens / tan(a)` toward the far
-/// rim instead, on the plane exactly and `lens` inside the cone's wall all along
-/// (radially), whose vertex is the touch. Its branch is trimmed to the plane's domain
+/// the section is taken instead of the cone narrowed by `lens` at the near rim and not at the
+/// far one: on the plane exactly, inside the cone's wall by `lens` at the touch, its vertex,
+/// and by less up to the far rim, where it ends on the rim itself, the point an edge of the
+/// plane's face meets that rim at. (The cone moved along its axis, `lens` inside all along,
+/// ended up to `lens r / sqrt(r^2 - d^2)` along the far rim's plane from that point: a corner
+/// the contact tolerance outside the far rim had its two flats' sections and the rim at
+/// vertices a tolerance and a half apart.) Its branch is trimmed to the plane's domain
 /// whole, and a piece that runs through the touch is split there, so each edge meets it at
 /// a piece's end, the one point every site reads; a domain the branch only grazes there
 /// from outside has the one point, a touch (#33610). Elsewhere (a face that runs on past
@@ -472,12 +476,18 @@ fn section_touching_a_rim(
     // the touch: the foot of the axis on the plane at the rim
     let touch = rim - distance * normal;
     let on_a_side = touch_on_a_side(plane, other_domain, touch, contact_tol_3d(k), size);
-    // Moved by `lens / tan(a)` along its axis, the cone is `lens` narrower at every height, so
-    // no point of its section lies farther than that from this cone, but for rounding: a point
-    // is some 16 rounded steps from the cone's and the plane's frames, and what reads its
-    // distance back takes as many again, on numbers up to the coordinates' size and the far
-    // rim's radius (docs/ssi.md, invariant 4: a curve lies within the deviation it is reported
-    // with). The exact section lies on both.
+    // (the narrowed cone's `a`: its radius grows from `d` at the near rim to the far rim's)
+    let a = if on_a_side {
+        d * (step.v_max() - step.v_min()).abs() / (far - d)
+    } else {
+        a
+    };
+    // The cone narrowed at the near rim to the plane's distance is `lens` narrower there and
+    // less above, so no point of its section lies farther than that from this cone, but for
+    // rounding: a point is some 16 rounded steps from the cone's and the plane's frames, and
+    // what reads its distance back takes as many again, on numbers up to the coordinates'
+    // size and the far rim's radius (docs/ssi.md, invariant 4: a curve lies within the
+    // deviation it is reported with). The exact section lies on both.
     let deviation = if on_a_side {
         lens + crate::nurbs::math::gamma(32) * (size + far)
     } else {
@@ -485,10 +495,7 @@ fn section_touching_a_rim(
     };
     let pieces = if on_a_side {
         // A line edge of the plane's face runs through the touch (#36333): the section
-        // of the cone moved along its axis by `lens / tan(a)`, whose vertex is the touch,
-        // the centre `a` from it.
-        let reach = det::acosh((far - lens) / d);
-        let u_range = Extent1d::from_min_max(u_range.min().max(-reach), u_range.max().min(reach));
+        // of the cone narrowed there, whose vertex is the touch, the centre `a` from it.
         let center = touch - sigma * a * axis;
         let y_axis = axis.cross(normal).unitize_or_z();
         let branch = |range: Extent1d| {
@@ -3410,8 +3417,9 @@ mod tests {
 
     /// #36333 with #33610: the cone of the test above and the plane `x = 1 - 2.4e-10`, a hair
     /// inside its narrow rim, the plane's patch with a side along `z = 0` through the touch
-    /// `F = (1 - 2.4e-10, 0, 0)`: the section is the moved cone's hyperbola
-    /// `d (sinh u, cosh u - 1)`, `d = 1 - 2.4e-10`, tangent to that side at `F`. The patch
+    /// `F = (1 - 2.4e-10, 0, 0)`: the section is the hyperbola
+    /// `d (sinh u, (cosh u - 1) / (2 - d))`, `d = 1 - 2.4e-10`, of the cone narrowed to `d` at
+    /// that rim, tangent to that side at `F`. The patch
     /// below the side is grazed from outside there: one touch at `F`, not one from each half
     /// of the branch. A patch above holds the branch, or its part between two sides across
     /// the rim: two crossings that meet at `F`, or one that ends there where a corner of the
@@ -3486,7 +3494,7 @@ mod tests {
         ] {
             let out = section(y, (0.0, 1.5));
             assert_eq!(out.curve_types, vec![TsectCurveType::Crossing; want.len()]);
-            // the moved cone's section says how far it lies from this cone, and does
+            // the narrowed cone's section says how far it lies from this cone, and does
             let lens = 1.0 - touch.x;
             assert_eq!(out.deviations.len(), want.len());
             for d in &out.deviations {
@@ -3509,6 +3517,17 @@ mod tests {
                 let at_touch = ends.iter().filter(|p| p.distance(touch) < 1e-9).count();
                 assert_eq!(at_touch, 1, "{y:?}: {ends:?}");
                 far_ends.extend(ends.iter().map(|p| p.y).filter(|y| y.abs() > 1e-9));
+            }
+            // (the wall's far rim itself, the point an edge of the plane's face meets it at)
+            for curve in &out.curves_3d {
+                let ivl = curve.natural_interval();
+                for t in [ivl.min(), ivl.max()] {
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    if p.z > 0.9 {
+                        assert!((p.z - 1.0).abs() < 1e-13, "{p:?}");
+                        assert!((det::hypot(p.x, p.y) - 2.0).abs() < 1e-13, "{p:?}");
+                    }
+                }
             }
             far_ends.sort_by(f64::total_cmp);
             assert_eq!(far_ends.len(), want.len(), "{y:?}: {far_ends:?}");

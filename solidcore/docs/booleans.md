@@ -1246,10 +1246,10 @@ What the port does today:
   crossing and the rim 2e-5 further on, or both at the touch, as the revolve's axis origin
   moved along the axis (#36333). Where the touch lies within the contact tolerance of a
   side of the plane's domain (a line edge of the plane's face runs through it,
-  `touch_on_a_side`), the section is taken instead with the cone moved along its axis by
-  `lens / tan(a)` (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
-  `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
-  the plane at the rim. The branch is trimmed to the plane's domain whole, and a piece that
+  `touch_on_a_side`), the section is taken instead of the cone narrowed by `lens` at that rim and
+  not at the far one (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
+  at most `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
+  the plane at the rim, and its far end on the far rim itself. The branch is trimmed to the plane's domain whole, and a piece that
   runs through the touch is split there, so each edge meets it at a piece's end. Where the
   wall's sweep ends within the contact tolerance of the touch, the piece stays whole and
   ends there; where the plane's patch lies beyond the side, so the branch only grazes it
