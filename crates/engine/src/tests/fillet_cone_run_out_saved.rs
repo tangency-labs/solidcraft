@@ -62,17 +62,22 @@ fn a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_th
 }
 
 /// The two rows of #36213's review that 0.69.0 builds and whose split at a slight corner in the
-/// law fails, as the app runs them: the 60 x 40 x 25 box at (-30, -20, 0) with its edge at (-30, 0,
-/// 25) rounded from (-30, -20, 25), 1.5 -> 1.94916 -> 3 with the corner at 0.3 (a dip 0.00084 below
-/// the straight line, whose split result is not a closed solid) and 1.5 -> 2.99854 -> 3 at 0.999
-/// (0.04 mm from the edge's end, where a face of the split round lies on no piece). Each is built
-/// as before, smoothly across the corner: one closed body of 7 faces with the volume the 0.69.0
-/// release CLI gives, 59954.96871 and 59954.96849 mm³ (the balls' are 59954.97001 and
-/// 59954.95365). The second is tested here and not in `solidcore-ops`: there the call on a plain
-/// box refuses it on the build before the law's corners were read as well.
+/// law fails at the first tolerance, as the app runs them: the 60 x 40 x 25 box at (-30, -20, 0)
+/// with its edge at (-30, 0, 25) rounded from (-30, -20, 25).
+///
+/// 1.5 -> 1.94916 -> 3 with the corner at 0.3 (a dip 0.00084 below the straight line) is split on
+/// the blend's second try, at a looser tolerance: one closed body of 8 faces with the balls'
+/// volume, 59954.97001 mm³ (derived at the same row in `solidcore-ops`, `tests/blend.rs`; 0.69.0
+/// built it smoothly across the corner, 59954.96871).
+///
+/// 1.5 -> 2.99854 -> 3 at 0.999 (0.04 mm from the edge's end, where a face of the split round lies
+/// on no piece) is built as before, smoothly across the corner: 7 faces with the volume the 0.69.0
+/// release CLI gives, 59954.96849 mm³ (the balls' is 59954.95365). It is tested here and not in
+/// `solidcore-ops`: there the call on a plain box refuses it on the build before the law's corners
+/// were read as well.
 #[test]
-fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_0_69_0_built_it() {
-    for (at, middle, want) in [(0.3, 1.94916, 59954.96871), (0.999, 2.99854, 59954.96849)] {
+fn a_variable_round_is_split_at_a_slight_law_corner_or_built_as_0_69_0_built_it() {
+    for (at, middle, want, want_faces) in [(0.3, 1.94916, 59954.97001, 8), (0.999, 2.99854, 59954.96849, 7)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "operation": "new", "body_name": "Part"}));
         run(
@@ -84,6 +89,6 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_0_69_0_
         let body = &m["bodies"][0];
         let (got, faces) = (body["volume_mm3"].as_f64().unwrap(), body["kernel"]["faces"].as_u64().unwrap());
         assert_eq!(body["closed"], json!(true), "{middle} at {at}");
-        assert!((got - want).abs() <= 1e-4 && faces == 7, "{middle} at {at}: {got} with {faces} faces, want {want} with 7");
+        assert!((got - want).abs() <= 1e-4 && faces == want_faces, "{middle} at {at}: {got} with {faces} faces, want {want} with {want_faces}");
     }
 }

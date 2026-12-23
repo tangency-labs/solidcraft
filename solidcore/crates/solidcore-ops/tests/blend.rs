@@ -17929,21 +17929,22 @@ fn a_variable_round_with_a_slight_corner_in_its_law_is_split_there() {
     }
 }
 
-/// Where the split at a law corner too slight for the curves' test fails, the round is built as
-/// before, smoothly across the corner: on the box above, 1.5 -> 1.94916 -> 3 with the corner at
-/// 0.3 (0.00084 below the straight line, a dip whose split result is not a closed solid). It
-/// builds closed with one face for the round, the volume the SolidCraft 0.69.0 release gives (its
-/// CLI measured it): 59954.96871; the balls' volume, by the integration above, is 59954.97001.
-/// The answer is the round as before on a fresh box, to the last bit. (The other such row, a
-/// corner 0.04 mm from the edge's end, is the engine's: on a plain box this call refuses it on the
-/// build before the law's corners were read as well, so it is tested through the app's command,
-/// `fillet_cone_run_out_saved.rs`.)
+/// A dip in the law so slight that the split's pieces do not close at the first tolerance is split
+/// all the same, on the blend's second try at a looser one: on the box above, 1.5 -> 1.94916 -> 3
+/// with the corner at 0.3 (0.00084 below the straight line). The volume is the balls': at (a, y),
+/// a from the edge and y along it, a ball of radius r(s) leaves r - sqrt(r^2 - (r - a)^2 -
+/// (y - s)^2) uncut, and the least of it over s, integrated over 0 < a < r(y) and the edge's 40,
+/// is 45.02999 of the box's 60000: 59954.97001. Each side of the corner is a face, 8 in all. Built
+/// smoothly across the corner, as before, it is one face and 0.0013 smaller. (Where no try at the
+/// split builds, the round is built as before: a corner 0.04 mm from the edge's end, tested through
+/// the app's command in the engine's `fillet_cone_run_out_saved.rs`, as on a plain box this call
+/// refuses it on the build before the law's corners were read as well.)
 #[test]
-fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before() {
+fn a_variable_round_with_a_very_slight_dip_in_its_law_is_split_on_the_second_try() {
     use solidcore::blend::fillet_standard_solver::touch_circle::with_law_corners_as_before;
     all_fixes();
     let (knots, radii) = ([0.0, 0.0, 0.3, 1.0, 1.0], [1.5, 1.94916, 3.0]);
-    // the round on a fresh box, as before when `as_before`; the box it leaves
+    // the round on a fresh box, as before when `as_before`: its volume and its faces
     let round = |as_before: bool| {
         let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
         let e = edge_at(&b, [-30.0, 0.0, 25.0]);
@@ -17955,22 +17956,17 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
             attempt()
         };
         made.unwrap_or_else(|e| panic!("as before {as_before}: {e:?}"));
-        b
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "as before {as_before}:\n{}", report.text);
+        (volume(&b), b.counts().unwrap()[0])
     };
-    let b = round(false);
-    let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    let got = volume(&b);
-    assert!((got - 59954.96871).abs() <= 1e-4, "{got}");
-    assert_eq!(b.counts().unwrap()[0], 7);
-    let before = round(true);
-    assert_eq!(
-        got.to_bits(),
-        volume(&before).to_bits(),
-        "{got} against {} as before",
-        volume(&before)
-    );
-    assert_eq!(b.counts().unwrap(), before.counts().unwrap());
+    for (as_before, want, faces) in [(false, 59954.97001, 8), (true, 59954.96871, 7)] {
+        let (got, made) = round(as_before);
+        assert!(
+            (got - want).abs() <= 1e-4 && made == faces,
+            "as before {as_before}: {got} with {made} faces, want {want} with {faces}"
+        );
+    }
 }
 
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
