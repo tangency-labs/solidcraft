@@ -110,6 +110,7 @@ pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
 mod law_corners;
+mod law_joints;
 mod original_merge;
 mod original_trim;
 mod outline_rims;
@@ -567,6 +568,12 @@ struct SessionObjects<'target> {
     /// the fillet surfaces noted before the merge where their radius law turns, which the
     /// split after it finds again ([`law_corners`]).
     radius_corner_surfaces: Vec<law_corners::RadiusCornerSurface>,
+    /// (not upstream) The variable rounds' surfaces, noted with them before the merge, with
+    /// the tolerance each was skinned within ([`law_joints`]).
+    variable_rounds: Vec<(Surface, f64)>,
+    /// (not upstream) Why a joint of those rounds was not built
+    /// ([`FilletSession::unbuilt_law_joint`]).
+    unbuilt_law_joint: Option<String>,
     /// (not upstream) The last Setback refusal noted, as data, for `DoFilleting` to return
     /// once its later steps have made it their own failure (`edge_refusals`).
     setback_refusal: Option<crate::blend::blend_refusal::BlendRefusal>,
@@ -2370,6 +2377,8 @@ impl<'target> FilletSession<'target> {
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
+                variable_rounds: Vec::new(),
+                unbuilt_law_joint: None,
                 setback_refusal: None,
                 blend_face_marks: Vec::new(),
                 chamfer_corner: None,

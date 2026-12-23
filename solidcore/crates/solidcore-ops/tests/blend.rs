@@ -33065,6 +33065,308 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// Meridian integral of the R25 sphere below z=15 after a constant rim round.
+/// The ball centre is (sqrt(400-20r),15-r); subtract the annulus between
+/// sphere and ball from z=25(15-r)/(25-r) to 15.
+fn rounded_sphere_rim_volume(r: f64) -> f64 {
+    let b = 15.0 - r;
+    let a = (400.0 - 20.0 * r).sqrt();
+    let lower = b * r / (25.0 - r);
+    let primitive = |t: f64| {
+        2.0 * r * (25.0 - r) * t
+            - b * t * t
+            - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).asin())
+    };
+    PI * (56000.0 / 3.0 - primitive(r) + primitive(lower))
+}
+
+#[test]
+fn variable_sphere_rim_closed_chain() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let sphere = boolean(
+        make_sphere([0.0; 3], 25.0).unwrap(),
+        make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut volumes = Vec::new();
+    for radius in [1.0, 2.0] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        blend(&b, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        let v = b.volume(1e-9).unwrap();
+        let expected = rounded_sphere_rim_volume(radius);
+        assert!((v - expected).abs() < expected * 1e-8, "{v} vs {expected}");
+        volumes.push(expected);
+    }
+    // The rim is a closed tangent chain, so its law runs along the whole chain through the
+    // explicit chain entry point. A single-edge round (`fillet_variable_from`) stays on the
+    // picked edge and does not propagate; there the neighbouring rim edges stay sharp and the
+    // nonzero end radii leave no room, so only the chain path is tested.
+    for (knots, radii) in [
+        (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
+        (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
+    ] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        fillet_variable_joined_from(&b, &edges, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
+        b.check_solid().unwrap();
+        let v = b.volume(1e-9).unwrap();
+        // Partition of unity makes equal control radii constant. The peaked law's
+        // nested rolling balls remove between the two constant-radius envelopes.
+        if radii.len() == 2 {
+            assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
+        } else {
+            assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
+        }
+    }
+}
+
+/// A radius that dips where two edges of the rim meet, by more than one edge can cover: each
+/// round ends there on its own circle of the ball, and the ball's sphere fills the zone between
+/// them. The removed volume is the mean along the rim of what a constant round of each radius
+/// removes, short of terms in the square of the radius's slope (under 0.3 % here).
+#[test]
+fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let sphere = boolean(
+        make_sphere([0.0; 3], 25.0).unwrap(),
+        make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let sharp = PI * 56000.0 / 3.0;
+    for (end, middle) in [(1.0, 3.0), (2.8, 4.0), (2.8, 5.6)] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        fillet_variable_joined_from(
+            &b,
+            &edges,
+            [20.0, 0.0, 15.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[end, middle, end],
+        )
+        .unwrap();
+        b.check_solid().unwrap();
+        // Simpson's rule on the linear law
+        let removed = |r: f64| sharp - rounded_sphere_rim_volume(r);
+        let mean = (removed(end) + 4.0 * removed(0.5 * (end + middle)) + removed(middle)) / 6.0;
+        let made = sharp - b.volume(1e-9).unwrap();
+        assert!(
+            (made - mean).abs() < 0.01 * mean,
+            "{end} {middle}: {made} vs {mean}"
+        );
+    }
+}
+
+/// The command's box is an extruded polygon, rather than the box primitive.
+#[test]
+fn variable_sphere_rim_with_extruded_cut_tool() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, SolidTest};
+
+    fn recorded(body: &Body) -> Body {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    }
+
+    all_fixes();
+    let a = [-26.0, -26.0, 15.0];
+    let b = [26.0, -26.0, 15.0];
+    let c = [26.0, 26.0, 15.0];
+    let d = [-26.0, 26.0, 15.0];
+    let profile = [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+    let tool = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        25.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let sphere = recorded(
+        &boolean(
+            recorded(&make_sphere([0.0; 3], 25.0).unwrap()),
+            recorded(&tool),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    fillet_variable_joined_from(
+        &sphere,
+        &[0, 1],
+        [20.0, 0.0, 15.0],
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[1.0, 2.0, 1.0],
+    )
+    .unwrap();
+    sphere.check_solid().unwrap();
+    let v = sphere.volume(1e-9).unwrap();
+    assert!(v > rounded_sphere_rim_volume(2.0) && v < rounded_sphere_rim_volume(1.0));
+
+    // A larger change of radius, 2.8 / 5.6 / 2.8, is still refused on this cut, in both edge
+    // orders: the joint of its two rounds is not built. The body stays as it was.
+    let sharp = PI * 56000.0 / 3.0;
+    for edges in [[0, 1], [1, 0]] {
+        let sphere = recorded(
+            &boolean(
+                recorded(&make_sphere([0.0; 3], 25.0).unwrap()),
+                recorded(&tool),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let refused = fillet_variable_joined_from(
+            &sphere,
+            &edges,
+            [20.0, 0.0, 15.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[2.8, 5.6, 2.8],
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.not_solid_test(),
+            Some(SolidTest::PointersInvalid),
+            "{edges:?}: {refused}"
+        );
+        sphere.check_solid().unwrap();
+        let v = sphere.volume(1e-9).unwrap();
+        assert!(
+            (v - sharp).abs() < sharp * 1e-8,
+            "{edges:?}: {v} vs {sharp}"
+        );
+    }
+}
+
+#[test]
+fn variable_sphere_rim_closed_chain_endpoint_law() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let body = || {
+        boolean(
+            make_sphere([0.0; 3], 25.0).unwrap(),
+            make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut volumes = Vec::new();
+    for variable in [false, true] {
+        let b = body();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        if variable {
+            let error = fillet_variable_joined_from(
+                &b,
+                &edges,
+                [12.0, 16.0, 15.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 2.0],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("matching start and end radii"),
+                "{error}"
+            );
+            fillet_variable_joined_from(
+                &b,
+                &edges,
+                [12.0, 16.0, 15.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 1.0],
+            )
+            .unwrap();
+        } else {
+            blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+        }
+        b.check_solid().unwrap();
+        volumes.push(b.volume(1e-9).unwrap());
+    }
+    // Equal B-spline control radii are constant by partition of unity, including
+    // across the split at the sphere seam, hence the same removed volume.
+    assert!((volumes[0] - volumes[1]).abs() < volumes[0] * 1e-8);
+}
+
+/// The stadium has six faces and twelve edges. A positive round on one edge
+/// replaces it by two rails and adds two end ribs: F=7, E=12-1+2+2=15.
+/// Propagating a positive constant law round all four rim edges adds four
+/// faces, four rails and four cross-rib edges: F=10, E=20.
+#[test]
+fn variable_round_respects_explicit_tangent_propagation() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    all_fixes();
+    for propagate in [false, true] {
+        let b = slot();
+        let e = edge_at(&b, [5.0, 0.0, 2.0]);
+        let chain = tangent_chain(&b, None, &[e], &[], HALF_DEGREE)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 4);
+        if propagate {
+            fillet_variable_joined_from(
+                &b,
+                &chain,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.25, 0.25],
+            )
+            .expect("propagated variable round");
+        } else {
+            // Without propagation only the selected edge is rounded: the same
+            // 0.25 law, here on that one edge, stops where its tangent neighbours begin.
+            fillet_variable_from(
+                &b,
+                e,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.25, 0.25],
+            )
+            .expect("unpropagated variable round");
+        }
+        b.check_solid().unwrap();
+        let (_, result) = kernel_copy(&b);
+        assert_eq!(result.face_list().len(), if propagate { 10 } else { 7 });
+        // Without propagation the round's two ends have their full 0.25 radius where the tangent
+        // neighbours begin, so each end is an edge across the round: 13 + 2.
+        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 15 });
+    }
+}
+
 /// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
 /// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
 /// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on

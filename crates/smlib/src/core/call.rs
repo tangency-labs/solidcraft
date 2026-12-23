@@ -83,10 +83,10 @@ pub(crate) fn ops_as<T>(
 /// crate runs itself reads; else it is solidcore-ops' statement of its error.
 pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
-    // A body whose solid test is named is the same refusal to this crate's callers. The
-    // variant is `#[non_exhaustive]`, so its field is read through the method.
-    if e.not_solid_test().is_some() {
-        return Error::NotSolid;
+    // Keep the named validity failure: a closed body with invalid geometry is not an
+    // open shell. The engine must report the check that actually refused the result.
+    if let Some(test) = e.not_solid_test() {
+        return Error::Solidcore(format!("{call}: {test}"));
     }
     match e {
         Ops::Argument => Error::Argument,

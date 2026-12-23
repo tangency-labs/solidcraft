@@ -129,6 +129,8 @@ pub enum SolidTest {
     /// The pointer check passed but the validity check's `AssertValid` did not: a B-spline
     /// face whose surface has an internal pole, for one.
     Invalid,
+    /// Surface validity test 5 found a control net that doubles back.
+    SurfaceDoublesBack,
     /// A loop's certified area leaves its orientation undecided. No test of the solid check
     /// decides a loop's orientation by its area yet, so none of the checks here returns it;
     /// it is named so a caller's match already covers it when one does.
@@ -150,6 +152,7 @@ impl core::fmt::Display for SolidTest {
             }
             SolidTest::PointersInvalid => "its pointer check fails",
             SolidTest::Invalid => "its validity check fails",
+            SolidTest::SurfaceDoublesBack => "its surface doubles back",
             SolidTest::LoopOrientationUndecided => "a loop's orientation is undecided",
             SolidTest::VolumeNegative => "it is inside out",
             SolidTest::VolumeUndecided => "its volume's sign is undecided",

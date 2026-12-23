@@ -206,6 +206,7 @@ pub use blend::fillet_variable_chain_from_section;
 pub use blend::fillet_variable_from;
 pub use blend::fillet_variable_from_section;
 pub use blend::fillet_variable_from_with;
+pub use blend::fillet_variable_joined_from;
 pub use blend::fillet_variable_ordered;
 pub use blend::fillet_variable_ordered_with;
 pub use blend::fillet_variable_with;

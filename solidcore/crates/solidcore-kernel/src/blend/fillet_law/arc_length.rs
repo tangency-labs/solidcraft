@@ -596,6 +596,7 @@ impl FilletLaw {
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
             section: self.section,
+            joined: self.joined,
             keeps_parameter: false,
         }))
     }

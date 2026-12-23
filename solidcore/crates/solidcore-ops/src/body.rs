@@ -1237,6 +1237,17 @@ pub struct Expect {
     /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
     /// the result.
     judge: Option<FinishJudge>,
+    /// What a refusal for failing that check says.
+    refusal: Refusal,
+}
+
+/// What a refusal for failing the level-2 check says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The test the result fails.
+    Test,
+    /// Also the checks it failed ([`Expect::naming_checks`]).
+    NamedChecks,
 }
 
 impl Expect {
@@ -1275,6 +1286,7 @@ impl Expect {
                 touching: false,
                 valid: false,
                 judge: None,
+                refusal: Refusal::Test,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
@@ -1287,6 +1299,7 @@ impl Expect {
             touching: false,
             valid: false,
             judge: None,
+            refusal: Refusal::Test,
         })
     }
 
@@ -1321,6 +1334,7 @@ impl Expect {
             touching: false,
             valid: false,
             judge: None,
+            refusal: Refusal::Test,
         })
     }
 
@@ -1342,6 +1356,7 @@ impl Expect {
                 touching: false,
                 valid: false,
                 judge: None,
+                refusal: Refusal::Test,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1372,6 +1387,7 @@ impl Expect {
                     touching: false,
                     valid: false,
                     judge: None,
+                    refusal: Refusal::Test,
                 })
             }
         }
@@ -1435,12 +1451,23 @@ impl Expect {
         Expect { judge, ..self }
     }
 
+    /// `self`, a result failing the level-2 check leaving the names of the tests it fails to
+    /// [`take_named_checks`]. They are gathered only for a refusal.
+    pub(crate) fn naming_checks(self) -> Expect {
+        NAMED_CHECKS.set(None);
+        Expect {
+            refusal: Refusal::NamedChecks,
+            ..self
+        }
+    }
+
     /// A result that must be a solid (an operation whose every input is one).
     pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
         valid: false,
         judge: None,
+        refusal: Refusal::Test,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
@@ -1449,6 +1476,7 @@ impl Expect {
         touching: false,
         valid: false,
         judge: None,
+        refusal: Refusal::Test,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1676,8 +1704,36 @@ fn judged_apart(
     })
 }
 
-/// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
-/// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
+thread_local! {
+    /// What the last refusal under [`Expect::naming_checks`] on this thread found.
+    static NAMED_CHECKS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// The names of the tests the result just refused fails ([`Expect::naming_checks`]), once.
+pub(crate) fn take_named_checks() -> Option<String> {
+    NAMED_CHECKS.take()
+}
+
+/// The first three tests `c` fails, each by number, what it tests and the kind of entity.
+fn named_checks(c: &BrepCheck) -> String {
+    c.failures()
+        .take(3)
+        .map(|r| {
+            let what = r.message.as_deref().unwrap_or(r.name);
+            let on = r.owner_type_string.map_or_else(String::new, |owner| {
+                let kind = owner.trim_start_matches("Sm").to_ascii_lowercase();
+                let article = if kind.starts_with('e') { "an" } else { "a" };
+                format!(", on {article} {kind}")
+            });
+            format!("test {}, {what}{on}", r.test_index)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the
+/// refusal of a `b` that fails the level-2 check, naming the test
+/// it fails: [`SolidTest::PointersInvalid`] where the pointer check
 /// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
 /// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
 /// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
@@ -1701,13 +1757,25 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
-    Ok(if c.is_valid() {
-        None
-    } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
-        Some(SolidTest::PointersInvalid)
+    if c.is_valid() {
+        return Ok(None);
+    }
+    let test = if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        SolidTest::PointersInvalid
+    } else if c.reports.reports().iter().any(|report| {
+        !report.ok
+            && report.reporting_type == solidcore::geom::assert_array::labels::B_SPLINE_SURFACE_TYPE
+            && report.list_index == 0
+            && report.test_index == 5
+    }) {
+        SolidTest::SurfaceDoublesBack
     } else {
-        Some(SolidTest::Invalid)
-    })
+        SolidTest::Invalid
+    };
+    if expect.refusal == Refusal::NamedChecks {
+        NAMED_CHECKS.set(Some(named_checks(&c)));
+    }
+    Ok(Some(test))
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives

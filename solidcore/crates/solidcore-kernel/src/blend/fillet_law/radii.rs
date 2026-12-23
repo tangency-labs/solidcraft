@@ -3,13 +3,18 @@
 //! Greville abscissae, so its y runs along the edge as the parameter does.
 //!
 //! Not upstream: the fork's C API builds the same curve for its variable fillet
-//! (`law_along`). No recursion.
+//! (`law_along`). In a joined chain ([`FilletLaw::joined_chain_of_radii`]), shares within
+//! parameter rounding of a law knot keep that knot as their shared boundary, so a joint does
+//! not create a sliver corner, and where the law turns at such a joint each edge keeps its own
+//! side of the law only.
+//! No recursion.
 
-use super::{FilletLaw, FilletLawKind};
+use super::{turns_at, FilletLaw, FilletLawKind};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::crv_nurb::greville_abscissa;
 use crate::topology::edge as topo_edge;
 use crate::topology::vertex as topo_vertex;
@@ -108,9 +113,58 @@ impl FilletLaw {
         knots: &[f64],
         radii: &[f64],
     ) -> Result<Option<Vec<Self>>> {
-        let Some(path) = chain_path(b, edges, start)? else {
+        Self::chain_laws(k, b, edges, start, (degree, knots, radii), false)
+    }
+
+    /// [`FilletLaw::chain_of_radii`] with the laws joined ([`FilletLaw::joined`]), for the
+    /// chains it does not build: the chain may close on itself, a share within rounding of a
+    /// law knot sits on it, and an edge's law ends at a joint where the radius turns.
+    ///
+    /// A closed chain starts at the vertex nearest `start` and requires identical endpoint
+    /// radii so the law meets itself there.
+    ///
+    /// # Errors
+    /// [`SolidError::InvalidInput`] when a closed chain's endpoint radii differ; else those of
+    /// [`FilletLaw::chain_of_radii`].
+    pub fn joined_chain_of_radii(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Option<Vec<Self>>> {
+        Self::chain_laws(k, b, edges, start, (degree, knots, radii), true)
+    }
+
+    fn chain_laws(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+        (degree, knots, radii): (usize, &[f64], &[f64]),
+        joined: bool,
+    ) -> Result<Option<Vec<Self>>> {
+        let Some(path) = chain_path(b, edges, start, joined)? else {
             return Ok(None);
         };
+        let mut counts = Vec::new();
+        for &e in edges {
+            let (Some(a), Some(z)) = topo_edge::start_end_vertices(b, e)? else {
+                return Ok(None);
+            };
+            counts.extend([a, z]);
+        }
+        let closed = counts
+            .iter()
+            .all(|v| counts.iter().filter(|w| *w == v).count() == 2);
+        if closed && radii.first() != radii.last() {
+            return Err(SolidError::invalid_input(
+                OP_CHAIN,
+                "a closed tangent chain requires matching start and end radii",
+            ));
+        }
         // each edge's share of the chain, in the chain's order: its parameter interval as the
         // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
         // curve's speed agrees where two edges meet, so the law is one function of the
@@ -121,10 +175,16 @@ impl FilletLaw {
             let Some(&e) = edges.get(i) else {
                 return Ok(None);
             };
-            let curve =
-                b.edge(e)?.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input(OP_CHAIN, "an edge without a curve")
-                })?;
+            let no_curve = || SolidError::invalid_input(OP_CHAIN, "an edge without a curve");
+            let own;
+            let curve = if joined {
+                // Length may build a curve cache. Carry the edge's own tolerance
+                // into it: a borrowed curve cannot resolve its owner through the arena.
+                own = topo_edge::evaluation_curve(b, e)?.ok_or_else(no_curve)?;
+                &own
+            } else {
+                b.edge(e)?.curve.as_ref().ok_or_else(no_curve)?
+            };
             let interval = topo_edge::interval(b, e)?;
             let length = curve.length(k, &interval, EFF_ZERO)?;
             if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
@@ -162,22 +222,82 @@ impl FilletLaw {
         let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
         let mut run = 0.0;
         for (n, (&(i, reversed), &length)) in path.iter().zip(&lengths).enumerate() {
-            let from = run / total;
+            // Both sides of a joint use its two neighbouring shares. Limit the
+            // snap to a quarter of the smaller share so no short edge collapses.
+            let clearance =
+                |other: Option<&f64>| length.min(other.copied().unwrap_or(length)) / total;
+            let boundary = |value: f64, other: Option<&f64>| {
+                if joined {
+                    chain_law_boundary(value, knots, clearance(other))
+                } else {
+                    value
+                }
+            };
+            let before = n.checked_sub(1).and_then(|i| lengths.get(i));
+            let from = boundary(run / total, before);
             run += length;
             // the chain's far end is 1 exactly
             let to = if n + 1 == path.len() {
                 1.0
             } else {
-                run / total
+                boundary(run / total, lengths.get(n + 1))
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
+            if joined {
+                law.joined = true;
+                law.end_where_it_turns(k)?;
+            }
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
             }
         }
         Ok(laws.into_iter().collect())
     }
+
+    /// Ends the law curve at each end of the edge map where the radius turns. A law running
+    /// on past a joint where it turns has the next edge's slope at the joint: this edge's
+    /// round then ends with tangents leaning the wrong way, its rails turn back on
+    /// themselves there and its surface folds. Ended at the joint, the law has its own slope
+    /// there and is continued past it as its own end span, as each side of a corner inside
+    /// an edge is. A law that does not turn at the joint keeps running on.
+    ///
+    /// # Errors
+    /// Those of the law curve's evaluation and of its trim.
+    fn end_where_it_turns(&mut self, k: &Kernel) -> Result<()> {
+        let map = self.edge_map;
+        let FilletLawKind::BSpline { law_curve, .. } = &mut self.kind else {
+            return Ok(());
+        };
+        let whole = law_curve.natural_interval();
+        let turns = |t: f64| -> Result<bool> {
+            Ok(t > whole.min() && t < whole.max() && turns_at(law_curve, t)?)
+        };
+        let (at_min, at_max) = (turns(map.min())?, turns(map.max())?);
+        if !at_min && !at_max {
+            return Ok(());
+        }
+        let mut own = Extent1d::from_min_max(
+            if at_min { map.min() } else { whole.min() },
+            if at_max { map.max() } else { whole.max() },
+        );
+        law_curve.trim(k, &mut own, TrimMode::Silent)
+    }
+}
+
+/// A joined-curve share computed from endpoint speeds can land a few roundings
+/// either side of a law knot (two semicircles give 0.5000000000000001). Keep
+/// that joint on the knot: otherwise the law's corner becomes a sliver piece
+/// inside one edge. Use the same 64-ulp parameter bound as face shrink's knot
+/// snapping, on this unit law domain; do not move a resolvable interior corner.
+fn chain_law_boundary(value: f64, knots: &[f64], clearance: f64) -> f64 {
+    let round = (64.0 * f64::EPSILON).min(clearance * 0.25);
+    knots
+        .iter()
+        .copied()
+        .filter(|knot| (value - knot).abs() <= round)
+        .min_by(|a, b| (value - a).abs().total_cmp(&(value - b).abs()))
+        .unwrap_or(value)
 }
 
 /// Normalization and mirroring must both preserve a positive parameter width.
@@ -196,10 +316,16 @@ fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
     Ok(Extent1d::from_min_max(lo, hi))
 }
 
-/// The edges of `edges` (of `b`) as one open chain from its end nearest `start`: each edge's
+/// The edges of `edges` (of `b`) as one chain from its end nearest `start`: each edge's
 /// index in `edges` and whether its curve runs back along the chain (from its end vertex).
-/// `None` for edges that are not one open chain.
-fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usize, bool)>>> {
+/// `None` for edges that are not one open chain; with `closed_too`, a chain that closes on
+/// itself starts at its vertex nearest `start`.
+fn chain_path(
+    b: &Brep,
+    edges: &[EdgeId],
+    start: Vec3,
+    closed_too: bool,
+) -> Result<Option<Vec<(usize, bool)>>> {
     let mut ends = Vec::new();
     for (n, &e) in edges.iter().enumerate() {
         if edges.get(..n).is_some_and(|before| before.contains(&e)) {
@@ -208,7 +334,7 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
         let (Some(s), Some(t)) = topo_edge::start_end_vertices(b, e)? else {
             return Ok(None);
         };
-        if s == t {
+        if s == t && !closed_too {
             return Ok(None);
         }
         ends.push([s, t]);
@@ -229,11 +355,25 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
         .filter(|&&(_, c)| c == 1)
         .map(|&(v, _)| v)
         .collect();
-    let [a, z] = open[..] else {
+    let closed = closed_too && open.is_empty();
+    let candidates: Vec<VertexId> = if closed {
+        counts.iter().map(|&(v, _)| v).collect()
+    } else {
+        open.clone()
+    };
+    if !closed && open.len() != 2 {
+        return Ok(None);
+    }
+    let Some(&first) = candidates.first() else {
         return Ok(None);
     };
     let near = |v: VertexId| -> Result<f64> { Ok(topo_vertex::point(b, v)?.distance(start)) };
-    let mut at = if near(z)? < near(a)? { z } else { a };
+    let mut at = first;
+    for &v in &candidates {
+        if near(v)? < near(at)? {
+            at = v;
+        }
+    }
     let mut used = vec![false; edges.len()];
     let mut path = Vec::new();
     while path.len() < edges.len() {
@@ -259,6 +399,69 @@ mod tests {
     use super::*;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    #[test]
+    fn chain_joint_at_a_law_knot_does_not_make_a_sliver_corner() {
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let edge = Extent1d::from_min_max(0.0, 1.0);
+        for joint in [0.5 - f64::EPSILON, 0.5, 0.5 + f64::EPSILON] {
+            let joint = chain_law_boundary(joint, &knots, 0.5);
+            assert_eq!(joint, 0.5);
+            for (from, to) in [(0.0, joint), (joint, 1.0)] {
+                for reversed in [false, true] {
+                    let mut law =
+                        FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], reversed).unwrap();
+                    law.edge_map = chain_law_map(from, to, reversed).unwrap();
+                    assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+                }
+            }
+        }
+        // Preserve a real short neighbouring edge, even within the rounding band.
+        let near = 0.5 + f64::EPSILON;
+        assert_eq!(chain_law_boundary(near, &knots, f64::EPSILON), near);
+        // A genuine corner inside the share must remain there.
+        let interior = 0.5 + 1024.0 * f64::EPSILON;
+        assert_eq!(chain_law_boundary(interior, &knots, 0.5), interior);
+        let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], false).unwrap();
+        law.edge_map = chain_law_map(0.0, interior, false).unwrap();
+        assert_eq!(law.corner_parameters(&edge, false).unwrap().len(), 1);
+    }
+
+    /// A law of 1, 2, 1 along two edges meeting at its peak: each edge has its own slope at
+    /// the joint and past it (the radius grows by 1 along each edge toward the joint, and goes
+    /// on growing past it as its own span), whichever way the edge runs.
+    #[test]
+    fn a_law_turning_at_a_joint_keeps_each_edges_own_slope() {
+        let k = Kernel::default();
+        let edge = Extent1d::from_min_max(0.0, 1.0);
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        for (from, to) in [(0.0, 0.5), (0.5, 1.0)] {
+            for reversed in [false, true] {
+                let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], reversed).unwrap();
+                law.edge_map = chain_law_map(from, to, reversed).unwrap();
+                law.end_where_it_turns(&k).unwrap();
+                // the edge's parameter at the joint, and which way is off the edge
+                let (joint, off) = if (from == 0.0) == reversed {
+                    (0.0, -1.0)
+                } else {
+                    (1.0, 1.0)
+                };
+                for (past, radius) in [(-0.25, 1.75), (0.0, 2.0), (0.25, 2.25)] {
+                    let [r, slope, _] = law.evaluate(joint + off * past, &edge, false).unwrap();
+                    assert!((r - radius).abs() < 1e-12, "{from} {reversed} {past}: {r}");
+                    assert!(
+                        (slope - off).abs() < 1e-12,
+                        "{from} {reversed} {past}: {slope}"
+                    );
+                }
+            }
+        }
+        // a law with one slope through the joint is left whole
+        let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 1.5, 2.0], false).unwrap();
+        law.edge_map = chain_law_map(0.0, 0.5, false).unwrap();
+        law.end_where_it_turns(&k).unwrap();
+        assert_eq!(law.law_curve().unwrap().natural_interval().max(), 1.0);
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {

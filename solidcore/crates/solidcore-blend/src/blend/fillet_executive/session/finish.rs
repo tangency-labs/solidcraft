@@ -1090,7 +1090,14 @@ impl FilletSession<'_> {
         // its radius has a corner; the face is split there into faces that are smooth, with
         // an edge along the turn (and rebuilt where the law dips or peaks, 7babe17).
         let split = if status.is_ok() {
-            self.split_fillet_faces_at_radius_corners(k)
+            // (not upstream) where two variable rounds meet on two circles of one ball too far
+            // apart for an edge, that corner is built too (`law_joints`)
+            match self.joints_of_variable_rounds(k) {
+                Ok(joints) => self
+                    .split_fillet_faces_at_radius_corners(k)
+                    .and_then(|()| self.build_law_joints(k, &joints)),
+                Err(e) => Err(e),
+            }
         } else {
             Ok(())
         };
@@ -1447,6 +1454,7 @@ impl FilletSession<'_> {
             // The fork's NoteRadiusCornerSurfaces (6eecf04): the fillet surfaces that turn at
             // a radius corner, whose faces DoFillet splits there once they are in the target
             session.note_radius_corner_surfaces(k)?;
+            session.note_variable_rounds()?;
             // The fork's SetMarkCornerPatches (60af574): mark the set-back corners'
             // patch faces, which the merge copies into the target with their marks.
             session.mark_corner_patches()?;

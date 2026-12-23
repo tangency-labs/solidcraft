@@ -87,7 +87,7 @@ const OP: &str = "blend::fillet_executive::session::law_corners";
 
 /// A reviewed defect of the law corners' split or exact round, `why` saying why, with the
 /// status the fork returns there (`SM_ERR`, or `SM_ERR_NULL_POINTER` for its `NER`).
-fn defect(why: &'static str, status: i32) -> SolidError {
+pub(super) fn defect(why: &'static str, status: i32) -> SolidError {
     Failure::new(OP, BlendFailure::Defect { why })
         .with_status(status)
         .into_error()
@@ -484,12 +484,45 @@ impl FilletSession<'_> {
         if !kept.has_dip_or_peak() {
             return Ok(());
         }
-        let serial = self.objects.target_serial;
-        let key_of = move |entity| p3::topology_ref(serial, entity);
 
         // each piece's face
         let target = &mut *self.objects.target;
         let of = faces_of_pieces(k, target, faces.iter().copied(), kept)?;
+        // each corner between its piece's end and the next one's start
+        let ends = kept
+            .pieces
+            .iter()
+            .zip(kept.pieces.iter().skip(1))
+            .map(|(before, after)| {
+                Ok([
+                    before.natural_uv_domain_with_nurb(k)?.max().x,
+                    after.natural_uv_domain_with_nurb(k)?.min().x,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.build_corners_between(k, &of, kept, &ends, |k, b, faces| {
+            faces_of_pieces(k, b, faces.into_iter(), kept)
+        })
+    }
+
+    /// [`Self::build_law_corners`] on `of`, the face of each of `kept`'s pieces, the corners
+    /// at `ends` (the u of each corner's section on the piece before and the piece after), and
+    /// `again` giving the pieces' faces once they are unstitched (as new faces).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::build_law_corners`].
+    pub(super) fn build_corners_between(
+        &mut self,
+        k: &mut Kernel,
+        of: &[FaceId],
+        kept: &LawCornerPieces,
+        ends: &[[f64; 2]],
+        again: impl Fn(&Kernel, &mut Brep, Vec<FaceId>) -> Result<Vec<FaceId>>,
+    ) -> Result<()> {
+        let serial = self.objects.target_serial;
+        let key_of = move |entity| p3::topology_ref(serial, entity);
+        let target = &mut *self.objects.target;
 
         // each corner's rail points: the ends of the edge its two faces share
         let mut tol = kept.tol_3d;
@@ -516,10 +549,10 @@ impl FilletSession<'_> {
 
         // the faces around the round, which it is stitched back to
         let mut stitch: Vec<FaceId> = Vec::new();
-        for &f in &of {
+        for &f in of {
             for e in face_edges(target, f)? {
                 for g in edge::faces(target, e, None)? {
-                    if !faces.contains(&g) && !stitch.contains(&g) {
+                    if !of.contains(&g) && !stitch.contains(&g) {
                         stitch.push(g);
                     }
                 }
@@ -539,12 +572,12 @@ impl FilletSession<'_> {
             .map(|&f| self.target_blend_face_kind(k, f))
             .collect::<Result<Vec<_>>>()?;
         let target = &mut *self.objects.target;
-        unstitch(k, target, Some(&of))?;
+        unstitch(k, target, Some(of))?;
         let after: Vec<FaceId> = brep_faces(target, None)?
             .into_iter()
             .filter(|f| !stayed.contains(f))
             .collect();
-        let of = faces_of_pieces(k, target, after.into_iter(), kept)?;
+        let of = again(k, target, after)?;
         for (&f, kind) in of.iter().zip(kinds) {
             if let Some(kind) = kind {
                 self.mark_target_blend_face(k, f, kind)?;
@@ -557,12 +590,13 @@ impl FilletSession<'_> {
         // (a face and a piece on either side of each corner, as above)
         let sides = of.iter().zip(of.iter().skip(1));
         let side_pieces = kept.pieces.iter().zip(kept.pieces.iter().skip(1));
-        for (i, (((corner, &(start, end)), (&before, &after)), (first, second))) in kept
+        for (i, ((((corner, &(start, end)), (&before, &after)), (first, second)), at)) in kept
             .corners
             .iter()
             .zip(&rails)
             .zip(sides)
             .zip(side_pieces)
+            .zip(ends)
             .enumerate()
         {
             if corner.kind == LawCornerKind::Matching {
@@ -578,18 +612,12 @@ impl FilletSession<'_> {
             // the curve of each side's corner edge
             let curves: [Curve; 2] = if corner.kind == LawCornerKind::Dip {
                 // each side's touch circle: its piece's end section at the corner
-                let section = |piece: &Surface, before: bool| -> Result<Curve> {
-                    let domain = piece.natural_uv_domain_with_nurb(k)?;
-                    let u = if before {
-                        domain.max().x
-                    } else {
-                        domain.min().x
-                    };
+                let section = |piece: &Surface, u: f64| -> Result<Curve> {
                     Ok(piece
                         .create_iso_parametric_curve(k, SurfParamType::U, u, 0.0, None, false)?
                         .curve)
                 };
-                [section(first, true)?, section(second, false)?]
+                [section(first, at[0])?, section(second, at[1])?]
             } else {
                 // where the sides cross: the one curve from rail point to rail point
                 let found = first.global_surface_intersect(
@@ -854,7 +882,7 @@ fn faces_of_pieces(
 /// # Errors
 ///
 /// Those of [`crate::surface::procedural_blend::ProceduralBlend::same_definition`].
-fn same_procedural_blend(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+pub(super) fn same_procedural_blend(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
     let (SurfaceKind::ProceduralBlend(a), SurfaceKind::ProceduralBlend(b)) = (a.kind(), b.kind())
     else {
         return Ok(false);
@@ -897,7 +925,7 @@ fn passes_solid_check(k: &mut Kernel, target: &Brep) -> Result<bool> {
 }
 
 /// The edges of face `f`, in the face's order (`SmFace::GetEdges`).
-fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
+pub(super) fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
@@ -907,7 +935,7 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
 ///
 /// A [`BlendFailure::Defect`] (`SM_ERR_NULL_POINTER`, the fork's `NER`) for an edge without
 /// both.
-fn edge_ends(b: &Brep, e: EdgeId) -> Result<(Point3, Point3)> {
+pub(super) fn edge_ends(b: &Brep, e: EdgeId) -> Result<(Point3, Point3)> {
     let null = || {
         defect(
             "an edge of a round's law corner faces has no end vertex: the split and the \

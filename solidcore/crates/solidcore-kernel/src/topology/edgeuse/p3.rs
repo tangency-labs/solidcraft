@@ -4312,7 +4312,7 @@ fn raise_moved_edge(k: &Kernel, b: &mut Brep, e: EdgeId, need: f64) -> Result<()
 /// raises past it on purpose where the gap is seen that wide ([`cover_joined_faces`]): the
 /// edge then covers its face, and the body is one the check refuses for that edge, where
 /// upstream's is accepted with the face uncovered.
-pub(crate) fn within_edge_tolerance_limit(b: &Brep, tolerance: f64) -> bool {
+pub fn within_edge_tolerance_limit(b: &Brep, tolerance: f64) -> bool {
     tolerance < crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()
 }
 

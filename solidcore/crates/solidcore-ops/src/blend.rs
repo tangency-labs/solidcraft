@@ -1373,6 +1373,9 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
+    /// Why the last session left a joint of two variable rounds unbuilt
+    /// ([`FilletSession::unbuilt_law_joint`]).
+    unbuilt_joint: std::cell::Cell<Option<String>>,
     /// What a session of the blend noted of polygon faces its blends take whole
     /// ([`PolygonLimit`]).
     limit: std::cell::Cell<PolygonLimit>,
@@ -1427,6 +1430,7 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
+            unbuilt_joint: std::cell::Cell::new(None),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: true,
             pieces: PieceLength::Short,
@@ -2108,6 +2112,9 @@ fn pass_on(
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
+        p.trim
+            .unbuilt_joint
+            .set(s.unbuilt_law_joint().map(str::to_owned));
         let mut limit = p.trim.limit.get();
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
@@ -10771,6 +10778,46 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    chain_round(body, edges, start, (degree, knots, radii), section, false)
+}
+
+/// [`fillet_variable_chain_from`] with the rounds joined at the chain's joints, for chains
+/// that one refuses (`FilletLaw::joined_chain_of_radii`): the chain may close on itself, and
+/// where the radius turns at a joint each round keeps its own side of the law, with a corner
+/// built between the two where one edge cannot cover it.
+///
+/// A closed chain requires matching start and end radii; its law starts at the vertex
+/// nearest `start`.
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`], a closed chain not being one of them; the kernel
+/// refuses mismatched endpoint radii on a closed chain, naming them.
+pub fn fillet_variable_joined_from(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<()> {
+    chain_round(
+        body,
+        edges,
+        start,
+        (degree, knots, radii),
+        RoundSection::RollingBall,
+        true,
+    )
+}
+
+fn chain_round(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    section: RoundSection,
+    joined: bool,
+) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
@@ -10797,9 +10844,12 @@ pub fn fillet_variable_chain_from_section(
                 ids.push(e);
             }
             let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-            else {
+            let chain = if joined {
+                FilletLaw::joined_chain_of_radii
+            } else {
+                FilletLaw::chain_of_radii
+            };
+            let Some(laws) = chain(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)? else {
                 return Ok(Err(Error::Unsupported(
                     "a radius law along edges that are not one open tangent chain",
                 )));
@@ -10808,7 +10858,7 @@ pub fn fillet_variable_chain_from_section(
                 .into_iter()
                 .map(|law| law.with_section(section))
                 .collect();
-            let expect = blend_expect(k, b, contract)?;
+            let expect = blend_expect(k, b, contract)?.naming_checks();
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),
                 radii.last().copied().unwrap_or(0.0),
@@ -10833,7 +10883,9 @@ pub fn fillet_variable_chain_from_section(
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(e));
             }
-            done(k, b, expect, contract)
+            let made = done(k, b, expect, contract)?;
+            Ok(made
+                .map_err(|e| e.naming(crate::body::take_named_checks(), trim.unbuilt_joint.take())))
         })?
     })
 }

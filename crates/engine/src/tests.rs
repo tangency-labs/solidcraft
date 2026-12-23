@@ -14851,6 +14851,296 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
     assert!(rel(volume(&mut spline), volume(&mut constant)) < 1e-9);
 }
 
+/// #29649: replay the whole table, leaving tangent_chain at its default.
+#[test]
+fn variable_fillet_builds_the_cut_sphere_rim() {
+    let cut_sphere = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 25, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 52, "width": 52, "height": 25, "corner": [-26, -26, 15], "operation": "cut", "targets": ["Part"]}));
+        s
+    };
+    let both = json!([{"body": "Part", "index": 0}, {"body": "Part", "index": 1}]);
+    let point = json!([[20, 0, 15]]);
+    let mut refused = Vec::new();
+    for (edges, radius, middle) in [(both.clone(), 1.0, Some(2.0)), (both, 0.28, None), (point.clone(), 1.0, None)] {
+        let mut s = cut_sphere();
+        let before = volume(&mut s);
+        let mut params = json!({"edges": edges, "radius": radius, "type": "variable", "radius2": radius, "start": [20, 0, 15]});
+        if let Some(mid) = middle {
+            params["mid"] = json!([[0.5, mid]]);
+        }
+        let result = s.execute("solid.fillet", &params);
+        if let Err(e) = result {
+            refused.push(format!("{params}: {e}"));
+            continue;
+        }
+        let actual = volume(&mut s);
+        assert!(actual > 0.0 && actual < before, "{params}: {actual} vs {before}");
+        let constant_volume = |r| {
+            let mut constant = cut_sphere();
+            run(&mut constant, "solid.fillet", json!({"edges": edges, "radius": r}));
+            volume(&mut constant)
+        };
+        let expected = constant_volume(radius);
+        if let Some(mid) = middle {
+            // Nested rolling balls bound the cut between the two constant laws.
+            let larger = constant_volume(mid);
+            assert!(actual > larger.min(expected) && actual < larger.max(expected), "{params}: {actual} between {expected} and {larger}");
+        } else {
+            // Partition of unity makes equal control radii a constant law.
+            assert!(rel(actual, expected) < 1e-8, "{params}: {actual} vs {expected}");
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+
+    // A larger change of radius along the rim is still refused here, as before (#29649), and
+    // the body stays as it was.
+    let mut s = cut_sphere();
+    let before = volume(&mut s);
+    let params = json!({"edges": point, "radius": 2.8, "type": "variable", "radius2": 2.8, "start": [20, 0, 15], "mid": [[0.5, 5.6]]});
+    let result = s.execute("solid.fillet", &params);
+    assert!(result.is_err(), "{params}: {result:?}");
+    let after = volume(&mut s);
+    assert!((after - before).abs() < 1e-9, "{params}: {after} vs {before}");
+}
+
+/// A variable round of one edge of a smooth rim stays on that edge where it builds (#29649): a
+/// 40 x 20 slot plate, 20 high, rounded 1, 2, 1 along one straight top edge, then 1 mm along the
+/// other. 22262.485 and 22253.089 mm3 are what main and 0.69.0 build.
+/// By hand: the plate is (40 * 20 + pi * 10^2) * 20. With the radius linear at slope k the round
+/// is a cone tangent to both faces, whose section square to the edge is an ellipse leaving
+/// r^2 a(k) off the corner, d = sqrt((1 + k^2) / 2) and
+/// a(k) = 1/2 - sqrt(1 + k^2) / (1 - k^2)^(3/2) * (acos d - d sqrt(1 - d^2)); a(0) = 1 - pi/4.
+/// Here k = 1/20 and r^2 integrates to 280/3 over the straight 40 mm. The round also runs a little
+/// past the line's ends, which has no closed form.
+#[test]
+fn a_variable_round_of_one_smooth_rim_edge_stays_on_that_edge() {
+    let plate = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, -10], [20, -10]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [20, 0], "start": [20, -10], "end": [20, 10], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 10], [-20, 10]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-20, 0], "start": [-20, 10], "end": [-20, -10], "clockwise": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "operation": "new", "body_name": "P"}));
+        s
+    };
+    let faces = |s: &Session| s.model.state().body("P").unwrap().body.face_count();
+    let other = json!({"edges": [[0, 10, 20]], "radius": 1, "body": "P", "tangent_chain": false});
+    let mut control = plate();
+    let (whole, plain_faces) = (volume(&mut control), faces(&control));
+    assert!((whole - (800.0 + 100.0 * PI) * 20.0).abs() < 1e-6, "{whole}");
+    run(&mut control, "solid.fillet", other.clone());
+    let (constant_cut, constant_faces) = (whole - volume(&mut control), faces(&control) - plain_faces);
+    assert!(constant_cut > (1.0 - PI / 4.0) * 40.0, "{constant_cut}");
+
+    let k: f64 = 0.05;
+    let d = ((1.0 + k * k) / 2.0).sqrt();
+    let a = 0.5 - (1.0 + k * k).sqrt() / ((1.0 - k * k) * (1.0 - k * k).sqrt()) * (d.det_acos() - d * (1.0 - d * d).sqrt());
+    let straight_cut = a * 280.0 / 3.0;
+
+    // left out and true are the same default; false never goes past the picked edge
+    for tangent_chain in [None, Some(true), Some(false)] {
+        let mut s = plate();
+        let mut params = json!({
+            "edges": [[0, -10, 20]], "body": "P", "type": "variable", "radius": 1, "radius2": 1,
+            "mid": [[0.5, 2]], "start": [-12, -10, 20]
+        });
+        if let Some(on) = tangent_chain {
+            params["tangent_chain"] = json!(on);
+        }
+        let out = run(&mut s, "solid.fillet", params);
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("still sharp"), "{tangent_chain:?}: {warning}");
+        let (first, first_faces) = (volume(&mut s), faces(&s));
+        assert!((first - 22262.485).abs() < 1e-3, "{tangent_chain:?}: {first}");
+        assert!(whole - first > straight_cut && whole - first < straight_cut + 1.0, "{} over {straight_cut}", whole - first);
+
+        run(&mut s, "solid.fillet", other.clone());
+        let second = volume(&mut s);
+        assert!((second - 22253.089).abs() < 1e-3, "{tangent_chain:?}: {second}");
+        // far from the first round, it takes off what it takes off the plain plate
+        assert!((first - second - constant_cut).abs() < 1e-5, "{} vs {constant_cut}", first - second);
+        assert_eq!(faces(&s), first_faces + constant_faces);
+        assert_eq!(s.doc.features.last().unwrap().edge_names, vec!["F2:side:l2|F2:top".to_string()]);
+    }
+}
+
+/// Saved by released 0.69.0: the plate of `a_variable_round_of_one_smooth_rim_edge_stays_on_that_edge`
+/// with both its rounds, the second one referring to `F2:side:l2|F2:top`. Worked out again when
+/// opened, both features build and the body is the one saved, 22253.089 mm3.
+#[test]
+fn a_variable_round_on_one_edge_of_a_smooth_rim_saved_by_0_69_0_stays_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-smooth-rim-one-edge-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 22253.089).abs() < 1e-3, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - saved).abs() < 1e-6, "{rebuilt} vs {saved}");
+}
+
+/// Saved by released 0.69.0 (07bd6cc58c56cac64cd2ae1d4b08cfd6dab110d2).
+/// Recipe: R25 sphere at the origin; subtract a 52 x cut_width x 25 box at
+/// (-26,-26,15), initially cut_width=26 mm. On its open rim pick (0,-20,15),
+/// variable round from (20,0,15), radii 1,2,1 at shares 0,1/2,1. Change
+/// cut_width to 52 mm: the rim closes and 0.69.0 saves Fillet1 failed.
+/// The visible unrounded sphere is integral[-25,15] pi*(625-z^2) dz =
+/// pi*56000/3. Here the closed chain builds; its nested rolling balls bound
+/// the volume between constant R1 and R2 rounds, independently of the solver.
+/// For constant r the ball centre in a meridian is (a,b), b=15-r,
+/// a=sqrt(400-20r). Subtract the annulus between sphere and ball from
+/// z=25*b/(25-r) to 15. With t=z-b its antiderivative divided by pi is
+/// F(t)=2r(25-r)t-b*t^2-a*(t*sqrt(r^2-t^2)+r^2*asin(t/r)).
+/// Thus V(r)=pi*(56000/3-F(r)+F(b*r/(25-r))):
+/// V(1)=58638.285548310676, V(2)=58623.036410957 mm3.
+#[test]
+fn a_variable_closed_sphere_rim_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved = PI * 56000.0 / 3.0;
+    let rounded = |r: f64| {
+        let b = 15.0 - r;
+        let a = (400.0 - 20.0 * r).sqrt();
+        let f = |t: f64| 2.0 * r * (25.0 - r) * t - b * t * t - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).det_asin());
+        PI * (56000.0 / 3.0 - f(r) + f(b * r / (25.0 - r)))
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-closed-sphere-rim-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!(rebuilt > rounded(2.0) && rebuilt < rounded(1.0), "{rebuilt} between the R2 and R1 envelopes");
+}
+
+/// #29649: two arcs of R10 running into each other, the radius turning (1, 1.5, 1) where the
+/// law along both would have them meet. The law cannot run along that chain as built before, so
+/// the picked edge is rounded alone and the other can be rounded by a later fillet. 4994.2193 mm3
+/// is what main and released 0.69.0 build.
+const OPEN_ARCS_VOLUME: f64 = 4994.2193;
+
+#[test]
+fn a_variable_round_on_an_open_chain_takes_the_picked_edge_where_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-10, 0], "end": [0, 10], "clockwise": true}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 20], "start": [0, 10], "end": [10, 20], "clockwise": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [30, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -10], [-10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "P"}));
+    let out = run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-7.0710678, 7.0710678, 10]], "radius": 1, "type": "variable", "radius2": 1,
+               "mid": [[0.5, 1.5]], "start": [-10, 0, 10], "body": "P"}),
+    );
+    let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("takes that edge alone"), "{warning}");
+    run(&mut s, "solid.fillet", json!({"edges": [[7.0710678, 12.9289322, 10]], "radius": 0.4, "body": "P", "tangent_chain": false}));
+    let made = volume(&mut s);
+    assert!((made - OPEN_ARCS_VOLUME).abs() < 1e-3, "{made}");
+}
+
+/// Saved by released 0.69.0: the design of
+/// `a_variable_round_on_an_open_chain_takes_the_picked_edge_where_that_builds`, its second
+/// fillet referring to `F2:side:a2|F2:top`. Worked out again when opened, both fillets build
+/// and the body is the one saved.
+#[test]
+fn a_variable_round_on_an_open_chain_saved_by_0_69_0_stays_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-open-chain-one-edge-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - OPEN_ARCS_VOLUME).abs() < 1e-3, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - saved).abs() < 1e-6, "{rebuilt} vs {saved}");
+}
+
+/// A round of radius 0.05, 0.045, 0.05 on one end arc of a stadium (straight sides 24, end
+/// radius 7, height 14.5) builds on that arc alone, so it stays there. 7104.0909 mm3 is what main
+/// and 0.69.0 build; rounding the whole rim would give 7104.0570.
+/// By hand: the stadium is (24 * 14 + pi * 7^2) * 14.5. The round takes r^2 (1 - pi / 4) off the
+/// corner, its centroid r (10 - 3 pi) / (12 - 3 pi) in from the edge, along half a turn; r runs
+/// straight between 0.05 and 0.045, so r^2 averages (a^2 + a b + b^2) / 3.
+#[test]
+fn a_small_variable_round_on_a_stadium_end_stays_on_that_edge() {
+    let (a, b) = (0.05_f64, 0.045_f64);
+    let mean_square = (a * a + a * b + b * b) / 3.0;
+    let inset = 0.5 * (a + b) * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let removed = mean_square * (1.0 - PI / 4.0) * PI * (7.0 - inset);
+    let expected = (24.0 * 14.0 + PI * 49.0) * 14.5 - removed;
+    assert!((expected - 7104.0909).abs() < 1e-4, "{expected}");
+    for tangent_chain in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, -7], [12, -7]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [12, 0], "start": [12, -7], "end": [12, 7], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[12, 7], [-12, 7]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-12, 0], "start": [-12, 7], "end": [-12, -7], "clockwise": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.5, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[-16.9497, 4.9497, 14.5]], "body": "P", "type": "variable", "radius": 0.05, "radius2": 0.05,
+                   "mid": [[0.5, 0.045]], "start": [0, -7, 14.5], "tangent_chain": tangent_chain}),
+        );
+        let made = volume(&mut s);
+        assert!((made - 7104.0909).abs() < 1e-3, "tangent_chain {tangent_chain}: {made}");
+    }
+}
+
+/// A slot whose ends are drawn as two quarter arcs each, which the extrusion joins into one half
+/// round, one of them rounded with radius 0.0394, 0.03152, 0.0394. The fast run refuses that edge
+/// and the certified run after it builds it, so the round stays on the edge, with tangent
+/// propagation on too, and the warning says so.
+/// By hand, as for the stadium above, along the half turn: 11179.50447 mm3. The whole rim (both
+/// ends and both sides of 39.254) would leave 11179.4763.
+#[test]
+fn a_small_variable_round_on_a_slot_rim_stays_on_the_edge_the_certified_run_builds() {
+    let (x, r, h) = (19.62720617675499_f64, 8.100632999637124_f64, 13.27538560350418_f64);
+    let (a, b) = (0.0394_f64, 0.03152_f64);
+    let mean_square = (a * a + a * b + b * b) / 3.0;
+    let inset = 0.5 * (a + b) * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let removed = mean_square * (1.0 - PI / 4.0) * PI * (r - inset);
+    let expected = (4.0 * x * r + PI * r * r) * h - removed;
+    assert!((expected - 11_179.504_47).abs() < 1e-4, "{expected}");
+    for tangent_chain in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-x, -r], [x, -r]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, 0], "start": [x, -r], "end": [x + r, 0], "clockwise": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, 0], "start": [x + r, 0], "end": [x, r], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x, r], [-x, r]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-x, 0], "start": [-x, r], "end": [-x - r, 0], "clockwise": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-x, 0], "start": [-x - r, 0], "end": [-x, -r], "clockwise": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "operation": "new", "body_name": "P"}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[-25.355218702701922, 5.7280125259469346, h]], "body": "P", "type": "variable", "radius": a, "radius2": a,
+                   "mid": [[0.5, b]], "start": [0, -r, h], "tangent_chain": tangent_chain}),
+        );
+        let made = volume(&mut s);
+        assert!((made - expected).abs() < 1e-3, "tangent_chain {tangent_chain}: {made}");
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("chain closes on itself"), tangent_chain, "{warning}");
+    }
+}
+
 #[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first
