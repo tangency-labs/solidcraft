@@ -3541,8 +3541,10 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
 /// middle of the widest gap the loops leave round it ([`reseam`]), which leaves it the same
 /// surface, and every pcurve of the face is moved the whole number of periods that puts the loops
 /// inside the new range. The face is then the same face, its trims on its surface's range, with
-/// no seam to complete. A face whose loops leave no gap round the closed direction, or whose
-/// surface cannot be started elsewhere, stays as it is. Returns how many faces were moved.
+/// no seam to complete. A face that goes exactly once round, on a seam of its own, leaves no gap:
+/// its surface is started at that seam, where its loops begin. A face whose loops cover more than
+/// once round, or whose surface cannot be started elsewhere, stays as it is. Returns how many
+/// faces were moved.
 ///
 /// The seam completion is the first answer to such a face; this is the one where it fails: a
 /// split line that meets the seam at a vertex at one end and runs off it at the other (the
@@ -3582,12 +3584,22 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
             if first >= lo - round && last <= hi + round {
                 continue;
             }
-            // The lifted loops are connected and leave a gap round the period, so a whole number
-            // of periods puts all of them inside the new range `[at, at + period]`.
-            let Some(at) = reseam::gap_middle_of(&spans, [lo, hi]) else { continue };
+            // The lifted loops are connected and leave a gap round the period, or end a whole
+            // period from where they start, so a whole number of periods puts all of them inside
+            // the new range `[at, at + period]`.
+            let whole = (last - first - period).abs() <= round;
+            let at = if whole {
+                let seam = lo + (first - lo).rem_euclid(period);
+                (seam - lo > round && hi - seam > round).then_some(seam)
+            } else {
+                reseam::gap_middle_of(&spans, [lo, hi])
+            };
+            let Some(at) = at else { continue };
             let Some(surface) = reseam::reseamed(&face.surface, d, at) else { continue };
-            let shift = -((first - at) / period).floor() * period;
-            if !(first + shift >= at && last + shift <= at + period) {
+            // At its own seam the face starts where the surface does, to rounding.
+            let (periods, slack) = if whole { (((at - first) / period).round(), round) } else { (-((first - at) / period).floor(), 0.0) };
+            let shift = periods * period;
+            if !(first + shift >= at - slack && last + shift <= at + period + slack) {
                 continue;
             }
             for l in &mut face.loops {
