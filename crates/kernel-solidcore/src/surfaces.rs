@@ -1852,39 +1852,62 @@ fn thicken_one_side(body: &Body, at: Vec3, thickness: f64) -> Result<Body> {
 }
 
 /// `None` where `made` holds the wall of every face of the sheet `body` thickened to one side by
-/// `thickness`, else which face's wall it lacks, and where. A face's wall runs from the face to
-/// `thickness` along its normal, so the face's offset by half of that lies in the material: in its
-/// own wall, or past a mitre in its neighbour's. A wall left out, on the other side or inside out
-/// leaves those points outside.
-/// Asked at a point inside the half offset and at one by each of its edges, keeping the thickness
-/// clear of it (less on a narrower face). The volume is not compared: mitres add and share
-/// material, so the walls' own volumes do not give the whole's.
+/// `thickness`, else which face's wall it lacks, and where. A face's wall runs `thickness` from the
+/// face, so the face's offset by half of that lies in the material: in its own wall, or past a
+/// mitre in its neighbour's. A wall left out or inside out leaves those points outside.
+/// The thicken can grow one of several sheets against the side its record gives it, so a wall on
+/// the other side is there too, as long as `made` is not short of a whole wall by volume: less
+/// than the smallest face's wall under the walls' sum (a mitre shares a little of it). A wall
+/// inside out, found from the other side, fails that.
 fn missing_wall(body: &Body, made: &Body, thickness: f64) -> Result<Option<String>> {
     // (the record the thicken itself works on: one made from another kernel's form of the body can
     // have a sheet turned over, and its wall would be looked for on the other side)
     let r = body.kernel_record();
+    let mut walls: Vec<f64> = Vec::new();
+    let mut turned: Option<String> = None;
     for f in 0..r.faces.len() {
-        let half = match imp::offset_face(r, f, thickness / 2.0) {
-            Ok(half) => half,
-            Err(e @ KernelError::Stopped(_)) => return Err(e),
-            Err(e) => return Ok(Some(format!("face {f} does not offset: {e}"))),
+        let area = match wall_at(r, f, made, thickness / 2.0, thickness)? {
+            Ok(area) => area,
+            Err(why) => match wall_at(r, f, made, -thickness / 2.0, thickness)? {
+                Ok(area) => {
+                    turned.get_or_insert(why);
+                    area
+                }
+                Err(_) => return Ok(Some(why)),
+            },
         };
-        let (sheet, _) = record_body(&half)?;
-        let mut points = vec![sheet.point_inside_face(0)?];
-        for edge in &half.edges {
-            if let Some(&near) = crate::heal::curve_points(edge.parameters(), edge.interval).get(2)
-                && let Some(p) = sheet.face_point_clear_of_edges(0, near, thickness.abs())?
-            {
-                points.push(p);
-            }
-        }
-        let classes = made.classify_points(&points)?;
-        if let Some((p, _)) = points.iter().zip(&classes).find(|(_, class)| **class == crate::PointClass::Outside) {
-            let mm = crate::blend::trimmed_mm;
-            return Ok(Some(format!("the wall of face {f} is missing at ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))));
+        walls.push(area * thickness.abs());
+    }
+    let Some(why) = turned else { return Ok(None) };
+    let smallest = walls.iter().copied().fold(f64::INFINITY, f64::min);
+    let short = walls.iter().sum::<f64>() - crate::measure(made)?.volume;
+    Ok((short >= smallest).then_some(why))
+}
+
+/// The area of face `f` of `r` offset by `half` where that offset lies in the material of `made`,
+/// else what is missing there. Asked at a point inside the offset and at one by each of its edges,
+/// keeping `thickness` clear of it (less on a narrower face).
+fn wall_at(r: &Brep, f: usize, made: &Body, half: f64, thickness: f64) -> Result<std::result::Result<f64, String>> {
+    let offset = match imp::offset_face(r, f, half) {
+        Ok(offset) => offset,
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Err(e) => return Ok(Err(format!("face {f} does not offset: {e}"))),
+    };
+    let (sheet, _) = record_body(&offset)?;
+    let mut points = vec![sheet.point_inside_face(0)?];
+    for edge in &offset.edges {
+        if let Some(&near) = crate::heal::curve_points(edge.parameters(), edge.interval).get(2)
+            && let Some(p) = sheet.face_point_clear_of_edges(0, near, thickness.abs())?
+        {
+            points.push(p);
         }
     }
-    Ok(None)
+    let classes = made.classify_points(&points)?;
+    if let Some((p, _)) = points.iter().zip(&classes).find(|(_, class)| **class == crate::PointClass::Outside) {
+        let mm = crate::blend::trimmed_mm;
+        return Ok(Err(format!("the wall of face {f} is missing at ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))));
+    }
+    Ok(Ok(crate::measure(&sheet)?.area))
 }
 
 /// Symmetric [`thicken`] of a body with [`meetings`]: SMLib's thicken leaves a wall out there, so
