@@ -197,16 +197,16 @@ fn a_sheet_that_ends_on_another_meets_it_in_either_order() {
 }
 
 /// #37151: a web that meets a tube on both sides, on one of them with its own side edge. The tube
-/// is of radius 10 about z, z from -5 to 25, its two faces joined at x = 0; the web is y = 0, x from
+/// is of radius 10 about z, z from -5 to 25, one face whose seam is at x = 0; the web is y = 0, x from
 /// -30 to 10, z from 0 to 20. The plane y = 0 cuts the tube in the lines x = -10 and x = 10, and the
 /// web holds both over z from 0 to 20, the second as its side. With the web first the line it always
 /// gave (x = -10) stays the first.
 #[test]
 fn a_web_that_crosses_a_tube_and_ends_on_it_meets_it_twice_in_either_order() {
     use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-    use std::f64::consts::{FRAC_PI_2, PI};
-    let half = |start: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI };
-    let tube = crate::extrude_sheet(&Plane::XY, &[vec![half(-FRAC_PI_2), half(FRAC_PI_2)]], -5.0, 25.0).unwrap();
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: FRAC_PI_2, sweep: TAU };
+    let tube = crate::extrude_sheet(&Plane::XY, &[vec![round]], -5.0, 25.0).unwrap();
     let web = flat_sheet(&Plane::XY, [-30.0, 0.0], [10.0, 0.0], 0.0, 20.0);
     for (order, a, b) in [("web first", &web, &tube), ("tube first", &tube, &web)] {
         let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
