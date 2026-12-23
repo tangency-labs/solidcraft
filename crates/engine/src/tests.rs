@@ -2319,6 +2319,7 @@ mod seam_point_follows_height_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
+mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
