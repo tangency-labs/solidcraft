@@ -427,7 +427,11 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
                     | SolidError::Cancelled { .. }
                     | SolidError::OutOfFuel { .. }),
                 ) => return Err(e),
-                Err(_) => None,
+                Err(e) => {
+                    let form = as_b_spline(k, s)?.map(|f| f.into_owned());
+                    eprintln!("PROBE38008 own {own:?} box {box_:?} refused {e:?} form {form:?}");
+                    None
+                }
             };
             proved.map(support_record).transpose()?
         }
