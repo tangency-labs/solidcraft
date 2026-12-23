@@ -18,6 +18,25 @@ fn a_chamfer_whose_pieces_meet_almost_flat_opens_as_the_same_shape() {
     assert_eq!(s.doc.features.len(), features, "no feature keeps the saved body");
 }
 
+/// The same design with its chamfer 0.0004 mm wider: there the chamfer's faces themselves are moved by
+/// as much as the edge above had slid, and that is another shape.
+#[test]
+fn a_chamfer_whose_faces_moved_as_little_is_another_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-pieces-meeting-almost-flat-0.70.0.sc");
+    let opened = || {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        s
+    };
+    let (kept, mut wider) = (opened(), opened());
+    let differs = |s: &Session| crate::cmd::open_saved_model::difference(kept.model.state().body("A").unwrap(), s.model.state().body("A"));
+    assert_eq!(differs(&wider), None);
+    run(&mut wider, "timeline.edit", json!({"feature": "F", "set": {"distance": "0.3004 mm"}}));
+    assert!(wider.model.results.iter().all(|r| r.error.is_none()), "{:?}", wider.model.results);
+    assert!(differs(&wider).is_some(), "0.0004 mm wider is said");
+}
+
 /// A hole made 0.0005 mm larger, with its centre moved as much so that one point of its rim stays:
 /// the rim is still on the plate's faces and within 0.001 mm of where it was, but off the wall it had,
 /// so the plate is another shape.
