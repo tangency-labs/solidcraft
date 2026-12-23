@@ -310,6 +310,13 @@ fn around(
     Ok(points)
 }
 
+/// The length of the step for an island `depth` deep or high: [`PROBE_STEP`] of it, but where
+/// that is within twice `zone`, in which a point reads as on the far face, twice `zone` and at
+/// most half the way to the rim's face.
+fn probe_step(depth: f64, zone: f64) -> f64 {
+    (depth * PROBE_STEP).max((2.0 * zone).min(0.5 * depth))
+}
+
 /// The middle of `rim` and the island's probes. The far face is the island's face whose
 /// interior point ([`face_internal_point`], a point of the face) lies deepest below, or
 /// highest above, the face the rim is on, along that face's normal at the rim: a hole's
@@ -386,7 +393,8 @@ fn probe(
     if !toward.is_finite() || toward == 0.0 || !depth.is_finite() || depth == 0.0 {
         return Ok(None);
     }
-    let off = normal.value * (toward.signum() * depth * PROBE_STEP);
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let off = normal.value * (toward.signum() * probe_step(depth, zone));
     // (where they cannot be read the island is still watched by its first probe)
     let around = match around(k, b, f, (p, off), (middle, up)) {
         Ok(around) => around,
@@ -523,7 +531,17 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, radius_of_chord};
+    use super::{band_width, probe_step, radius_of_chord};
+
+    /// A twentieth of the depth, clear of the far face's zone where that is too little, and
+    /// never past the middle.
+    #[test]
+    fn a_shallow_islands_probe_stands_clear_of_its_far_face() {
+        let zone = 0.01;
+        for (depth, step) in [(4.0, 0.2), (0.2, 0.02), (0.1, 0.02), (0.03, 0.015)] {
+            assert!((probe_step(depth, zone) - step).abs() < 1e-12, "{depth}");
+        }
+    }
 
     #[test]
     fn a_square_edges_band_is_its_radius_wide() {

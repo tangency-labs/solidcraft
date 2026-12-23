@@ -17,8 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_moved,
-    Motion, Moves, PathPiece,
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_framed,
+    swept_volume_moved, Motion, Moves, PathPiece,
 };
 use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
@@ -910,7 +910,11 @@ fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
         start: [0.0; 3],
         end: [10.0, 0.0, -1.0],
     };
-    let r = swept_volume_along_curve(&drum, &[ramp]);
+    let back = Curve::Line {
+        start: [10.0, 0.0, -1.0],
+        end: [20.0, 0.0, -2.0],
+    };
+    let r = swept_volume_along_curve(&drum, &[ramp, back]);
     assert!(
         matches!(r, Err(Error::Unsupported(why)) if why.contains("ramp")),
         "{r:?}"
@@ -2209,7 +2213,8 @@ fn box_without_walls(open: usize) -> Body {
 }
 
 /// A body with walls missing is refused for being open, not swept as if it were filled; the
-/// whole box slid by (3, 1) sweeps `2 (4 + 2 · 3 + 2 · 1) = 24`.
+/// whole box slid by (3, 1) sweeps `2 (4 + 2 · 3 + 2 · 1) = 24`, and carried 5 along a line
+/// `2 · 2 (2 + 5) = 28`.
 #[test]
 fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
     let moves = Moves {
@@ -2219,12 +2224,25 @@ fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
     };
     let whole = swept_volume_moved(&box_without_walls(0), &moves).unwrap();
     assert!((whole.volume(1e-10).unwrap() - 24.0).abs() < 1e-6);
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [5.0, 0.0, 0.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let whole = swept_volume_framed(&box_without_walls(0), &line, up).unwrap();
+    assert!((whole.volume(1e-10).unwrap() - 28.0).abs() < 1e-6);
     for open in 1..=4 {
-        match swept_volume_moved(&box_without_walls(open), &moves) {
-            Err(Error::Unsupported(why)) => {
-                assert!(why.contains("not one closed solid"), "{open}: {why}");
+        let tool = box_without_walls(open);
+        for made in [
+            swept_volume_moved(&tool, &moves),
+            swept_volume_framed(&tool, &line, up),
+        ] {
+            match made {
+                Err(Error::Unsupported(why)) => {
+                    assert!(why.contains("not one closed solid"), "{open}: {why}");
+                }
+                other => panic!("{open} walls missing: {other:?}"),
             }
-            other => panic!("{open} walls missing: {other:?}"),
         }
     }
 }
@@ -2369,6 +2387,176 @@ fn a_plus_cut_wheel_is_built_with_its_hole() {
     let swept = swept_volume_moved(&plus, &moves).unwrap();
     let v = swept.volume(1e-9).unwrap();
     assert!((v - 170_515.0).abs() <= 15.0, "{v}");
+}
+
+/// A key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5)) carried by a frame along a quarter
+/// circle of radius 10 in z = 0, from the origin turning left about (0, 10): the frame turns with
+/// the curve, so the key is turned a quarter turn about the centre. Its section sweeps the region
+/// whose area, by an independent integral over the distance `r` from the centre, is
+/// `∫ r (π/2 + 2 asin(x(r)/r)) dr` from 9.2 to √(1.5² + 10.8²), `x(r) = min(1.5, √(r² − 9.2²))`
+/// (the section at distance `r` spans `2 asin(x(r)/r)` of angle, turned through π/2):
+/// 31.907423249. Its boundary is the arc of the near edge's middle (radius 9.2, a quarter turn),
+/// the far corners' arc (radius √118.89, a quarter turn and twice atan(1.5/10.8)), the trailing
+/// and leading edges (1.6 each) and the near edge's halves where it starts and ends (1.5
+/// each): 40.788313622. Height 4.
+#[test]
+fn a_key_carried_along_an_arc_is_turned_about_its_centre() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let w = det::sqrt(0.5);
+    let arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, w],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &arc, [0.0, 0.0, 1.0]).unwrap();
+    let (area, perimeter) = (31.907_423_249, 40.788_313_622);
+    matches(
+        "key carried along an arc",
+        &swept,
+        4.0 * area,
+        2.0 * area + 4.0 * perimeter,
+    );
+}
+
+/// A block wholly ahead of its frame and to one side of it, carried along the same spline: where
+/// the path's bend changes hand, all of a side runs along itself at once and bounds what is
+/// swept. And an L along a hairpin, whose way back just touches its way out along a line where it
+/// started. Each volume is three times the area swept, counted apart from the kernel: along
+/// 20 000 lines aslant, the union of what the hulls of 8000 pairs of neighbouring places of the
+/// tool's convex parts cut from each, good to some 2e-5 of the area.
+#[test]
+fn tools_off_their_frame_are_carried_along_splines() {
+    let prism = |corners: &[[f64; 2]]| {
+        let n = corners.len();
+        let side = |i: usize| {
+            let ([a, b], [c, d]) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a, b, -1.0],
+                end: [c, d, -1.0],
+            }
+        };
+        let sides: Vec<Curve> = (0..n).map(side).collect();
+        extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let block = prism(&[[4.0, 3.0], [6.0, 3.0], [6.0, 4.0], [4.0, 4.0]]);
+    let ell = prism(&[
+        [0.0, 0.0],
+        [3.0, 0.0],
+        [3.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 2.5],
+        [0.0, 2.5],
+    ]);
+    for (name, tool, points, swept_area) in [
+        (
+            "a block off its frame along a spline",
+            block,
+            [[0.0, 0.0], [10.0, 0.0], [20.0, 20.0], [30.0, 20.0]],
+            54.601_546,
+        ),
+        (
+            "an L along a hairpin",
+            ell,
+            [[0.0, 0.0], [14.0, 0.0], [14.0, 5.0], [0.0, 5.0]],
+            60.637_167,
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree: 3,
+            points: points.iter().map(|p| [p[0], p[1], 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let swept = swept_volume_framed(&tool, &path, [0.0, 0.0, 1.0]).unwrap();
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v / (3.0 * swept_area) - 1.0).abs() <= 1e-6, "{name}: {v}");
+        swept.check_solid().unwrap();
+    }
+}
+
+/// A path with a corner, with a cusp or climbing out of the plane is refused as that.
+#[test]
+fn a_path_no_frame_follows_is_refused_with_the_reason() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let line = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (degree, knots, points, why) in [
+        (
+            1,
+            line.to_vec(),
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+            "corner",
+        ),
+        (
+            3,
+            cubic.to_vec(),
+            vec![
+                [0.0; 3],
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [10.0, 0.0, 0.0],
+            ],
+            "cusp",
+        ),
+        (
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![[0.0; 3], [10.0, 0.0, 5.0]],
+            "leaves the plane",
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree,
+            points: points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+            knots,
+        };
+        let r = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]);
+        assert!(
+            matches!(&r, Err(Error::Unsupported(e)) if e.contains(why)),
+            "{why}: {:?}",
+            r.err()
+        );
+    }
+}
+
+/// swept/key-carried-along-a-spline: a block, the box (−6, −6, −8) to (36, 26, 0), less what a
+/// key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5), drawn in the frame where the curve
+/// starts) fills as a frame carries it along the cubic Bézier (0, 0, 0), (10, 0, 0), (20, 20, 0),
+/// (30, 20, 0): its x axis the curve's tangent, its z axis up. The key turns about z as the
+/// curve turns, so it moves in the plane of its section: its section's region extruded. The
+/// bench's value is two kernels' agreement.
+#[test]
+fn a_key_carried_along_a_spline() {
+    let block = make_box([-6.0, -6.0, -8.0], [42.0, 32.0, 8.0]).unwrap();
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [20.0, 20.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]).unwrap();
+    matches(
+        "key carried along a spline",
+        &cut(block, swept),
+        10_652.879_989_1,
+        3_996.725_031_465,
+    );
 }
 
 /// swept/rack-cut-tooth-space: a rack tooth (the trapezoid with corners (18, ±0.842856) and
@@ -2551,6 +2739,414 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
             "slid {by:?}"
         );
     }
+}
+
+/// A torus carried along one line is a tool with a bore, though it is one face and a point inside
+/// that face can lie on its outer half. Its volume is that of the points on each line along the
+/// path: the torus's own stretch of it, the path's length `L` once, and of a gap (the hole's) no
+/// more than `L`.
+///
+/// - In the torus's plane, `L` no less than `2R`: nothing of the hole is left, so each height z
+///   fills the stadium of the disc of radius `R + w`, `w = √(r² - z²)`, and
+///   `V = 4RrL + πr²L + π(2R²r + πRr² + 4r³/3)`; the area is `dV/dr` (the boundary moves out by
+///   the change of r everywhere).
+/// - In its plane, shorter: the stadium less the hole's disc met by itself moved by `L`, a lens of
+///   `2ρ² acos(L/2ρ) - (L/2)√(4ρ² - L²)`, `ρ = R - w`; integrated over z (Gauss, 400 points; the
+///   closed form above is met to 1e-13).
+/// - Along its axis: the ring `4πRr` times `L`, and the torus `2π²Rr²`.
+/// - Aslant: a midpoint sum over 1600 by 1600 lines along the path, which agrees with the one of
+///   800 by 800 to 3e-5.
+#[test]
+fn a_torus_carried_along_a_line_keeps_its_holes_track() {
+    let whole = |big: f64, r: f64, l: f64| {
+        (
+            4.0 * big * r * l
+                + PI * r * r * l
+                + PI * (2.0 * big * big * r + PI * big * r * r + 4.0 / 3.0 * r * r * r),
+            4.0 * big * l
+                + 2.0 * PI * r * l
+                + PI * (2.0 * big * big + 2.0 * PI * big * r + 4.0 * r * r),
+        )
+    };
+    let along = |big: f64, r: f64, by: [f64; 3]| {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        // a path drawn away from the tool: only its direction and length count
+        let start = [5.0, -2.0, 1.0];
+        let end = [0, 1, 2].map(|i| start[i] + by[i]);
+        let body = swept_volume_along_curve(&ring, &[Curve::Line { start, end }])
+            .map_err(|e| format!("{e}"))?;
+        let report = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "torus {big} / {r} by {by:?}: not valid");
+        Ok::<_, String>(body)
+    };
+    for (big, r, by, l) in [
+        (3.0, 1.0, [9.0, 0.0, 0.0], 9.0),
+        (3.0, 1.0, [0.0, -9.0, 0.0], 9.0),
+        (3.0, 1.0, [-5.4, 7.2, 0.0], 9.0),
+        (1.862, 0.514, [3.84, 0.0, 0.0], 3.84),
+    ] {
+        let (volume, area) = whole(big, r, l);
+        matches(
+            &format!("torus {big} / {r} by {by:?}"),
+            &along(big, r, by).unwrap(),
+            volume,
+            area,
+        );
+    }
+    // the last five are refused by name today, and must be right if they build
+    let (mut wrong, mut refused) = (Vec::new(), 0);
+    for (big, r, by, volume, within) in [
+        (3.0, 1.0, [2.5, 0.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [-1.5, 2.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [5.0, 0.0, 0.0], 165.925_114_690_665_9, 1e-6),
+        (40.0, 15.0, [60.0, 0.0, 0.0], 439_048.525_831_718_9, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, 4.0], 48.0 * PI + 6.0 * PI * PI, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, -0.5], 6.0 * PI + 6.0 * PI * PI, 1e-6),
+        (10.0, 1.0, [0.5, 0.0, 0.0], 237.389_825_574_840_1, 1e-6),
+        (0.2, 0.05, [0.0, 0.3, 0.0], 0.032_143_766_879_548_44, 1e-6),
+        (3.0, 1.0, [2.0, 0.0, 1.0], 122.421_9, 1e-4),
+        (3.0, 1.0, [6.0, 0.0, 3.0], 248.664, 1e-4),
+        (3.0, 1.0, [1.0, 0.0, 4.0], 212.348, 1e-4),
+    ] {
+        let v = match along(big, r, by) {
+            Ok(body) => body.volume(1e-10).unwrap(),
+            Err(e) if e.contains("bore") || e.contains("ramp") || e.contains("joined") => {
+                refused += 1;
+                continue;
+            }
+            Err(e) => {
+                wrong.push(format!("{big} / {r} by {by:?}: {e}"));
+                continue;
+            }
+        };
+        if (v - volume).abs() > within * volume {
+            wrong.push(format!("{big} / {r} by {by:?}: {v}, expected {volume}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(refused <= 5, "{refused} refused");
+}
+
+/// Every fix on, on this thread: how the app runs the kernel.
+fn all_fixes() {
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+}
+
+/// A ring standing on its edge and moved a little in its own plane, made by revolving a circle or
+/// by turning a flat one: the union of the ring with what its faces sweep is right or refused,
+/// never short of the hole's track. At each height the ring covers the stadium of its outer disc
+/// less the lens that disc's hole has in common with itself moved by `L`, as in
+/// [`a_torus_carried_along_a_line_keeps_its_holes_track`].
+#[test]
+#[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
+fn a_standing_ring_moved_a_little_is_whole() {
+    let revolved = |big: f64, r: f64| {
+        let circle = Curve::Arc {
+            center: [0.0, big, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap()
+    };
+    let turned = |big: f64, r: f64| {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        ring.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+            .unwrap();
+        ring
+    };
+    // the stadium of a slice's outer disc less the lens its hole keeps, over the height
+    let expected = |big: f64, r: f64, l: f64| {
+        let slice = |w: f64| {
+            let (out, hole) = (big + r * w, big - r * w);
+            let lens = 2.0 * hole * hole * det::acos(l / (2.0 * hole))
+                - l / 2.0 * det::sqrt(4.0 * hole * hole - l * l);
+            PI * out * out + 2.0 * out * l - lens
+        };
+        // over z = sin a, dz = cos a da, which is smooth to the ends (Simpson)
+        let n = 2000;
+        let step = PI / f64::from(n);
+        (0..=n)
+            .map(|k| {
+                let c = det::sin(step * f64::from(k));
+                let weight = f64::from(if k == 0 || k == n { 1 } else { 2 + 2 * (k % 2) });
+                weight * slice(c) * c
+            })
+            .sum::<f64>()
+            * r
+            * step
+            / 3.0
+    };
+    let known = expected(3.0, 1.0, 0.3);
+    assert!((known - 66.4156).abs() < 1e-3, "{known}");
+    // as the app runs the kernel
+    all_fixes();
+    let (mut built, mut wrong) = (0, Vec::new());
+    for (big, r, lengths) in [
+        (3.0, 1.0, vec![0.1, 0.2, 0.3, 0.5, 1.0, 2.5]),
+        (2.0, 0.419, vec![0.4]),
+        (3.0, 1.128, vec![0.6]),
+    ] {
+        for (name, ring) in [("revolved", revolved(big, r)), ("turned", turned(big, r))] {
+            for &l in &lengths {
+                let volume = expected(big, r, l);
+                for by in [[0.0, l, 0.0], [0.0, 0.0, -l], [0.0, 0.6 * l, 0.8 * l]] {
+                    let case = format!("{name} {big} / {r} by {by:?}");
+                    match swept_volume(&ring, &Motion::Slide { by }) {
+                        Ok(swept) => {
+                            built += 1;
+                            let v = swept.volume(1e-10);
+                            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                                wrong.push(format!("{case}: {v:?}, expected {volume}"));
+                            }
+                        }
+                        Err(e) => println!("ring refused: {case}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+    println!("rings built {built} of 48");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(built >= 20, "{built} of 48 built");
+}
+
+/// Convex tools carried along one line, level and aslant: the tool's own volume and its
+/// silhouette along the path times the path's length.
+///
+/// - A drum of radius 1 and height 2: `2π`; across, `2 · 2` a unit; for each unit of fall, `π`.
+/// - A cone of radius 2 and height 3 on its base: `4π`; across, the triangle `6`; straight down, `4π`.
+/// - A vase whose side is the parabola `ρ = (3 - z²)/2` from z = -1 to 1: `3.6π`; across, `16/3`.
+#[test]
+fn convex_tools_carried_along_a_line() {
+    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
+    let cone = upright_revolution(0.0, &[[0.0, 0.0], [2.0, 0.0], [0.0, 3.0]]);
+    let vase = revolve(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, -1.0],
+                end: [1.0, 0.0, -1.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [1.0, 0.0, -1.0, 1.0],
+                    [2.0, 0.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [1.0, 0.0, 1.0],
+                end: [0.0, 0.0, 1.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+            },
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    for (name, tool, by, volume) in [
+        ("drum", &drum, [3.0, 4.0, 0.0], 2.0 * PI + 20.0),
+        ("drum", &drum, [0.3, 0.4, 0.0], 2.0 * PI + 2.0),
+        ("drum", &drum, [0.0, 0.0, 5.0], 7.0 * PI),
+        ("drum", &drum, [10.0, 0.0, -1.0], 3.0 * PI + 40.0),
+        ("cone", &cone, [3.0, 4.0, 0.0], 4.0 * PI + 30.0),
+        ("cone", &cone, [0.0, 0.0, -5.0], 24.0 * PI),
+        ("vase", &vase, [3.0, 4.0, 0.0], 3.6 * PI + 80.0 / 3.0),
+    ] {
+        let path = Curve::Line {
+            start: [0.0; 3],
+            end: by,
+        };
+        match swept_volume_along_curve(tool, &[path]) {
+            Ok(swept) => {
+                let v = swept.volume(1e-10).unwrap();
+                assert!(
+                    (v - volume).abs() <= 1e-6 * volume,
+                    "{name} by {by:?}: {v} (closed form {volume})"
+                );
+            }
+            // no characteristic for a free-form side yet
+            Err(Error::Unsupported(why)) if name == "vase" => println!("vase: {why}"),
+            Err(e) => panic!("{name} by {by:?}: {e}"),
+        }
+    }
+}
+
+/// A mill whose round is drawn through a middle point typed to five or six digits, carried along
+/// a line, and along it and round a quarter bend. The round ends about 1e-5 rad or less past
+/// straight down, a pit of 1e-10 at most: no bore. The mill's half section is `15 - (1 - π/4)`, so
+/// its track is twice that times the path's length (Pappus: the section is symmetric about the
+/// path), and the mill itself `45π - 2π (5/2 - π/2 - 1/3)`: 729.0436 along the 20 long line,
+/// 1100.6412 with the bend's `4π`. The typing moves the round, and the volume in its seventh digit.
+#[test]
+#[allow(clippy::disallowed_methods)] // the profile drawn as a sketch does, not ops drawing it
+fn a_mill_drawn_through_a_typed_point_goes_round_a_bend() {
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let path = [
+        line([0.0; 3], [20.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [20.0, 8.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let square = |a: [f64; 2]| a[0] * a[0] + a[1] * a[1];
+    let (p, q) = ([2.0, 0.0], [3.0, 1.0]);
+    for m in [[2.707_11, 0.292_89], [2.707_107, 0.292_893]] {
+        // the circle through p, the typed point and q, by its centre
+        let twice = 2.0 * (p[0] * (q[1] - m[1]) + q[0] * (m[1] - p[1]) + m[0] * (p[1] - q[1]));
+        let x = (square(p) * (q[1] - m[1]) + square(q) * (m[1] - p[1]) + square(m) * (p[1] - q[1]))
+            / twice;
+        let z = (square(p) * (m[0] - q[0]) + square(q) * (p[0] - m[0]) + square(m) * (q[0] - p[0]))
+            / twice;
+        let radius = det::sqrt(square([p[0] - x, p[1] - z]));
+        let round = Curve::Arc {
+            center: [x, 0.0, z],
+            axis: [0.0, -1.0, 0.0],
+            reference: [(p[0] - x) / radius, 0.0, (p[1] - z) / radius],
+            radius,
+            start: 0.0,
+            end: det::atan2(q[1] - z, q[0] - x) - det::atan2(p[1] - z, p[0] - x),
+        };
+        let profile = [
+            line([0.0; 3], [2.0, 0.0, 0.0]),
+            round,
+            line([3.0, 0.0, 1.0], [3.0, 0.0, 5.0]),
+            line([3.0, 0.0, 5.0], [0.0, 0.0, 5.0]),
+            line([0.0, 0.0, 5.0], [0.0; 3]),
+        ];
+        let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        for (spans, length) in [(1, 20.0), (2, 20.0 + 4.0 * PI)] {
+            let volume =
+                (28.0 + PI / 2.0) * length + 45.0 * PI - 2.0 * PI * (2.5 - PI / 2.0 - 1.0 / 3.0);
+            let v = swept_volume_along_curve(&mill, &path[..spans])
+                .unwrap()
+                .volume(1e-10)
+                .unwrap();
+            assert!(
+                (v - volume).abs() <= 1e-6 * volume,
+                "{m:?}, {spans} spans: {v}, expected {volume}"
+            );
+        }
+    }
+}
+
+/// Tools with a hole, a hollow or a notch the move covers only in part: every one builds, and the
+/// check on the joined solid finds no fault in it. A slice across a hole of radius `h` moved by
+/// `L` keeps the lens `2h² acos(L/2h) - L/2 √(4h² - L²)` of it open.
+///
+/// - A tube, radii 3 and 2, height 4; a cup of it, its floor 1 thick; both across, along their
+///   axis, and turned a quarter about an axis 10 away.
+/// - A block 6 by 4 by 3 with a hole of radius 1 through it.
+/// - A channel, 6 by 4 with a notch 2 wide and 2 deep, 3 long.
+#[test]
+#[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
+fn hollow_tools_carried_a_little_or_a_lot() {
+    let lens = |h: f64, l: f64| {
+        2.0 * h * h * det::acos(l / (2.0 * h)) - l / 2.0 * det::sqrt(4.0 * h * h - l * l)
+    };
+    let tube = upright_revolution(0.0, &[[2.0, 0.0], [3.0, 0.0], [3.0, 4.0], [2.0, 4.0]]);
+    let cup = upright_revolution(
+        0.0,
+        &[
+            [0.0, 0.0],
+            [3.0, 0.0],
+            [3.0, 4.0],
+            [2.0, 4.0],
+            [2.0, 1.0],
+            [0.0, 1.0],
+        ],
+    );
+    let drilled = boolean(
+        make_box([-3.0, -2.0, 0.0], [6.0, 4.0, 3.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], 1.0, 5.0).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let channel = boolean(
+        make_box([0.0; 3], [6.0, 4.0, 3.0]).unwrap(),
+        make_box([2.0, 2.0, -1.0], [2.0, 3.0, 5.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let slide = |x: f64, y: f64, z: f64| Motion::Slide { by: [x, y, z] };
+    let quarter = Motion::Turn {
+        point: [10.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: FRAC_PI_2,
+    };
+    // the quarter turn's track: the disc of radius 3 and the ring 7 to 13's quarter
+    let turned = 4.0 * (9.0 * PI + 30.0 * PI);
+    let mut wrong = Vec::new();
+    for fixes in [false, true] {
+        if fixes {
+            all_fixes();
+        }
+        for (name, tool, motion, volume) in [
+            ("tube", &tube, slide(9.0, 0.0, 0.0), 36.0 * PI + 216.0),
+            (
+                "tube",
+                &tube,
+                slide(0.6, 0.8, 0.0),
+                36.0 * PI + 24.0 - 4.0 * lens(2.0, 1.0),
+            ),
+            ("tube", &tube, slide(0.0, 0.0, 2.0), 30.0 * PI),
+            ("tube", &tube, quarter.clone(), turned),
+            ("cup", &cup, slide(9.0, 0.0, 0.0), 36.0 * PI + 216.0),
+            (
+                "cup",
+                &cup,
+                slide(0.6, 0.8, 0.0),
+                36.0 * PI + 24.0 - 3.0 * lens(2.0, 1.0),
+            ),
+            ("cup", &cup, slide(0.0, 0.0, 2.0), 42.0 * PI),
+            ("cup", &cup, slide(0.0, 0.0, -2.0), 42.0 * PI),
+            ("cup", &cup, quarter.clone(), turned),
+            ("drilled block", &drilled, slide(8.0, 0.0, 0.0), 168.0),
+            (
+                "drilled block",
+                &drilled,
+                slide(1.0, 0.0, 0.0),
+                84.0 - 3.0 * lens(1.0, 1.0),
+            ),
+            (
+                "drilled block",
+                &drilled,
+                slide(0.0, 0.0, 2.0),
+                5.0 * (24.0 - PI),
+            ),
+            ("channel", &channel, slide(1.0, 0.0, 0.0), 78.0),
+            ("channel", &channel, slide(5.0, 0.0, 0.0), 132.0),
+            ("channel", &channel, slide(0.0, 1.0, 0.0), 78.0),
+        ] {
+            let v = swept_volume(tool, &motion)
+                .and_then(|b| b.volume(1e-10))
+                .map_err(|e| e.to_string());
+            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                wrong.push(format!(
+                    "{name}, fixes {fixes}, {motion:?}: {v:?}, expected {volume}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Cylinders of radius `r` and height `h` turned about an axis along their own, `d` away: each

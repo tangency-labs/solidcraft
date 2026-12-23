@@ -783,6 +783,13 @@ pub struct FilletExecutive<O> {
     /// the part's own tolerance, with the refusal's record as it stood. The filleting puts
     /// it back if that build fails or its result fails the level-2 check.
     pub rail_retry: Option<RailRetry<O>>,
+    /// Not the fork's: set where [`Self::refuse_polygons_taken_whole`] refused blends that
+    /// take a polygon face whole at its limit, every such face's blends within the edge's
+    /// tolerance of the size that leaves a point or a segment of it (not past it). There the
+    /// face's limiting topology is what the blends build: each blend alone, the bodies
+    /// intersected (the caller's to build: the session reads it with
+    /// [`super::session::FilletSession::polygons_taken_at_their_limit`]).
+    pub polygons_at_their_limit: bool,
 }
 
 /// Not the fork's (#29989): a held-back refusal of a rail below the solvers' resolution
@@ -3905,14 +3912,21 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let solvers = self.solvers.clone();
         let sized = access.creation_polygons_taken_whole(k, &solvers)?;
         let mut taken = false;
+        // every face taken is taken at its limit: its least ball within the tolerance of the
+        // bound either way, one coincidence (the face a point or a segment), not past it
+        let mut at_limit = true;
         for &(best, solver, least) in &sized {
             if let Some(fit) = access.creation_solver_fit(solver)? {
-                taken = taken || best - least <= fit.tolerance;
+                if best - least <= fit.tolerance {
+                    taken = true;
+                    at_limit = at_limit && least - best <= fit.tolerance;
+                }
             }
         }
         if !taken {
             return Ok(());
         }
+        self.polygons_at_their_limit = at_limit;
         for (best, solver, _) in sized {
             self.note_open_fit(access, true, best, FitKind::Radius, solver)?;
         }

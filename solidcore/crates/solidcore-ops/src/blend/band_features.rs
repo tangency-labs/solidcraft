@@ -211,12 +211,26 @@ struct Watched {
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
 fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Vec<Watched>> {
+    // all are read in one call: the body is prepared for classifying once, not once a probe
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let mut read = match body.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(Vec::new()),
+    };
     let mut watched = Vec::new();
     for island in islands {
         let (at, fills) = (island.at, island.fills);
-        let kind = match body.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(PointClass::Outside) => BandFeatureKind::Hole,
-            Ok(PointClass::Inside) => BandFeatureKind::Boss,
+        let first = read.next();
+        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
+        let kind = match first {
+            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
+            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
+            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
         watched.push(Watched {
@@ -225,8 +239,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Vec<Watched>> {
             probe: island.probe,
             fills,
         });
-        for probe in island.around {
-            let same = match body.classify_point([probe.x, probe.y, probe.z]) {
+        for (probe, side) in island.around.into_iter().zip(around) {
+            let same = match side {
                 Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
                 Ok(PointClass::Inside) => kind == BandFeatureKind::Boss,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -250,10 +264,19 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Vec<Watched>> {
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
 fn first_lost<'a>(made: &Body, watched: &'a [Watched]) -> Result<Option<&'a Watched>> {
-    for w in watched {
-        // only a probe read on the other side is a loss: one read On, or not read at all
-        // (a classification that fails), keeps the round as main makes it
-        let now = match made.classify_point([w.probe.x, w.probe.y, w.probe.z]) {
+    let asked: Vec<[f64; 3]> = watched
+        .iter()
+        .map(|w| [w.probe.x, w.probe.y, w.probe.z])
+        .collect();
+    // only a probe read on the other side is a loss: one read On, or not read at all (a
+    // classification that fails), keeps the round as main makes it
+    let read = match made.classify_points(&asked) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    for (w, now) in watched.iter().zip(read) {
+        let now = match now {
             Ok(now) => now,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
