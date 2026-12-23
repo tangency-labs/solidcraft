@@ -474,6 +474,7 @@ pub(super) fn place_holding(s: &mut Session, held: &joints::Held) -> joints::Sol
 /// A drive applies only placements reached from ground. Keep the information about
 /// floating chains so the caller can also leave their joint values alone.
 pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Solution {
+    let _work_span = solidcraft_profile::span("assembly", "joint.drive_solution");
     solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
@@ -481,6 +482,7 @@ pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Soluti
 /// `stored` as the values of those joints: solved on that layout ([`joints::Prepared`]), not laid
 /// out again. Where the layout does not serve these values the design is solved as before.
 pub(super) fn drive_solution_on(s: &Session, held: &joints::Held, prepared: &mut joints::Prepared, stored: &[(u64, Vec<f64>)]) -> joints::Solution {
+    let _work_span = solidcraft_profile::span("assembly", "joint.drive_solution_on");
     let Some(sol) = prepared.solve_stored(stored, held) else { return drive_solution(s, held) };
     #[cfg(test)]
     {
@@ -512,10 +514,76 @@ fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::So
     resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
 }
 
+// Reuse only the pure, unheld degree-of-freedom answer. Expressions,
+// coupling, applying the solution and publishing the report remain in the caller.
+struct PreviousDof {
+    doc: std::sync::Weak<solidcraft_doc::Document>,
+    state: std::sync::Weak<solidcraft_doc::ModelState>,
+    answer: joints::Solution,
+}
+
+std::thread_local! {
+    static PREVIOUS_DOF: std::cell::RefCell<Option<PreviousDof>> = const { std::cell::RefCell::new(None) };
+}
+
+fn solve_without_repeating(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
+    let state = s.model.state();
+    if !held.is_empty() || analysis != joints::Analysis::DegreesOfFreedom || s.doc.assembly.joints.is_empty() || solidcraft_doc::progress::cancelled()
+    {
+        return joints::solve_holding_with_analysis(&s.doc, &state, held, analysis);
+    }
+    // A Weak keeps the allocation identity from being reused and does not keep the
+    // design or geometry alive. A copy-on-write edit invalidates that identity.
+    let hit = PREVIOUS_DOF.try_with(|slot| {
+        let last = slot.try_borrow().ok()?;
+        let p = last.as_ref()?;
+        if std::ptr::eq(p.doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc)) && std::ptr::eq(p.state.as_ptr(), std::sync::Arc::as_ptr(&state)) {
+            Some(p.answer.clone())
+        } else {
+            None
+        }
+    });
+    if let Ok(Some(answer)) = hit {
+        if std::env::var_os("SC320_TRACE").is_some() {
+            solidcraft_geom::note!("SC320_HIT");
+        }
+        return answer;
+    }
+    if std::env::var_os("SC320_TRACE").is_some() {
+        solidcraft_geom::note!("SC320_MISS");
+    }
+    let answer = joints::solve_holding_with_analysis(&s.doc, &state, held, analysis);
+    let keep = answer.errors.is_empty()
+        && answer.conflicts.is_empty()
+        && !answer.loop_work_ran_out
+        && !solidcraft_doc::progress::cancelled()
+        && answer.placed.is_empty()
+        && answer.world.len() <= 4096
+        && answer.dof.len() <= 4096
+        && answer.values.len() <= 4096
+        && s.doc.assembly.joints.len() <= 4096
+        && s.doc.occurrences.len() <= 4096;
+    let _ = PREVIOUS_DOF.try_with(|slot| {
+        if let Ok(mut p) = slot.try_borrow_mut() {
+            *p = keep.then(|| PreviousDof {
+                doc: std::sync::Arc::downgrade(&s.doc),
+                state: std::sync::Arc::downgrade(&state),
+                answer: answer.clone(),
+            });
+        }
+    });
+    answer
+}
+
 fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
+    let _work_span = solidcraft_profile::span("assembly", "joint.solution");
     #[cfg(test)]
     solve_counts::record(analysis);
-    joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, analysis)
+    if std::env::var_os("SC320_UPDATE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        solve_without_repeating(s, held, analysis)
+    } else {
+        joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, analysis)
+    }
 }
 
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
@@ -531,6 +599,7 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
 /// Applies the solve. A part it moves loses its move not captured, which would hide where the
 /// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
 pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
+    let _work_span = solidcraft_profile::span("assembly", "joint.apply_solution");
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
@@ -680,6 +749,7 @@ fn sol_json(sol: &joints::Solution, p: &Value) -> Value {
 /// A command's reply as JSON: the joint commands that have output schemas build their replies from
 /// the types those describe, so the two can't drift apart.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
+    let _work_span = solidcraft_profile::span("assembly", "joint.reply");
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
@@ -3263,6 +3333,7 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
+    let _work_span = solidcraft_profile::span("assembly", "joint.solve_drive");
     let cmd = "joint.drive";
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
@@ -3322,17 +3393,9 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     // (#9742). A joint in a motion link still carries its value to the joints it drives.
     let hold = joint.suppressed && !active.assembly.links.iter().any(|l| l.a == id || l.b == id);
     drop(active);
-    let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = if hold {
-        Vec::new()
-    } else {
-        s.doc
-            .assembly
-            .joints
-            .iter()
-            .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
-            .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
-            .collect()
-    };
+    // The drive already takes a snapshot. Keep its input alive without copying
+    // the values and normalized expressions of every movable joint.
+    let prior = (!hold).then(|| s.doc.clone());
     let before = super::motion::positions(s);
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
@@ -3348,18 +3411,31 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         s.joints_placed();
         (r, Some(sol))
     };
-    if !hold {
-        let mut pending = std::mem::take(&mut s.pending_joint_bases);
-        for (jid, old_vals, old_exprs) in before_vals {
-            if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
-                let dofs = j.kind.dofs().len();
-                let cur_exprs = crate::normalize_joint_exprs(&j.exprs.values, dofs);
-                if j.values != old_vals || cur_exprs != old_exprs {
-                    pending.entry(jid).or_insert((old_vals, old_exprs));
+    if let Some(previous) = prior {
+        let current = &s.doc.assembly.joints;
+        {
+            static SEEN: std::sync::Once = std::sync::Once::new();
+            SEEN.call_once(|| {
+                if std::env::var_os("SC320_TRACE").is_some() {
+                    solidcraft_geom::note!("ASSY_PATH deltas");
                 }
+            });
+        }
+        let ordered = current.windows(2).all(|w| w[0].id < w[1].id);
+        for (i, old) in previous.assembly.joints.iter().enumerate() {
+            if old.kind == JointKind::Rigid || (old.captured.is_some() && old.base_values.is_some()) {
+                continue;
+            }
+            // For reordered or nonunique ids retain the original first-match rule.
+            let Some(j) = current.get(i).filter(|j| ordered && j.id == old.id).or_else(|| current.iter().find(|j| j.id == old.id)) else { continue };
+            if j.kind == old.kind && j.values == old.values && j.exprs.values == old.exprs.values {
+                continue;
+            }
+            let old_exprs = crate::normalize_joint_exprs(&old.exprs.values, old.kind.dofs().len());
+            if j.values != old.values || crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len()) != old_exprs {
+                s.pending_joint_bases.entry(old.id).or_insert_with(|| (old.values.clone(), old_exprs));
             }
         }
-        s.pending_joint_bases = pending;
     }
     let analysis = response_analysis(p);
     let sol = match drive_sol {
@@ -3369,17 +3445,9 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         // not move them either (#26373).
         _ => solution(s, &BTreeMap::new(), analysis).grounded_placements(),
     };
-    // When the drive already placed every occurrence and joint identically to a fresh solve
-    // (and no expression or coupling changed), the refresh after the command can skip re-solving.
-    if !hold && !s.doc.has_capture_position_timeline() {
-        let st = s.model.state();
-        if reexpressed(&s.doc, &st).is_empty() && recoupled(&s.doc, &st).is_empty() {
-            let mut probe = (*s.doc).clone();
-            if !probe.apply_joint_solution(&sol) || (probe.occurrences == s.doc.occurrences && probe.assembly.joints == s.doc.assembly.joints) {
-                s.joints_placed();
-            }
-        }
-    }
+    // The non-held branch called joints_placed() immediately after the drive.
+    // Nothing since then mutated the design or model. The reply solve above is
+    // read-only. Reapplying it to a document copy just to mark it again is redundant.
     // How motion stopped, as `motion::drive_with_contact` says: an object, or null.
     let stop = |key: &str| r.get(key).filter(|v| v.is_object()).cloned();
     let stopped_by_contact =

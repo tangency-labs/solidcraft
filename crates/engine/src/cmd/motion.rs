@@ -735,6 +735,7 @@ fn drive_with_contact_within(
     drive: Drive,
     frame: &FrameChecks,
 ) -> Result<(Value, joints::Solution)> {
+    let _work_span = solidcraft_profile::span("assembly", "joint.drive_with_contact_within");
     #[cfg(any(test, feature = "test-support"))]
     DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
     let apply = matches!(drive, Drive::Apply { .. });
@@ -1209,6 +1210,7 @@ impl PlacedIn {
 
 /// Drive one joint (joint.drive), honouring contact sets.
 pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
+    let _work_span = solidcraft_profile::span("assembly", "joint.drive_joint");
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
     drive_with_contact_within(s, &[(id, q)], &given, Drive::Apply { stop_at_budget }, &FrameChecks::default())
 }
@@ -1643,6 +1645,7 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
+    let _work_span = solidcraft_profile::span("assembly", "joint.positions");
     let worlds = joints::occurrence_worlds(&s.doc);
     let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences

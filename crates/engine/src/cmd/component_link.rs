@@ -471,6 +471,7 @@ type StepReadKey = (PathBuf, StepImportMode, String);
 /// `map_on_threads` helpers) are tracked under the same lock so any cyclic wait chain—direct or
 /// across nested worker pools—is detected before blocking and bypassed cleanly.
 struct SharedReads {
+    observed: Mutex<Option<LinkInputs>>,
     state: Mutex<SharedReadsState>,
     done: std::sync::Condvar,
 }
@@ -545,7 +546,11 @@ impl Drop for ReadClaim {
 
 impl SharedReads {
     fn new() -> SharedReadCache {
-        std::sync::Arc::new(SharedReads { state: Mutex::new(SharedReadsState::default()), done: std::sync::Condvar::new() })
+        std::sync::Arc::new(SharedReads {
+            observed: Mutex::new(None),
+            state: Mutex::new(SharedReadsState::default()),
+            done: std::sync::Condvar::new(),
+        })
     }
 
     fn get_ready(&self, key: &ReadKey) -> Option<ReadOnce> {
@@ -985,6 +990,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
     which: LinkedRead,
     repairs: &mut Vec<String>,
 ) -> Vec<String> {
+    let _work_span = solidcraft_profile::span("assembly", "links.read_left_out_bodies_with_repairs");
     let links: Vec<(u64, DesignLink)> = doc.links.iter().filter(|(comp, link)| left_out(doc, **comp, link)).map(|(c, l)| (*c, l.clone())).collect();
     if links.is_empty() {
         return Vec::new();
@@ -1049,6 +1055,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
         let mut jobs: Vec<LeftOutJob> = Vec::new();
         let mut step_job_by_key: std::collections::HashMap<StepReadKey, usize> = std::collections::HashMap::new();
         let mut design_job_by_key: std::collections::HashMap<ReadKey, usize> = std::collections::HashMap::new();
+        let leaves = LeafReads::default();
         for (link_idx, (comp, link)) in links.iter().enumerate() {
             let file = resolve(from, &link.path);
             if !may_read(&file) || link_refused(from, &link.path).is_err() {
@@ -1145,7 +1152,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                     let (read, evals, reuses, step_reads) = match reading_read_acquire(key) {
                                         ReadAcquire::Ready(read) => (*read, 0usize, 0usize, 0usize),
                                         ReadAcquire::Claimed(claim) => {
-                                            let run = || read_once(file, from, *configuration, *structure, *joints, validation);
+                                            let run = || read_once(file, from, *configuration, *structure, *joints, validation, Some(&leaves));
                                             #[cfg(test)]
                                             let (read, evals, reuses, step_reads) = measure_eval_counts(run);
                                             #[cfg(not(test))]
@@ -1158,7 +1165,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                             (read, evals, reuses, step_reads)
                                         }
                                         ReadAcquire::Bypass => {
-                                            let run = || read_once(file, from, *configuration, *structure, *joints, validation);
+                                            let run = || read_once(file, from, *configuration, *structure, *joints, validation, Some(&leaves));
                                             #[cfg(test)]
                                             let (read, evals, reuses, step_reads) = measure_eval_counts(run);
                                             #[cfg(not(test))]
@@ -1507,7 +1514,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, 
                     file.display()
                 ));
             }
-            let read = read_once(&file, from, configuration, structure, joints, validation);
+            let read = read_once(&file, from, configuration, structure, joints, validation, None);
             // What a design gives after a link below it was refused for its place in this chain
             // is not what another chain gets.
             let cacheable = READING.with(|reading| {
@@ -1588,10 +1595,18 @@ fn read_once(
     structure: bool,
     joints: bool,
     validation: solidcraft_kernel::Validation,
+    leaves: Option<&LeafReads>,
 ) -> ReadOnce {
+    let _work_span = solidcraft_profile::span("assembly", "links.read_once");
     let bytes = read_link(file, from, false).map_err(|e| e.to_string())?;
-    let ((_, feature, faces, _, _, meshes, repair_notes), source_tree, _) =
-        design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)
+    if configuration.is_none()
+        && !joints
+        && let Some(prior) = LinkInputs::unchanged_leaf(file, &bytes, structure, joints)
+    {
+        return prior;
+    }
+    let ((_, feature, faces, _, _, meshes, repair_notes), source_tree, _, _, _, _) =
+        design_bodies_with_leaves(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true, leaves)
             .map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
     Ok((
@@ -2289,9 +2304,25 @@ fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<
 }
 
 type FileReadKey = (PathBuf, Option<std::ffi::OsString>);
-/// The file's bytes, its digests, the hash of its bytes, and whether it is a design with links of
-/// its own to files.
-type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64, bool), (String, Option<Vec<String>>)>;
+// "Omitted" is a fact about this file's own document, never a conclusion
+// about the age or accessibility of any child. It still needs a cycle walk
+// and a fresh child read. Only the stored-body staleness pass is redundant.
+#[derive(Clone, Copy, Debug)]
+enum NestedLinks {
+    None,
+    CheckBodies,
+    Omitted,
+}
+
+fn known_omitted(snapshot: Option<&CheckedSources>, file: &Path, bytes: &[u8]) -> bool {
+    let Some(prior) = snapshot else { return false };
+    prior.policy.design_limit == solidcraft_io::limits::max_design_bytes()
+        && prior.inputs.without_stored_links.contains(file)
+        && prior.inputs.files.get(file).is_some_and(|(data, _)| data == bytes)
+}
+
+/// Bytes, digests, byte hash and how to check the file's own nested links.
+type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64, NestedLinks), (String, Option<Vec<String>>)>;
 
 /// Phase 2A reader for `update_links`: reads `file` once, queries/populates [`DIGESTS`] (keyed by
 /// `(path, stamp, bytes_hash)`), uses single-pass ZIP inspection on a cache miss to extract both
@@ -2299,11 +2330,23 @@ type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests,
 /// skips whole-file SHA-256 unless `need_whole` or non-design bytes require it, and runs cycle
 /// detection through the shared [`CycleWalkCache`].
 fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool, cycle_cache: &CycleWalkCache) -> FileReadResult {
+    let _work_span = solidcraft_profile::span("assembly", "links.read_and_inspect_native_link");
     let abs = absolute(file);
     let pre_generation = digests_cache().lock().ok().map(|cache| cache.generation);
     let pre_stamp = solidcraft_io::vfs::design_path_stamp(&abs.to_string_lossy(), own);
     let bytes = read_link(file, own, false).map_err(link_failure)?;
     let bytes_hash = digest(bytes.as_slice());
+    let mut omitted = false;
+    let mut inspect = || {
+        let (info, content) = solidcraft_io::inspect_design_link_storage_and_content_sha256(&bytes);
+        (
+            info.map(|(paths, without_bodies)| {
+                omitted = without_bodies;
+                paths
+            }),
+            content,
+        )
+    };
     let (link_paths, sha256) = match lookup_cached_for_bytes(&abs, own, false, bytes_hash, need_whole, pre_generation, pre_stamp) {
         Some(DigestBytesLookup::Hit { digests, link_paths: Some(paths), .. }) => (Some(paths), digests),
         Some(DigestBytesLookup::Hit { digests, link_paths: None, generation, stamp }) => {
@@ -2319,7 +2362,7 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             (paths, digests)
         }
         Some(DigestBytesLookup::Miss { generation, stamp }) => {
-            let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+            let (paths_res, content_res) = inspect();
             let paths = paths_res.ok();
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
             let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
@@ -2331,7 +2374,7 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             (paths, digests)
         }
         None => {
-            let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+            let (paths_res, content_res) = inspect();
             let paths = paths_res.ok();
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
             let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
@@ -2341,17 +2384,28 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
     let has_links = link_paths.as_ref().is_some_and(|paths| paths.iter().any(|path| !path.is_empty()));
     // A design's links must not lead back to this design: the link then keeps its bodies.
     if let Some(paths) = link_paths {
+        let _walk = solidcraft_profile::span("assembly", "links.cycle");
         let _ = check_component_cycles_cached(own, file, paths, cycle_cache).map_err(link_failure)?;
     }
-    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash, has_links))
+    let nested = if !has_links {
+        NestedLinks::None
+    } else if omitted {
+        if std::env::var_os("SC320_TRACE").is_some() {
+            solidcraft_geom::note!("ASSY_PATH omitted_scan")
+        }
+        NestedLinks::Omitted
+    } else {
+        NestedLinks::CheckBodies
+    };
+    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash, nested))
 }
 
 /// The files of the links of `file`, a linked design read as `bytes`, that it holds older bodies
 /// of: each link whose bodies the design keeps in its own file and whose file changed since the
 /// design read it. Update Links takes such a design as it was saved, without going through its
 /// links, so the design that links it says what it is behind on. One level: the nested design
-/// says the same of its own links when it is updated. A nested file is read again only when its
-/// time or size changed since it was last looked at ([`file_sha256_against`]). Nested importer
+/// says the same of its own links when it is updated. In the opt-in refresh path, check
+/// the actual contents of nested native files even on an unchanged stamp. Nested importer
 /// links follow the same consent rule as top-level ones ([`importer_file_refusal_for`]), judged
 /// against the open design (`own`), and are neither read nor hashed until their folder is allowed.
 fn stale_nested_links(
@@ -2361,12 +2415,17 @@ fn stale_nested_links(
     link_folders: &[PathBuf],
     linked_files: &std::collections::BTreeSet<PathBuf>,
 ) -> Vec<PathBuf> {
+    let _work_span = solidcraft_profile::span("assembly", "links.stale_nested_links");
     let Ok(kept) = solidcraft_io::read_design_kept_links_bytes(bytes) else {
         return Vec::new();
     };
     let from = file.to_string_lossy().into_owned();
     let from = Some(from.as_str());
     let mut stale: Vec<PathBuf> = Vec::new();
+    let verify_native = !old_link_reads() && std::env::var_os("SC320_UPDATE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    // Do not hold file bytes or trust the result beyond this scan. Each
+    // access still goes through the per-edge policy and consent checks.
+    let mut scanned = std::collections::HashMap::new();
     for link in kept {
         if is_cancelled() {
             break;
@@ -2380,7 +2439,25 @@ fn stale_nested_links(
             continue;
         }
         // A file that cannot be read now is not said to be newer.
-        let now = file_sha256_against(&nested, from, link.importer, &read);
+        let now = if verify_native && !link.importer && solidcraft_io::is_design_path(&nested.to_string_lossy()) {
+            // Backup/restore tools and atomic replacements may preserve
+            // both length and time even though the authored content changed.
+            let content = read.starts_with(CONTENT_DIGEST_PREFIX);
+            scanned
+                .entry((nested.clone(), content))
+                .or_insert_with(|| {
+                    let bytes = read_link(&nested, from, false).ok()?;
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH verify_kept")
+                    }
+                    #[cfg(test)]
+                    FILE_HASH_COMPUTED.with(|n| n.set(n.get() + 1));
+                    if content { Some(FileDigests::of(&bytes, false).current().to_owned()) } else { Some(DesignLink::file_digest(&bytes)) }
+                })
+                .clone()
+        } else {
+            file_sha256_against(&nested, from, link.importer, &read)
+        };
         if now.is_some_and(|now| now != read) && !stale.contains(&nested) {
             stale.push(nested);
         }
@@ -2547,7 +2624,7 @@ fn linked_bodies_read(
     {
         return Ok((linked, source, sha));
     }
-    let (linked, source, _images, _failing, reads_links) =
+    let (linked, source, _images, _failing, reads_links, _) =
         design_bodies_reading(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)?;
     if is_cancelled() {
         return Err(EngineError::Other("cancelled".into()));
@@ -3142,6 +3219,7 @@ fn evaluate_parsed_design(
     reuse: bool,
     failed_key: Option<FailedDesignKey>,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
+    let _work_span = solidcraft_profile::span("assembly", "links.evaluate_parsed_design");
     let shown = source.shown();
     if let Some(selected) = configuration
         && let Some(row) = selected.row
@@ -3372,12 +3450,13 @@ fn design_bodies_failing(
     reuse: bool,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     design_bodies_reading(source, bytes, configuration, validation, structure, joints, reuse)
-        .map(|(read, tree, images, failing, _)| (read, tree, images, failing))
+        .map(|(read, tree, images, failing, _, _)| (read, tree, images, failing))
 }
 
 /// [`design_bodies_failing`], and whether the design was saved without the bodies of some of its
 /// own links ([`left_out`]): it read those linked files as it opened, so its bodies do not follow
-/// from `bytes` alone.
+/// from `bytes` alone. The last flag identifies designs made entirely of self-contained
+/// imports, so an update can share a successful read with a byte-for-byte copy in the same folder.
 fn design_bodies_reading(
     source: &Source,
     bytes: &[u8],
@@ -3386,9 +3465,51 @@ fn design_bodies_reading(
     structure: bool,
     joints: bool,
     reuse: bool,
-) -> Result<(Linked, tree::SourceTree, LinkedImages, bool, bool)> {
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool, bool, bool)> {
+    design_bodies_with_leaves(source, bytes, configuration, validation, structure, joints, reuse, None)
+}
+
+// Each sibling is still authorized and read separately. Within one batch
+// the reader and the validation policy are identical. Only a successful
+// parse of identical in-memory .sc bytes in the same folder can be shared.
+// A document with any children leaves the cell BEFORE evaluation: waiting
+// for another cell in a recursive open could deadlock.
+type LeafEntry = std::sync::Arc<std::sync::OnceLock<Option<Linked>>>;
+
+#[derive(Default)]
+struct LeafReads(Mutex<Vec<(PathBuf, Vec<u8>, LeafEntry)>>);
+
+impl LeafReads {
+    fn cell(&self, dir: &Path, bytes: &[u8]) -> Option<LeafEntry> {
+        if bytes.len() > 1024 * 1024 {
+            return None;
+        }
+        let mut entries = self.0.lock().ok()?;
+        if let Some((_, _, cell)) = entries.iter().find(|(folder, data, _)| folder == dir && data.as_slice() == bytes) {
+            return Some(cell.clone());
+        }
+        if entries.len() >= 12 {
+            return None;
+        }
+        let cell = LeafEntry::default();
+        entries.push((dir.to_owned(), bytes.to_vec(), cell.clone()));
+        Some(cell)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn design_bodies_with_leaves(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    structure: bool,
+    joints: bool,
+    reuse: bool,
+    leaves: Option<&LeafReads>,
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool, bool, bool)> {
     let allow_failing = allow_failing_features();
-    let failed_key = (!allow_failing).then(|| failed_design_key(source, bytes, configuration, validation)).flatten();
+    let mut failed_key = (!allow_failing).then(|| failed_design_key(source, bytes, configuration, validation)).flatten();
     if let Some(key) = failed_key.as_ref()
         && !is_cancelled()
         && let Some(reason) = lookup_failed_design_read(key)
@@ -3397,7 +3518,102 @@ fn design_bodies_reading(
         FAILED_CACHE_HITS.with(|n| n.set(n.get() + 1));
         return Err(reason.to_error(&source.shown()));
     }
-    let (doc, saved) = match parse_design_bytes(source, bytes) {
+    let embedded = |doc: &Document| {
+        doc.links.is_empty()
+            && doc.drawings.is_empty()
+            && doc.canvases.is_empty()
+            && doc.point_clouds.is_empty()
+            && doc.plugin_data == Default::default()
+            && doc.assembly == Default::default()
+            && !doc.features.is_empty()
+            && doc.features.iter().all(|f| match &f.kind {
+                FeatureKind::Import { step, records, .. } => !step.is_empty() || records.is_some(),
+                // Native primitives cannot read neighboring fonts, sketches or files.
+                FeatureKind::Box { .. } | FeatureKind::Cylinder { .. } => true,
+                _ => false,
+            })
+    };
+    let slot = if !allow_failing
+        && !structure
+        && !joints
+        && configuration.is_none()
+        && reuse
+        && !is_cancelled()
+        && !old_link_reads()
+        && let Some(cache) = leaves
+        && let Some(file) = source.file()
+        && let Some(dir) = file.parent()
+        && file.file_name().and_then(|x| x.to_str()).is_some()
+        && solidcraft_io::is_design_container(bytes)
+    {
+        cache.cell(dir, bytes)
+    } else {
+        None
+    };
+    let mut pending = None;
+    if let Some(cell) = slot
+        && let Some(file) = source.file()
+    {
+        let mut local = None;
+        let shared = cell.get_or_init(|| {
+            let parsed = parse_design_bytes(source, bytes);
+            if !matches!(&parsed,Ok((doc,_)) if doc.load_warnings.is_empty()&&embedded(doc)&&!is_cancelled()) {
+                pending = Some(parsed);
+                return None;
+            }
+            let (doc, saved) = parsed.ok()?;
+            LinkInputs::observe(source, bytes, &doc, configuration);
+            let value = evaluate_parsed_design(source, bytes, doc, saved, configuration, validation, structure, joints, reuse, failed_key.take());
+            let clean = match &value {
+                Ok((linked, tree, images, false))
+                    if tree.is_empty()
+                        && images.warnings.is_empty()
+                        && images.images.is_empty()
+                        && images.unplaced.is_empty()
+                        && linked.1.warnings.is_empty()
+                        && linked.6.is_empty()
+                        && linked.5.is_empty()
+                        && matches!(&linked.1.kind, FeatureKind::Import { records: Some(_), .. })
+                        && !is_cancelled() =>
+                {
+                    Some(linked.clone())
+                }
+                _ => None,
+            };
+            local = Some(value);
+            clean
+        });
+        if let Some(result) = local {
+            return result.map(|(l, t, i, fail)| (l, t, i, fail, false, true));
+        }
+        if let Some(prior) = shared
+            && !is_cancelled()
+            && let Some(filename) = file.file_name().and_then(|s| s.to_str())
+        {
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH shared_leaf");
+                    }
+                });
+            }
+            // This sibling has no nested dependencies. Its file identity is
+            // nevertheless part of the next complete-graph comparison.
+            LinkInputs::observe_shared_leaf(source, bytes);
+            let mut copy = prior.clone();
+            if let FeatureKind::Import { file: local_name, .. } = &mut copy.1.kind {
+                *local_name = filename.to_owned();
+                copy.1.name = solidcraft_io::native_link_name(&copy.1.import, filename);
+                let h = digest(bytes);
+                let images = LinkedImages::default();
+                remember_read(file, None, None, StepImportMode::default(), h, &copy.1, &copy.2, &copy.4, &copy.3, &copy.5, &copy.6);
+                remember_images(file, None, None, StepImportMode::default(), h, &images);
+                return Ok((copy, tree::SourceTree::default(), images, false, false, true));
+            }
+        }
+    }
+    let (doc, saved) = match pending.unwrap_or_else(|| parse_design_bytes(source, bytes)) {
         Ok(parsed) => parsed,
         Err(e) => {
             #[cfg(test)]
@@ -3405,9 +3621,11 @@ fn design_bodies_reading(
             return Err(e);
         }
     };
+    LinkInputs::observe(source, bytes, &doc, configuration);
     let reads_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
+    let embedded = embedded(&doc);
     evaluate_parsed_design(source, bytes, doc, saved, configuration, validation, structure, joints, reuse, failed_key)
-        .map(|(linked, tree, images, failing)| (linked, tree, images, failing, reads_links))
+        .map(|(linked, tree, images, failing)| (linked, tree, images, failing, reads_links, embedded))
 }
 
 /// The canvases and decals of `part`, the design saved as `shown`, each where the design shows
@@ -3497,6 +3715,7 @@ fn settle_pending_import_checks(part: &mut Session) {
 /// occurrences is flexible ([`tree::SourceTree::with_joints`]): they cost a solve of the design,
 /// which a link that is rigid throughout has no use for.
 fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) -> Result<(Linked, tree::SourceTree)> {
+    let _work_span = solidcraft_profile::span("assembly", "links.session_bodies");
     let name = part.doc.name.clone();
     if !allow_failing_features()
         && let Some(e) = part.model.results.iter().find_map(|r| r.error.clone())
@@ -3514,24 +3733,23 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     // A subassembly's bodies are taken where the design has them, each in its component's own
     // frame: a flexible subassembly inside that design is as its own design was saved, not in the
     // pose it stands in there, which the frames below do not know.
+    let mut owners = std::collections::HashMap::new();
     let world = if source.is_empty() {
         part.world_state()?
     } else {
-        std::sync::Arc::new(solidcraft_doc::world_state_as_designed(&doc, &part.model.state())?)
+        let state = part.model.state();
+        // Validate all placements, including secondary copies with invalid transforms.
+        let mut placed = state.linked_definitions_as_designed(&doc)?;
+        // WorldNames reserves every model body name for its first placement. Even a
+        // colliding label or an escaped secondary key cannot take one of these names.
+        // Keep the world's body order and actual owners, without rebuilding every
+        // placement's frame or cloning and painting the discarded copies.
+        let primary: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+        placed.bodies.retain(|b| primary.contains(b.name.as_str()));
+        owners.extend(placed.bodies.iter().map(|b| (b.name.clone(), b.component)));
+        std::sync::Arc::new(placed)
     };
-    // Each body the design shows, by the name it is shown under: its component, and whether this
-    // is that component's first placement (where a body keeps its own name). A link that keeps the
-    // components takes those bodies only, and finds each one's component frame below.
-    let mut owners: std::collections::HashMap<String, (u64, bool)> = std::collections::HashMap::new();
-    if !source.is_empty() {
-        let mut first: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
-        for (shown_as, _, component, path, _) in doc.body_frames_with_source(&part.model.state()) {
-            let primary = *first.entry(component).or_insert_with(|| doc.first_path(component)) == path;
-            owners.insert(shown_as, (component, primary));
-        }
-    }
-    let linked = |b: &solidcraft_doc::ModelBody| source.is_empty() || owners.get(&b.name).is_some_and(|(_, primary)| *primary);
-    if !world.bodies.iter().any(|b| !b.body.is_mesh() && linked(b)) {
+    if !world.bodies.iter().any(|b| !b.body.is_mesh()) {
         return Err(EngineError::Other(format!("{shown}: the design has no solid bodies to link")));
     }
     let painted = part.doc.painted_for_link(&world);
@@ -3543,7 +3761,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let mut faces: Vec<Vec<String>> = Vec::new();
     let mut sources: Vec<&solidcraft_doc::ModelBody> = Vec::new();
     for (body, painted_b) in world.bodies.iter().zip(&painted.bodies) {
-        if body.body.is_mesh() || !linked(body) {
+        if body.body.is_mesh() {
             continue;
         }
         let source_faces = solidcraft_doc::naming::face_names(body);
@@ -3589,45 +3807,69 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         }
     }
     let has_repair = part.doc.features.iter().any(|f| !f.suppressed && matches!(f.kind, FeatureKind::Repair { .. }));
-    let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
+    let mut inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
         .iter()
         .map(|(body_name, body)| {
-            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(&part.model, body)
+            let issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(&part.model, body)
                 .into_iter()
                 .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
                 .cloned()
                 .collect();
-            if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
-                let kind_word = if body.is_surface() { "surface" } else { "solid" };
-                if let Some(refusal) = body.smlib_refusal() {
-                    let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: usize::from(refusal.face.is_some()),
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: {}{at}", refusal.why),
-                    });
-                } else if has_repair
-                    && !body.is_mesh()
-                    && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
-                {
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: 0,
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
-                    });
-                }
-            }
             solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body, issues }
         })
         .collect();
+    // The kernel can import independent B-reps concurrently. The model and its
+    // import reports stay on this thread. Append warnings in original body order.
+    let inspect = |entry: &solidcraft_kernel::NativeRecordBody<'_>| {
+        let (body_name, body, issues) = (&entry.name, entry.body, &entry.issues);
+        if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
+            let kind_word = if body.is_surface() { "surface" } else { "solid" };
+            if let Some(refusal) = body.smlib_refusal() {
+                let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+                return Some(solidcraft_kernel::ImportIssue {
+                    kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                    item: None,
+                    part: body_name.clone(),
+                    paths: Vec::new(),
+                    faces: usize::from(refusal.face.is_some()),
+                    times: 1,
+                    detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: {}{at}", refusal.why),
+                });
+            } else if has_repair
+                && !body.is_mesh()
+                && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
+            {
+                return Some(solidcraft_kernel::ImportIssue {
+                    kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                    item: None,
+                    part: body_name.clone(),
+                    paths: Vec::new(),
+                    faces: 0,
+                    times: 1,
+                    detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
+                });
+            }
+        }
+        None
+    };
+    // Honour the existing nested-file worker budget. Keep repairs and unchecked
+    // faces on the caller, since importing them may change its thread-local rigor state.
+    let workers = READING.with(|r| r.borrow().budget).min(inputs.len());
+    if workers > 1 && !source.is_empty() && !has_repair && inputs.iter().all(|e| e.body.unchecked_faces().is_empty()) {
+        let checks = solidcraft_kernel::map_on_threads(&inputs, workers, inspect);
+        for (entry, result) in inputs.iter_mut().zip(checks) {
+            // A lost worker must never turn a failed check into a clean import.
+            if let Some(issue) = result.unwrap_or_else(|| inspect(entry)) {
+                entry.issues.push(issue);
+            }
+        }
+    } else {
+        for entry in &mut inputs {
+            if let Some(issue) = inspect(entry) {
+                entry.issues.push(issue);
+            }
+        }
+    }
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // The import names a placeholder body (`Body1`) after the design, its product. That fits the
     // design's own bodies only: a body of a component placed in it keeps the name the design
@@ -3644,9 +3886,6 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         .iter()
         .filter_map(|body| {
             let (positions, triangles) = body.body.triangle_mesh()?;
-            if !linked(body) {
-                return None;
-            }
             let mesh = MeshData {
                 name: body.name.clone(),
                 positions: positions.iter().flat_map(|point| [point.x, point.y, point.z]).collect(),
@@ -3672,7 +3911,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     if !source.is_empty() {
         let mut frames: std::collections::BTreeMap<u64, solidcraft_doc::Mat> = std::collections::BTreeMap::new();
         let mut body_owner = |body: &solidcraft_doc::ModelBody| -> Result<(u64, solidcraft_doc::Mat)> {
-            let component = owners.get(&body.name).map_or(0, |(component, _)| *component);
+            let component = owners.get(&body.name).copied().unwrap_or(0);
             let frame = match frames.get(&component) {
                 Some(frame) => *frame,
                 None => {
@@ -3700,10 +3939,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         let placed: std::collections::HashSet<u64> = source.occurrences.iter().map(|o| o.id).collect();
         source.hidden =
             part.visibility.hidden_occurrences.iter().filter(|path| !path.is_empty() && path.iter().all(|o| placed.contains(o))).cloned().collect();
-        for (component, path, _) in part.doc.placements() {
-            source_paths.entry(component).or_default().push(path);
+        let hidden = part.design_hidden();
+        if !hidden.is_empty() {
+            for (component, path, _) in part.doc.placements() {
+                source_paths.entry(component).or_default().push(path);
+            }
+            shown_hidden = Some(hidden);
         }
-        shown_hidden = Some(part.design_hidden());
     }
     let mut properties: Vec<SourceProperties> = sources
         .iter()
@@ -3730,7 +3972,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let hidden = !part.body_visible(&source.name);
             let hidden_at = match &shown_hidden {
                 Some(shown_hidden) => {
-                    let component = owners.get(&source.name).map_or(0, |(component, _)| *component);
+                    let component = owners.get(&source.name).copied().unwrap_or(0);
                     source_paths.get(&component).into_iter().flatten().filter(|path| shown_hidden.hides(path, key)).cloned().collect()
                 }
                 None => Vec::new(),
@@ -5631,6 +5873,7 @@ struct EvaluatedLink {
     /// keeps no digest of the file, which would stand for these bodies in a later update or a
     /// save without linked bodies.
     failing: bool,
+    share_embedded: bool,
 }
 
 impl EvaluatedLink {
@@ -5649,6 +5892,7 @@ impl EvaluatedLink {
             source: tree::SourceTree::default(),
             images: LinkedImages::default(),
             failing,
+            share_embedded: false,
         }
     }
 
@@ -5705,6 +5949,7 @@ enum PostRefreshEntry {
 
 struct EvalJob {
     key: UpdateSourceKey,
+    check_copies: bool,
     display_name: String,
     slot: usize,
     file: PathBuf,
@@ -5750,6 +5995,20 @@ fn apply_link_threads(s: &mut Session, feature: u64, sources: &[SourceProperties
 }
 
 fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation) -> std::result::Result<EvaluatedLink, String> {
+    if job.check_copies {
+        let (linked, source, images, failing, _, embedded) =
+            design_bodies_reading(&Source::File(job.file.clone()), &job.bytes, None, validation, false, false, false).map_err(|e| e.to_string())?;
+        let mut eval = EvaluatedLink::from_linked(linked, failing).with_source(source).with_images(images);
+        eval.share_embedded = embedded
+            && !failing
+            && eval.warnings.is_empty()
+            && eval.repair_notes.is_empty()
+            && eval.images.warnings.is_empty()
+            && eval.images.images.is_empty()
+            && eval.images.unplaced.is_empty()
+            && !is_cancelled();
+        return Ok(eval);
+    }
     let probe = DesignLink {
         configuration: job.configuration.and_then(|c| c.row),
         configuration_identity: job.configuration.and_then(|c| c.identity),
@@ -5758,20 +6017,7 @@ fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation)
         ..Default::default()
     };
     source_bodies(&job.file, &job.bytes, &probe, job.step_mode, validation, job.structure, job.joints)
-        .map(|((_, sf, faces, metadata, properties, meshes, repair_notes), source, images, failing)| EvaluatedLink {
-            kind: sf.kind,
-            body_names: sf.body_names,
-            warnings: sf.warnings,
-            repair_notes,
-            import: sf.import,
-            faces,
-            metadata,
-            properties,
-            meshes,
-            source,
-            images,
-            failing,
-        })
+        .map(|(linked, source, images, failing)| EvaluatedLink::from_linked(linked, failing).with_source(source).with_images(images))
         .map_err(|e| e.to_string())
 }
 
@@ -5787,6 +6033,7 @@ fn apply_evaluated_link(
     eval: EvaluatedLink,
     keep: tree::Keep,
 ) -> Result<()> {
+    let _work_span = solidcraft_profile::span("assembly", "links.apply_evaluated_link");
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = keep.structure().then(|| ctx.s.model.state());
@@ -5942,6 +6189,611 @@ fn apply_evaluated_link(
     Ok(())
 }
 
+// The only path-derived field of a successful, warning-free embedded import
+// kept by EvaluatedLink is Import.file (see native_records_import_feature).
+// Keep path-local failure handling and populate the same per-path READS entries.
+fn embedded_copy(job: &EvalJob, original: &EvaluatedLink) -> Option<EvaluatedLink> {
+    if !original.share_embedded {
+        return None;
+    }
+    let path = absolute(&job.file);
+    if FAILED_DESIGN_READS.lock().ok()?.iter().any(|(key, _)| key.file == path) {
+        return None;
+    }
+    let mut copy = original.clone();
+    let FeatureKind::Import { file, .. } = &mut copy.kind else { return None };
+    let shown = job.file.display().to_string();
+    *file = Path::new(&shown).file_name()?.to_string_lossy().into_owned();
+    let hash = digest(job.bytes.as_slice());
+    remember_read_parts(
+        &job.file,
+        None,
+        None,
+        job.step_mode,
+        hash,
+        &copy.kind,
+        &copy.body_names,
+        &copy.warnings,
+        &copy.repair_notes,
+        &copy.faces,
+        &copy.properties,
+        &copy.metadata,
+        &copy.meshes,
+    );
+    remember_images(&job.file, None, None, job.step_mode, hash, &copy.images);
+    Some(copy)
+}
+
+type EvaluatedSources = std::collections::HashMap<UpdateSourceKey, std::result::Result<(PathBuf, EvaluatedLink), String>>;
+
+// One optional snapshot of native evaluation inputs per document session.
+// Capture only bytes actually opened by the normal reader. Reuse substitutes only
+// the evaluated sources in phase 2C: permission checks, cycle checks, stale-link
+// warnings, property inheritance, rebind, tree sync and all replies remain live.
+// Only a leaf with no descendants, no auxiliary data and no warning
+// can survive a miss higher up the graph. Paths are never used as identity
+// without re-reading their content through the standard authorized reader.
+type LeafIdentity = (PathBuf, bool, bool);
+type PriorLeaves = std::collections::HashMap<LeafIdentity, (Vec<u8>, ReadOnce)>;
+#[derive(Default)]
+struct LinkInputs {
+    previous: PriorLeaves,
+    without_stored_links: std::collections::HashSet<PathBuf>,
+    files: std::collections::HashMap<PathBuf, (Vec<u8>, Vec<String>)>,
+    total: usize,
+    link_bytes: usize,
+    rejected: bool,
+    notices: Vec<(String, String)>,
+}
+
+// Re-emit file diagnostics even when no parsing or model evaluation is needed.
+pub(super) fn remember_link_notice(path: &str, warning: &str) {
+    if let Some(read) = READING.with(|r| r.borrow().read.clone())
+        && let Ok(mut guard) = read.observed.lock()
+        && let Some(inputs) = guard.as_mut()
+    {
+        if inputs.notices.len() < 1024 && warning.len() <= 4096 {
+            inputs.notices.push((path.to_owned(), warning.to_owned()));
+        } else {
+            inputs.rejected = true;
+        }
+    }
+}
+
+impl LinkInputs {
+    fn unchanged_leaf(file: &Path, bytes: &[u8], structure: bool, joints: bool) -> Option<ReadOnce> {
+        let cache = READING.with(|r| r.borrow().read.clone())?;
+        let mut guard = cache.observed.lock().ok()?;
+        let inputs = guard.as_mut()?;
+        if inputs.rejected || inputs.previous.is_empty() {
+            return None;
+        }
+        let path = absolute(file);
+        let (original, value) = inputs.previous.remove(&(path.clone(), structure, joints))?;
+        if original.as_slice() != bytes || is_cancelled() {
+            return None;
+        }
+        if let Some((current, edges)) = inputs.files.get(&path) {
+            if !edges.is_empty() || *current != original {
+                inputs.rejected = true;
+                return None;
+            }
+        } else {
+            inputs.total = inputs.total.saturating_add(bytes.len());
+            if inputs.files.len() >= 1024 || inputs.total > 32 << 20 {
+                inputs.rejected = true;
+                return None;
+            }
+            inputs.files.insert(path, (original, Vec::new()));
+        }
+        if std::env::var_os("SC320_TRACE").is_some() {
+            solidcraft_geom::note!("ASSY_PATH kept_leaf")
+        }
+        Some(value)
+    }
+
+    fn observe_shared_leaf(source: &Source, bytes: &[u8]) {
+        let Some(cache) = READING.with(|r| r.borrow().read.clone()) else { return };
+        let Ok(mut active) = cache.observed.lock() else { return };
+        let Some(inputs) = active.as_mut() else { return };
+        if !inputs.rejected {
+            inputs.record(source, bytes, false, &mut std::iter::empty());
+        }
+    }
+
+    fn observe(source: &Source, bytes: &[u8], doc: &Document, configuration: Option<SelectedConfiguration>) {
+        let Some(cache) = READING.with(|r| r.borrow().read.clone()) else { return };
+        let Ok(mut active) = cache.observed.lock() else { return };
+        let Some(inputs) = active.as_mut() else { return };
+        if inputs.rejected {
+            return;
+        }
+        if configuration.is_some()
+            || !doc.drawings.is_empty()
+            || !doc.canvases.is_empty()
+            || !doc.point_clouds.is_empty()
+            || doc.plugin_data != Default::default()
+            || !doc.load_warnings.is_empty()
+            || doc.features.len() > 4096
+            || doc.occurrences.len() > 32768
+            || !doc.features.iter().all(|f| matches!(&f.kind, FeatureKind::Box { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Import { .. }))
+            || doc.links.iter().any(|(comp, link)| {
+                !left_out(doc, *comp, link) || link.step_names.is_some() || selected_configuration(link).is_some() || link.path.is_empty()
+            })
+            || !solidcraft_io::is_design_container(bytes)
+            || bytes.len() > 8 << 20
+        {
+            inputs.rejected = true;
+            return;
+        }
+        inputs.record(source, bytes, doc.linked_bodies_left_out && !doc.links.is_empty(), &mut doc.links.values().map(|l| l.path.clone()));
+    }
+
+    fn record(&mut self, source: &Source, bytes: &[u8], omitted: bool, links: &mut dyn Iterator<Item = String>) {
+        let Some(path) = source.file().filter(|p| p.to_str().is_some() && p.is_absolute()) else {
+            self.rejected = true;
+            return;
+        };
+        if let Some((prior, _)) = self.files.get(path) {
+            if prior != bytes {
+                self.rejected = true;
+            }
+            return;
+        }
+        self.total = self.total.saturating_add(bytes.len());
+        if self.files.len() >= 1024 || self.total > 32 << 20 {
+            self.rejected = true;
+            return;
+        }
+        if omitted {
+            self.without_stored_links.insert(path.to_owned());
+        }
+        let mut paths = Vec::new();
+        for edge in links {
+            self.link_bytes = self.link_bytes.saturating_add(edge.len() + std::mem::size_of::<String>());
+            if self.link_bytes > 4 << 20 {
+                self.rejected = true;
+                return;
+            }
+            paths.push(edge);
+        }
+        self.files.insert(path.to_path_buf(), (bytes.to_vec(), paths));
+    }
+
+    // Walk only already-authorized edges of a parent whose exact bytes matched.
+    // Check the read policy again before resolving a child. Never use size, mtime
+    // or a hash as evidence. Diamonds share a read, but a new route must still
+    // pass its own folder and self-link checks.
+    fn agrees<'a>(&'a self, job: &EvalJob, policy: &InputPolicy, reread: &mut std::collections::HashSet<&'a Path>) -> bool {
+        let _work_span = solidcraft_profile::span("assembly", "links.agrees");
+        let Some((root, links)) = self.files.get(&job.file) else { return false };
+        if links.is_empty() || root.as_slice() != job.bytes.as_slice() {
+            return false;
+        }
+        // An alias retargeted to an ancestor can create a new cycle while all
+        // path strings and all document bytes stay the same. Restrict replay
+        // to self-resolving paths and fall back on any alias or lookup error.
+        if real_file(&job.file).as_deref() != Some(job.file.as_path()) {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![job.file.as_path()];
+        seen.insert(job.file.as_path());
+        while let Some(file) = stack.pop() {
+            let Some((_, edges)) = self.files.get(file) else { return false };
+            let Some(parent) = file.to_str() else { return false };
+            for edge in edges {
+                // Check remote/device syntax before any filesystem operation.
+                // Apply the agent scope to the same located name as design_link::located,
+                // not to a relative path interpreted against the process working directory.
+                if is_cancelled() || link_refusal(Some(parent), edge).is_some() {
+                    return false;
+                }
+                let nested = absolute(&resolve(Some(parent), edge));
+                let Some(located) = nested.to_str() else { return false };
+                if link_refused(Some(parent), located).is_err() {
+                    return false;
+                }
+                if policy.which == LinkedRead::Folder
+                    && !inside_design_folder(policy.own.as_deref().and_then(|x| x.to_str()), &nested)
+                    && !inside_design_folder(job.file.to_str(), &nested)
+                {
+                    return false;
+                }
+                let Some((path, (prior, _))) = self.files.get_key_value(&nested) else { return false };
+                if path == file {
+                    return false;
+                }
+                // Check policy on every incoming edge, even for a repeated child.
+                // Read each distinct authorized dependency once, including a
+                // child still waiting on the stack or shared by multiple roots.
+                if reread.insert(path.as_path())
+                    && (real_file(path).as_deref() != Some(path.as_path())
+                        || policy.own.as_ref().is_some_and(|o| same_file(path, o))
+                        || !read_link(path, Some(parent), false).is_ok_and(|v| v == *prior))
+                {
+                    return false;
+                }
+                if seen.insert(path.as_path()) {
+                    stack.push(path.as_path())
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(PartialEq)]
+struct InputPolicy {
+    design_limit: usize,
+    step_limit: usize,
+    own: Option<PathBuf>,
+    which: LinkedRead,
+    validation: solidcraft_kernel::Validation,
+    heals: bool,
+    fast: bool,
+}
+
+impl InputPolicy {
+    fn current(validation: solidcraft_kernel::Validation) -> Option<(Self, SharedReadCache)> {
+        READING.with(|r| {
+            let state = r.borrow();
+            if state.opening.len() != 1 || state.allow_failing_features || state.only_if_unchanged || state.refused != 0 || state.outside != 0 {
+                return None;
+            }
+            let policy = Self {
+                design_limit: solidcraft_io::limits::max_design_bytes(),
+                step_limit: solidcraft_io::limits::max_step_bytes(),
+                own: state.opening[0].clone(),
+                which: state.which,
+                validation,
+                heals: solidcraft_kernel::heals_tolerance_defects(),
+                fast: solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast,
+            };
+            Some((policy, state.read.clone()?))
+        })
+    }
+}
+
+/// Bound the extra expanded property data retained for optional replay.
+/// Stop at the limit without building a second JSON buffer. Failing this
+/// check only declines the cache and never changes a command's answer.
+struct ReplayBudget(usize);
+
+impl std::io::Write for ReplayBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.charge(bytes.len()) { Ok(bytes.len()) } else { Err(std::io::ErrorKind::WriteZero.into()) }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReplayBudget {
+    fn charge(&mut self, bytes: usize) -> bool {
+        if let Some(rest) = self.0.checked_sub(bytes) {
+            self.0 = rest;
+            true
+        } else {
+            self.0 = 0;
+            false
+        }
+    }
+    fn string(&mut self, name: &str) -> bool {
+        self.charge(name.len().saturating_add(std::mem::size_of::<String>()))
+    }
+    fn fields(&mut self, entries: &serde_json::Map<String, Value>, depth: u8) -> bool {
+        // Include small keys and nested container overhead even for a file
+        // that compresses to almost nothing.
+        entries.iter().all(|(k, v)| self.charge(96) && self.string(k) && self.value(v, depth))
+    }
+    fn value(&mut self, v: &Value, depth: u8) -> bool {
+        depth > 0
+            && self.charge(std::mem::size_of::<Value>())
+            && match v {
+                Value::String(s) => self.string(s),
+                Value::Object(o) => self.fields(o, depth - 1),
+                Value::Array(a) => a.iter().all(|x| self.value(x, depth - 1)),
+                _ => true,
+            }
+    }
+    fn paths(&mut self, paths: &[Vec<u64>]) -> bool {
+        paths.iter().all(|p| self.charge(std::mem::size_of::<Vec<u64>>().saturating_add(std::mem::size_of_val(p.as_slice()))))
+    }
+    fn accepts(&mut self, e: &EvaluatedLink) -> bool {
+        let tree = &e.source;
+        self.fields(&e.metadata.0, 64)
+            && self.charge(std::mem::size_of_val(tree.components.as_slice()))
+            && tree
+                .components
+                .iter()
+                .all(|c| self.fields(&c.metadata.0, 64) && c.properties.iter().all(|(k, v)| self.charge(96) && self.string(k) && self.string(v)))
+            && self.paths(&tree.hidden)
+            && tree.poses.is_empty()
+            && tree.notes.iter().all(|x| self.string(x))
+            && self.charge(std::mem::size_of_val(tree.bodies.as_slice()))
+            && self.charge(std::mem::size_of_val(e.properties.as_slice()))
+            && e.properties.iter().all(|p| {
+                self.paths(&p.hidden_at)
+                    && self.charge(std::mem::size_of_val(p.faces.as_slice()))
+                    && self.charge(std::mem::size_of_val(p.threads.as_slice()))
+                    && ((p.definition.is_none() && p.appearance.is_none() && p.faces.is_empty() && p.threads.is_empty())
+                        || serde_json::to_writer(&mut *self, &(&p.definition, &p.appearance, &p.faces, &p.threads)).is_ok())
+            })
+    }
+}
+
+pub(crate) struct CheckedSources {
+    leaves: std::collections::HashMap<LeafIdentity, ReadOnce>,
+    policy: InputPolicy,
+    inputs: LinkInputs,
+    values: EvaluatedSources,
+}
+
+fn evaluate_nested_jobs(
+    jobs: Vec<EvalJob>,
+    count: usize,
+    validation: solidcraft_kernel::Validation,
+    snapshot: &mut Option<Box<CheckedSources>>,
+) -> EvaluatedSources {
+    let _work_span = solidcraft_profile::span("assembly", "links.evaluate_nested_jobs");
+    let last = snapshot.take();
+    if jobs.is_empty()
+        || jobs.len() > 64
+        || old_link_reads()
+        || is_cancelled()
+        || std::env::var_os("SC320_UPDATE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        || solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some()
+        || jobs.iter().any(|job| job.check_copies || job.step_names.is_some() || job.configuration.is_some() || job.joints)
+    {
+        return evaluate_update_jobs(jobs, count, validation);
+    }
+    let Some((policy, read)) = InputPolicy::current(validation) else { return evaluate_update_jobs(jobs, count, validation) };
+    let mut reread = std::collections::HashSet::new();
+    if let Some(prior) = &last
+        && policy == prior.policy
+        && jobs.len() == prior.values.len()
+        && jobs
+            .iter()
+            .all(|job| matches!(prior.values.get(&job.key),Some(Ok((file,_))) if *file==job.file) && prior.inputs.agrees(job, &policy, &mut reread))
+        && !is_cancelled()
+    {
+        if std::env::var_os("SC320_TRACE").is_some() {
+            solidcraft_geom::note!("ASSY_PATH exact_graph files={} bytes={}", prior.inputs.files.len(), prior.inputs.total)
+        }
+        for (path, warning) in &prior.inputs.notices {
+            log::warn!(target:"solidcraft_engine::cmd::file","{path}: {warning}");
+        }
+        let values = prior.values.clone();
+        *snapshot = last;
+        return values;
+    }
+    if let Ok(mut active) = read.observed.lock() {
+        let mut fresh = LinkInputs::default();
+        if let Some(mut old) = last.filter(|x| x.policy == policy) {
+            for (key, body) in old.leaves {
+                if let Some((data, nested)) = old.inputs.files.remove(&key.0)
+                    && nested.is_empty()
+                {
+                    fresh.previous.insert(key, (data, body));
+                }
+            }
+        }
+        *active = Some(fresh);
+    }
+    let wanted = jobs.len();
+    let values = evaluate_update_jobs(jobs, count, validation);
+    let Some(mut inputs) = read.observed.lock().ok().and_then(|mut v| v.take()) else { return values };
+    inputs.previous = PriorLeaves::new();
+    if inputs.rejected
+        || inputs.files.keys().any(|file| real_file(file).as_deref() != Some(file.as_path()))
+        || values.len() != wanted
+        || is_cancelled()
+        || InputPolicy::current(validation).is_none()
+        || !read.state.lock().is_ok_and(|s| s.ready.values().all(std::result::Result::is_ok) && s.step_ready.is_empty())
+    {
+        return values;
+    }
+    let mut stored = 0;
+    // Independent admission budgets for input bytes, records and expanded
+    // labels/paths. These are conservative cache guards, not an RSS limit.
+    let mut labels = ReplayBudget(8 << 20);
+    let mut placements = 0usize;
+    for value in values.values() {
+        let Ok((file, eval)) = value else { return values };
+        if eval.failing
+            || !eval.meshes.is_empty()
+            || !eval.images.images.is_empty()
+            || !eval.images.unplaced.is_empty()
+            || !eval.repair_notes.is_empty()
+            || !eval.images.warnings.is_empty()
+            || inputs.files.get(file).is_none_or(|(_, edges)| edges.is_empty())
+            || eval.source.occurrences.len() > 32768
+            || eval.source.components.len() > 4096
+            || eval.properties.len() > 4096
+            || !eval.source.joints.is_empty()
+            || !eval.source.links.is_empty()
+        {
+            return values;
+        }
+        placements = placements.saturating_add(eval.source.occurrences.len());
+        if placements > 32768 || !labels.accepts(eval) {
+            return values;
+        }
+        for name in eval
+            .body_names
+            .iter()
+            .chain(eval.faces.iter().flatten())
+            .chain(eval.source.components.iter().map(|c| &c.name))
+            .chain(eval.warnings.iter())
+            .chain(eval.properties.iter().flat_map(|p| p.folder.iter().chain(std::iter::once(&p.material))))
+        {
+            if !labels.string(name) {
+                return values;
+            }
+        }
+        let FeatureKind::Import { records: Some(records), .. } = &eval.kind else { return values };
+        let Ok(digest) = solidcraft_kernel::records_digest(records) else { return values };
+        stored = usize::saturating_add(stored, digest.bytes);
+        if stored > 8 << 20 {
+            return values;
+        }
+    }
+    if std::env::var_os("SC320_TRACE").is_some() {
+        solidcraft_geom::note!("ASSY_PATH capture_graph files={} bytes={}", inputs.files.len(), inputs.total)
+    }
+    let mut leaves = std::collections::HashMap::new();
+    // A partial hit must not silence any diagnostic of the previous open.
+    // Non-leaf notices are emitted again by re-evaluating that branch.
+    // A notice with an unrecognized source rules out all partial reuse.
+    if inputs.notices.iter().all(|(path, _)| inputs.files.get(Path::new(path)).is_some_and(|(_, edges)| !edges.is_empty()))
+        && let Ok(state) = read.state.lock()
+    {
+        for (key, answer) in &state.ready {
+            let Ok((name, FeatureKind::Import { records: Some(records), .. }, names, hidden, warnings, _, faces, _, meshes, notes, tree)) = answer
+            else {
+                continue;
+            };
+            if key.1.is_some()
+                || key.5
+                || !warnings.is_empty()
+                || !meshes.is_empty()
+                || !notes.is_empty()
+                || !tree.is_empty()
+                || inputs.files.get(&key.0).is_none_or(|(_, edges)| !edges.is_empty())
+            {
+                continue;
+            }
+            if !labels.string(name)
+                || !labels.charge(hidden.len())
+                || !labels.charge(std::mem::size_of_val(faces.as_slice()))
+                || !names.iter().chain(faces.iter().flatten()).all(|s| labels.string(s))
+            {
+                break;
+            }
+            let Ok(digest) = solidcraft_kernel::records_digest(records) else { continue };
+            stored = stored.saturating_add(digest.bytes);
+            if stored > 16 << 20 {
+                break;
+            }
+            leaves.insert((key.0.clone(), key.4, key.5), answer.clone());
+        }
+    }
+    *snapshot = Some(Box::new(CheckedSources { policy, inputs, leaves, values: values.clone() }));
+    values
+}
+
+fn evaluate_update_jobs(eval_jobs: Vec<EvalJob>, count: usize, validation: solidcraft_kernel::Validation) -> EvaluatedSources {
+    let _work_span = solidcraft_profile::span("assembly", "links.evaluate_update_jobs");
+    let mut evaluated = EvaluatedSources::with_capacity(eval_jobs.len());
+    let cores = link_cores();
+    if eval_jobs.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
+        struct EvalJobOut {
+            result: Option<std::result::Result<EvaluatedLink, String>>,
+            #[cfg(test)]
+            evals: usize,
+            #[cfg(test)]
+            reuses: usize,
+            #[cfg(test)]
+            step_reads: usize,
+        }
+        let (parent_opening, parent_which, shared_read, parent_allow_failing, parent_only_if_unchanged) = READING.with(|r| {
+            let r = r.borrow();
+            (r.opening.clone(), r.which, r.read.clone(), r.allow_failing_features, r.only_if_unchanged)
+        });
+        let workers = cores.min(eval_jobs.len());
+        let child_budget = (cores / workers.max(1)).max(1);
+        let progress = solidcraft_doc::progress::current();
+        let parent_tid = std::thread::current().id();
+        let allowed_hosts = solidcraft_io::vfs::current_allowed_hosts();
+        // Workers start unconfined: carry the caller's file scope so linked reads stay inside it.
+        let scope = solidcraft_io::vfs::current_scope();
+        let (pool_depth, _pool_guard) = shared_read.as_ref().map_or((0, None), |c| {
+            let (d, g) = c.enter_pool(parent_tid);
+            (d, Some(g))
+        });
+        let par_results = solidcraft_kernel::map_on_threads(&eval_jobs, workers, |job| -> EvalJobOut {
+            solidcraft_io::vfs::scoped(scope.clone(), || {
+                solidcraft_io::vfs::allowing_hosts(&allowed_hosts, || {
+                    solidcraft_doc::progress::watch_nested(progress.clone(), || {
+                        if solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled() {
+                            return EvalJobOut {
+                                result: None,
+                                #[cfg(test)]
+                                evals: 0,
+                                #[cfg(test)]
+                                reuses: 0,
+                                #[cfg(test)]
+                                step_reads: 0,
+                            };
+                        }
+                        // A window running this off its thread names the design being read again (#5329).
+                        solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
+                        let branch = BranchReading::enter(
+                            parent_opening.clone(),
+                            parent_which,
+                            child_budget,
+                            shared_read.clone(),
+                            parent_allow_failing,
+                            parent_only_if_unchanged,
+                            parent_tid,
+                            pool_depth,
+                        );
+                        let run = || eval_job_sequential(job, validation);
+                        #[cfg(test)]
+                        let (result, evals, reuses, step_reads) = measure_eval_counts(run);
+                        #[cfg(not(test))]
+                        let result = run();
+                        let (refused, outside, _, _) = branch.finish();
+                        if (refused != 0 || outside != 0)
+                            && let Some(read) = shared_read.as_ref()
+                            && let Ok(mut observed) = read.observed.lock()
+                            && let Some(inputs) = observed.as_mut()
+                        {
+                            inputs.rejected = true;
+                        }
+                        EvalJobOut {
+                            result: Some(result),
+                            #[cfg(test)]
+                            evals,
+                            #[cfg(test)]
+                            reuses,
+                            #[cfg(test)]
+                            step_reads,
+                        }
+                    })
+                })
+            })
+        });
+        for (job, outcome) in eval_jobs.into_iter().zip(par_results) {
+            let Some(out) = outcome else {
+                if !solidcraft_doc::progress::cancelled() {
+                    solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
+                    let res = eval_job_sequential(&job, validation);
+                    evaluated.insert(job.key, res.map(|eval| (job.file, eval)));
+                }
+                continue;
+            };
+            #[cfg(test)]
+            add_eval_counts(out.evals, out.reuses, out.step_reads);
+            if let Some(res) = out.result {
+                evaluated.insert(job.key, res.map(|eval| (job.file, eval)));
+            }
+        }
+    } else {
+        for job in eval_jobs {
+            if solidcraft_doc::progress::cancelled() {
+                break;
+            }
+            // A window running this off its thread names the design being read again (#5329).
+            solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
+            let res = eval_job_sequential(&job, validation).map(|eval| (job.file, eval));
+            evaluated.insert(job.key, res);
+        }
+    }
+    evaluated
+}
+
 /// `component.update_links`: reads the linked designs again and takes in what changed: the
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
@@ -5950,6 +6802,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
+    let _work_span = solidcraft_profile::span("assembly", "links.update_links_inner");
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6046,7 +6899,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             targets.push(TargetLink::Importer { comp, cname, link, old, file, before });
         } else {
             // Safe: `link_refused` already authorized this path before touching disk.
-            let canonical = real_file(&file).unwrap_or_else(|| absolute(&file));
+            // An alias in a different folder can name different children.
+            // Keep the link's resolution base for file work and evaluation.
+            // Cycle checks still use physical identity.
+            let canonical = link_target(&file);
             let step_mode = step_import_mode(&s.doc, comp, &link);
             targets.push(TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, before });
         }
@@ -6087,7 +6943,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         .iter()
         .zip(&read_results)
         .filter_map(|(job, result)| match result {
-            Some(Ok((bytes, _, _, true))) => Some((job.key.clone(), job.file.as_path(), bytes.clone())),
+            Some(Ok((bytes, _, _, NestedLinks::CheckBodies))) if !known_omitted(s.link_snapshot.as_deref(), &job.file, bytes) => {
+                Some((job.key.clone(), job.file.as_path(), bytes.clone()))
+            }
             _ => None,
         })
         .collect();
@@ -6126,6 +6984,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     let mut eval_keys: Vec<Option<UpdateSourceKey>> = vec![None; targets.len()];
     let mut eval_jobs: Vec<EvalJob> = Vec::new();
     let mut seen_sources = std::collections::HashSet::new();
+    let mut by_bytes: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut copies: Vec<(UpdateSourceKey, EvalJob)> = Vec::new();
     for (slot, target) in targets.iter().enumerate() {
         let TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, .. } = target else { continue };
         let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
@@ -6185,8 +7045,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         };
         eval_keys[slot] = Some(source_key.clone());
         if seen_sources.insert(source_key.clone()) {
-            eval_jobs.push(EvalJob {
+            let job = EvalJob {
                 key: source_key,
+                check_copies: false,
                 display_name: cname.clone(),
                 slot,
                 file: file.clone(),
@@ -6196,112 +7057,67 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 step_mode: *step_mode,
                 structure: structured,
                 joints,
-            });
+            };
+            // Phase 2A authorizes, reads and cycle-checks EVERY file. The digest
+            // is only an index: compare the full bytes, including any saved model.
+            if !structured
+                && configuration.is_none()
+                && link.step_names.is_none()
+                && !allow_failing_features
+                && !old_link_reads()
+                && solidcraft_io::is_design_container(bytes)
+            {
+                if let Some(first) = by_bytes.get(bytes_hash).and_then(|index| eval_jobs.get_mut(*index)) {
+                    if first.file.parent() == file.parent() && first.key.canonical.parent() == canonical.parent() && first.bytes == *bytes {
+                        first.check_copies = true;
+                        copies.push((first.key.clone(), job));
+                        continue;
+                    }
+                } else {
+                    by_bytes.insert(*bytes_hash, eval_jobs.len());
+                }
+            }
+            eval_jobs.push(job);
         }
     }
 
     // Phase 2C: evaluate unique changed/uncached sources in parallel (including nested left-out
     // sub-assemblies via `BranchReading` and `SharedReads`).
     let count = targets.len();
-    let mut evaluated: std::collections::HashMap<UpdateSourceKey, std::result::Result<(PathBuf, EvaluatedLink), String>> =
-        std::collections::HashMap::with_capacity(eval_jobs.len());
-    let cores = link_cores();
-    if eval_jobs.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
-        struct EvalJobOut {
-            result: Option<std::result::Result<EvaluatedLink, String>>,
-            #[cfg(test)]
-            evals: usize,
-            #[cfg(test)]
-            reuses: usize,
-            #[cfg(test)]
-            step_reads: usize,
-        }
-        let (parent_opening, parent_which, shared_read, parent_allow_failing, parent_only_if_unchanged) = READING.with(|r| {
-            let r = r.borrow();
-            (r.opening.clone(), r.which, r.read.clone(), r.allow_failing_features, r.only_if_unchanged)
+    let nested_only = !eval_jobs.is_empty()
+        && eval_jobs.iter().all(|job| {
+            let key = (job.key.canonical.clone(), job.file.extension().map(std::ffi::OsStr::to_os_string));
+            matches!(file_reads.get(&key), Some(Ok((_, _, _, NestedLinks::CheckBodies | NestedLinks::Omitted))))
         });
-        let workers = cores.min(eval_jobs.len());
-        let child_budget = (cores / workers.max(1)).max(1);
-        let progress = solidcraft_doc::progress::current();
-        let parent_tid = std::thread::current().id();
-        let allowed_hosts = solidcraft_io::vfs::current_allowed_hosts();
-        // Workers start unconfined: carry the caller's file scope so linked reads stay inside it.
-        let scope = solidcraft_io::vfs::current_scope();
-        let (pool_depth, _pool_guard) = shared_read.as_ref().map_or((0, None), |c| {
-            let (d, g) = c.enter_pool(parent_tid);
-            (d, Some(g))
-        });
-        let par_results = solidcraft_kernel::map_on_threads(&eval_jobs, workers, |job| -> EvalJobOut {
-            solidcraft_io::vfs::scoped(scope.clone(), || {
-                solidcraft_io::vfs::allowing_hosts(&allowed_hosts, || {
-                    solidcraft_doc::progress::watch_nested(progress.clone(), || {
-                        if solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled() {
-                            return EvalJobOut {
-                                result: None,
-                                #[cfg(test)]
-                                evals: 0,
-                                #[cfg(test)]
-                                reuses: 0,
-                                #[cfg(test)]
-                                step_reads: 0,
-                            };
-                        }
-                        // A window running this off its thread names the design being read again (#5329).
-                        solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
-                        let branch = BranchReading::enter(
-                            parent_opening.clone(),
-                            parent_which,
-                            child_budget,
-                            shared_read.clone(),
-                            parent_allow_failing,
-                            parent_only_if_unchanged,
-                            parent_tid,
-                            pool_depth,
-                        );
-                        let run = || eval_job_sequential(job, validation);
-                        #[cfg(test)]
-                        let (result, evals, reuses, step_reads) = measure_eval_counts(run);
-                        #[cfg(not(test))]
-                        let result = run();
-                        let _ = branch.finish();
-                        EvalJobOut {
-                            result: Some(result),
-                            #[cfg(test)]
-                            evals,
-                            #[cfg(test)]
-                            reuses,
-                            #[cfg(test)]
-                            step_reads,
-                        }
-                    })
-                })
-            })
-        });
-        for (job, outcome) in eval_jobs.into_iter().zip(par_results) {
-            let Some(out) = outcome else {
-                if !solidcraft_doc::progress::cancelled() {
-                    solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
-                    let res = eval_job_sequential(&job, validation);
-                    evaluated.insert(job.key, res.map(|eval| (job.file, eval)));
-                }
-                continue;
-            };
-            #[cfg(test)]
-            add_eval_counts(out.evals, out.reuses, out.step_reads);
-            if let Some(res) = out.result {
-                evaluated.insert(job.key, res.map(|eval| (job.file, eval)));
-            }
-        }
+    let mut evaluated = if nested_only {
+        evaluate_nested_jobs(eval_jobs, count, validation, &mut s.link_snapshot)
     } else {
-        for job in eval_jobs {
-            if solidcraft_doc::progress::cancelled() {
-                break;
-            }
-            // A window running this off its thread names the design being read again (#5329).
-            solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
-            let res = eval_job_sequential(&job, validation).map(|eval| (job.file, eval));
-            evaluated.insert(job.key, res);
+        s.link_snapshot = None;
+        evaluate_update_jobs(eval_jobs, count, validation)
+    };
+    let mut separate = Vec::new();
+    for (first, job) in copies {
+        if is_cancelled() {
+            break;
         }
+        if let Some(Ok((_, original))) = evaluated.get(&first)
+            && let Some(copy) = embedded_copy(&job, original)
+        {
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH embedded_copy");
+                    }
+                });
+            }
+            evaluated.insert(job.key, Ok((job.file, copy)));
+        } else {
+            separate.push(job);
+        }
+    }
+    if !separate.is_empty() {
+        evaluated.extend(evaluate_update_jobs(separate, count, validation));
     }
 
     // Phase 2D: what a link could not keep (too much of it, or components that contain each
@@ -6649,10 +7465,11 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
 
     // Phase 4: ONE refresh for all mutated links, then rebind faces and sync structured trees
     // onto a single shared `Document` without intermediate refreshes (#27256).
+    let mut checked_placement = None;
     if needs_first_refresh {
         #[cfg(test)]
         UPDATE_LINKS_REFRESHES.with(|n| n.set(n.get() + 1));
-        s.refresh();
+        checked_placement = s.refresh_checking_links(true);
     }
     drop(kept_imports);
 
@@ -6719,7 +7536,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             any_tree_needs_refresh.then(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect());
         #[cfg(test)]
         UPDATE_LINKS_REFRESHES.with(|n| n.set(n.get() + 1));
-        s.refresh();
+        checked_placement = s.refresh_checking_links(true);
         if let Some(failing) = failing_before_tree {
             let new_errors: Vec<_> =
                 s.model.results.iter().filter(|r| !failing.contains(&r.id)).filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
@@ -6801,7 +7618,13 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 warnings.push(if why.starts_with(&format!("{}: ", r.name)) { why.clone() } else { format!("{}: {why}", r.name) });
             }
         }
-        if !s.doc.assembly.joints.is_empty() || !s.doc.assembly.rigid_groups.is_empty() {
+        let clean = checked_placement.as_ref().is_some_and(|(doc, model)| {
+            std::sync::Arc::ptr_eq(doc, &s.doc) && std::sync::Arc::ptr_eq(model, &s.model.state()) && !solidcraft_doc::progress::cancelled()
+        });
+        if clean && std::env::var_os("SC_DELTA_TRACE").is_some() {
+            solidcraft_geom::note!("placement verified");
+        }
+        if !clean && (!s.doc.assembly.joints.is_empty() || !s.doc.assembly.rigid_groups.is_empty()) {
             let sol = solidcraft_doc::joints::solve_holding_with_analysis(
                 &s.doc,
                 &s.model.state(),
@@ -15714,6 +16537,72 @@ mod tests {
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_entries_require_both_folder_and_all_bytes() {
+        let files = LeafReads::default();
+        let sample = files.cell(Path::new("a"), b"first").unwrap();
+        let same = files.cell(Path::new("a"), b"first").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&sample, &same));
+        assert!(!std::sync::Arc::ptr_eq(&sample, &files.cell(Path::new("a"), b"First").unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&sample, &files.cell(Path::new("b"), b"first").unwrap()));
+        assert!(files.cell(Path::new("a"), &vec![42; 1024 * 1024 + 1]).is_none());
+        for n in 0..9 {
+            assert!(files.cell(Path::new("x"), &[n]).is_some());
+        }
+        assert!(files.cell(Path::new("y"), b"new").is_none());
+        assert!(std::sync::Arc::ptr_eq(&sample, &files.cell(Path::new("a"), b"first").unwrap()));
+    }
+
+    #[test]
+    fn nested_snapshot_abandons_a_racing_file_and_a_relative_path() {
+        let mut snapshot = LinkInputs::default();
+        let path = std::env::current_dir().unwrap().join("parent.sc");
+        let src = Source::File(path.clone());
+        snapshot.record(&src, b"first", true, &mut ["child.sc".to_owned()].into_iter());
+        assert!(snapshot.without_stored_links.contains(&path));
+        snapshot.record(&src, b"first", true, &mut std::iter::empty());
+        assert_eq!(snapshot.total, 5);
+        assert_eq!(snapshot.files.get(&path).unwrap().1, ["child.sc"]);
+        assert!(!snapshot.rejected);
+        snapshot.record(&src, b"First", true, &mut std::iter::empty());
+        assert!(snapshot.rejected);
+        let mut next = LinkInputs::default();
+        next.record(&Source::File("relative.sc".into()), b"plain", false, &mut std::iter::empty());
+        assert!(next.rejected);
+    }
+
+    #[test]
+    fn nested_snapshot_counts_expanded_attributes_even_when_compressed() {
+        let mut budget = ReplayBudget(8 << 20);
+        let mut attr = serde_json::Map::new();
+        attr.insert("detail".into(), Value::Array(vec![Value::String("A".repeat(48 << 10))]));
+        assert!(budget.fields(&attr, 64));
+        assert!(!(1..512).all(|_| budget.fields(&attr, 64)));
+        assert_eq!(budget.0, 0);
+        let mut exact = ReplayBudget(32);
+        assert!(exact.paths(&[vec![1]]));
+        assert!(!exact.paths(&[vec![1, 2]]));
+        assert!(!ReplayBudget(64).value(&Value::Null, 0));
+        assert!(serde_json::to_writer(ReplayBudget(4), &"AB").is_ok());
+        assert!(serde_json::to_writer(ReplayBudget(3), &"AB").is_err());
+    }
+
+    #[test]
+    fn nested_snapshot_stops_beyond_its_memory_or_path_budget() {
+        let dir = std::env::current_dir().unwrap();
+        let mut snapshot = LinkInputs::default();
+        for i in 0..1024 {
+            snapshot.record(&Source::File(dir.join(format!("item{i}.sc"))), b"1", false, &mut std::iter::empty());
+        }
+        assert_eq!(snapshot.files.len(), 1024);
+        assert!(!snapshot.rejected);
+        snapshot.record(&Source::File(dir.join("extra.sc")), b"2", false, &mut std::iter::empty());
+        assert!(snapshot.rejected);
+        let mut capped = LinkInputs { total: (32 << 20) - 1, ..Default::default() };
+        capped.record(&Source::File(dir.join("a.sc")), b"12", false, &mut std::iter::empty());
+        assert!(capped.rejected && capped.files.is_empty());
     }
 
     /// A nested importer link outside the open design's folder is neither read nor hashed until

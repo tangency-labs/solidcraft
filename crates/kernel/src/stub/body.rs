@@ -609,6 +609,16 @@ impl Body {
         refused("a body from its record")
     }
 
+    /// The stub does not implement the lazy rigid placement fast path.
+    pub fn assured_lazy_placement(&self, _matrix: &[[f64; 4]; 4]) -> bool {
+        false
+    }
+
+    /// The stub never holds a pending solid-core placement.
+    pub fn has_pending_lazy_record(&self) -> bool {
+        false
+    }
+
     /// The body's record.
     ///
     /// # Errors

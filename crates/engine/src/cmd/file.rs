@@ -4161,6 +4161,7 @@ impl Session {
             if read_provenance { session.located(path) } else { session.located_with(path, None) }
         };
         for warning in warnings {
+            super::component_link::remember_link_notice(path.unwrap_or("design"), &warning);
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
         (opened, repairs)

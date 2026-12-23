@@ -2609,35 +2609,104 @@ const MAX_LINK_PASSES: usize = 64;
 /// whatever the values were before and however the links are stored, so applying them again
 /// changes nothing (links that form a cycle stop after `MAX_LINK_PASSES`).
 fn apply_links(asm: &Assembly, vals: &mut Values) {
-    let limits: BTreeMap<(u64, usize), (f64, f64)> = asm
-        .links
-        .iter()
-        .filter_map(|l| {
-            let (lo, hi) = asm.joints.iter().find(|j| j.id == l.b)?.limits.get(l.ib).copied().flatten()?;
-            Some(((l.b, l.ib), (lo.min(hi), hi.max(lo))))
-        })
-        .collect();
-    // The linked values, to see whether a pass changed any (several links writing one value
-    // change it within a pass, but settle from one pass to the next).
-    let linked = |vals: &Values| -> Vec<Option<f64>> { asm.links.iter().map(|l| vals.get(&l.b).and_then(|q| q.get(l.ib)).copied()).collect() };
-    for _ in 0..MAX_LINK_PASSES {
-        let before = linked(vals);
-        for l in &asm.links {
-            let Some(src) = vals.get(&l.a).and_then(|q| q.get(l.ia)).copied() else { continue };
-            let mut next = l.follow(src);
-            // A hand-edited table (or source) that gives no number leaves b where it is.
-            if !next.is_finite() {
-                continue;
-            }
-            if let Some((lo, hi)) = limits.get(&(l.b, l.ib)) {
-                next = next.max(*lo).min(*hi);
-            }
-            if let Some(v) = vals.get_mut(&l.b).and_then(|q| q.get_mut(l.ib)) {
-                *v = next;
+    LinkPlan::new(asm).apply(vals);
+}
+
+/// The link order and the follower limits are fixed while a group is being solved.
+/// Never retain any of the values between evaluations: a trial can change any joint.
+struct LinkPlan<'a> {
+    links: &'a [MotionLink],
+    limits: Vec<Option<(f64, f64)>>,
+    separate: bool,
+    targets: HashMap<(u64, usize), usize>,
+    direct: Option<HashMap<(u64, usize), Vec<usize>>>,
+}
+
+impl<'a> LinkPlan<'a> {
+    fn new(asm: &'a Assembly) -> Self {
+        let links = asm.links.as_slice();
+        let targets: HashMap<_, _> = links.iter().enumerate().map(|(i, l)| ((l.b, l.ib), i)).collect();
+        let separate = links.iter().all(|l| !targets.contains_key(&(l.a, l.ia)));
+        let mut by_id = HashMap::new();
+        if links.len() > 4 {
+            by_id.reserve(asm.joints.len());
+            for j in &asm.joints {
+                // Preserve the first match even in a design with duplicate ids.
+                by_id.entry(j.id).or_insert(j);
             }
         }
-        if linked(vals) == before {
-            break;
+        let limits = links
+            .iter()
+            .map(|l| {
+                let j = if links.len() > 4 { by_id.get(&l.b).copied() } else { asm.joints.iter().find(|j| j.id == l.b) }?;
+                let (lo, hi) = j.limits.get(l.ib).copied().flatten()?;
+                Some((lo.min(hi), hi.max(lo)))
+            })
+            .collect();
+        Self { links, limits, separate, targets, direct: None }
+    }
+
+    /// Only index a fully resolved, single-pass graph with unique targets.
+    /// The tree and the document remain immutable throughout these trials.
+    fn for_tree(tree: &Tree, asm: &'a Assembly) -> Self {
+        let mut plan = Self::new(asm);
+        if plan.separate && plan.targets.len() == plan.links.len() {
+            let mut direct = HashMap::<_, Vec<_>>::new();
+            for (i, l) in plan.links.iter().enumerate() {
+                if tree.joints.get(&l.a).is_none_or(|j| l.ia >= j.kind.dofs().len())
+                    || tree.joints.get(&l.b).is_none_or(|j| l.ib >= j.kind.dofs().len())
+                {
+                    return plan;
+                }
+                direct.entry((l.a, l.ia)).or_default().push(i);
+            }
+            plan.direct = Some(direct);
+        }
+        plan
+    }
+
+    fn write(vals: &mut Values, l: &MotionLink, limit: Option<(f64, f64)>) {
+        let Some(src) = vals.get(&l.a).and_then(|q| q.get(l.ia)).copied() else { return };
+        let mut next = l.follow(src);
+        if !next.is_finite() {
+            return;
+        }
+        if let Some((lo, hi)) = limit {
+            next = next.max(lo).min(hi);
+        }
+        if let Some(v) = vals.get_mut(&l.b).and_then(|q| q.get_mut(l.ib)) {
+            *v = next;
+        }
+    }
+
+    /// A subset of the original pass in document order, only for independent links.
+    fn apply_subset(&self, vals: &mut Values, indices: &[usize]) {
+        for &i in indices {
+            if let Some((l, limit)) = self.links.get(i).zip(self.limits.get(i)) {
+                Self::write(vals, l, *limit);
+            }
+        }
+    }
+
+    fn apply(&self, vals: &mut Values) {
+        if self.links.is_empty() {
+            return;
+        }
+        let target = |vals: &Values, l: &MotionLink| vals.get(&l.b).and_then(|q| q.get(l.ib)).copied();
+        let mut before = Vec::new();
+        for _ in 0..MAX_LINK_PASSES {
+            if !self.separate {
+                before.clear();
+                before.extend(self.links.iter().map(|l| target(vals, l)));
+            }
+            for (l, limit) in self.links.iter().zip(&self.limits) {
+                Self::write(vals, l, *limit);
+            }
+            // If no source can be written, the next pass repeats the same ordered
+            // writes. Otherwise compare complete passes, including multiple writers.
+            if self.separate || self.links.iter().map(|l| target(vals, l)).eq(before.iter().copied()) {
+                break;
+            }
         }
     }
 }
@@ -2689,14 +2758,80 @@ struct JointFrames {
     inverse_b: Option<Mat>,
 }
 
+/// The order of all four terms matches mat_mul. Keep the four lanes
+/// independent and the left-to-right sum, including the homogeneous row.
+#[inline]
+fn frame_product(a: &Mat, b: &Mat) -> Mat {
+    {
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            if std::env::var_os("SC320_TRACE").is_some() {
+                solidcraft_geom::note!("ASSY_PATH matrix");
+            }
+        });
+    }
+    let mut product = [[0.0; 4]; 4];
+    for (k, col) in product.iter_mut().enumerate() {
+        for (i, value) in col.iter_mut().enumerate() {
+            *value = ((a[0][i] * b[k][0] + a[1][i] * b[k][1]) + a[2][i] * b[k][2]) + a[3][i] * b[k][3];
+        }
+    }
+    product
+}
+
 impl JointFrames {
     fn new(a: Mat, b: Mat) -> Self {
         Self { a, b, inverse_a: mat_inverse(&a), inverse_b: mat_inverse(&b) }
     }
 
     fn through(&self, joint: &Joint, values: &[f64], from_a: bool, t: &Mat) -> Option<Mat> {
-        let link = mat_mul(&link_of(joint, values), self.inverse_b.as_ref()?);
-        if from_a { Some(mat_mul(&mat_mul(t, &self.a), &link)) } else { Some(mat_mul(&mat_mul(t, &mat_inverse(&link)?), self.inverse_a.as_ref()?)) }
+        let flip = flip_of(joint);
+        if self.simple_turn(joint, &flip)
+            && let Some(world) = self.revolute(values, from_a, t)
+        {
+            return Some(world);
+        }
+        self.through_flipped(joint, values, from_a, t, &flip)
+    }
+
+    fn simple_turn(&self, joint: &Joint, flip: &Mat) -> bool {
+        joint.kind == JointKind::Revolute
+            && flip == &IDENTITY
+            && self
+                .inverse_b
+                .as_ref()
+                .is_some_and(|b| b.iter().flatten().all(|x| x.is_finite()) && b.iter().all(|column| column[3].is_sign_positive()))
+    }
+
+    /// A pure revolute has no tail. With an identity flip and a finite
+    /// affine inverse the last term of the first three rows adds +0.
+    /// Keep that addition even when the other terms cancel to -0.
+    fn revolving_link(&self, q: &[f64]) -> Option<Mat> {
+        let (s, c) = q.first().copied().unwrap_or(0.0).det_sin_cos();
+        if !s.is_finite() || !c.is_finite() {
+            return None;
+        }
+        Some(self.inverse_b?.map(|[x, y, z, w]| [(c * x + (-s) * y) + 0.0, (s * x + c * y) + 0.0, z + 0.0, w]))
+    }
+
+    fn revolute(&self, q: &[f64], from_a: bool, t: &Mat) -> Option<Mat> {
+        let link = self.revolving_link(q)?;
+        if from_a {
+            Some(frame_product(&frame_product(t, &self.a), &link))
+        } else {
+            Some(frame_product(&frame_product(t, &mat_inverse(&link)?), self.inverse_a.as_ref()?))
+        }
+    }
+
+    fn through_flipped(&self, joint: &Joint, values: &[f64], from_a: bool, t: &Mat, flip: &Mat) -> Option<Mat> {
+        let turned = frame_product(&motion(joint.kind, values), flip);
+        let motion_link = frame_product(&turned, &tail(joint, values));
+        let link = frame_product(&motion_link, self.inverse_b.as_ref()?);
+        if from_a {
+            Some(frame_product(&frame_product(t, &self.a), &link))
+        } else {
+            Some(frame_product(&frame_product(t, &mat_inverse(&link)?), self.inverse_a.as_ref()?))
+        }
     }
 }
 
@@ -2839,6 +2974,166 @@ impl Placements<'_, '_, '_> {
     }
 }
 
+/// Resolve a group's paths once. Every step uses the original joint and
+/// frames, in the same order as Placements::world. A trial may reuse a
+/// world transform only if both its parent and every input bit are unchanged.
+struct ResidualLayout<'a> {
+    steps: Vec<ResidualStep<'a>>,
+    worlds: Vec<(Mat, bool)>,
+    gaps: Vec<(usize, usize, [Vec3; 3])>,
+    watch: Option<(Option<usize>, usize, f64)>,
+    invalidate: bool,
+}
+
+struct ResidualStep<'a> {
+    from: usize,
+    into: usize,
+    joint: &'a Joint,
+    frames: &'a JointFrames,
+    flip: Mat,
+    simple_turn: bool,
+    parent_anchor: Mat,
+    forward: bool,
+    previous: [u64; 5],
+    previous_len: usize,
+}
+
+impl<'a> ResidualLayout<'a> {
+    fn new(tree: &'a Tree, closing: &[u64], scale: f64) -> Option<Self> {
+        Self::observing(tree, closing, scale, None)
+    }
+
+    fn observing(tree: &'a Tree, closing: &[u64], scale: f64, watch: Option<Watched>) -> Option<Self> {
+        let mut layout = Self { steps: Vec::new(), worlds: Vec::new(), gaps: Vec::new(), watch: None, invalidate: true };
+        let mut placed = HashMap::new();
+        for &id in closing {
+            let joint = tree.joints.get(&id)?;
+            let actual = layout.path(tree, &mut placed, joint.b.occurrence)?;
+            let from = layout.path(tree, &mut placed, joint.a.occurrence)?;
+            let want = layout.step(tree, id, true, from)?;
+            let b = &tree.frames.get(&id)?.b;
+            let points = [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale].map(|p| apply_point(b, p));
+            layout.gaps.push((actual, want, points));
+        }
+        if let Some(watched) = watch {
+            let (against, target) = match watched {
+                Watched::Occurrence(b) => (None, b),
+                Watched::Pair(a, b) => (Some(layout.path(tree, &mut placed, a)?), b),
+            };
+            let target = layout.path(tree, &mut placed, target)?;
+            layout.watch = Some((against, target, scale));
+        }
+        Some(layout)
+    }
+
+    fn path(&mut self, tree: &'a Tree, placed: &mut HashMap<u64, usize>, mut occ: u64) -> Option<usize> {
+        let mut path = Vec::new();
+        let mut index = loop {
+            if let Some(&known) = placed.get(&occ) {
+                break known;
+            }
+            if let Some(root) = tree.fixed.get(&occ) {
+                let index = self.worlds.len();
+                self.worlds.push((*root, false));
+                placed.insert(occ, index);
+                break index;
+            }
+            if path.len() >= tree.order.len() {
+                return None;
+            }
+            let &(from, joint, forward) = tree.parent.get(&occ)?;
+            path.push((occ, joint, forward));
+            occ = from;
+        };
+        while let Some((child, id, forward)) = path.pop() {
+            index = self.step(tree, id, forward, index)?;
+            placed.insert(child, index);
+        }
+        Some(index)
+    }
+
+    fn step(&mut self, tree: &'a Tree, id: u64, forward: bool, from: usize) -> Option<usize> {
+        let joint = *tree.joints.get(&id)?;
+        if joint.id != id {
+            return None;
+        }
+        let frames = tree.frames.get(&id)?;
+        let into = self.worlds.len();
+        self.worlds.push((IDENTITY, true));
+        let flip = flip_of(joint);
+        let simple_turn = frames.simple_turn(joint, &flip);
+        self.steps.push(ResidualStep {
+            from,
+            into,
+            joint,
+            frames,
+            flip,
+            simple_turn,
+            parent_anchor: IDENTITY,
+            forward,
+            previous: [0; 5],
+            previous_len: usize::MAX,
+        });
+        Some(into)
+    }
+
+    fn evaluate(&mut self, values: &Values, out: &mut Vec<f64>) -> Option<()> {
+        // A failed traversal must not leave any descendant marked current.
+        let force = std::mem::replace(&mut self.invalidate, true);
+        for step in &mut self.steps {
+            let (prior, rest) = self.worlds.split_at_mut_checked(step.into)?;
+            let (from, parent_changed) = prior.get(step.from)?;
+            let (world, changed) = rest.first_mut()?;
+            let q = values.get(&step.joint.id).map(Vec::as_slice).unwrap_or_default();
+            *changed = force
+                || *parent_changed
+                || step.previous_len != q.len()
+                || q.len() > step.previous.len()
+                || step.previous.iter().zip(q).any(|(&a, b)| a != b.to_bits());
+            if *changed {
+                if step.simple_turn && step.forward && (force || *parent_changed) {
+                    step.parent_anchor = frame_product(from, &step.frames.a);
+                }
+                *world = if step.simple_turn
+                    && let Some(link) = step.frames.revolving_link(q)
+                {
+                    if step.forward {
+                        frame_product(&step.parent_anchor, &link)
+                    } else {
+                        frame_product(&frame_product(from, &mat_inverse(&link)?), step.frames.inverse_a.as_ref()?)
+                    }
+                } else {
+                    step.frames.through_flipped(step.joint, q, step.forward, from, &step.flip)?
+                };
+                step.previous_len = q.len();
+                for (a, b) in step.previous.iter_mut().zip(q) {
+                    *a = b.to_bits();
+                }
+            }
+        }
+        for (actual, want, points) in &self.gaps {
+            let a = &self.worlds.get(*actual)?.0;
+            let w = &self.worlds.get(*want)?.0;
+            for &p in points {
+                let d = apply_point(w, p) - apply_point(a, p);
+                out.extend([d.x, d.y, d.z]);
+            }
+        }
+        if let Some((against, target, scale)) = self.watch {
+            let mut t = self.worlds.get(target)?.0;
+            if let Some(base) = against {
+                t = mat_mul(&crate::mat_inverse(&self.worlds.get(base)?.0)?, &t);
+            }
+            for p in [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale] {
+                let q = apply_point(&t, p);
+                out.extend([q.x, q.y, q.z]);
+            }
+        }
+        self.invalidate = false;
+        Some(())
+    }
+}
+
 /// Values the loop solver moves at most in one group of loops, and loop-closing joints it takes
 /// on at most: larger ones are only checked (a group with more values moves only those of its
 /// loops that need to move, `moving_loops_values`).
@@ -2908,6 +3203,15 @@ impl LoopWork {
         !self.cancelled.get() && self.spent.get() <= self.limit.get()
     }
 
+    /// An unsuccessful batch can be replayed only when none of its
+    /// charges can poll the watcher or run out of work. Both events are
+    /// sticky, and a failed dense probe may precede them.
+    fn can_batch(&self, calls: usize) -> bool {
+        let start = self.spent.get();
+        let end = start.saturating_add(calls);
+        !self.cancelled.get() && end <= self.limit.get() && start / CANCEL_CHECK_EVERY == end / CANCEL_CHECK_EVERY
+    }
+
     /// Raise the budget for a path of `steps` follow steps: one `MAX_LOOP_WORK` for the solve and
     /// one more for each `TRAVEL_STEPS_PER_WORK` of them, never past `MAX_LOOP_WORK_TRAVEL`.
     fn allow_travel(&self, steps: f64) {
@@ -2929,12 +3233,23 @@ pub type Held = BTreeMap<(u64, usize), f64>;
 /// that no link sets (the ones a solve can move).
 fn link_chains(asm: &Assembly, tree: &Tree, around: &BTreeSet<u64>, linked: &BTreeSet<(u64, usize)>) -> (BTreeSet<(u64, usize)>, Vec<(u64, usize)>) {
     let (mut feeds, mut starts) = (BTreeSet::new(), Vec::new());
-    let mut frontier: BTreeSet<(u64, usize)> =
+    if asm.links.is_empty() {
+        return (feeds, starts);
+    }
+    let mut seen: BTreeSet<_> =
         around.iter().filter_map(|id| tree.joints.get(id)).flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
-    let mut seen = frontier.clone();
+    // Only link targets can lead to another source. Keep all coordinates
+    // in seen, but search just the sorted linked subset of this frontier.
+    let mut frontier: Vec<_> = seen.iter().copied().filter(|v| linked.contains(v)).collect();
     for _ in 0..MAX_LINK_PASSES {
-        let next: BTreeSet<(u64, usize)> =
-            asm.links.iter().filter(|l| frontier.contains(&(l.b, l.ib))).map(|l| (l.a, l.ia)).filter(|v| !seen.contains(v)).collect();
+        if frontier.is_empty() {
+            break;
+        }
+        let target = |l: &&MotionLink| {
+            let v = (l.b, l.ib);
+            if frontier.len() <= 8 { frontier.contains(&v) } else { frontier.binary_search(&v).is_ok() }
+        };
+        let next: BTreeSet<_> = asm.links.iter().filter(target).map(|l| (l.a, l.ia)).filter(|v| !seen.contains(v)).collect();
         if next.is_empty() {
             break;
         }
@@ -2944,8 +3259,9 @@ fn link_chains(asm: &Assembly, tree: &Tree, around: &BTreeSet<u64>, linked: &BTr
                 starts.push((id, i));
             }
         }
-        seen.extend(next.iter().copied());
-        frontier = next;
+        frontier.clear();
+        frontier.extend(next.iter().copied().filter(|v| linked.contains(v)));
+        seen.extend(next);
     }
     (feeds, starts)
 }
@@ -3007,6 +3323,52 @@ fn held_moves(asm: &Assembly, held: &Held, touches: &BTreeSet<(u64, usize)>, val
     moves
 }
 
+// Equivalent to the first gap test in close_group_by, for joints whose
+// stored values are used verbatim. Keep all clamping, ball conversions,
+// oversized groups and non-finite cases on the full path. Return the
+// group's scale only when it closes without any change.
+#[allow(clippy::too_many_arguments)]
+fn closed_at_rest(
+    tree: &Tree,
+    group: &[u64],
+    around: &BTreeSet<u64>,
+    asm: &Assembly,
+    held: &Held,
+    linked: &BTreeSet<(u64, usize)>,
+    vals: &Values,
+    at_rest: &std::cell::OnceCell<(Values, bool)>,
+) -> Option<f64> {
+    let vars = unknowns(tree, around, asm, linked, held);
+    if vars.len() > MAX_LOOP_VALUES {
+        return None;
+    }
+    for ((id, i), (lo, hi)) in vars.iter().zip(limit_bounds(tree, &vars)) {
+        let (Some(j), Some(v)) = (tree.joints.get(id), vals.get(id).and_then(|v| v.get(*i))) else { return None };
+        if j.kind == JointKind::Ball || !v.is_finite() || v.max(lo).min(hi).to_bits() != v.to_bits() {
+            return None;
+        }
+    }
+    let (initial, shared) = at_rest.get_or_init(|| {
+        let mut current = vals.clone();
+        LinkPlan::new(asm).apply(&mut current);
+        // Link writes never insert or resize a coordinate. If no input
+        // bit changed, both scale and gaps can read one placement cache.
+        // A hand-edited fixed occurrence with a parent is ambiguous:
+        // Tree::world walks to the root, Placements stops at the fixed end.
+        let shared = tree.order.len() >= tree.parent.len()
+            && tree.fixed.keys().all(|o| !tree.parent.contains_key(o))
+            && current.values().flatten().zip(vals.values().flatten()).all(|(a, b)| a.to_bits() == b.to_bits());
+        (current, shared)
+    });
+    let mut workspace = PlacementWorkspace::new(tree);
+    let mut placed = workspace.at(initial);
+    let scale =
+        if *shared { scale_by(tree, around, |occ| placed.world(occ).or_else(|| tree.world(occ, vals))) } else { loop_scale(tree, around, vals) };
+    let mut gaps = Vec::with_capacity(group.len() * 9);
+    placed.closure_gaps(group, scale, &mut gaps)?;
+    (gaps.iter().all(|v| v.is_finite()) && largest(&gaps) <= (1e-10 * scale).min(1e-7)).then_some(scale)
+}
+
 /// Close the loops, each group of loops that share joints on its own: see `close_group`.
 /// Returns the moved joints' new stored values (and updates `vals`), and the closing joints of
 /// the groups whose held values moved but which can't stay closed on the way (nothing in those
@@ -3014,17 +3376,51 @@ fn held_moves(asm: &Assembly, held: &Held, touches: &BTreeSet<(u64, usize)>, val
 /// The third value is whether a group got stuck because the solve ran out of work
 /// (`LoopWork`), not because its loops came apart.
 fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>, bool) {
+    close_loops_at(tree, closing, asm, held, vals, &mut NearbyPose::new())
+}
+
+fn close_loops_at(
+    tree: &Tree,
+    closing: &[u64],
+    asm: &Assembly,
+    held: &Held,
+    vals: &mut Values,
+    pose: &mut NearbyPose,
+) -> (Values, BTreeSet<u64>, bool) {
     let (mut changed, mut stuck) = (BTreeMap::new(), BTreeSet::new());
     if closing.len() > MAX_CLOSING {
         return (Values::new(), stuck, false);
     }
-    let linked = set_values(asm);
-    let groups = loop_groups(tree, closing, asm, &linked);
+    let LoopGraph { linked, groups, skipped } = pose.graph.get_or_init(|| LoopGraph::new(tree, closing, asm));
     let work = LoopWork::new();
     let mut ran_out = false;
-    for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
+    let mut at_rest = std::cell::OnceCell::new();
+    for (g, (group, around, touches)) in groups.iter().enumerate() {
         let moves = held_moves(asm, held, touches, vals);
-        match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals) {
+        // Every untouched group used to clone the entire assembly's values,
+        // build the same link plan and apply it for the same initial gap test.
+        // Invalidate the shared initial pose before any solve that may write.
+        if moves.is_empty()
+            && groups.len() + skipped.len() > 1
+            && work.can_batch(1)
+            && let Some(measured) = closed_at_rest(tree, group, around, asm, held, linked, vals, &at_rest)
+        {
+            pose.scales.push((g, measured));
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH rest");
+                    }
+                });
+            }
+            let _ = work.spend();
+            continue;
+        }
+        at_rest.take();
+        // Only scales taken after the very last possible write survive.
+        pose.scales.clear();
+        match close_group(tree, group, around, &moves, asm, held, linked, &work, vals) {
             Some(m) => changed.extend(m),
             None if !moves.is_empty() => {
                 ran_out |= work.ran_out.get();
@@ -3234,13 +3630,20 @@ fn limit_bounds(tree: &Tree, vars: &[(u64, usize)]) -> Vec<(f64, f64)> {
 /// The loops' size: the diagonal of the box around their joints' A frames, 1 mm to 1 km. Points
 /// that far apart weigh turns like moves.
 fn loop_scale(tree: &Tree, around: &BTreeSet<u64>, vals: &Values) -> f64 {
-    let joints: Aabb3 = around
-        .iter()
-        .filter_map(|id| {
-            let (j, frames) = (tree.joints.get(id)?, tree.frames.get(id)?);
-            Some(apply_point(&mat_mul(&tree.world(j.a.occurrence, vals)?, &frames.a), Vec3::ZERO))
-        })
-        .collect();
+    scale_by(tree, around, |occ| tree.world(occ, vals))
+}
+
+fn scale_by(tree: &Tree, around: &BTreeSet<u64>, mut world: impl FnMut(u64) -> Option<Mat>) -> f64 {
+    scale_from(around, |id| scale_point(tree, id, &mut world))
+}
+
+fn scale_point(tree: &Tree, id: &u64, mut world: impl FnMut(u64) -> Option<Mat>) -> Option<Vec3> {
+    let (j, frames) = (tree.joints.get(id)?, tree.frames.get(id)?);
+    Some(apply_point(&mat_mul(&world(j.a.occurrence)?, &frames.a), Vec3::ZERO))
+}
+
+fn scale_from(around: &BTreeSet<u64>, point: impl FnMut(&u64) -> Option<Vec3>) -> f64 {
+    let joints: Aabb3 = around.iter().filter_map(point).collect();
     if joints.is_empty() { 1.0 } else { joints.diagonal().clamp(1.0, 1e6) }
 }
 
@@ -3269,7 +3672,18 @@ fn loose_gap(scale: f64) -> f64 {
 /// parallel, leave a gap no value of a planar loop takes out (the second one that grows as the
 /// loop turns); the loop still moves, as closed as it comes. `None` when they can't close.
 fn close_within(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, loose: f64) -> Option<f64> {
-    if least_squares(f, x, bounds, tol) {
+    close_by_columns(f, x, bounds, tol, loose, None)
+}
+
+fn close_by_columns(
+    f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>,
+    x: &mut Vec<f64>,
+    bounds: &[(f64, f64)],
+    tol: f64,
+    loose: f64,
+    columns: Option<&ColumnPlan>,
+) -> Option<f64> {
+    if least_squares_by_columns(f, x, bounds, tol, columns) {
         return Some(tol);
     }
     let left = largest(&f(x)?);
@@ -3289,15 +3703,25 @@ const NUDGE: f64 = 1e-3;
 /// its limits (so the nudge points in no special direction), then each group of loops closed
 /// again. A group that can't close again, or only further away than a few nudges (on another
 /// branch), keeps its values. It has a work budget of its own.
-fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<(u64, usize)>, vals: &Values) -> Values {
+fn nearby_pose(
+    tree: &Tree,
+    groups: &[Group],
+    asm: &Assembly,
+    linked: &BTreeSet<(u64, usize)>,
+    vals: &Values,
+    scales: &[(usize, f64)],
+    plan: &LinkPlan,
+) -> Values {
     let mut near = vals.clone();
-    let mut spent = 0usize;
-    for (closing, around, _) in groups {
+    let spent = std::cell::Cell::new(0usize);
+    let budget = ColumnBudget::Nearby(&spent);
+    let mut all_followed = false;
+    for (g, (closing, around, _)) in groups.iter().enumerate() {
         let vars = unknowns(tree, around, asm, linked, &Held::new());
         if vars.is_empty() || vars.len() > MAX_LOOP_VALUES {
             continue;
         }
-        let scale = loop_scale(tree, around, vals);
+        let scale = measured_scale(scales, g).unwrap_or_else(|| loop_scale(tree, around, vals));
         let step: Vec<f64> =
             vars.iter().map(|(id, i)| NUDGE * if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { 1.0 } else { scale }).collect();
         let bounds = limit_bounds(tree, &vars);
@@ -3313,10 +3737,20 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
             })
             .collect();
         let mut workspace = PlacementWorkspace::new(tree);
-        let mut work = near.clone();
+        let columns = ColumnPlan::build(tree, closing, plan, &vars, budget);
+        // A single loop has no disjoint residual blocks, but it can
+        // still reuse its placement paths with the ordinary dense probes.
+        let prepare = columns.is_some() || (closing.len() == 1 && plan.direct.is_some());
+        let mut layout = if prepare { ResidualLayout::new(tree, closing, scale) } else { None };
+        let (mut work, subset) = if let Some(paths) = layout.as_ref().filter(|_| columns.is_some()) {
+            let joints = paths.steps.iter().map(|step| step.joint.id).collect();
+            let (values, links) = probe_values(tree, plan, &near, &joints);
+            (values, Some(links))
+        } else {
+            (near.clone(), None)
+        };
         let mut gaps = |x: &[f64]| -> Option<Vec<f64>> {
-            spent += 1;
-            if spent > MAX_LOOP_WORK {
+            if !budget.spend() {
                 return None;
             }
             for ((id, i), v) in vars.iter().zip(x) {
@@ -3324,19 +3758,107 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
                     *slot = *v;
                 }
             }
-            apply_links(asm, &mut work);
+            if let Some(indices) = &subset {
+                plan.apply_subset(&mut work, indices);
+            } else {
+                plan.apply(&mut work);
+            }
             let mut out = Vec::with_capacity(closing.len() * 9);
-            closure_gaps(&mut workspace, closing, &work, scale, &mut out)?;
+            if let Some(paths) = &mut layout {
+                paths.evaluate(&work, &mut out)?;
+            } else {
+                closure_gaps(&mut workspace, closing, &work, scale, &mut out)?;
+            }
             out.iter().all(|v| v.is_finite()).then_some(out)
         };
-        if close_within(&mut gaps, &mut x, &bounds, (1e-10 * scale).min(1e-7), loose_gap(scale)).is_some()
-            && x.iter().zip(&x0).zip(&step).all(|((a, b), d)| (a - b).abs() <= 4.0 * d)
-            && gaps(&x).is_some()
-        {
-            near = work;
+        let tol = (1e-10 * scale).min(1e-7);
+        let closed = match &columns {
+            Some(layout) => close_by_columns(&mut gaps, &mut x, &bounds, tol, loose_gap(scale), Some(layout)),
+            None => close_within(&mut gaps, &mut x, &bounds, tol, loose_gap(scale)),
+        };
+        if closed.is_some() && x.iter().zip(&x0).zip(&step).all(|((a, b), d)| (a - b).abs() <= 4.0 * d) && gaps(&x).is_some() {
+            if subset.is_some() {
+                // Commit only a successful nearby pose to the complete map.
+                for (&(id, i), &v) in vars.iter().zip(&x) {
+                    if let Some(slot) = near.get_mut(&id).and_then(|q| q.get_mut(i)) {
+                        *slot = v;
+                    }
+                }
+                // Once the full direct pass has run, only a changed
+                // source can alter its unique target. Restore the original
+                // write order and include followers outside this group.
+                if all_followed
+                    && let Some(direct) = &plan.direct
+                    && !vars.iter().any(|v| plan.targets.contains_key(v))
+                {
+                    let mut updates: Vec<usize> = vars.iter().filter_map(|v| direct.get(v)).flatten().copied().collect();
+                    updates.sort_unstable();
+                    plan.apply_subset(&mut near, &updates);
+                } else {
+                    plan.apply(&mut near);
+                    all_followed = true;
+                }
+            } else {
+                near = work;
+                all_followed = false;
+            }
         }
     }
     near
+}
+
+/// One immutable solve may ask about both individual occurrences and pairs.
+/// Both use the ordered groups, scales measured after the last change,
+/// and one nearby pose. Each keeps its own watches, rank data and work cap.
+#[derive(Default)]
+struct NearbyPose {
+    graph: std::cell::OnceCell<LoopGraph>,
+    scales: Vec<(usize, f64)>,
+    near: std::cell::OnceCell<Option<Values>>,
+}
+
+impl NearbyPose {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn measured_scale(scales: &[(usize, f64)], g: usize) -> Option<f64> {
+    let i = scales.binary_search_by_key(&g, |e| e.0).ok()?;
+    Some(scales.get(i)?.1)
+}
+
+/// Group membership depends on the fixed parent edges and link graph,
+/// never on the values changed by closure or any pattern placements.
+struct LoopGraph {
+    linked: BTreeSet<(u64, usize)>,
+    groups: Vec<Group>,
+    skipped: Vec<Group>,
+}
+
+impl LoopGraph {
+    fn new(tree: &Tree, closing: &[u64], asm: &Assembly) -> Self {
+        let linked = set_values(asm);
+        let (groups, skipped) = loop_groups(tree, closing, asm, &linked).into_iter().partition(|(c, _, _)| c.len() <= MAX_LOOPS);
+        Self { linked, groups, skipped }
+    }
+}
+
+fn dof_pose<'a>(
+    slot: &'a NearbyPose,
+    plan: &LinkPlan,
+    tree: &Tree,
+    groups: &[Group],
+    asm: &Assembly,
+    linked: &BTreeSet<(u64, usize)>,
+    vals: &Values,
+) -> Option<&'a Values> {
+    slot.near
+        .get_or_init(|| {
+            let near = nearby_pose(tree, groups, asm, linked, vals, &slot.scales, plan);
+            (near != *vals).then_some(near)
+        })
+        .as_ref()
 }
 
 /// The degrees of freedom of the occurrences loops constrain: how many independent ways each can
@@ -3348,16 +3870,19 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
 /// pose alone counts 0. The tree's count stands where a loop group is over the solver's caps or
 /// the work runs out.
 fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>) -> BTreeSet<u64> {
+    loop_dof_at(tree, closing, asm, vals, dof, &NearbyPose::new())
+}
+
+fn loop_dof_at(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>, pose: &NearbyPose) -> BTreeSet<u64> {
     let mut recomputed = BTreeSet::new();
     if closing.len() > MAX_CLOSING {
         return recomputed;
     }
-    let linked = set_values(asm);
-    let all_groups = loop_groups(tree, closing, asm, &linked);
+    let LoopGraph { linked, groups, skipped } = pose.graph.get_or_init(|| LoopGraph::new(tree, closing, asm));
     // The joints loops depend on: those around them, those whose values they read, and those a
     // motion link carries any of these values into. Built from all groups (including oversized
     // ones) so occurrences in large merged groups still enter the local fallback below.
-    let mut relevant: BTreeSet<u64> = all_groups.iter().flat_map(|(_, a, t)| a.iter().copied().chain(t.iter().map(|(j, _)| *j))).collect();
+    let mut relevant: BTreeSet<u64> = groups.iter().chain(skipped).flat_map(|(_, a, t)| a.iter().copied().chain(t.iter().map(|(j, _)| *j))).collect();
     for _ in 0..MAX_LINK_PASSES {
         let more: Vec<u64> = asm.links.iter().filter(|l| relevant.contains(&l.a) && !relevant.contains(&l.b)).map(|l| l.b).collect();
         if more.is_empty() {
@@ -3365,7 +3890,6 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
         relevant.extend(more);
     }
-    let groups: Vec<Group> = all_groups.into_iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS).collect();
     // The occurrences a loop may hold or move: placed by such a joint, or below one that is
     // (worked out down the tree, parents first). The others keep the tree's count.
     let mut candidates: BTreeSet<u64> = BTreeSet::new();
@@ -3391,7 +3915,10 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     let mut single_loops_cache: Option<Vec<SingleLoop>> = None;
     let (mut spent, mut counted) = (0usize, 0usize);
     // A pose nearby, when one differs.
-    let near = (!candidates.is_empty()).then(|| nearby_pose(tree, &groups, asm, &linked, vals)).filter(|n| n != vals);
+    let plan = LinkPlan::for_tree(tree, asm);
+    let mut cache = GapReuse::default();
+    let mut index = ReachIndex::new(groups);
+    let near = if candidates.is_empty() { None } else { dof_pose(pose, &plan, tree, groups, asm, linked, vals) };
     for occ in tree.order.iter().filter(|o| candidates.contains(o)) {
         if spent > MAX_LOOP_WORK {
             break;
@@ -3402,24 +3929,24 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         // joints can move or constrain it, avoiding oversized ancestor loop groups.
         if !has_children.contains(occ)
             && let Some(&(from, parent_joint, _)) = tree.parent.get(occ)
-            && let Some(leaf_reach) = fixed_leaf_reach(tree, (*occ, from, parent_joint), incident, dof, &linked, &linked_joints)
+            && let Some(leaf_reach) = fixed_leaf_reach(tree, (*occ, from, parent_joint), incident, dof, linked, &linked_joints)
         {
             let scale = loop_scale(tree, &leaf_reach.around, vals);
-            if let Some(free) = free_motion(tree, asm, vals, near.as_ref(), &mut spent, &leaf_reach, scale, Watched::Occurrence(*occ)) {
+            if let Some(free) = free_motion(tree, &plan, &mut cache, vals, near, &mut spent, &leaf_reach, scale, Watched::Occurrence(*occ)) {
                 dof.insert(*occ, free.min(6));
                 recomputed.insert(*occ);
                 continue;
             }
         }
         let path: Vec<u64> = tree.path(*occ).1.iter().map(|(k, _)| *k).collect();
-        let full = loop_reach(tree, asm, &groups, &linked, &path);
+        let full = loop_reach(tree, asm, groups, linked, &path, &mut index);
         if let Some(reach) = full.as_ref().filter(|r| !r.closers.is_empty() && r.values.len() <= MAX_LOOP_VALUES) {
             counted += 1;
             if counted > MAX_DOF_OCCURRENCES || spent > MAX_LOOP_WORK {
                 break;
             }
-            let scale = loop_scale(tree, &reach.around, vals);
-            if let Some(free) = free_motion(tree, asm, vals, near.as_ref(), &mut spent, reach, scale, Watched::Occurrence(*occ)) {
+            let scale = cache.scale(tree, &reach.around, vals, pose, &index);
+            if let Some(free) = free_motion(tree, &plan, &mut cache, vals, near, &mut spent, reach, scale, Watched::Occurrence(*occ)) {
                 dof.insert(*occ, free.min(6));
                 recomputed.insert(*occ);
             }
@@ -3441,15 +3968,15 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
             closing
                 .iter()
                 .filter_map(|&cid| {
-                    let (around, _) = one_loop(tree, cid, asm, &linked)?;
-                    let vars = unknowns(tree, &around, asm, &linked, &Held::new());
+                    let (around, _) = one_loop(tree, cid, asm, linked)?;
+                    let vars = unknowns(tree, &around, asm, linked, &Held::new());
                     Some((cid, around, vars))
                 })
                 .collect()
         });
-        if let Some(local) = local_loop_reach(tree, asm, &linked, *occ, &path, single_loops, &has_children) {
+        if let Some(local) = local_loop_reach(tree, asm, linked, *occ, &path, single_loops, &has_children) {
             let scale = loop_scale(tree, &local.around, vals);
-            if let Some(free) = free_motion(tree, asm, vals, near.as_ref(), &mut spent, &local, scale, Watched::Occurrence(*occ)) {
+            if let Some(free) = free_motion(tree, &plan, &mut cache, vals, near, &mut spent, &local, scale, Watched::Occurrence(*occ)) {
                 let bound = free.min(6);
                 if dof.get(occ).is_none_or(|&d| bound <= d) {
                     dof.insert(*occ, bound);
@@ -3459,10 +3986,10 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
         if let Some(&(from, parent_joint, _)) = tree.parent.get(occ)
             && let Some(&parent_dof) = dof.get(&from)
-            && let Some(pair_reach) = parallel_pair_reach(tree, asm, from, *occ, parent_joint, incident, &linked)
+            && let Some(pair_reach) = parallel_pair_reach(tree, asm, from, *occ, parent_joint, incident, linked)
         {
             let scale = loop_scale(tree, &pair_reach.around, vals);
-            if let Some(rel) = free_motion(tree, asm, vals, near.as_ref(), &mut spent, &pair_reach, scale, Watched::Pair(from, *occ)) {
+            if let Some(rel) = free_motion(tree, &plan, &mut cache, vals, near, &mut spent, &pair_reach, scale, Watched::Pair(from, *occ)) {
                 let bound = parent_dof.saturating_add(rel).min(6);
                 dof.entry(*occ).and_modify(|d| *d = (*d).min(bound)).or_insert(bound);
             }
@@ -3641,9 +4168,63 @@ enum Watched {
     Pair(u64, u64),
 }
 
+/// The groups are immutable for a single analysis. Look up matching
+/// groups in the same order as scanning them and compute each group's
+/// unknowns only once, when the first watched path reaches it.
+struct ReachIndex {
+    by_joint: HashMap<u64, GroupRefs>,
+    by_value: HashMap<(u64, usize), GroupRefs>,
+    unknowns: Vec<Option<Vec<(u64, usize)>>>,
+    self_contained: Vec<bool>,
+}
+
+/// Most joints and values lead to a single group. Keep the first index
+/// inline, allocating only when the group list is genuinely shared.
+struct GroupRefs {
+    first: usize,
+    rest: Vec<usize>,
+}
+
+impl GroupRefs {
+    fn add<K>(entry: std::collections::hash_map::Entry<'_, K, Self>, index: usize) {
+        entry.and_modify(|refs| refs.rest.push(index)).or_insert(Self { first: index, rest: Vec::new() });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &usize> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+}
+
+impl ReachIndex {
+    fn new(groups: &[Group]) -> Self {
+        let mut index = Self {
+            by_joint: HashMap::with_capacity(groups.iter().map(|g| g.1.len().min(MAX_LOOP_VALUES)).sum()),
+            by_value: HashMap::with_capacity(groups.iter().map(|g| g.2.len().min(MAX_LOOP_VALUES)).sum()),
+            unknowns: vec![None; groups.len()],
+            self_contained: vec![false; groups.len()],
+        };
+        for (i, (_, around, touches)) in groups.iter().enumerate() {
+            for &k in around {
+                GroupRefs::add(index.by_joint.entry(k), i);
+            }
+            for &v in touches {
+                GroupRefs::add(index.by_value.entry(v), i);
+            }
+        }
+        index
+    }
+}
+
 /// What moves the joints on `path`: their values and the unknowns of the loops on it. `None` when
 /// the path alone has more values than a count takes on.
-fn loop_reach(tree: &Tree, asm: &Assembly, groups: &[Group], linked: &BTreeSet<(u64, usize)>, path: &[u64]) -> Option<LoopReach> {
+fn loop_reach(
+    tree: &Tree,
+    asm: &Assembly,
+    groups: &[Group],
+    linked: &BTreeSet<(u64, usize)>,
+    path: &[u64],
+    index: &mut ReachIndex,
+) -> Option<LoopReach> {
     let (mut values, mut have): (Vec<(u64, usize)>, BTreeSet<(u64, usize)>) = (Vec::new(), BTreeSet::new());
     let mut add = |values: &mut Vec<(u64, usize)>, v: (u64, usize)| {
         if have.insert(v) {
@@ -3669,26 +4250,49 @@ fn loop_reach(tree: &Tree, asm: &Assembly, groups: &[Group], linked: &BTreeSet<(
     // The loops on the path, and every loop whose values those reach (a linked source may be
     // held by a loop of its own), each once.
     let (mut closers, mut around) = (Vec::new(), BTreeSet::new());
-    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    let mut taken = BTreeSet::new();
+    let mut more: BTreeSet<usize> = path.iter().filter_map(|k| index.by_joint.get(k)).flat_map(GroupRefs::iter).copied().collect();
+    let mut first = 0;
     loop {
-        let more: Vec<usize> = groups
-            .iter()
-            .enumerate()
-            .filter(|(g, _)| !taken.contains(g))
-            .filter(|(_, (_, a, t))| path.iter().any(|k| a.contains(k)) || t.iter().any(|v| values.contains(v)))
-            .map(|(g, _)| g)
-            .collect();
+        // Complete each breadth-first pass before following newly added
+        // values. Changing group/column order can affect numerical rank.
+        for v in values.get(first..)? {
+            if let Some(ids) = index.by_value.get(v) {
+                more.extend(ids.iter().copied().filter(|g| !taken.contains(g)));
+            }
+        }
         if more.is_empty() {
             break;
         }
-        for (c, a, _) in more.iter().filter_map(|g| groups.get(*g)) {
+        let only = taken.is_empty() && more.len() == 1;
+        first = values.len();
+        for g in std::mem::take(&mut more) {
+            let (c, a, _) = groups.get(g)?;
+            let self_contained = index.self_contained.get_mut(g)?;
+            let extra = index.unknowns.get_mut(g)?.get_or_insert_with(|| {
+                let extra = unknowns(tree, a, asm, linked, &Held::new());
+                let mut seen = BTreeSet::new();
+                *self_contained = extra.len() <= MAX_LOOP_VALUES
+                    && extra.iter().all(|v| seen.insert(*v) && index.by_value.get(v).is_none_or(|targets| targets.iter().all(|&k| k == g)));
+                extra
+            });
+            // No second breadth-first pass is possible. Copy the one
+            // group's sorted set, retaining the path-first column order.
+            if only && *self_contained && first <= MAX_LOOP_VALUES {
+                for &v in extra.iter() {
+                    if !values.get(..first)?.contains(&v) {
+                        values.push(v);
+                    }
+                }
+                return Some(LoopReach { values, closers: c.clone(), around: a.clone() });
+            }
             closers.extend(c.iter().copied());
             around.extend(a.iter().copied());
-            for v in unknowns(tree, a, asm, linked, &Held::new()) {
+            for &v in extra.iter() {
                 add(&mut values, v);
             }
+            taken.insert(g);
         }
-        taken.extend(more);
     }
     Some(LoopReach { values, closers, around })
 }
@@ -3698,7 +4302,8 @@ fn loop_reach(tree: &Tree, asm: &Assembly, groups: &[Group], linked: &BTreeSet<(
 /// larger count stands. `scale` is the size of the mechanism, in mm.
 fn free_motion(
     tree: &Tree,
-    asm: &Assembly,
+    plan: &LinkPlan,
+    cache: &mut GapReuse,
     vals: &Values,
     near: Option<&Values>,
     spent: &mut usize,
@@ -3709,21 +4314,48 @@ fn free_motion(
     let LoopReach { values, closers, .. } = reach;
     let (n, gaps) = (values.len(), closers.len() * 9);
     // How many ways it moves at a pose, with the loops kept closed.
-    let mut free_at = |at: &Values| -> Option<usize> {
+    let mut free_at = |at: &Values, pose: &mut PoseReuse| -> Option<usize> {
+        let slot = &mut pose.rows;
+        // Every saved column already passed independent_pass on this
+        // immutable pose. A true permutation inherits those same checks.
+        let reuse = slot.as_ref().and_then(|rows| Some((rows, rows.permutation(closers, values, scale)?)));
+        let keep = reuse.is_some()
+            || (gaps >= 9
+                && (4..=MAX_LOOP_VALUES).contains(&n)
+                && closers.len() <= MAX_LOOPS
+                && independent_pass(plan, at, values, &pose.independent));
+        let projected = keep.then(|| local_probe(tree, plan, watched, if reuse.is_some() { &[] } else { closers }, at)).flatten();
+        let mask = if reuse.is_some() { projected.as_ref().and_then(|(_, indices, joints)| watch_mask(plan, indices, joints, values)) } else { None };
+        let calls = std::cell::Cell::new(0usize);
+        let evaluated = if reuse.is_some() { 0 } else { gaps };
         let mut workspace = PlacementWorkspace::new(tree);
-        let mut work = at.clone();
+        let (mut work, subset) = match projected {
+            Some((work, indices, _)) if plan.direct.is_some() => (work, Some(indices)),
+            _ => (at.clone(), None),
+        };
+        let mut layout = if subset.is_some() && evaluated != 0 { ResidualLayout::observing(tree, closers, scale, Some(watched)) } else { None };
         // The loops' gaps, then three points of what is watched `scale` apart.
         let mut f = |x: &[f64]| -> Option<Vec<f64>> {
-            *spent += 1;
+            calls.set(calls.get() + 1);
             for ((id, i), v) in values.iter().zip(x) {
                 if let Some(slot) = work.get_mut(id).and_then(|q| q.get_mut(*i)) {
                     *slot = *v;
                 }
             }
-            apply_links(asm, &mut work);
-            let mut out = Vec::with_capacity(closers.len() * 9 + 9);
+            if let Some(indices) = &subset {
+                plan.apply_subset(&mut work, indices);
+            } else {
+                plan.apply(&mut work);
+            }
+            let mut out = Vec::with_capacity(evaluated + 9);
+            if let Some(paths) = &mut layout {
+                paths.evaluate(&work, &mut out)?;
+                return out.iter().all(|v| v.is_finite()).then_some(out);
+            }
             let mut placed = workspace.at(&work);
-            placed.closure_gaps(closers, scale, &mut out)?;
+            if evaluated != 0 {
+                placed.closure_gaps(closers, scale, &mut out)?;
+            }
             let t = match watched {
                 Watched::Occurrence(occ) => placed.world(occ)?,
                 Watched::Pair(a, b) => {
@@ -3737,39 +4369,130 @@ fn free_motion(
             }
             out.iter().all(|v| v.is_finite()).then_some(out)
         };
-        let x0: Vec<f64> = values.iter().map(|(id, i)| at.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
-        let jac = jacobian(&mut f, &x0, gaps + 9)?;
-        let rank = |rows: usize| {
-            let mut a = linalg::Mat::zeros(rows, n);
-            let mut big = 0.0f64;
-            for r in 0..rows {
-                for c in 0..n {
-                    let v = jac.get(r * n + c).copied().unwrap_or(0.0);
-                    big = big.max(v.abs());
-                    a.set(r, c, v);
+        let x0: Vec<f64> = if let Some((rows, order)) = &reuse {
+            order.iter().map(|&i| rows.base.get(i).copied()).collect::<Option<_>>()?
+        } else {
+            values.iter().map(|(id, i)| at.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect()
+        };
+        let trials = match &mask {
+            Some(used) => selected_jacobian(&mut f, &x0, used, &calls),
+            None if keep && evaluated != 0 => match ColumnPlan::build(tree, closers, plan, values, ColumnBudget::Probe(&calls, watched)) {
+                Some(layout) => layout.evaluate(&mut f, &x0, evaluated + 9),
+                None => jacobian(&mut f, &x0, evaluated + 9),
+            },
+            None => jacobian(&mut f, &x0, evaluated + 9),
+        };
+        *spent += calls.get();
+        // Release placement nodes and motion values before allocating
+        // rank matrices. A compact snapshot keeps its initial coordinates.
+        drop(workspace);
+        drop(layout);
+        drop(work);
+        drop(mask);
+        let sampled = trials?;
+        let mut reuse_order = None;
+        let peak;
+        let mut jac = if let Some((rows, order)) = reuse {
+            drop(x0);
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH reuse_rows");
+                    }
+                });
+            }
+            // The largest magnitude is independent of column order. It
+            // starts at 1 and ignores NaNs exactly as the dense rank does.
+            peak = rows.peak;
+            let jac = rows.combine(&order, sampled, &mut cache.rank_matrix)?;
+            reuse_order = Some(order);
+            jac
+        } else {
+            let prefix = sampled.get(..gaps * n)?;
+            peak = prefix.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+            if keep {
+                let count = prefix.iter().filter(|x| x.to_bits() != 0).count();
+                if count * 2 <= prefix.len() {
+                    let mut data = Vec::with_capacity(count);
+                    data.extend(prefix.iter().copied().enumerate().filter(|(_, v)| v.to_bits() != 0));
+                    let mut fresh = GapRows {
+                        closers: closers.clone(),
+                        columns: values.clone(),
+                        base: x0,
+                        scale: scale.to_bits(),
+                        data,
+                        peak,
+                        ranks: Vec::new(),
+                        observed: Vec::new(),
+                    };
+                    fresh.restore_ranks(slot.take(), &mut pose.past);
+                    *slot = Some(fresh);
+                    reuse_order = Some((0..n).collect());
                 }
             }
-            linalg::rref(&mut a, 1e-6 * big.max(1.0)).len()
+            sampled
         };
-        Some(rank(gaps + 9).saturating_sub(rank(gaps)))
+        // Numerical rank can depend on column order. Only an identical
+        // permutation of these exact closure rows is a cache hit.
+        let cached = reuse_order.as_ref().and_then(|order| slot.as_ref()?.ranks.iter().find(|(p, _)| p == order).map(|(_, r)| *r));
+        let full_peak = jac.get(gaps * n..)?.iter().fold(peak, |m, v| m.max(v.abs()));
+        let mut remember = None;
+        if let (Some(order), Some(rows)) = (&reuse_order, slot.as_ref()) {
+            let tail = jac.get(gaps * n..)?;
+            if let Some(free) = rows.observed_free(order, tail) {
+                cache.rank_matrix = jac;
+                return Some(free);
+            }
+            // Cap complete rank keys at 4096 words per set of closure rows.
+            if (rows.observed.len() + 1) * (tail.len() + order.len()) <= 4096 {
+                remember = Some((order.clone(), tail.iter().map(|x| x.to_bits()).collect()));
+            }
+        }
+        let (r, full) = if let Some(r) = cached.or_else(|| (gaps == 0).then_some(0)) {
+            (r, rank_at_peak(&mut jac, n, full_peak)?)
+        } else {
+            let (r, full) = joint_ranks(&mut jac, n, gaps, peak, full_peak, &mut cache.rank_prefix)?;
+            if let (Some(order), Some(rows)) = (reuse_order, slot.as_mut())
+                && rows.ranks.len() < MAX_LOOP_VALUES
+            {
+                rows.ranks.push((order, r));
+            }
+            (r, full)
+        };
+        cache.rank_matrix = jac;
+        let free = full.saturating_sub(r);
+        if let (Some((order, tail)), Some(rows)) = (remember, slot.as_mut()) {
+            rows.observed.push((order, tail, free));
+        }
+        Some(free)
     };
-    let here = free_at(vals);
-    let there = near.and_then(&mut free_at);
+    let [a, b] = &mut cache.entries;
+    let here = free_at(vals, a);
+    let there = near.and_then(|at| free_at(at, b));
     here.max(there)
 }
 
 /// How many ways each pair of occurrences can still move against each other, with every loop kept
 /// closed: 0 when the joints have locked them together, however they move as one against the
 /// fixed parts. A pair with an unplaced side or over the solver's caps is left out.
-fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: &BTreeSet<(u64, u64)>) -> BTreeMap<(u64, u64), usize> {
+fn pair_dof(
+    tree: &Tree,
+    closing: &[u64],
+    asm: &Assembly,
+    vals: &Values,
+    pairs: &BTreeSet<(u64, u64)>,
+    pose: &NearbyPose,
+) -> BTreeMap<(u64, u64), usize> {
     let mut out = BTreeMap::new();
     if closing.len() > MAX_CLOSING {
         return out;
     }
-    let linked = set_values(asm);
-    let mut groups = loop_groups(tree, closing, asm, &linked);
-    groups.retain(|(c, _, _)| c.len() <= MAX_LOOPS);
-    let near = (!groups.is_empty()).then(|| nearby_pose(tree, &groups, asm, &linked, vals)).filter(|n| n != vals);
+    let LoopGraph { linked, groups, .. } = pose.graph.get_or_init(|| LoopGraph::new(tree, closing, asm));
+    let plan = LinkPlan::for_tree(tree, asm);
+    let mut cache = GapReuse::default();
+    let mut index = ReachIndex::new(groups);
+    let near = if groups.is_empty() { None } else { dof_pose(pose, &plan, tree, groups, asm, linked, vals) };
     let mut spent = 0usize;
     for (a, b) in pairs.iter().copied().take(MAX_DOF_OCCURRENCES) {
         if spent > MAX_LOOP_WORK {
@@ -3786,9 +4509,12 @@ fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: 
                 path.push(k);
             }
         }
-        let Some(reach) = loop_reach(tree, asm, &groups, &linked, &path).filter(|r| r.values.len() <= MAX_LOOP_VALUES) else { continue };
-        let scale = loop_scale(tree, &reach.around.iter().copied().chain(path.iter().copied()).collect(), vals);
-        if let Some(free) = free_motion(tree, asm, vals, near.as_ref(), &mut spent, &reach, scale, Watched::Pair(a, b)) {
+        let Some(mut reach) = loop_reach(tree, asm, groups, linked, &path, &mut index).filter(|r| r.values.len() <= MAX_LOOP_VALUES) else {
+            continue;
+        };
+        reach.around.extend(path.iter().copied());
+        let scale = cache.scale(tree, &reach.around, vals, pose, &index);
+        if let Some(free) = free_motion(tree, &plan, &mut cache, vals, near, &mut spent, &reach, scale, Watched::Pair(a, b)) {
             out.insert((a, b), free.min(6));
         }
     }
@@ -3867,7 +4593,7 @@ fn close_group_by(
         }
     }
     // The values for the solve's `x`.
-    let values = |x: &[f64]| -> Vec<f64> {
+    let ball_values = |x: &[f64]| -> Vec<f64> {
         let mut v = x.to_vec();
         for b in &balls {
             if let (Some(q), Some(slot)) = (b.values(x), v.get_mut(b.at..b.at + 3)) {
@@ -3876,19 +4602,37 @@ fn close_group_by(
         }
         v
     };
+    let plan = LinkPlan::for_tree(tree, asm);
+    // Only a direct, single-writer graph can reuse static writes. Keep
+    // the document order of the links affected by either variables or
+    // held values. If any assignment overlaps a target, use full passes.
+    let updating = plan.direct.as_ref().filter(|_| plan.links.len() > 4).and_then(|_| {
+        let assigned: HashSet<_> = vars.iter().copied().chain(moves.iter().map(|&(j, i, _, _)| (j, i))).collect();
+        if assigned.iter().any(|v| plan.targets.contains_key(v)) {
+            return None;
+        }
+        let indices: Vec<_> = plan.links.iter().enumerate().filter(|(_, l)| assigned.contains(&(l.a, l.ia))).map(|(i, _)| i).collect();
+        (indices.len() < plan.links.len()).then_some(indices)
+    });
     // The values with the held ones `t` of the way along (and the unknowns at `x`).
-    let place = |into: &mut Values, x: &[f64], t: f64| {
+    let place = |into: &mut Values, x: &[f64], t: f64, subset: Option<&[usize]>| {
         for (id, i, from, to) in moves {
             if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = from + (to - from) * t;
             }
         }
-        for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
+        let converted = (!balls.is_empty()).then(|| ball_values(x));
+        let assigned = converted.as_deref().unwrap_or(x);
+        for ((id, i), (v, (lo, hi))) in vars.iter().zip(assigned.iter().zip(&bounds)) {
             if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
             }
         }
-        apply_links(asm, into);
+        if let Some(indices) = subset {
+            plan.apply_subset(into, indices);
+        } else {
+            plan.apply(into);
+        }
     };
     // Steps that move no value around the loops (links included) more than 5 degrees or a
     // twentieth of the loops' size.
@@ -3914,7 +4658,7 @@ fn close_group_by(
     };
     let effective = |x: &[f64], t: f64| {
         let mut v = vals.clone();
-        place(&mut v, x, t);
+        place(&mut v, x, t, None);
         v
     };
     let mut first = 1.0f64;
@@ -3926,15 +4670,27 @@ fn close_group_by(
     }
     let mut workspace = PlacementWorkspace::new(tree);
     let mut placing = vals.clone();
+    let mut first_probe = true;
+    // A driven group samples the same paths many times. Keep all
+    // assignments, conversions, link passes and work checks on every trial.
+    let mut layout =
+        if !moves.is_empty() && vars.len() <= MAX_LOOP_VALUES && plan.direct.is_some() { ResidualLayout::new(tree, closing, scale) } else { None };
     // How far each closing joint is from meeting with the held values `t` of the way along:
     // three points of B's joint frame, where the joint wants them against where the tree puts them.
     let mut gaps = |x: &[f64], t: f64| -> Option<Vec<f64>> {
         if !work.spend() {
             return None;
         }
-        place(&mut placing, x, t);
+        // Only this map survives across probes. Its first pass always
+        // sets all followers; stride checks start with fresh complete maps.
+        place(&mut placing, x, t, if first_probe { None } else { updating.as_deref() });
+        first_probe = false;
         let mut out = Vec::with_capacity(closing.len() * 9);
-        closure_gaps(&mut workspace, closing, &placing, scale, &mut out)?;
+        if let Some(paths) = &mut layout {
+            paths.evaluate(&placing, &mut out)?;
+        } else {
+            closure_gaps(&mut workspace, closing, &placing, scale, &mut out)?;
+        }
         out.iter().all(|v| v.is_finite()).then_some(out)
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
@@ -3948,7 +4704,8 @@ fn close_group_by(
     let mut x = x0;
     let start = largest(&gaps(&x, 0.0)?);
     let loose = loose_gap(scale);
-    let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
+    let columns = ColumnPlan::build(tree, closing, &plan, &vars, ColumnBudget::Drive(work));
+    let tol = match close_by_columns(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose, columns.as_ref())? {
         t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
         t => t,
     };
@@ -3962,7 +4719,7 @@ fn close_group_by(
         let mut trial = x.clone();
         // Each step as closed as the start, or within the conflict check where the loop's gap
         // grows as it moves (axes a hair out of parallel, #6211).
-        if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
+        if close_by_columns(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose, columns.as_ref()).is_some() {
             // A step that moved some loop value too far (through a link and a limit, or close to
             // a dead point) is taken again in halves.
             let next = effective(&trial, t1);
@@ -3983,7 +4740,7 @@ fn close_group_by(
     // The values that changed from what is stored.
     let moved = vars
         .iter()
-        .zip(&values(&x))
+        .zip(&ball_values(&x))
         .filter(|((id, i), v)| tree.joints.get(id).is_some_and(|j| tree.stored(j).get(*i).is_none_or(|s| (s - *v).abs() > 1e-12)))
         .map(|(var, v)| (*var, *v))
         .collect();
@@ -3995,20 +4752,587 @@ fn largest(r: &[f64]) -> f64 {
     r.iter().fold(0.0f64, |m, v| m.max(v.abs()))
 }
 
-/// Levenberg–Marquardt: move `x` (kept within `bounds`) until every value of `f` is within
-/// `tol` of zero. False when it can't get there.
+/// Nearby poses have their own evaluation cap. Only the actual drive polls
+/// the solve watcher and can extend its budget for long travel.
+#[derive(Clone, Copy)]
+enum ColumnBudget<'w> {
+    Drive(&'w LoopWork),
+    Nearby(&'w std::cell::Cell<usize>),
+    Probe(&'w std::cell::Cell<usize>, Watched),
+}
+
+impl ColumnBudget<'_> {
+    fn spend(self) -> bool {
+        match self {
+            Self::Drive(work) => work.spend(),
+            Self::Probe(calls, _) => {
+                calls.set(calls.get() + 1);
+                true
+            }
+            Self::Nearby(spent) => {
+                spent.set(spent.get().saturating_add(1));
+                spent.get() <= MAX_LOOP_WORK
+            }
+        }
+    }
+}
+
+/// The closure residual uses three coordinates at three points per closing joint.
+/// Include *both* full placement paths. A shared prefix cancels geometrically but
+/// the floating point roundoff on that prefix is observable.
+struct ColumnPlan<'w> {
+    groups: Vec<Vec<(usize, u128)>>,
+    work: ColumnBudget<'w>,
+    rows: usize,
+}
+
+impl<'w> ColumnPlan<'w> {
+    fn build(tree: &Tree, closing: &[u64], plan: &LinkPlan, vars: &[(u64, usize)], work: ColumnBudget<'w>) -> Option<Self> {
+        if closing.len() < 2 || closing.len() > 128 || vars.len() < 4 {
+            return None;
+        }
+        let direct = plan.direct.as_ref()?;
+        let inputs: HashSet<_> = vars.iter().copied().collect();
+        if inputs.len() != vars.len() || inputs.iter().any(|v| plan.targets.contains_key(v)) {
+            return None;
+        }
+        let mut support: HashMap<u64, u128> = HashMap::new();
+        for (i, id) in closing.iter().enumerate() {
+            let mask = 1_u128.checked_shl(i as u32)?;
+            *support.entry(*id).or_default() |= mask;
+            let j = tree.joints.get(id)?;
+            for side in [j.a.occurrence, j.b.occurrence] {
+                let (root, path) = tree.path(side);
+                if !tree.fixed.contains_key(&root) || path.len() > tree.order.len() {
+                    return None;
+                }
+                for (ancestor, _) in path {
+                    *support.entry(ancestor).or_default() |= mask;
+                }
+            }
+        }
+        let mut rows = closing.len() * 9;
+        if let ColumnBudget::Probe(_, watched) = work {
+            let mask = 1_u128.checked_shl(closing.len() as u32)?;
+            let mut joints = BTreeSet::new();
+            match watched {
+                Watched::Occurrence(a) => probe_path(tree, a, &mut joints)?,
+                Watched::Pair(a, b) => {
+                    probe_path(tree, a, &mut joints)?;
+                    probe_path(tree, b, &mut joints)?;
+                }
+            }
+            for id in joints {
+                *support.entry(id).or_default() |= mask;
+            }
+            rows += 9;
+        }
+        let mut groups: Vec<Vec<(usize, u128)>> = Vec::new();
+        let mut occupied: Vec<u128> = Vec::new();
+        for (k, &(j, axis)) in vars.iter().enumerate() {
+            let kind = tree.joints.get(&j)?.kind;
+            if kind == JointKind::Ball || axis >= kind.dofs().len() {
+                return None;
+            }
+            // A variable may affect several other paths via direct followers.
+            // Include all of those before testing for disjoint residual blocks.
+            let mut mask = support.get(&j).copied().unwrap_or_default();
+            for &index in direct.get(&(j, axis)).into_iter().flatten() {
+                let l = plan.links.get(index)?;
+                if matches!(work, ColumnBudget::Drive(_)) || l.is_cam() || !l.lift.is_empty() {
+                    return None;
+                }
+                // Nearby solvers can move through the whole interval. A
+                // direct follower must overwrite its value even at a probe
+                // immediately outside either end. Probe poses were already
+                // checked at x and x ± h by independent_pass.
+                if matches!(work, ColumnBudget::Nearby(_)) {
+                    let (a, b) = tree.joints.get(&j)?.limits.get(axis).copied().flatten()?;
+                    if ![a, b].into_iter().all(|v| v.is_finite() && l.follow(v - 1e-6).is_finite() && l.follow(v + 1e-6).is_finite()) {
+                        return None;
+                    }
+                }
+                mask |= support.get(&l.b).copied().unwrap_or_default();
+            }
+            if mask == 0 {
+                return None;
+            }
+            if let Some(g) = occupied.iter().position(|used| used & mask == 0) {
+                *occupied.get_mut(g)? |= mask;
+                groups.get_mut(g)?.push((k, mask));
+            } else {
+                groups.push(vec![(k, mask)]);
+                occupied.push(mask);
+            }
+        }
+        (groups.len() < vars.len()).then_some(Self { groups, work, rows })
+    }
+
+    fn evaluate(&self, f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize) -> Option<Vec<f64>> {
+        if let ColumnBudget::Nearby(spent) | ColumnBudget::Probe(spent, _) = self.work {
+            // If a probe is invalid, replay in dense order. In particular
+            // charge only the original prefix up to the first failed probe.
+            let start = spent.get();
+            // A drive/nearby solve has already accepted the base residual.
+            // Probes normally visit only ±h, so check the centre separately
+            // before inferring zero differences on the unaffected rows.
+            if matches!(self.work, ColumnBudget::Probe(..)) {
+                let valid = f(x).is_some();
+                spent.set(start);
+                if !valid {
+                    return jacobian(f, x, m);
+                }
+            }
+            let result = self.grouped(f, x, m);
+            if result.is_some() {
+                return result;
+            }
+            spent.set(start);
+            return jacobian(f, x, m);
+        }
+        let ColumnBudget::Drive(work) = self.work else { return jacobian(f, x, m) };
+        if !work.can_batch(x.len().saturating_mul(2)) {
+            return jacobian(f, x, m);
+        }
+        let start = work.spent.get();
+        if let Some(jac) = self.grouped(f, x, m) {
+            return Some(jac);
+        }
+        // A singular transform or a non-finite gap may fail before a
+        // complete batch. Count exactly the original prefix. Drive batches
+        // have no moving link sources or ball conversions to carry over.
+        work.spent.set(start);
+        jacobian(f, x, m)
+    }
+
+    fn grouped(&self, f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize) -> Option<Vec<f64>> {
+        const H: f64 = 1e-6;
+        if m != self.rows {
+            return None;
+        }
+        let n = x.len();
+        let mut jac = vec![0.0; m * n];
+        let mut trial = x.to_vec();
+        {
+            static SEEN: std::sync::Once = std::sync::Once::new();
+            SEEN.call_once(|| {
+                if std::env::var_os("SC320_TRACE").is_some() {
+                    solidcraft_geom::note!("ASSY_PATH columns");
+                }
+            });
+        }
+        for group in &self.groups {
+            // Charge the original budget and preserve cancellation checks.
+            for _ in 1..group.len() {
+                if !self.work.spend() || !self.work.spend() {
+                    return None;
+                }
+            }
+            for &(k, _) in group {
+                *trial.get_mut(k)? = *x.get(k)? + H;
+            }
+            let rp = f(&trial)?;
+            for &(k, _) in group {
+                *trial.get_mut(k)? = *x.get(k)? - H;
+            }
+            let rm = f(&trial)?;
+            for &(k, mut active) in group {
+                *trial.get_mut(k)? = *x.get(k)?;
+                while active != 0 {
+                    let first = active.trailing_zeros() as usize * 9;
+                    active &= active - 1;
+                    for i in first..first + 9 {
+                        *jac.get_mut(i * n + k)? = (*rp.get(i)? - *rm.get(i)?) / (2.0 * H);
+                    }
+                }
+            }
+        }
+        Some(jac)
+    }
+}
+
+/// One pair of scratch entries per analysis, scoped to the immutable tree, links
+/// and two given poses. Never reuse across solves or between the two poses.
+#[derive(Default)]
+struct GapReuse {
+    entries: [PoseReuse; 2],
+    last_scale: Option<(BTreeSet<u64>, f64)>,
+    scale_points: BTreeMap<u64, Vec3>,
+    rank_prefix: Vec<f64>,
+    rank_matrix: Vec<f64>,
+}
+
+#[derive(Default)]
+struct PoseReuse {
+    independent: std::cell::OnceCell<bool>,
+    rows: Option<GapRows>,
+    past: Vec<GapRows>,
+}
+
+impl GapReuse {
+    /// All calls here use the same tree and unperturbed pose.
+    fn scale(&mut self, tree: &Tree, around: &BTreeSet<u64>, vals: &Values, pose: &NearbyPose, index: &ReachIndex) -> f64 {
+        if let Some((previous, scale)) = &self.last_scale
+            && previous == around
+        {
+            return *scale;
+        }
+        // A whole group may already have been measured when the last
+        // values were settled. The first joint only locates a candidate.
+        // Confirm the complete set before reusing its scale.
+        let known = || {
+            let g = *index.by_joint.get(around.first()?)?.iter().next()?;
+            if &pose.graph.get()?.groups.get(g)?.1 != around {
+                return None;
+            }
+            measured_scale(&pose.scales, g)
+        };
+        let scale = known().unwrap_or_else(|| {
+            scale_from(around, |id| {
+                if let Some(p) = self.scale_points.get(id) {
+                    return Some(*p);
+                }
+                let p = scale_point(tree, id, |occ| tree.world(occ, vals))?;
+                self.scale_points.insert(*id, p);
+                Some(p)
+            })
+        });
+        self.last_scale = Some((around.clone(), scale));
+        scale
+    }
+}
+
+/// Include the full placement path, including shared ancestors. Invalid
+/// roots and malformed parent chains retain the ordinary evaluation.
+fn probe_path(tree: &Tree, occ: u64, joints: &mut BTreeSet<u64>) -> Option<()> {
+    let (root, path) = tree.path(occ);
+    if !tree.fixed.contains_key(&root) || path.len() > tree.order.len() {
+        return None;
+    }
+    joints.extend(path.into_iter().map(|(id, _)| id));
+    Some(())
+}
+
+/// The only reads of a placement residual are the joints traversed on
+/// these paths and each closing joint itself. For independent links also
+/// include every writer to those joints, in order, and all its inputs.
+/// No trial here is committed, so other values need no scratch copy.
+fn local_probe(tree: &Tree, plan: &LinkPlan, watched: Watched, closing: &[u64], at: &Values) -> Option<(Values, Vec<usize>, BTreeSet<u64>)> {
+    let mut joints = BTreeSet::new();
+    match watched {
+        Watched::Occurrence(a) => probe_path(tree, a, &mut joints)?,
+        Watched::Pair(a, b) => {
+            probe_path(tree, a, &mut joints)?;
+            probe_path(tree, b, &mut joints)?;
+        }
+    }
+    for id in closing {
+        let j = tree.joints.get(id)?;
+        joints.insert(*id);
+        probe_path(tree, j.a.occurrence, &mut joints)?;
+        probe_path(tree, j.b.occurrence, &mut joints)?;
+    }
+    let (work, indices) = probe_values(tree, plan, at, &joints);
+    Some((work, indices, joints))
+}
+
+fn probe_values(tree: &Tree, plan: &LinkPlan, at: &Values, joints: &BTreeSet<u64>) -> (Values, Vec<usize>) {
+    let mut work = Values::new();
+    for id in joints {
+        if let Some(v) = at.get(id) {
+            work.insert(*id, v.clone());
+        }
+    }
+    let mut indices = Vec::new();
+    if plan.direct.is_some() && plan.links.len() > joints.len() {
+        // The index is unique and all axes are validated. Restore document
+        // order before applying the subset, just as in a complete pass.
+        for id in joints {
+            let count = tree.joints.get(id).map_or(0, |j| j.kind.dofs().len());
+            indices.extend((0..count).filter_map(|i| plan.targets.get(&(*id, i)).copied()));
+        }
+        indices.sort_unstable();
+    } else {
+        indices.extend(plan.links.iter().enumerate().filter_map(|(i, l)| joints.contains(&l.b).then_some(i)));
+    }
+    for l in indices.iter().filter_map(|&i| plan.links.get(i)) {
+        if let Some(src) = at.get(&l.a) {
+            work.entry(l.a).or_insert_with(|| src.clone());
+        }
+    }
+    (work, indices)
+}
+
+/// Called only when the closure rows are cached and the projection
+/// contains just the watched path(s) and their direct inputs.
+fn watch_mask(plan: &LinkPlan, indices: &[usize], joints: &BTreeSet<u64>, values: &[(u64, usize)]) -> Option<Vec<bool>> {
+    let mask: Vec<bool> = values
+        .iter()
+        .map(|&(j, i)| joints.contains(&j) || indices.iter().any(|&k| plan.links.get(k).is_some_and(|l| l.a == j && l.ia == i)))
+        .collect();
+    (mask.iter().any(|a| *a) && mask.iter().any(|a| !*a)).then_some(mask)
+}
+
+fn selected_jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], active: &[bool], calls: &std::cell::Cell<usize>) -> Option<Vec<f64>> {
+    const H: f64 = 1e-6;
+    let mut trial = x.to_vec();
+    let n = x.len();
+    {
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            if std::env::var_os("SC320_TRACE").is_some() {
+                solidcraft_geom::note!("ASSY_PATH selected");
+            }
+        });
+    }
+    let mut jac = vec![0.0; 9 * n];
+    let mut centre_valid = false;
+    for (k, &v) in x.iter().enumerate() {
+        if !*active.get(k)? {
+            // Inactive columns all observe the same unperturbed placement.
+            // Its inverse can be singular even when both active probes
+            // succeed. Check it at the first omitted probe, then charge
+            // each skipped call in order, including before a later failure.
+            if !centre_valid {
+                *trial.get_mut(k)? = v + H;
+                f(&trial)?;
+                *trial.get_mut(k)? = v;
+                calls.set(calls.get() + 1);
+                centre_valid = true;
+            } else {
+                calls.set(calls.get() + 2);
+            }
+            continue;
+        }
+        *trial.get_mut(k)? = v + H;
+        let rp = f(&trial)?;
+        *trial.get_mut(k)? = v - H;
+        let rm = f(&trial)?;
+        *trial.get_mut(k)? = v;
+        for i in 0..9 {
+            *jac.get_mut(i * n + k)? = (*rp.get(i)? - *rm.get(i)?) / (2.0 * H);
+        }
+    }
+    Some(jac)
+}
+
+/// Only the rank is needed. Keep the same tolerance, column and pivot
+/// order, divisions and row updates as linalg::rref. Earlier columns and
+/// rows above a pivot are never inspected by the remaining pivot searches.
+fn rank_at_peak(data: &mut [f64], cols: usize, big: f64) -> Option<usize> {
+    {
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            if std::env::var_os("SC320_TRACE").is_some() {
+                solidcraft_geom::note!("ASSY_PATH rank");
+            }
+        });
+    }
+    remaining_rank(data, cols, big, 0)
+}
+
+fn remaining_rank(data: &mut [f64], cols: usize, big: f64, first: usize) -> Option<usize> {
+    let mut rank = 0;
+    for col in first..cols {
+        let rows = data.get_mut(rank * cols..)?;
+        if rows.is_empty() {
+            break;
+        }
+        let (choice, best) = rank_pivot(rows, cols, col)?;
+        if !(best > 1e-6 * big) {
+            continue;
+        }
+        rank_reduce(rows, cols, col, choice)?;
+        rank += 1;
+    }
+    Some(rank)
+}
+
+#[inline]
+fn rank_pivot(rows: &[f64], cols: usize, col: usize) -> Option<(usize, f64)> {
+    let mut best = rows.get(col)?.abs();
+    let mut choice = 0;
+    for (i, row) in rows.chunks_exact(cols).enumerate().skip(1) {
+        let v = row.get(col)?.abs();
+        if v > best {
+            best = v;
+            choice = i;
+        }
+    }
+    Some((choice, best))
+}
+
+#[inline]
+fn rank_reduce(rows: &mut [f64], cols: usize, col: usize, choice: usize) -> Option<()> {
+    let (pivot, below) = rows.split_at_mut_checked(cols)?;
+    if choice > 0 {
+        pivot.swap_with_slice(below.get_mut((choice - 1) * cols..choice * cols)?);
+    }
+    let d = *pivot.get(col)?;
+    let rest = pivot.get_mut(col + 1..)?;
+    for v in rest.iter_mut() {
+        *v /= d;
+    }
+    for row in below.chunks_exact_mut(cols) {
+        let f = *row.get(col)?;
+        if f != 0.0 {
+            for (x, v) in row.get_mut(col + 1..)?.iter_mut().zip(rest.iter()) {
+                *x += -f * v;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Both rank tests start from the same gap rows, in precisely the same
+/// order. Share a pivot only when the extra rows leave its index and both
+/// independent threshold decisions unchanged. At the first difference
+/// continue the two ordinary rank tests on their own remaining rows.
+fn joint_ranks(data: &mut [f64], cols: usize, gaps: usize, peak: f64, full: f64, scratch: &mut Vec<f64>) -> Option<(usize, usize)> {
+    let mut rank = 0;
+    for col in 0..cols {
+        let rows = data.get_mut(rank * cols..)?;
+        if gaps == rank {
+            return Some((rank, rank + remaining_rank(rows, cols, full, col)?));
+        }
+        let (front, tail) = rows.split_at_checked((gaps - rank) * cols)?;
+        let (choice, best) = rank_pivot(front, cols, col)?;
+        let mut winner = best;
+        for row in tail.chunks_exact(cols) {
+            let next = row.get(col)?.abs();
+            if next > winner {
+                winner = next;
+            }
+        }
+        match (best > 1e-6 * peak, winner > 1e-6 * full) {
+            (false, false) => continue,
+            (true, true) if best == winner => {
+                rank_reduce(rows, cols, col, choice)?;
+                rank += 1;
+            }
+            _ => {
+                scratch.clear();
+                scratch.extend_from_slice(front);
+                return Some((rank + remaining_rank(scratch, cols, peak, col)?, rank + remaining_rank(rows, cols, full, col)?));
+            }
+        }
+    }
+    Some((rank, rank))
+}
+
+struct GapRows {
+    closers: Vec<u64>,
+    columns: Vec<(u64, usize)>,
+    base: Vec<f64>,
+    scale: u64,
+    data: Vec<(usize, f64)>,
+    peak: f64,
+    ranks: Vec<(Vec<usize>, usize)>,
+    observed: Vec<(Vec<usize>, Vec<u64>, usize)>,
+}
+
+impl GapRows {
+    /// A repeated mechanism may produce exactly the same derivatives at
+    /// another location. Only ranks transfer, after matching every bit
+    /// and both dimensions, never joint identities or sampled placements.
+    fn restore_ranks(&mut self, previous: Option<Self>, past: &mut Vec<Self>) {
+        if let Some(old) = previous
+            && old.data.len() <= 512
+        {
+            if past.len() == 3 {
+                past.remove(0);
+            }
+            past.push(old);
+        }
+        if let Some(i) = past.iter().position(|old| {
+            old.closers.len() == self.closers.len()
+                && old.columns.len() == self.columns.len()
+                && old.data.len() == self.data.len()
+                && old.data.iter().zip(&self.data).all(|((i, x), (j, y))| i == j && x.to_bits() == y.to_bits())
+        }) {
+            let old = past.remove(i);
+            self.ranks = old.ranks;
+            self.observed = old.observed;
+        }
+    }
+
+    fn observed_free(&self, order: &[usize], tail: &[f64]) -> Option<usize> {
+        self.observed.iter().find_map(|(columns, bits, free)| {
+            (columns == order && bits.len() == tail.len() && bits.iter().zip(tail).all(|(a, b)| *a == b.to_bits())).then_some(*free)
+        })
+    }
+
+    fn permutation(&self, closers: &[u64], columns: &[(u64, usize)], scale: f64) -> Option<Vec<usize>> {
+        if self.scale != scale.to_bits() || self.closers != closers || columns.len() != self.columns.len() {
+            return None;
+        }
+        let mut seen = 0u64;
+        columns
+            .iter()
+            .map(|v| {
+                let index = self.columns.iter().position(|k| k == v)?;
+                let mask = 1u64.checked_shl(index as u32)?;
+                if seen & mask != 0 {
+                    return None;
+                }
+                seen |= mask;
+                Some(index)
+            })
+            .collect()
+    }
+
+    fn combine(&self, order: &[usize], tail: Vec<f64>, scratch: &mut Vec<f64>) -> Option<Vec<f64>> {
+        let n = order.len();
+        let mut inverse = vec![0; n];
+        for (col, &src) in order.iter().enumerate() {
+            *inverse.get_mut(src)? = col;
+        }
+        let size = self.closers.len() * 9 * n;
+        let mut out = std::mem::take(scratch);
+        out.clear();
+        out.reserve(size + tail.len());
+        out.resize(size, 0.0);
+        for &(i, value) in &self.data {
+            *out.get_mut((i / n) * n + inverse.get(i % n)?)? = value;
+        }
+        out.extend(tail);
+        Some(out)
+    }
+}
+
+fn independent_pass(plan: &LinkPlan, at: &Values, values: &[(u64, usize)], checked: &std::cell::OnceCell<bool>) -> bool {
+    // Exclude history-dependent updates. Every linked target must be overwritten
+    // with a finite result for every central difference, including zero steps.
+    if values.iter().enumerate().any(|(i, v)| values.get(..i).is_some_and(|xs| xs.contains(v))) {
+        return false;
+    }
+    if !plan.separate
+        || values.iter().any(|&(j, i)| plan.targets.contains_key(&(j, i)) || !at.get(&j).and_then(|v| v.get(i)).is_some_and(|x| x.is_finite()))
+    {
+        return false;
+    }
+    // These checks depend only on the immutable pose, never the watch or
+    // which coordinates are perturbed. Check each pose separately.
+    *checked.get_or_init(|| {
+        plan.links.iter().all(|l| {
+            let Some(x) = at.get(&l.a).and_then(|v| v.get(l.ia)) else { return false };
+            l.lift.is_empty() && [x - 1e-6, *x, x + 1e-6].into_iter().all(|v| l.follow(v).is_finite())
+        })
+    })
+}
+
 /// The Jacobian of `f` (`m` values) at `x` by central differences, row-major.
 fn jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize) -> Option<Vec<f64>> {
     const H: f64 = 1e-6;
     let n = x.len();
     let mut jac = vec![0.0; m * n];
-    for k in 0..n {
-        let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
-        if let (Some(p), Some(q)) = (xp.get_mut(k), xm.get_mut(k)) {
-            *p += H;
-            *q -= H;
-        }
-        let (rp, rm) = (f(&xp)?, f(&xm)?);
+    let mut trial = x.to_vec();
+    for (k, &v) in x.iter().enumerate() {
+        *trial.get_mut(k)? = v + H;
+        let rp = f(&trial)?;
+        *trial.get_mut(k)? = v - H;
+        let rm = f(&trial)?;
+        *trial.get_mut(k)? = v;
         for (i, (a, b)) in rp.iter().zip(&rm).enumerate().take(m) {
             if let Some(slot) = jac.get_mut(i * n + k) {
                 *slot = (a - b) / (2.0 * H);
@@ -4019,6 +5343,16 @@ fn jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize) 
 }
 
 fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64) -> bool {
+    least_squares_by_columns(f, x, bounds, tol, None)
+}
+
+fn least_squares_by_columns(
+    f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>,
+    x: &mut Vec<f64>,
+    bounds: &[(f64, f64)],
+    tol: f64,
+    columns: Option<&ColumnPlan>,
+) -> bool {
     let n = x.len();
     let norm = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
     let Some(mut r) = f(x) else { return false };
@@ -4032,7 +5366,11 @@ fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>
         }
         // The Jacobian by central differences, then the normal equations JᵀJ δ = −Jᵀr.
         let m = r.len();
-        let Some(jac) = jacobian(f, x, m) else { return false };
+        let derivative = match columns {
+            Some(plan) => plan.evaluate(f, x, m),
+            None => jacobian(f, x, m),
+        };
+        let Some(jac) = derivative else { return false };
         let mut jtj = linalg::Mat::zeros(n, n);
         let mut g = vec![0.0; n];
         for (i, ri) in r.iter().enumerate() {
@@ -4041,8 +5379,12 @@ fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>
                 if let Some(gp) = g.get_mut(p) {
                     *gp -= a * ri;
                 }
-                for (q, b) in row.iter().enumerate().skip(p) {
-                    jtj.add(p, q, a * b);
+                // Keep the contribution order in every entry. The row
+                // slices let the compiler update adjacent entries together.
+                if let Some(target) = jtj.data.get_mut(p * n + p..(p + 1) * n) {
+                    for (entry, b) in target.iter_mut().zip(row.iter().skip(p)) {
+                        *entry += a * b;
+                    }
                 }
             }
         }
@@ -4380,14 +5722,18 @@ fn solve_built(
     let Laid { held_contents, closing, afloat, driven_placed, jointed_copies } = *laid;
     let mut jointed_copies = jointed_copies.clone();
     let mut stuck = BTreeSet::new();
+    let mut pose = NearbyPose::new();
     if !closing.is_empty() {
-        (sol.values, stuck, sol.loop_work_ran_out) = close_loops(tree, closing, asm, held, vals);
+        (sol.values, stuck, sol.loop_work_ran_out) = close_loops_at(tree, closing, asm, held, vals, &mut pose);
         if !sol.values.is_empty() {
             placed = tree.place(vals);
             if !driven_placed.is_empty() {
                 let index = OccurrenceIndex::new(doc);
                 let mut ordered: Vec<u64> = driven_placed.iter().map(|&(copy, _)| copy).collect();
                 ordered.sort_by_key(|&copy| (index.depth(copy), copy));
+                // Pattern placement can move a fixed root even when none
+                // of a group's values changed.
+                pose.scales.clear();
                 // Refresh pattern copies parent-first and re-place downstream joints until no copy
                 // moves, so copies contained inside joint-dependent descendants of earlier copies
                 // also pick up the refreshed ancestor transforms.
@@ -4453,11 +5799,11 @@ fn solve_built(
     if analysis == Analysis::PairFreedom {
         let moving = asm.joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed);
         let pairs = moving.map(|j| (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence))).filter(|(a, b)| a != b).collect();
-        sol.pair_dof = pair_dof(tree, closing, asm, vals, &pairs);
+        sol.pair_dof = pair_dof(tree, closing, asm, vals, &pairs, &pose);
     }
     if analysis != Analysis::Placement {
         if !closing.is_empty() {
-            let recomputed = loop_dof(tree, closing, asm, vals, &mut dof);
+            let recomputed = loop_dof_at(tree, closing, asm, vals, &mut dof, &pose);
             if !driven_placed.is_empty() {
                 // Reconcile pattern copies and associative mirror images and propagate deltas to
                 // unrecomputed descendants to a fixed point so chained copies/mirrors inherit their
@@ -5821,6 +7167,391 @@ mod tests {
             parent: BTreeMap::from([(1, (0, 1, true)), (2, (1, 2, false)), (3, (2, 3, true)), (4, (1, 4, true)), (99, (0, 5, true))]),
             order: vec![1, 2, 3, 4, 99],
             stored: Values::new(),
+        }
+    }
+
+    fn owned_rank(data: &mut [f64], cols: usize) -> Option<usize> {
+        let big = data.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+        rank_at_peak(data, cols, big)
+    }
+
+    #[test]
+    fn forward_rank_matches_rref_with_ties_repeated_rows_and_small_pivots() {
+        // A permutation can change a numerical rank. Never share it
+        // with a probe using another order, even for the same variables.
+        let tiny = 0.75e-6;
+        assert_eq!(owned_rank(&mut [tiny, 1.0, tiny, -1.0], 2), Some(1));
+        assert_eq!(owned_rank(&mut [1.0, tiny, -1.0, tiny], 2), Some(2));
+        let mut rng = Rng(0x31a5);
+        for rows in [0, 1, 9, 18, 27] {
+            for cols in [0, 1, 4, 12, MAX_LOOP_VALUES] {
+                for scale in [1.0, 1.0e5, 1.0e-8] {
+                    let mut data: Vec<f64> = (0..rows * cols)
+                        .map(|_| match rng.below(10) {
+                            0 => -0.0,
+                            1 => 1e-6 * scale,
+                            2 => f64::from_bits(1e-6_f64.to_bits() + 1) * scale,
+                            3 => f64::from_bits(1e-6_f64.to_bits() - 1) * scale,
+                            n => (n as f64 - 7.0) * scale,
+                        })
+                        .collect();
+                    if rows >= 2 {
+                        data.copy_within(0..cols, cols);
+                    }
+                    let tol = 1e-6 * data.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                    let mut dense = linalg::Mat { rows, cols, data: data.clone() };
+                    let expected = linalg::rref(&mut dense, tol).len();
+                    for split in [0, rows / 2, rows.saturating_sub(9), rows] {
+                        let mut prefix = linalg::Mat { rows: split, cols, data: data[..split * cols].to_vec() };
+                        let peak = prefix.data.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                        let full = data.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                        let r = linalg::rref(&mut prefix, 1e-6 * peak).len();
+                        assert_eq!(joint_ranks(&mut data.clone(), cols, split, peak, full, &mut Vec::new()), Some((r, expected)));
+                    }
+                    assert_eq!(owned_rank(&mut data, cols), Some(expected), "{rows} by {cols}, scale {scale}");
+                }
+            }
+        }
+    }
+
+    /// Three closing joints. Two share a tree prefix and a direct link
+    /// from a reversed edge moves the otherwise disjoint third branch.
+    fn probe_assembly() -> Assembly {
+        let mut asm = chain(8, 0.2);
+        for (j, (a, b)) in asm.joints.iter_mut().zip([(0, 1), (2, 1), (2, 3), (1, 4), (0, 99), (3, 0), (4, 0), (99, 0)]) {
+            j.a.occurrence = a;
+            j.b.occurrence = b;
+            j.limits = vec![Some((-0.5, 0.5))];
+        }
+        asm.links.truncate(1);
+        let link = &mut asm.links[0];
+        link.a = 2;
+        link.b = 5;
+        link.ratio = -0.5;
+        asm
+    }
+
+    #[test]
+    fn nearby_columns_match_every_dense_derivative_and_charge_failed_probes() {
+        let asm = probe_assembly();
+        let tree = placement_tree(&asm);
+        let closing = [6, 7, 8];
+        let vars = [(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (7, 0), (8, 0)];
+        let x = [0.1, -0.2, 0.0, -0.0, 0.4, 0.01, -0.3];
+        let evaluate = |grouped: bool, fail: bool| {
+            let spent = Cell::new(0);
+            let budget = ColumnBudget::Nearby(&spent);
+            let plan = LinkPlan::for_tree(&tree, &asm);
+            let columns = ColumnPlan::build(&tree, &closing, &plan, &vars, budget).unwrap();
+            let mut layout = ResidualLayout::new(&tree, &closing, 12.0).unwrap();
+            let mut ws = PlacementWorkspace::new(&tree);
+            let mut values = joint_values(&asm);
+            let mut f = |trial: &[f64]| {
+                if !budget.spend() || (fail && trial[5] > x[5]) {
+                    return None;
+                }
+                for (&(j, i), &v) in vars.iter().zip(trial) {
+                    *values.get_mut(&j)?.get_mut(i)? = v;
+                }
+                apply_links(&asm, &mut values);
+                let mut out = Vec::new();
+                if grouped {
+                    layout.evaluate(&values, &mut out)?;
+                } else {
+                    closure_gaps(&mut ws, &closing, &values, 12.0, &mut out)?;
+                }
+                Some(out)
+            };
+            let jac = if grouped { columns.evaluate(&mut f, &x, 27) } else { jacobian(&mut f, &x, 27) };
+            (jac.map(|j| j.into_iter().map(f64::to_bits).collect::<Vec<_>>()), spent.get())
+        };
+        for fail in [false, true] {
+            let dense = evaluate(false, fail);
+            assert_eq!(dense.0.is_none(), fail);
+            assert_eq!(dense.1, if fail { 11 } else { 14 });
+            assert_eq!(evaluate(true, fail), dense);
+        }
+    }
+
+    #[test]
+    fn nearby_columns_reject_chains_repeated_targets_cams_and_overflow() {
+        let asm = probe_assembly();
+        let tree = placement_tree(&asm);
+        let vars = [(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (7, 0), (8, 0)];
+        let spent = Cell::new(0);
+        let allowed = |links: &[MotionLink]| {
+            let mut trial = probe_assembly();
+            trial.links = links.to_vec();
+            let plan = LinkPlan::for_tree(&tree, &trial);
+            ColumnPlan::build(&tree, &[6, 7, 8], &plan, &vars, ColumnBudget::Nearby(&spent)).is_some()
+        };
+        let mut l = asm.links[0].clone();
+        assert!(allowed(&asm.links));
+        assert!(!allowed(&[l.clone(), l.clone()]));
+        l.a = 5;
+        l.b = 2;
+        assert!(!allowed(&[asm.links[0].clone(), l]));
+        let mut l = asm.links[0].clone();
+        l.carried_cam = true;
+        assert!(!allowed(&[l]));
+        let mut l = asm.links[0].clone();
+        l.ratio = f64::MAX;
+        l.offset = f64::MAX;
+        assert!(!allowed(&[l]));
+    }
+
+    #[test]
+    fn nearby_columns_keep_external_inputs_and_both_watched_paths() {
+        let asm = probe_assembly();
+        let tree = placement_tree(&asm);
+        let plan = LinkPlan::for_tree(&tree, &asm);
+        let mut full = joint_values(&asm);
+        let (mut local, indices, paths) = local_probe(&tree, &plan, Watched::Pair(99, 4), &[], &full).unwrap();
+        assert_eq!(paths, BTreeSet::from([1, 4, 5]));
+        assert_eq!(local.keys().copied().collect::<Vec<_>>(), [1, 2, 4, 5]);
+        assert_eq!(watch_mask(&plan, &indices, &paths, &[(2, 0), (3, 0), (4, 0), (6, 0)]), Some(vec![true, false, true, false]));
+        for value in [0.0, -0.0, -0.01, 0.5, 0.2] {
+            for map in [&mut local, &mut full] {
+                map.get_mut(&2).unwrap()[0] = value;
+                map.get_mut(&4).unwrap()[0] = -value;
+            }
+            plan.apply_subset(&mut local, &indices);
+            plan.apply(&mut full);
+            for id in [99, 4] {
+                let bits = |values| tree.world(id, values).unwrap().map(|row| row.map(f64::to_bits));
+                assert_eq!(bits(&local), bits(&full));
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_columns_share_only_the_pose_between_pair_and_occurrence_queries() {
+        let mut asm = probe_assembly();
+        for j in &mut asm.joints {
+            j.flip = true;
+            j.values.fill(0.0);
+        }
+        let mut tree = placement_tree(&asm);
+        for frames in tree.frames.values_mut() {
+            *frames = JointFrames::new(IDENTITY, IDENTITY);
+        }
+        let closing = [6, 7, 8];
+        let vals = joint_values(&asm);
+        let pairs = BTreeSet::from([(1, 4), (2, 3), (4, 99)]);
+        let shared = NearbyPose::new();
+        let measured = pair_dof(&tree, &closing, &asm, &vals, &pairs, &shared);
+        assert_eq!(measured, pair_dof(&tree, &closing, &asm, &vals, &pairs, &NearbyPose::new()));
+        assert_eq!(measured.len(), pairs.len());
+        assert!(shared.near.get().is_some_and(Option::is_some));
+        let mut a = BTreeMap::from([(0, 0)]);
+        let mut b = a.clone();
+        let counted = loop_dof_at(&tree, &closing, &asm, &vals, &mut a, &shared);
+        assert_eq!(counted, loop_dof(&tree, &closing, &asm, &vals, &mut b));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn nearby_columns_transfer_ranks_only_for_exact_rows_order_and_watch() {
+        let snapshot = |id: u64, x: f64| GapRows {
+            closers: vec![id],
+            columns: (0..4).map(|k| (id + k, 0)).collect(),
+            base: vec![id as f64; 4],
+            scale: 1.0_f64.to_bits(),
+            data: vec![(0, x), (6, -0.0)],
+            peak: 1.0,
+            ranks: Vec::new(),
+            observed: Vec::new(),
+        };
+        let mut old = snapshot(1, 1.0);
+        let order = vec![0, 2, 1, 3];
+        old.ranks.push((order.clone(), 1));
+        let mut watch = [0.0_f64; 36];
+        watch[5] = -0.0;
+        old.observed.push((order.clone(), watch.iter().map(|v| v.to_bits()).collect(), 1));
+        let mut past = Vec::new();
+        let mut other = snapshot(5, f64::from_bits(1.0_f64.to_bits() - 1));
+        other.restore_ranks(Some(old), &mut past);
+        assert!(other.ranks.is_empty() && other.observed.is_empty());
+        let mut exact = snapshot(9, 1.0);
+        exact.restore_ranks(Some(other), &mut past);
+        assert_eq!(exact.base, [9.0; 4]);
+        assert_eq!(exact.permutation(&[9], &[(9, 0), (11, 0), (10, 0), (12, 0)], 1.0), Some(order.clone()));
+        assert_eq!(exact.permutation(&[9], &[(9, 0), (11, 0), (11, 0), (12, 0)], 1.0), None);
+        assert_eq!(exact.observed_free(&order, &watch), Some(1));
+        assert_eq!(exact.observed_free(&[0, 1, 2, 3], &watch), None);
+        watch[5] = 0.0;
+        assert_eq!(exact.observed_free(&order, &watch), None);
+    }
+
+    #[test]
+    fn nearby_columns_invalidate_scales_before_any_new_write() {
+        let mut asm = probe_assembly();
+        asm.links.clear();
+        for j in &mut asm.joints {
+            j.flip = true;
+            j.values.fill(0.0);
+        }
+        let mut tree = placement_tree(&asm);
+        for frame in tree.frames.values_mut() {
+            *frame = JointFrames::new(IDENTITY, IDENTITY);
+        }
+        let closing = [6, 7, 8];
+        for (driven, expected) in [(None, vec![0, 1]), (Some(1), vec![1]), (Some(5), vec![])] {
+            let mut vals = joint_values(&asm);
+            let mut held = Held::new();
+            if let Some(id) = driven {
+                held.insert((id, 0), 0.0);
+                vals.get_mut(&id).unwrap()[0] = 0.1;
+            }
+            let mut shared = NearbyPose::new();
+            let (_, _, exhausted) = close_loops_at(&tree, &closing, &asm, &held, &mut vals, &mut shared);
+            assert!(!exhausted);
+            assert_eq!(shared.scales.iter().map(|e| e.0).collect::<Vec<_>>(), expected);
+            let mut fresh = BTreeMap::from([(0, 0)]);
+            let mut reused = fresh.clone();
+            assert_eq!(loop_dof_at(&tree, &closing, &asm, &vals, &mut reused, &shared), loop_dof(&tree, &closing, &asm, &vals, &mut fresh));
+            assert_eq!(fresh, reused);
+        }
+    }
+
+    #[test]
+    fn nearby_columns_pure_turns_keep_both_directions_and_signed_zero() {
+        let mut asm = probe_assembly();
+        let j = &mut asm.joints[0];
+        j.flip = true;
+        let frames = JointFrames::new(rot_x(0.3), mat_mul(&shift(-1.0, 2.0, -0.0), &rot_y(-0.7)));
+        let t = mat_mul(&shift(999.0, 6.0, -0.0), &rot_x(1.0));
+        let flip = flip_of(j);
+        assert!(frames.simple_turn(j, &flip));
+        let bits = |m: Option<Mat>| m.map(|t| t.map(|v| v.map(f64::to_bits)));
+        for x in [0.0, -0.0, f64::from_bits(1), -f64::from_bits(1), 0.3, -2.0, std::f64::consts::PI, f64::INFINITY] {
+            for forward in [false, true] {
+                let full = frames.through_flipped(j, &[x], forward, &t, &flip);
+                assert_eq!(bits(frames.through(j, &[x], forward, &t)), bits(full));
+            }
+        }
+        j.offset = 0.1;
+        assert!(!frames.simple_turn(j, &flip_of(j)));
+    }
+
+    #[test]
+    fn nearby_columns_check_inactive_watch_and_charge_the_failed_prefix() {
+        let evaluate = |fast: bool, fail: usize| {
+            let calls = Cell::new(0);
+            let mut f = |x: &[f64]| {
+                calls.set(calls.get() + 1);
+                if (fail == 1 && x[0] == 0.0 && x[2] == 0.0) || (fail == 2 && x[2] < 0.0) {
+                    return None;
+                }
+                Some(vec![x[0] + x[2]; 9])
+            };
+            let jac = if fast { selected_jacobian(&mut f, &[0.0; 4], &[true, false, true, false], &calls) } else { jacobian(&mut f, &[0.0; 4], 9) };
+            (jac, calls.get())
+        };
+        for (fail, spent) in [(0, 8), (1, 3), (2, 6)] {
+            let dense = evaluate(false, fail);
+            assert_eq!(dense.1, spent);
+            assert_eq!(dense, evaluate(true, fail));
+        }
+    }
+
+    #[test]
+    fn nearby_columns_reject_a_singular_pair_in_the_middle_of_a_cached_watch() {
+        let mut asm = probe_assembly();
+        for joint in &mut asm.joints {
+            joint.values.fill(0.0);
+            joint.flip = true;
+        }
+        let mut follower = asm.links[0].clone();
+        follower.a = 1;
+        follower.b = 4;
+        follower.ratio = 1.0;
+        asm.links.push(follower);
+        let mut tree = placement_tree(&asm);
+        for frame in tree.frames.values_mut() {
+            *frame = JointFrames::new(IDENTITY, IDENTITY);
+        }
+        // At this angle det rounds just below the inverse cutoff. Both
+        // adjacent probes are on the permitted side of that same cutoff.
+        let mut a = IDENTITY;
+        a[0][0] = 1.0e-14;
+        tree.frames.insert(1, JointFrames::new(a, IDENTITY));
+        let mut vals = joint_values(&asm);
+        for (q, valid) in [(6.0e-6 + 1.0e-6, true), (6.0e-6 - 1.0e-6, true), (6.0e-6, false)] {
+            vals.get_mut(&1).unwrap()[0] = q;
+            apply_links(&asm, &mut vals);
+            assert_eq!(mat_inverse(&tree.world(1, &vals).unwrap()).is_some(), valid);
+        }
+        let linked = set_values(&asm);
+        let groups = loop_groups(&tree, &[6, 7, 8], &asm, &linked);
+        let (closers, around, _) = groups.first().unwrap();
+        let values = unknowns(&tree, around, &asm, &linked, &Held::new());
+        let reach = LoopReach { closers: closers.clone(), around: around.clone(), values };
+        let plan = LinkPlan::for_tree(&tree, &asm);
+        let mut cache = GapReuse::default();
+        let mut spent = 0;
+        assert!(free_motion(&tree, &plan, &mut cache, &vals, None, &mut spent, &reach, 1.0, Watched::Pair(0, 1)).is_some());
+        assert!(cache.entries[0].rows.is_some());
+        let before = spent;
+        assert_eq!(free_motion(&tree, &plan, &mut cache, &vals, None, &mut spent, &reach, 1.0, Watched::Pair(1, 4)), None);
+        assert_eq!(spent - before, 3);
+    }
+
+    #[test]
+    fn nearby_columns_drive_replays_only_before_work_and_poll_boundaries() {
+        let evaluate = |fast: bool, limit: usize, fail: bool| {
+            let work = LoopWork::new();
+            work.limit.set(limit);
+            let plan = ColumnPlan { groups: vec![vec![(0, 1), (2, 2)], vec![(1, 1), (3, 2)]], rows: 18, work: ColumnBudget::Drive(&work) };
+            let mut f = |x: &[f64]| {
+                if !work.spend() || (fail && x[0] > 0.0) {
+                    return None;
+                }
+                let mut r = vec![x[0] + x[1]; 9];
+                r.extend([x[2] + x[3]; 9]);
+                Some(r)
+            };
+            let jac = if fast { plan.evaluate(&mut f, &[0.0; 4], 18) } else { jacobian(&mut f, &[0.0; 4], 18) };
+            (jac, work.spent.get(), work.ran_out.get(), work.cancelled.get())
+        };
+        for limit in [1, 2, 7, 8, 9] {
+            for fail in [true, false] {
+                assert_eq!(evaluate(true, limit, fail), evaluate(false, limit, fail));
+            }
+        }
+        let work = LoopWork::new();
+        work.spent.set(CANCEL_CHECK_EVERY - 2);
+        assert!(work.can_batch(1));
+        assert!(!work.can_batch(2));
+        work.spent.set(CANCEL_CHECK_EVERY - 1);
+        assert!(!work.can_batch(1));
+        work.spent.set(work.limit.get());
+        assert!(!work.can_batch(1));
+        work.spent.set(0);
+        work.cancelled.set(true);
+        assert!(!work.can_batch(1));
+    }
+
+    #[test]
+    fn nearby_columns_recover_after_a_reversed_step_fails() {
+        let asm = probe_assembly();
+        let tree = placement_tree(&asm);
+        let closing = [7, 6, 8];
+        let mut layout = ResidualLayout::new(&tree, &closing, 9.0).unwrap();
+        let mut workspace = PlacementWorkspace::new(&tree);
+        let mut values = joint_values(&asm);
+        for (input, reverse) in [(0.1, 0.2), (0.3, f64::NAN), (0.3, 0.2), (-0.0, 0.0), (0.0, -0.0)] {
+            values.get_mut(&1).unwrap()[0] = input;
+            values.get_mut(&2).unwrap()[0] = reverse;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let full = closure_gaps(&mut workspace, &closing, &values, 9.0, &mut a);
+            let cached = layout.evaluate(&values, &mut b);
+            assert_eq!(full.is_none(), !reverse.is_finite());
+            assert_eq!(full, cached);
+            if full.is_some() {
+                let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                assert_eq!(bits(a), bits(b));
+            }
         }
     }
 

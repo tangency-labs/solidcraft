@@ -382,8 +382,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
         entry.body.require_brep("linked design body")?;
-        // One copy for the record, one for the body: two owners, and the body is checked only where
-        // its own record was not ([`crate::Body::own_record_and_body`]).
+        // A checked body can share its immutable allocation. The persisted record remains owned.
         let (brep, imported) = entry.body.own_record_and_body()?;
         let face_count = brep.faces.len();
         let face_origin: Vec<u64> = (0..face_count as u64).collect();
@@ -552,7 +551,21 @@ fn stream_records_digest(records: &ImportRecords) -> Result<RecordsDigest> {
     use sha2::Digest;
     use std::hash::{Hash, Hasher};
     let mut w = DigestWriter { hasher: std::collections::hash_map::DefaultHasher::new(), sha: sha2::Sha256::new(), bytes: 0 };
-    serde_json::to_writer(&mut w, records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
+    // Coalesce the small writes made by JSON. Flush before finalizing both hashes.
+    {
+        use std::io::Write;
+        {
+            static SEEN: std::sync::Once = std::sync::Once::new();
+            SEEN.call_once(|| {
+                if std::env::var_os("SC320_TRACE").is_some() {
+                    solidcraft_geom::note!("ASSY_PATH buffered");
+                }
+            });
+        }
+        let mut buffered = std::io::BufWriter::with_capacity(32 * 1024, &mut w);
+        serde_json::to_writer(&mut buffered, records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
+        buffered.flush().map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
+    }
     // Match `str::hash`, which terminates the UTF-8 byte stream with `0xff`.
     "".hash(&mut w.hasher);
     Ok(RecordsDigest { hash: w.hasher.finish(), bytes: w.bytes, sha256: format!("{:x}", w.sha.finalize()) })

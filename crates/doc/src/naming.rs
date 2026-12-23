@@ -135,6 +135,14 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
 }
 
+/// The indices are cached independently with the shape that produced each
+/// one. Give each body a single small allocation until an index is requested.
+#[derive(Debug, Default)]
+struct TopologyNames {
+    edges: OnceLock<Box<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
+    vertices: OnceLock<Box<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -145,10 +153,7 @@ pub struct NameCell {
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
     names: Arc<OnceLock<Arc<Names>>>,
-    /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
-    edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
-    /// Cached vertex names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
-    vertex_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
+    topology: Arc<TopologyNames>,
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
     /// How deep the chain of features that named it is, for names taken from a saved model
@@ -169,8 +174,7 @@ impl NameCell {
             cached_construction: None,
             lineage,
             names: Arc::new(OnceLock::new()),
-            edge_names: Arc::new(OnceLock::new()),
-            vertex_names: Arc::new(OnceLock::new()),
+            topology: Arc::default(),
             copy_of: None,
             saved_depth: None,
             saved: false,
@@ -185,9 +189,24 @@ impl NameCell {
     /// Worked out on first request, from the source: moving a body (a transfer into a
     /// component, a placed instance) does not name every face of every moved body up front.
     pub fn same(body: &ModelBody) -> Self {
+        Self::same_definition(Arc::new(body.clone()))
+    }
+
+    /// Instances of one definition can share its immutable naming source. Each
+    /// placement still owns independent face, edge and vertex name cells.
+    pub(crate) fn same_definition(source: Arc<ModelBody>) -> Self {
         let mut cell = Self::traced(None, None);
-        cell.copy_of = Some(Arc::new(body.clone()));
+        cell.bind_new_copy(source);
         cell
+    }
+
+    /// Complete construction of a new copy, before publishing its name cells.
+    /// A clone of an existing body must use same_definition instead.
+    pub(crate) fn bind_new_copy(&mut self, source: Arc<ModelBody>) {
+        debug_assert!(self.origin.is_none() && self.copy_of.is_none() && self.lineage.is_none() && !self.saved);
+        debug_assert!(Arc::strong_count(&self.names) == 1 && self.names.get().is_none());
+        debug_assert!(Arc::strong_count(&self.topology) == 1 && self.topology.edges.get().is_none() && self.topology.vertices.get().is_none());
+        self.copy_of = Some(source);
     }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
@@ -242,8 +261,7 @@ impl NameCell {
             cached_construction: None,
             lineage: None,
             names: Arc::new(cell),
-            edge_names: Arc::new(OnceLock::new()),
-            vertex_names: Arc::new(OnceLock::new()),
+            topology: Arc::default(),
             copy_of: None,
             saved_depth: None,
             saved: false,
@@ -271,7 +289,7 @@ impl NameCell {
     }
     /// Already-computed edge names for `body`, without meshing.
     pub(crate) fn cached_edge_names(&self, body: &solidcraft_kernel::Body) -> Option<Arc<EdgeNameIndex>> {
-        self.edge_names.get().filter(|(cached, _)| cached.same_shape(body)).map(|(_, index)| index.clone())
+        self.topology.edges.get().map(Box::as_ref).filter(|(cached, _)| cached.same_shape(body)).map(|(_, index)| index.clone())
     }
     /// Whether this cell retains an earlier `ModelState` or source `ModelBody`.
     pub(crate) fn retains_ancestors(&self) -> bool {
@@ -300,8 +318,15 @@ impl Drop for NameCell {
             return;
         }
         let mut pending = Vec::new();
-        self.detach_ancestors(&mut pending);
-        while let Some(ancestor) = pending.pop() {
+        // Most instances only hold a shared source, with no ancestors to
+        // reclaim here. Process that first parent without allocating a list.
+        let mut next = if self.origin.is_none() {
+            self.copy_of.take().map(NamingAncestor::Copy)
+        } else {
+            self.detach_ancestors(&mut pending);
+            pending.pop()
+        };
+        while let Some(ancestor) = next {
             match ancestor {
                 NamingAncestor::State(state) => {
                     if let Some(mut state) = Arc::into_inner(state) {
@@ -316,6 +341,7 @@ impl Drop for NameCell {
                     }
                 }
             }
+            next = pending.pop();
         }
         // Arc::into_inner, unlike try_unwrap(...).ok(), cannot accidentally
         // recursively drop the inner value after a racing final-owner release.
@@ -950,8 +976,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         cached_construction,
         lineage: None,
         names: b.names.names.clone(),
-        edge_names: b.names.edge_names.clone(),
-        vertex_names: b.names.vertex_names.clone(),
+        topology: b.names.topology.clone(),
         copy_of: None,
         saved_depth: b.names.depth(),
         saved: true,
@@ -1520,7 +1545,7 @@ pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
         let faces = face_names(b);
         Arc::new(EdgeNameIndex::from_names(edge_names_from(b, &faces)))
     };
-    let (body, index) = b.names.edge_names.get_or_init(|| (b.body.clone(), build()));
+    let (body, index) = b.names.topology.edges.get_or_init(|| Box::new((b.body.clone(), build()))).as_ref();
     if body.same_shape(&b.body) { index.clone() } else { build() }
 }
 
@@ -1592,7 +1617,7 @@ pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
         let names = vertex_names_of(&b.body, &incident, &faces);
         Arc::new(VertexNameIndex::from_parts(names, incident))
     };
-    let (body, index) = b.names.vertex_names.get_or_init(|| (b.body.clone(), build()));
+    let (body, index) = b.names.topology.vertices.get_or_init(|| Box::new((b.body.clone(), build()))).as_ref();
     if body.same_shape(&b.body) { index.clone() } else { build() }
 }
 

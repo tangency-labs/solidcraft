@@ -1124,9 +1124,15 @@ impl Body {
 
     /// A body with `record` and nothing else set.
     pub(crate) fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
+        Self::bare_shared(std::sync::Arc::new(record), mesh)
+    }
+
+    // Sharing the immutable geometry does not carry over colours, sources, lazy
+    // placement, mesh data, imported warnings, or the owning body's caches.
+    fn bare_shared(record: std::sync::Arc<Brep>, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
         let size = span_of(&record);
         Body {
-            record: std::sync::Arc::new(record).into(),
+            record: record.into(),
             placing: std::sync::Arc::default(),
             smlib: std::sync::Arc::default(),
             ops: std::sync::Arc::default(),
@@ -1186,34 +1192,29 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
-    /// The body of `record`, which MUST already have passed [`solid_record`] unchanged: it is not
-    /// checked again. Only [`Body::own_record_and_body`] calls it, with a copy of the record of a
-    /// body that is ready (a ready record was checked when its body was made).
-    fn from_validated_record(record: Brep) -> Body {
-        Body::made(Body::bare(record, None))
-    }
-
-    /// A copy of this body's record, and the body [`Body::from_record`] makes of another copy of
-    /// it (nothing else set: no colour, paint, face sources or unchecked faces), as a linked
-    /// design is imported as records. The copies are equal to the bit to the record read.
-    ///
-    /// The check [`solid_record`] makes is skipped when this body's record is ready
-    /// ([`RecordCell::Ready`], not a mesh body): every ready record of a body that has faces was
-    /// checked when its body was made (`Body::bare` is called only after `solid_record`, and the
-    /// record is immutable behind its `Arc`), and the check only reads the record (it neither
-    /// normalizes nor caches), so a second one over the same bits can only say the same. A record
-    /// moved lazily or held by another kernel has not been checked as it is, so it is checked as
-    /// before.
+    /// The persisted record is owned. An already checked B-rep can share its
+    /// immutable allocation with a new, unadorned body. Lazy and foreign
+    /// records still go through the normal validation and ownership path.
     pub(crate) fn own_record_and_body(&self) -> Result<(Brep, Body)> {
+        if let RecordCell::Ready(record) = &self.record
+            && !self.is_mesh()
+        {
+            #[cfg(test)]
+            path_counts::BREP_CLONES.with(|c| c.set(c.get() + 1));
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH shared_brep");
+                    }
+                });
+            }
+            return Ok((record.as_ref().clone(), Body::made(Body::bare_shared(record.clone(), None))));
+        }
         let record = self.record();
         #[cfg(test)]
         path_counts::BREP_CLONES.with(|c| c.set(c.get() + 2));
-        let (kept, owned) = (record.clone(), record.clone());
-        let body = match self.record {
-            RecordCell::Ready(_) if !self.is_mesh() => Body::from_validated_record(owned),
-            _ => Body::from_record(owned)?,
-        };
-        Ok((kept, body))
+        Ok((record.clone(), Body::from_record(record.clone())?))
     }
 
     /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
@@ -3303,6 +3304,43 @@ impl Body {
         self.with_display_of(share.0.clone(), t)
     }
 
+    fn mobility(&self) -> Movable {
+        *self.placing.movable.get_or_init(|| {
+            let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
+            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
+            let blended = source
+                .faces
+                .iter()
+                .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. } | solidcore_record::brep::Surface::Sweep { .. }));
+            match (moves, blended) {
+                (false, _) => Movable::No,
+                (true, true) => Movable::Exactly,
+                (true, false) => Movable::Any,
+            }
+        })
+    }
+
+    /// A sufficient test for a placement the link will discard. True means
+    /// transform_matrix takes its successful lazy branch. False needs the real
+    /// placement and its normal validation, including the coordinate ceiling.
+    pub fn assured_lazy_placement(&self, matrix: &[[f64; 4]; 4]) -> bool {
+        if self.mesh.is_some()
+            || self.held_body().is_some()
+            || self.display_of.is_some()
+            || self.record.lazy().is_some()
+            || matrix.iter().flatten().any(|x| !x.is_finite())
+            || self.face_sources.as_ref().is_some_and(|s| s.iter().flatten().any(FaceSource::has_plane))
+            || self.splits.is_some()
+        {
+            return false;
+        }
+        let Some(motion) = crate::placement::Rigid::of_matrix(matrix) else {
+            return false;
+        };
+        self.mobility().by(&motion) && crate::placement::within_coordinate_ceiling(self.record.arc(), &motion)
+    }
+
     /// This body moved by `motion` (`matrix`), its record moved only when first read
     /// ([`RecordCell::Moved`]); `None` when it is not sure to move exactly that way (a mesh body,
     /// a rounded part by a rotation orthonormal only to the looser bound, geometry
@@ -3317,20 +3355,7 @@ impl Body {
         if let Some(moved) = self.held_moved(matrix) {
             return Some(moved);
         }
-        let movable = *self.placing.movable.get_or_init(|| {
-            let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-            let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
-            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
-            let blended = source
-                .faces
-                .iter()
-                .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. } | solidcore_record::brep::Surface::Sweep { .. }));
-            match (moves, blended) {
-                (false, _) => Movable::No,
-                (true, true) => Movable::Exactly,
-                (true, false) => Movable::Any,
-            }
-        });
+        let movable = self.mobility();
         if !movable.by(&motion) {
             return None;
         }

@@ -1049,7 +1049,7 @@ fn records_from_bodies_matches_the_previous_path_exactly() {
 }
 
 /// Counts, not times: before, a ready body's import cloned its record twice and checked it once;
-/// now it clones twice (the record and the body are two owners) and checks nothing again. A body
+/// now only the persisted copy is made and the body shares its checked record. A body
 /// whose record is not ready is checked as before (#27257).
 #[test]
 fn records_from_bodies_checks_a_ready_record_once_not_again() {
@@ -1064,7 +1064,7 @@ fn records_from_bodies_checks_a_ready_record_once_not_again() {
         let after = crate::body::path_counts::take();
         assert_eq!(before, (1, 2), "{name}: before (record checks, record clones)");
         if matches!(src.record, crate::body::RecordCell::Ready(_)) {
-            assert_eq!(after, (0, 2), "{name}: after");
+            assert_eq!(after, (0, 1), "{name}: after");
             ready += 1;
         } else {
             assert_eq!(after, (1, 2), "{name}: a record not ready is checked as before");

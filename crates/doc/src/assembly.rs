@@ -2253,6 +2253,13 @@ pub fn eval_captured_joint(
     Ok(out)
 }
 
+/// The common case is one occurrence per label. Allocate a list only for
+/// further matches, preserving the design order for the route count.
+struct OccurrencesByName<'a> {
+    first: &'a crate::Occurrence,
+    rest: Vec<&'a crate::Occurrence>,
+}
+
 /// The names of a design's placed bodies ([`Document::world_body_name`]), with what naming one
 /// needs from the whole design worked out once: the occurrences by id, by name and by
 /// component, the model's body names, and whether any name could alias a label or fallback key.
@@ -2262,33 +2269,69 @@ pub struct WorldNames<'a> {
     /// The first occurrence with each id.
     by_id: std::collections::HashMap<u64, &'a crate::Occurrence>,
     /// The occurrences with each name, in document order.
-    by_name: std::collections::HashMap<&'a str, Vec<&'a crate::Occurrence>>,
+    by_name: std::collections::HashMap<&'a str, OccurrencesByName<'a>>,
     /// Each component's first occurrence ([`Document::occurrence_of`]).
     first_of: std::collections::HashMap<u64, &'a crate::Occurrence>,
     bodies: std::collections::HashSet<&'a str>,
     /// Some occurrence or body name has a slash or the fallback key's marker.
     reserved: bool,
+    /// Every occurrence label is unique and free of reserved delimiters.
+    simple_labels: bool,
 }
 
 impl<'a> WorldNames<'a> {
     pub fn new(doc: &'a Document, st: &'a crate::ModelState) -> WorldNames<'a> {
         let mut by_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
-        let mut by_name: std::collections::HashMap<&str, Vec<&crate::Occurrence>> = std::collections::HashMap::new();
+        let mut by_name: std::collections::HashMap<&str, OccurrencesByName<'_>> = std::collections::HashMap::new();
         let mut first_of = std::collections::HashMap::new();
         for o in &doc.occurrences {
             by_id.entry(o.id).or_insert(o);
-            by_name.entry(o.name.as_str()).or_default().push(o);
+            by_name.entry(o.name.as_str()).and_modify(|group| group.rest.push(o)).or_insert_with(|| OccurrencesByName { first: o, rest: Vec::new() });
             first_of.entry(o.component).or_insert(o);
         }
         let reserved =
             doc.occurrences.iter().any(|o| o.name.contains('/') || o.name.contains("@occ[")) || st.bodies.iter().any(|b| b.name.contains("@occ["));
         let bodies = st.bodies.iter().map(|b| b.name.as_str()).collect();
-        WorldNames { by_id, by_name, first_of, bodies, reserved }
+        let simple_labels = !reserved && by_name.len() == doc.occurrences.len();
+        WorldNames { by_id, by_name, first_of, bodies, reserved, simple_labels }
     }
 
     /// The world name of the body `source` of `component` placed through `path`.
     pub fn name(&self, source: &str, component: u64, path: &[u64]) -> String {
-        placed_name(self, source, component, path)
+        self.unique_path_name(source, component, path).unwrap_or_else(|| placed_name(self, source, component, path))
+    }
+
+    /// A path of globally unique occurrence labels can never have two routes
+    /// to this component. Avoid allocating the per-level route counts and
+    /// joining a temporary label. Other paths still use the full name resolver.
+    fn unique_path_name(&self, source: &str, component: u64, path: &[u64]) -> Option<String> {
+        if !self.simple_labels || path.is_empty() || path.len() >= 1000 {
+            return None;
+        }
+        // Compare the primary path from leaf to root without building it.
+        let mut first = Some(component);
+        let mut bytes = source.len() + 2;
+        for &id in path.iter().rev() {
+            bytes += 1 + self.by_id.get(&id)?.name.len();
+            first = first.and_then(|c| {
+                let o = self.first_of.get(&c)?;
+                (c != 0 && o.id == id).then_some(o.parent)
+            });
+        }
+        if first.is_some_and(|c| c == 0 || !self.first_of.contains_key(&c)) {
+            return Some(source.to_string());
+        }
+        let mut name = String::with_capacity(bytes);
+        name.push_str(source);
+        name.push_str(" (");
+        for (i, id) in path.iter().enumerate() {
+            if i > 0 {
+                name.push('/');
+            }
+            name.push_str(&self.by_id.get(id)?.name);
+        }
+        name.push(')');
+        (!self.bodies.contains(name.as_str())).then_some(name)
     }
 }
 
@@ -2395,7 +2438,10 @@ impl NameLookup for WorldNames<'_> {
         self.by_id.get(&id).copied()
     }
     fn each_named(&self, name: &str, f: &mut dyn FnMut(&crate::Occurrence)) {
-        self.by_name.get(name).into_iter().flatten().copied().for_each(f);
+        if let Some(group) = self.by_name.get(name) {
+            f(group.first);
+            group.rest.iter().copied().for_each(f);
+        }
     }
     fn first_of(&self, component: u64) -> Option<&crate::Occurrence> {
         self.first_of.get(&component).copied()
@@ -2451,4 +2497,43 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
         key.push('#');
     }
     key
+}
+
+#[test]
+fn unique_world_names_follow_the_scanner_and_ambiguous_labels_use_the_full_path() {
+    let mut doc = Document::new("world name paths");
+    let parent = doc.add_component(Some("Sub"), 0).unwrap();
+    let child = doc.add_component(Some("Pin"), parent).unwrap();
+    let top = doc.add_occurrence(parent, 0, IDENTITY).unwrap();
+    let leaf = doc.add_occurrence(child, parent, IDENTITY).unwrap();
+    let mut state = crate::ModelState::default();
+    let source = "φ8 位置";
+    let check = |doc: &Document, state: &crate::ModelState| {
+        let names = WorldNames::new(doc, state);
+        for (component, path, _) in doc.placements() {
+            assert_eq!(names.name(source, component, &path), doc.world_body_name(state, source, component, &path), "{path:?}");
+        }
+        for path in [vec![], vec![u64::MAX], vec![leaf], vec![top, 0, leaf]] {
+            assert_eq!(names.name(source, child, &path), doc.world_body_name(state, source, child, &path), "{path:?}");
+        }
+    };
+    doc.occurrences[3].name = "外側 ②".into();
+    check(&doc, &state);
+    let path = [top, leaf];
+    let label = WorldNames::new(&doc, &state).unique_path_name(source, child, &path).unwrap();
+    let shape = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap();
+    state.bodies.push(crate::ModelBody::new(label, shape.clone(), 1));
+    check(&doc, &state);
+    let names = WorldNames::new(&doc, &state);
+    assert!(names.unique_path_name(source, child, &path).is_none());
+    let encoded = names.name(source, child, &path);
+    state.bodies.push(crate::ModelBody::new(encoded.clone(), shape, 2));
+    check(&doc, &state);
+    assert_eq!(WorldNames::new(&doc, &state).name(source, child, &path), format!("{encoded}#"));
+    let empty = crate::ModelState::default();
+    for label in [doc.occurrences[1].name.clone(), "a/b".into(), "X@occ[4]".into()] {
+        doc.occurrences[3].name = label;
+        assert!(WorldNames::new(&doc, &empty).unique_path_name(source, child, &path).is_none());
+        check(&doc, &empty);
+    }
 }

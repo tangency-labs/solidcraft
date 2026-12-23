@@ -104,6 +104,52 @@ impl PlacementCell {
 
 type CamCurves = Vec<Vec<Vec3>>;
 
+/// One allocation for the rarely used queries of a new body. Keep each
+/// answer lazy and independent. The boxes avoid reserving a Body handle for
+/// every query of every occurrence, even if none is ever asked.
+#[derive(Debug, Default)]
+struct BodyQueries {
+    /// Retained curve samples for cams, independent of display tessellation.
+    cam_curves: OnceLock<Arc<CamCurves>>,
+    /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
+    // A display unit can outlive the other queries. Retain just this cell so
+    // counting polylines does not also keep exact bodies and curve caches alive.
+    edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
+    /// The exact box (with the body it was measured on), shared by clones.
+    exact: OnceLock<Box<(Body, Option<solidcraft_geom::Aabb3>)>>,
+    /// [`Body::outline_bounds`] of `body` (with the body it was measured on), worked out once
+    /// and shared by clones.
+    outline: OnceLock<Box<(Body, solidcraft_geom::Aabb3)>>,
+    /// [`ModelBody::volume`] (with the body it was measured on), measured once and shared by clones.
+    volume: OnceLock<Box<(Body, Option<f64>)>>,
+    /// Whether `body` is open (with the body it was measured on): a B-rep one a surface body
+    /// ([`Body::is_surface`]), a mesh one with a side only one triangle has
+    /// ([`Body::is_closed_mesh`]); worked out once and shared by clones.
+    surface: OnceLock<Box<(Body, bool)>>,
+    /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
+    iso: OnceLock<Box<std::sync::Mutex<IsoLines>>>,
+    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
+    smooth: std::sync::Mutex<SmoothEdges>,
+}
+
+/// Answers shared by clones and by later placements of the same geometry
+/// in the same pose. They are separate from the per-occurrence queries.
+#[derive(Debug, Default)]
+struct GeometryQueries {
+    /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
+    /// the view goes over every body, and a placed copy's box moves every point of its part's
+    /// mesh. Shared by the copies of this body that keep its placement.
+    bounds: OnceLock<solidcraft_geom::Aabb3>,
+    /// Joint face measurements use their own tolerance, independent of display quality.
+    /// Shared by snapshots of this geometry; the body identity guards direct replacement.
+    joint_faces: OnceLock<Box<JointFaces>>,
+    /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
+    /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
+    /// is worked out from, guard direct replacement, and the table of a replacing body takes
+    /// the old one's place.
+    running_on: std::sync::Mutex<Option<Box<(Body, Arc<kernel::RunningOn>)>>>,
+}
+
 /// A body in the evaluated model.
 #[derive(Clone, Debug)]
 pub struct ModelBody {
@@ -127,14 +173,8 @@ pub struct ModelBody {
     pub(crate) frame_member_line: Option<Arc<str>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
     // meshing any snapshot also warms every unchanged copy of this body.
-    /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
-    /// the view goes over every body, and a placed copy's box moves every point of its part's
-    /// mesh. Shared by the copies of this body that keep its placement.
-    bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
     mesh: Arc<OnceLock<Arc<Mesh>>>,
-    /// Joint face measurements use their own tolerance, independent of display quality.
-    /// Shared by snapshots of this geometry; the body identity guards direct replacement.
-    joint_faces: Arc<OnceLock<JointFaces>>,
+    geometry_queries: Arc<GeometryQueries>,
     /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
     /// measurement's body guards direct replacement.
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
@@ -146,27 +186,15 @@ pub struct ModelBody {
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
     /// body is measured from the one measure of the body it places (#27247).
     measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
-    /// Retained curve samples for cams, independent of display tessellation.
-    cam_curves: Arc<OnceLock<Arc<CamCurves>>>,
-    /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
-    edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
-    /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
-    /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
-    /// is worked out from, guard direct replacement, and the table of a replacing body takes
-    /// the old one's place.
-    running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
-    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
-    /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
-    /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
-    /// in this slot until the `ModelBody` is dropped (the box is then measured again beside it), so a
-    /// replaced body's geometry lives as long as its `ModelBody`. Nothing outlives the model, and it does
-    /// not grow with the number of threads or of edits.
-    exact: Arc<OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>>,
+    /// Per-body answers not kept by the placement cache. Clones of this
+    /// body share them; a freshly placed body starts with its own empty set.
+    queries: Arc<BodyQueries>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
     /// The first mirrored copy made of this body, shared by its clones.
-    opposite_hand: Arc<OnceLock<placed_mesh::OppositeHand>>,
+    // An opposite hand contains a whole ModelBody. Allocate it only for a mirror.
+    opposite_hand: Arc<OnceLock<Box<placed_mesh::OppositeHand>>>,
     /// The display plan (none when the body has no plan: a mesh body, or one the planner
     /// refuses), shared like the mesh. A GPU viewport draws it directly.
     plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
@@ -216,24 +244,11 @@ pub struct ModelBody {
     bytes: usize,
     /// In a world state: the [`ModelBody::geometry_key`] of the model body this one places (0: none).
     source_key: u64,
-    /// [`Body::outline_bounds`] of `body` (with the body it was measured on), worked out once
-    /// and shared by clones.
-    outline: Arc<OnceLock<(Body, solidcraft_geom::Aabb3)>>,
-    /// [`ModelBody::volume`] (with the body it was measured on), measured once and shared by clones.
-    volume: Arc<OnceLock<(Body, Option<f64>)>>,
     /// [`kernel::measure`] of `body` (with the body it was measured on), worked out once and
     /// shared by clones: inspecting a design again measures only the bodies that changed.
     /// Only successful measurements are cached so cancellation or transient errors never poison
     /// the cell.
-    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
-    /// Whether `body` is open (with the body it was measured on): a B-rep one a surface body
-    /// ([`Body::is_surface`]), a mesh one with a side only one triangle has
-    /// ([`Body::is_closed_mesh`]); worked out once and shared by clones.
-    surface: Arc<OnceLock<(Body, bool)>>,
-    /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
-    iso: Arc<std::sync::Mutex<IsoLines>>,
-    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
-    smooth: Arc<std::sync::Mutex<SmoothEdges>>,
+    measured: Arc<OnceLock<Box<(Body, kernel::BodyMeasure)>>>,
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
@@ -570,6 +585,12 @@ impl ModelBody {
 
     /// A newly evaluated body with empty caches; a constructor adds its provenance afterward.
     pub fn new(name: String, body: Body, feature: u64) -> Self {
+        Self::with_placement(name, body, feature, None)
+    }
+
+    /// Start a new occurrence with its own metadata. A hit supplies just the
+    /// reusable cells, without allocating temporary cells only to discard them.
+    fn with_placement(name: String, body: Body, feature: u64, placed: Option<&PlacedGeometry>) -> Self {
         ModelBody {
             round_member: None,
             name,
@@ -579,22 +600,18 @@ impl ModelBody {
             body,
             feature,
             frame_member_line: None,
-            mesh: Arc::new(OnceLock::new()),
-            bounds: Arc::new(OnceLock::new()),
-            joint_faces: Arc::new(OnceLock::new()),
-            faces: Default::default(),
-            edge_measures: Default::default(),
-            mesh_placement: None,
-            measure_placement: None,
-            cam_curves: Arc::new(OnceLock::new()),
-            edge_lines: Arc::new(OnceLock::new()),
-            running_on: Arc::new(std::sync::Mutex::new(None)),
-            exact: Arc::new(OnceLock::new()),
+            mesh: placed.map(|p| p.mesh.clone()).unwrap_or_default(),
+            geometry_queries: placed.map(|p| p.geometry_queries.clone()).unwrap_or_default(),
+            faces: placed.map(|p| p.faces.clone()).unwrap_or_default(),
+            edge_measures: placed.map(|p| p.edge_measures.clone()).unwrap_or_default(),
+            mesh_placement: placed.and_then(|p| p.mesh_placement.clone()),
+            measure_placement: placed.and_then(|p| p.measure_placement.clone()),
+            queries: Arc::default(),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
-            plan: Arc::new(Default::default()),
-            plan_mesh: Arc::new(Default::default()),
-            held_plan: Arc::new(Default::default()),
+            plan: placed.map(|p| p.plan.clone()).unwrap_or_default(),
+            plan_mesh: placed.map(|p| p.plan_mesh.clone()).unwrap_or_default(),
+            held_plan: placed.map(|p| p.held_plan.clone()).unwrap_or_default(),
             key: 0,
             names: Default::default(),
             made: Default::default(),
@@ -609,12 +626,7 @@ impl ModelBody {
             sheet: false,
             bytes: 0,
             source_key: 0,
-            outline: Arc::new(OnceLock::new()),
-            volume: Arc::new(OnceLock::new()),
-            measured: Arc::new(OnceLock::new()),
-            surface: Arc::new(OnceLock::new()),
-            iso: Default::default(),
-            smooth: Default::default(),
+            measured: placed.map(|p| p.measured.clone()).unwrap_or_default(),
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
@@ -627,13 +639,13 @@ impl ModelBody {
     /// body's measure depends on nothing else, so the bill of materials and the physical
     /// properties weigh it once however often they are asked. `None` when it can't be measured.
     pub fn volume(&self) -> Option<f64> {
-        if let Some((measured, m)) = self.measured.get()
+        if let Some((measured, m)) = self.measured.get().map(Box::as_ref)
             && measured.same(&self.body)
         {
             return Some(m.volume);
         }
         let measure = || kernel::measure_mass(&self.body).ok().map(|m| m.volume);
-        if self.volume.get().is_none() {
+        if self.queries.volume.get().is_none() {
             let volume = measure();
             // A measure its watcher stopped (a cancelled job) is no answer: not kept, so the
             // next ask, not stopped, measures the body.
@@ -642,9 +654,9 @@ impl ModelBody {
             if volume.is_none() && stopped {
                 return None;
             }
-            let _ = self.volume.set((self.body.clone(), volume));
+            let _ = self.queries.volume.set(Box::new((self.body.clone(), volume)));
         }
-        match self.volume.get_or_init(|| (self.body.clone(), measure())) {
+        match self.queries.volume.get_or_init(|| Box::new((self.body.clone(), measure()))).as_ref() {
             (measured, v) if measured.same(&self.body) => *v,
             // The body was replaced in this cell's holder since: measure it again.
             _ => measure(),
@@ -653,12 +665,13 @@ impl ModelBody {
 
     /// Whether [`ModelBody::volume`] is already cached for the current body.
     pub(crate) fn has_cached_volume(&self) -> bool {
-        self.volume.get().is_some_and(|(b, _)| b.same(&self.body)) || self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
+        self.queries.volume.get().map(Box::as_ref).is_some_and(|(b, _)| b.same(&self.body))
+            || self.measured.get().map(Box::as_ref).is_some_and(|(b, _)| b.same(&self.body))
     }
 
     /// Whether [`ModelBody::measure`] is already cached for the current body.
     pub fn has_cached_measure(&self) -> bool {
-        self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
+        self.measured.get().map(Box::as_ref).is_some_and(|(b, _)| b.same(&self.body))
     }
 
     /// Whether a feature `f` that names no bodies works on this one: a body of its component
@@ -721,7 +734,7 @@ impl ModelBody {
                 topo.edge_count() == 0 || (0..topo.edge_count()).any(|e| topo.edge_uses(e).is_some_and(|u| u.len() == 1))
             }
         };
-        match self.surface.get_or_init(|| (self.body.clone(), open(&self.body))) {
+        match self.queries.surface.get_or_init(|| Box::new((self.body.clone(), open(&self.body)))).as_ref() {
             (measured, s) if measured.same(&self.body) => *s,
             // The body was replaced in this cell's holder since: look again.
             _ => open(&self.body),
@@ -737,12 +750,12 @@ impl ModelBody {
             let tol = (self.body.size() * 2e-3).max(1e-3);
             self.body.faces(tol).map(Arc::from)
         };
-        if let Some((body, faces)) = self.joint_faces.get() {
+        if let Some((body, faces)) = self.geometry_queries.joint_faces.get().map(Box::as_ref) {
             return if body.same(&self.body) { faces.clone() } else { measure() }.map_err(Into::into);
         }
         let faces = measure();
         if !matches!(&faces, Err(kernel::KernelError::Stopped(_))) {
-            let _ = self.joint_faces.set((self.body.clone(), faces.clone()));
+            let _ = self.geometry_queries.joint_faces.set(Box::new((self.body.clone(), faces.clone())));
         }
         faces.map_err(Into::into)
     }
@@ -809,7 +822,7 @@ impl ModelBody {
 
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
     pub fn outline_bounds(&self) -> solidcraft_geom::Aabb3 {
-        match self.outline.get_or_init(|| (self.body.clone(), self.body.outline_bounds())) {
+        match self.queries.outline.get_or_init(|| Box::new((self.body.clone(), self.body.outline_bounds()))).as_ref() {
             (measured, b) if measured.same(&self.body) => *b,
             // The body was replaced in this cell's holder since: measure it again.
             _ => self.body.outline_bounds(),
@@ -819,7 +832,7 @@ impl ModelBody {
     /// [`kernel::measure`] of the body (volume, area, centre of mass, box and topology), worked
     /// out once: snapshots and passed-through copies of this geometry share it.
     pub fn measure(&self) -> kernel::Result<kernel::BodyMeasure> {
-        if let Some((body, m)) = self.measured.get()
+        if let Some((body, m)) = self.measured.get().map(Box::as_ref)
             && body.same(&self.body)
         {
             return Ok(m.clone());
@@ -830,13 +843,13 @@ impl ModelBody {
         let saved = self.body.cached_measure_bits().0.is_some();
         if !saved && let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
             let m = m?;
-            let _ = self.measured.set((self.body.clone(), m.clone()));
+            let _ = self.measured.set(Box::new((self.body.clone(), m.clone())));
             return Ok(m);
         }
         #[cfg(test)]
         cost_tests::count(|c| c.measures += 1);
         let m = kernel::measure(&self.body)?;
-        let _ = self.measured.set((self.body.clone(), m.clone()));
+        let _ = self.measured.set(Box::new((self.body.clone(), m.clone())));
         Ok(m)
     }
 
@@ -924,16 +937,16 @@ impl ModelBody {
         }
         let points = Arc::new(kernel::RunningOn::of(&self.body));
         if points.complete() {
-            let mut kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *kept = Some((self.body.clone(), points.clone()));
+            let mut kept = self.geometry_queries.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *kept = Some(Box::new((self.body.clone(), points.clone())));
         }
         points
     }
 
     /// The kept [`ModelBody::running_on`] table, when it is this geometry's.
     fn kept_running_on(&self) -> Option<Arc<kernel::RunningOn>> {
-        let kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.as_ref().filter(|(body, _)| placed_mesh::same_triangles(body, &self.body)).map(|(_, points)| points.clone())
+        let kept = self.geometry_queries.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_deref().filter(|(body, _)| placed_mesh::same_triangles(body, &self.body)).map(|(_, points)| points.clone())
     }
 
     /// Whether [`ModelBody::running_on`] has been worked out for this geometry yet (it reads the
@@ -947,7 +960,7 @@ impl ModelBody {
     /// state it is looked up in, and a design with a thread for each screw asks for them all many
     /// times over; a body that replaced this one's is measured on its own.
     pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
-        let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
+        let (body, measured) = self.queries.exact.get_or_init(|| Box::new((self.body.clone(), more::exact_box(&self.body)))).as_ref();
         if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
     }
 
@@ -1172,7 +1185,7 @@ impl ModelBody {
     /// points, moved. Worked out once (the background mesher works it out ahead, so framing a
     /// large design reads it).
     pub fn mesh_bounds(&self) -> solidcraft_geom::Aabb3 {
-        *self.bounds.get_or_init(|| {
+        *self.geometry_queries.bounds.get_or_init(|| {
             if let Some(mesh) = self.cached_mesh() {
                 return mesh.bounds();
             }
@@ -1189,7 +1202,7 @@ impl ModelBody {
 
     /// Whether [`ModelBody::mesh_bounds`] is worked out already.
     pub fn mesh_bounds_made(&self) -> bool {
-        self.bounds.get().is_some()
+        self.geometry_queries.bounds.get().is_some()
     }
 
     /// The box of [`ModelBody::mesh`] seen on a plane, in the plane's own coordinates
@@ -1333,18 +1346,18 @@ impl ModelBody {
     /// The body's edges as polylines, for the edge nearest a point ([`kernel::Body::edge_lines`]):
     /// drawn once, as the display mesh is, not again for every point a design names.
     pub(crate) fn edge_lines(&self) -> &kernel::EdgeLines {
-        self.edge_lines.get_or_init(|| self.body.edge_lines())
+        self.queries.edge_lines.get_or_init(|| self.body.edge_lines())
     }
 
     pub(crate) fn cam_curves(&self, make: impl FnOnce() -> kernel::Result<CamCurves>) -> Result<Arc<CamCurves>> {
-        if let Some(curves) = self.cam_curves.get() {
+        if let Some(curves) = self.queries.cam_curves.get() {
             return Ok(curves.clone());
         }
         #[cfg(test)]
         cost_tests::count(|c| c.cam_meshes += 1);
         let curves = Arc::new(make()?);
         // Another thread may have made it first: the curves are the same either way.
-        Ok(self.cam_curves.get_or_init(|| curves).clone())
+        Ok(self.queries.cam_curves.get_or_init(|| curves).clone())
     }
 
     /// The isoparametric curves of face `face` for Isocurve Analysis: `count` each way, evenly
@@ -1360,7 +1373,7 @@ impl ModelBody {
         }
         let key = (face, count, quality.index());
         let make = || kernel::iso_grid(&self.body, face, count, quality.chord(self.body.size())).map(Arc::from);
-        let Ok(mut cache) = self.iso.lock() else { return Ok(make()?) };
+        let Ok(mut cache) = self.queries.iso.get_or_init(Default::default).lock() else { return Ok(make()?) };
         if !cache.0.as_ref().is_some_and(|b| b.same(&self.body)) {
             // A body replaced in this cell's holder since: what was worked out was on another.
             *cache = (Some(self.body.clone()), Default::default());
@@ -1386,7 +1399,7 @@ impl ModelBody {
             cost_tests::count(|c| c.smooth_edges += 1);
             kernel::smooth_picks(&self.body, &edges.iter().map(|&e| at(e)).collect::<Vec<_>>()).ok()
         };
-        let Ok(mut cache) = self.smooth.lock() else { return work(edges) };
+        let Ok(mut cache) = self.queries.smooth.lock() else { return work(edges) };
         // This body's answers first: a body replaced in a clone since has answers of its own.
         match cache.iter().position(|(body, _)| body.same(&self.body)) {
             Some(i) => cache.get_mut(..=i).into_iter().for_each(|latest| latest.rotate_right(1)),
@@ -2580,7 +2593,7 @@ impl ModelState {
         let placed = match reused {
             Some(placed) => placed,
             None => {
-                let placed = ModelBody::new(body.name.clone(), kernel::transform_matrix(&body.body, *matrix)?, body.feature);
+                let placed = PlacedGeometry::of(&ModelBody::new(body.name.clone(), kernel::transform_matrix(&body.body, *matrix)?, body.feature));
                 #[cfg(test)]
                 cost_tests::count(|c| c.moved += 1);
                 if let Some(c) = &cache {
@@ -3871,7 +3884,7 @@ struct HeldUnit {
     /// For a unit of an opposite hand, the cells it is made in ([`placed_mesh::HandCell`]): a
     /// state that holds one of them holds the unit. Held weakly, which keeps a cell's address its
     /// own while the unit is held without keeping the cell's hand alive.
-    cells: Vec<std::sync::Weak<OnceLock<placed_mesh::OppositeHand>>>,
+    cells: Vec<std::sync::Weak<OnceLock<Box<placed_mesh::OppositeHand>>>>,
 }
 
 impl HeldUnit {
@@ -4630,14 +4643,23 @@ impl ModelState {
         self.frame_members.iter().rev().find(|m| m.body == name && m.feature == body.feature)
     }
 
-    /// Make every body's display mesh now, on all cores (bodies are meshed independently and
+    /// Make every body's display mesh now, in parallel when needed (bodies are meshed independently and
     /// each keeps its own mesh, so the meshes are those `ModelBody::mesh` makes one by one).
     /// Stops starting bodies once `go_on` says no.
     pub fn warm_meshes(&self, go_on: impl Fn() -> bool + Sync) {
         // Only bodies without a mesh: starting threads just to find every mesh made costs more
         // than looking (most bodies are unchanged from one command to the next).
         let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect());
-        kernel::for_each_on_threads(&cold, 16, |b| {
+        // Native rebuilds can have all of the exact moved copies waiting on
+        // their first read. Avoid starting a worker pool to take those Arcs.
+        // Keep the kernel scope, item order, go_on checks and lazy validation.
+        let ready = cold.iter().all(|b| b.mesh_placement.as_deref().is_some_and(placed_mesh::PlacedMesh::has_ready_copy));
+        let workers = if ready {
+            1
+        } else {
+            placed_mesh::move_workers(cold.iter().map(|b| b.mesh_placement.as_deref().and_then(placed_mesh::PlacedMesh::cached_reference)))
+        };
+        kernel::for_each_on_threads(&cold, workers, |b| {
             if go_on() {
                 let _ = b.mesh();
             }
@@ -39815,7 +39837,7 @@ fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
 ///
 /// The model is the one placing every body gives: a body is taken from the evaluator's
 /// [`FrameBodies`] only when it is the very same body (its shared mesh and data, colour, paint and
-/// split lines) under the very same matrix, bit for bit ([`PlacedBodies::taken`], as
+/// split lines) under the very same matrix, bit for bit ([`PlacedBodies::reused`], as
 /// [`world_state_reusing`] does for the model shown), and placing a body reads nothing else; every
 /// other part of the model (names, frames, sketches, constructions, threads) is worked out again.
 /// A body that fails to be placed is never kept, so it fails again with the same error.
@@ -40532,6 +40554,42 @@ pub fn world_state(doc: &Document, st: &ModelState) -> Result<ModelState> {
     world_state_reusing(doc, st, &mut PlacedBodies::default())
 }
 
+/// Only the geometry used on a placement hit. A world body's current names,
+/// attributes, feature, and other lazy cells belong to the new state. In
+/// particular the cache must not hold a second naming ancestry per instance.
+#[derive(Clone, Debug)]
+struct PlacedGeometry {
+    body: Body,
+    mesh: Arc<OnceLock<Arc<Mesh>>>,
+    measured: Arc<OnceLock<Box<(Body, kernel::BodyMeasure)>>>,
+    geometry_queries: Arc<GeometryQueries>,
+    faces: Arc<std::sync::Mutex<MeasuredFaces>>,
+    edge_measures: Arc<std::sync::Mutex<MeasuredEdges>>,
+    mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
+    measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
+    plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
+    plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+    held_plan: Arc<[OnceLock<Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>>>; 4]>,
+}
+
+impl PlacedGeometry {
+    fn of(placed: &ModelBody) -> Self {
+        Self {
+            body: placed.body.clone(),
+            mesh: placed.mesh.clone(),
+            measured: placed.measured.clone(),
+            geometry_queries: placed.geometry_queries.clone(),
+            faces: placed.faces.clone(),
+            edge_measures: placed.edge_measures.clone(),
+            mesh_placement: placed.mesh_placement.clone(),
+            measure_placement: placed.measure_placement.clone(),
+            plan: placed.plan.clone(),
+            plan_mesh: placed.plan_mesh.clone(),
+            held_plan: placed.held_plan.clone(),
+        }
+    }
+}
+
 /// Bodies a [`world_state_reusing`] call placed away from their definition (a moved
 /// component's bodies), by their definition and placement: the next call reuses each one whose
 /// definition and placement are unchanged instead of transforming it again, and so keeps its
@@ -40539,11 +40597,12 @@ pub fn world_state(doc: &Document, st: &ModelState) -> Result<ModelState> {
 /// body of every moved component again.
 #[derive(Debug, Default)]
 pub struct PlacedBodies {
-    by_source: std::collections::HashMap<(usize, [u64; 16]), (ModelBody, ModelBody)>,
+    native_only: bool,
+    by_source: std::collections::HashMap<(usize, [u64; 16]), (Arc<ModelBody>, Arc<PlacedGeometry>)>,
 }
 
 impl PlacedBodies {
-    fn reused(&self, b: &ModelBody, m: &crate::Mat) -> Option<&ModelBody> {
+    fn reused(&self, b: &ModelBody, m: &crate::Mat) -> Option<&Arc<PlacedGeometry>> {
         self.by_source
             .get(&placed_key(b, m))
             .filter(|(source, _)| {
@@ -40563,8 +40622,10 @@ impl PlacedBodies {
     /// The body `b` placed by `m`, from an earlier call when `b` is the same body as then; an
     /// error when it cannot be placed.
     fn placed(&self, b: &ModelBody, m: &crate::Mat, name: String) -> Result<ModelBody> {
-        if let Some(placed) = self.taken(b, m, &name) {
-            return Ok(placed);
+        if !self.by_source.is_empty()
+            && let Some(placed) = self.reused(b, m)
+        {
+            return Ok(ModelBody::with_placement(name, placed.body.clone(), b.feature, Some(placed)));
         }
         // The identity places the body as it is, without a copy through the kernel.
         let body = if crate::is_identity(m) {
@@ -40578,27 +40639,6 @@ impl PlacedBodies {
         let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
         fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, measured_by).map(Arc::new);
         Ok(fresh)
-    }
-
-    /// The body `b` placed by `m` as an earlier call placed it, when `b` is the same body as then.
-    fn taken(&self, b: &ModelBody, m: &crate::Mat, name: &str) -> Option<ModelBody> {
-        self.reused(b, m).map(|placed| {
-            let mut fresh = ModelBody::new(name.to_string(), placed.body.clone(), b.feature);
-            fresh.mesh = placed.mesh.clone();
-            fresh.bounds = placed.bounds.clone();
-            fresh.measured = placed.measured.clone();
-            fresh.joint_faces = placed.joint_faces.clone();
-            fresh.faces = placed.faces.clone();
-            fresh.edge_measures = placed.edge_measures.clone();
-            fresh.mesh_placement = placed.mesh_placement.clone();
-            fresh.measure_placement = placed.measure_placement.clone();
-            fresh.plan = placed.plan.clone();
-            fresh.plan_mesh = placed.plan_mesh.clone();
-            fresh.held_plan = placed.held_plan.clone();
-            // the whole edges' table too, which a hover reads (#7961)
-            fresh.running_on = placed.running_on.clone();
-            fresh
-        })
     }
 
     /// Release kernel forms (`smlib`, `ops`) of every placed copy in this cache whose solid is not
@@ -40700,12 +40740,12 @@ impl FrameBodies {
 
     /// The moved body for `b` under `m`, when a call in this or the previous generation moved
     /// the same body by the same matrix.
-    fn reused(&mut self, b: &ModelBody, m: &crate::Mat) -> Option<ModelBody> {
+    fn reused(&mut self, b: &ModelBody, m: &crate::Mat) -> Option<PlacedGeometry> {
         self.begin();
         if let Some(placed) = self.now.reused(b, m) {
-            return Some(placed.clone());
+            return Some(placed.as_ref().clone());
         }
-        let placed = self.before.reused(b, m)?.clone();
+        let placed = self.before.reused(b, m)?.as_ref().clone();
         let key = placed_key(b, m);
         if let Some(entry) = self.before.by_source.remove(&key)
             && self.now.by_source.len() < Self::CAP
@@ -40715,10 +40755,10 @@ impl FrameBodies {
         Some(placed)
     }
 
-    fn keep(&mut self, b: &ModelBody, m: &crate::Mat, moved: &ModelBody) {
+    fn keep(&mut self, b: &ModelBody, m: &crate::Mat, moved: &PlacedGeometry) {
         self.begin();
         if self.now.by_source.len() < Self::CAP {
-            self.now.by_source.insert(placed_key(b, m), (b.clone(), moved.clone()));
+            self.now.by_source.insert(placed_key(b, m), (Arc::new(b.clone()), Arc::new(moved.clone())));
             self.dirty = true;
         }
     }
@@ -40726,7 +40766,7 @@ impl FrameBodies {
 
 /// `b` in a feature's frame: `placed` (its geometry moved by `m`, sharing the moved body's
 /// mesh and display plan), carrying `b`'s ownership and naming.
-fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
+fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &PlacedGeometry) -> ModelBody {
     let mut moved = ModelBody::new(b.name.clone(), placed.body.clone(), b.feature);
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
@@ -40798,6 +40838,58 @@ pub fn world_state_as_designed(doc: &Document, st: &ModelState) -> Result<ModelS
     world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed(), false)
 }
 
+/// Lookup data for one body during a single world build. A physical source is
+/// identified by its slot in the immutable state, never by a display name.
+struct WorldSource<'a> {
+    body: &'a ModelBody,
+    offset: Option<&'a crate::Mat>,
+    definition: std::cell::OnceCell<(Arc<ModelBody>, u64)>,
+}
+
+impl WorldSource<'_> {
+    fn matrix(&self, m: &crate::Mat) -> crate::Mat {
+        self.offset.map_or(*m, |offset| crate::mat_mul(m, offset))
+    }
+}
+
+impl ModelState {
+    /// Primary bodies of a structured link. Only the first path can have the
+    /// definition name (WorldNames reserves it). Do not allocate secondary
+    /// copies just to discard them. Keep placement order and fall back to the
+    /// complete check for a component if any discarded body may fail.
+    pub fn linked_definitions_as_designed(&self, doc: &Document) -> Result<ModelState> {
+        let mut placements = doc.placements_as_designed();
+        if placements.len() > self.bodies.len().saturating_mul(2).max(8)
+            && self.threads.is_empty()
+            && self.modelled_threads.is_empty()
+            && self.sketches.is_empty()
+            && self.construct.is_empty()
+        {
+            let owners = doc.model_body_components(self);
+            let mut by_component: std::collections::HashMap<u64, Vec<&ModelBody>> = std::collections::HashMap::new();
+            for (b, owner) in self.bodies.iter().zip(owners) {
+                by_component.entry(owner).or_default().push(b);
+            }
+            let names = crate::WorldNames::new(doc, self);
+            let count = placements.len();
+            placements.retain(|(component, path, m)| {
+                let Some(bodies) = by_component.get(component) else { return true };
+                if bodies.first().is_none_or(|b| names.name(&b.name, *component, path) == b.name) {
+                    return true;
+                }
+                bodies.iter().any(|b| {
+                    let bm = doc.model_body_offset(b).map(|offset| crate::mat_mul(m, offset)).unwrap_or(*m);
+                    placed_apart(b, &bm) && !crate::is_identity(&bm) && !b.body.assured_lazy_placement(&bm)
+                })
+            });
+            if count != placements.len() && std::env::var_os("SC320_TRACE").is_some() {
+                solidcraft_geom::note!("ASSY_PATH primary_only skipped={}", count - placements.len());
+            }
+        }
+        world_state_placed(doc, self, &mut PlacedBodies::default(), placements, false)
+    }
+}
+
 /// [`world_state_moved_reusing`] with the design's placements given.
 fn world_state_placed(
     doc: &Document,
@@ -40815,8 +40907,11 @@ fn world_state_placed(
     let feature_components: std::collections::HashMap<u64, u64> = doc.features.iter().rev().map(|f| (f.id, f.component)).collect();
     let comp_of_feature = |id: u64| feature_components.get(&id).copied().unwrap_or(0);
     let mut first_occ_by_comp: std::collections::HashMap<u64, &crate::Occurrence> = std::collections::HashMap::new();
-    for o in doc.active_occurrences() {
-        first_occ_by_comp.entry(o.component).or_insert(o);
+    let needs_primary = !st.sketches.is_empty() || !st.construct.is_empty();
+    if needs_primary {
+        for o in doc.active_occurrences() {
+            first_occ_by_comp.entry(o.component).or_insert(o);
+        }
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
     let mut out = ModelState {
@@ -40825,23 +40920,23 @@ fn world_state_placed(
         plane_trim_pieces: st.plane_trim_pieces.clone(),
         ..Default::default()
     };
-    // A body moved in from another component keeps its place (its offset).
-    let body_matrix = |b: &ModelBody, m: &crate::Mat| doc.model_body_offset(b).map(|o| crate::mat_mul(m, o)).unwrap_or(*m);
-    // Every body placed elsewhere than its definition, placed on all cores: a large assembly
-    // places hundreds of parts, each a B-rep transform.
-    let mut jobs = Vec::new();
-    let owners = doc.model_body_components(st);
     let names = crate::WorldNames::new(doc, st);
-    let mut by_component: std::collections::HashMap<u64, Vec<&ModelBody>> = std::collections::HashMap::new();
-    for (b, owner) in st.bodies.iter().zip(&owners) {
-        by_component.entry(*owner).or_default().push(b);
-    }
-    let bodies_of = |comp: u64| by_component.get(&comp).into_iter().flatten().copied();
-    // Each tap's component and the offset of the body it is on (the first body of that name).
+    let mut by_component: std::collections::HashMap<u64, Vec<WorldSource<'_>>> = std::collections::HashMap::new();
     let mut first_body: std::collections::HashMap<&str, (&ModelBody, u64)> = std::collections::HashMap::new();
-    for (b, owner) in st.bodies.iter().zip(&owners).rev() {
-        first_body.insert(b.name.as_str(), (b, *owner));
+    let has_threads = !st.threads.is_empty() || !st.modelled_threads.is_empty();
+    for b in &st.bodies {
+        let owner = doc.model_body_component_with(b, |id| feature_components.get(&id).copied());
+        by_component.entry(owner).or_default().push(WorldSource {
+            body: b,
+            offset: doc.model_body_offset(b),
+            definition: std::cell::OnceCell::new(),
+        });
+        if has_threads {
+            // Each tap travels with the first body of that name.
+            first_body.entry(b.name.as_str()).or_insert((b, owner));
+        }
     }
+    let bodies_of = |comp: u64| by_component.get(&comp).into_iter().flatten();
     let mut sketches_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
     for s in &st.sketches {
         sketches_by_comp.entry(comp_of_feature(s.feature)).or_default().push(s);
@@ -40867,67 +40962,191 @@ fn world_state_placed(
         };
         modelled_by_comp.entry(owner).or_default().push((t, offset));
     }
-    for (comp, path, m) in &placements {
-        for b in bodies_of(*comp) {
-            let bm = body_matrix(b, m);
+    // One pointer per moved occurrence keeps the output order. Materialise
+    // hits only as we append them, instead of allocating a ModelBody-sized
+    // temporary for every occurrence, including every miss on a forced rebuild.
+    let mut reused = Vec::new();
+    let mut fresh = Vec::new();
+    for (comp, _, m) in &placements {
+        for source in bodies_of(*comp) {
+            let b = source.body;
+            let bm = source.matrix(m);
             if placed_apart(b, &bm) {
-                jobs.push((b, bm, names.name(&b.name, *comp, path)));
+                let hit = placed_before.reused(b, &bm);
+                if hit.is_none() {
+                    fresh.push((b, bm));
+                }
+                reused.push(hit);
             }
         }
     }
-    // Bodies placed as before are taken here: starting threads only to copy them cost every
-    // command in a design with placed components more than the copies.
-    let reused: Vec<_> = jobs.iter().map(|(b, bm, name)| placed_before.taken(b, bm, name)).collect();
-    let fresh: Vec<_> = jobs.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(job, _)| job).collect();
     #[cfg(test)]
     cost_tests::construction_state::count_placed(fresh.len());
-    let mut placed_fresh = kernel::map_on_threads(&fresh, 16, |(b, bm, name)| placed_before.placed(b, bm, name.clone())).into_iter();
-    let mut moved = reused.into_iter().map(|r| match r {
-        Some(placed) => Some(Ok(placed)),
-        None => placed_fresh.next().flatten(),
-    });
-    for (comp, path, m) in placements {
-        let primary = path.as_slice()
-            == first_paths
-                .entry(comp)
-                .or_insert_with(|| {
-                    let mut fp = Vec::new();
-                    let mut c = comp;
-                    for _ in 0..1000 {
-                        if c == 0 {
-                            break;
+
+    // Narrow by name and feature only. Exact input and placement comparisons
+    // below decide reuse. The fresh B-rep, plans and measurements are kept.
+    let mut old_sources = std::collections::HashMap::new();
+    if fresh.len() >= 2 && !placed_before.by_source.is_empty() {
+        for ((key, _), (old, previous)) in &placed_before.by_source {
+            if old.mesh_placement.is_none()
+                && old.mirrored_mesh.is_none()
+                && old.mesh.get().is_some()
+                && previous.mesh.get().is_some()
+                && previous.mesh_placement.is_some()
+            {
+                old_sources.entry((old.feature, old.name.as_str())).or_insert((*key, old));
+            }
+        }
+    }
+    // A freshly decoded native import can own the same canonical boundary record
+    // in a new allocation. Share display data only, never the previous model.
+    let native_only = !doc.features.is_empty() && doc.features.iter().all(|f| matches!(&f.kind, FeatureKind::Import { records: Some(_), .. }));
+    placed_now.native_only = native_only;
+    if native_only && placed_before.native_only && !old_sources.is_empty() {
+        for b in &st.bodies {
+            if b.mesh.get().is_some() || b.mesh_placement.is_some() || b.mirrored_mesh.is_some() {
+                continue;
+            }
+            let Some(&(_, a)) = old_sources.get(&(b.feature, b.name.as_str())) else { continue };
+            let Some(prior) = a.mesh.get() else { continue };
+            if prior.triangles.is_empty()
+                || a.body.is_mesh()
+                || b.body.is_mesh()
+                || a.body.split_lines().is_some()
+                || b.body.split_lines().is_some()
+                || a.body.has_pending_lazy_record()
+                || b.body.has_pending_lazy_record()
+                || a.display_tol().to_bits() != b.display_tol().to_bits()
+                || !crate::is_identity(&a.source_transform)
+                || !crate::is_identity(&b.source_transform)
+            {
+                continue;
+            }
+            let (Ok(before), Ok(now)) = (a.body.try_record(), b.body.try_record()) else { continue };
+            if before == now {
+                {
+                    static SEEN: std::sync::Once = std::sync::Once::new();
+                    SEEN.call_once(|| {
+                        if std::env::var_os("SC320_TRACE").is_some() {
+                            solidcraft_geom::note!("ASSY_PATH native_mesh");
                         }
-                        let Some(o) = first_occ_by_comp.get(&c).copied() else { break };
-                        fp.push(o.id);
-                        c = o.parent;
-                    }
-                    fp.reverse();
-                    fp
-                })
-                .as_slice();
+                    });
+                }
+                let _ = b.mesh.set(prior.clone());
+            }
+        }
+    }
+    let mut references = std::collections::HashMap::new();
+    // The ordered pass has already checked the previous generation. Transform
+    // only the misses; assign their current occurrence names once, in order.
+    // Keep one result slot per miss instead of a full ModelBody in each
+    // of the worker and return buffers. A failed worker leaves its slot empty.
+    let results: Vec<_> = fresh.iter().map(|job| (job, OnceLock::new())).collect();
+    let workers = placed_mesh::move_workers(fresh.iter().map(|(b, _)| b.mesh.get().map(Arc::as_ref)));
+    kernel::for_each_on_threads(&results, workers, |((b, bm), slot)| {
+        let _ = slot.set(placed_now.placed(b, bm, String::new()));
+    });
+    let mut placed_fresh = results.into_iter().map(|(_, slot)| slot.into_inner());
+    placed_now.by_source.reserve(reused.len());
+    out.bodies.reserve(reused.len());
+    let mut reused = reused.into_iter();
+    for (comp, path, m) in placements {
+        let primary = needs_primary
+            && path.as_slice()
+                == first_paths
+                    .entry(comp)
+                    .or_insert_with(|| {
+                        let mut fp = Vec::new();
+                        let mut c = comp;
+                        for _ in 0..1000 {
+                            if c == 0 {
+                                break;
+                            }
+                            let Some(o) = first_occ_by_comp.get(&c).copied() else { break };
+                            fp.push(o.id);
+                            c = o.parent;
+                        }
+                        fp.reverse();
+                        fp
+                    })
+                    .as_slice();
         let ident = crate::is_identity(&m);
-        for b in bodies_of(comp) {
-            let bm = body_matrix(b, &m);
+        for source in bodies_of(comp) {
+            let b = source.body;
+            let bm = source.matrix(&m);
+            let (definition, source_key) = source.definition.get_or_init(|| (Arc::new(b.clone()), b.geometry_key().unwrap_or(0)));
+            let name = names.name(&b.name, comp, &path);
             // Identical geometry also shares its display mesh cell with the definition.
             // A changed placement keeps a distinct mesh, at that placement's coordinates.
             let mut placed = if !placed_apart(b, &bm) {
                 let mut placed = b.clone();
-                placed.name = names.name(&b.name, comp, &path);
+                placed.name = name;
+                placed.names = crate::naming::NameCell::same_definition(Arc::clone(definition));
                 placed
             } else {
-                // The same order as the jobs: this body's, made above.
-                let placed = match moved.next() {
-                    Some(Some(placed)) => placed?,
-                    Some(None) => return Err(DocError::Invalid(format!("body `{}` could not be placed (its worker failed)", b.name))),
-                    None => return Err(DocError::Invalid(format!("body `{}` has no placement", b.name))),
+                let Some(hit) = reused.next() else {
+                    return Err(DocError::Invalid(format!("body `{}` has no placement", b.name)));
                 };
-                placed_now.by_source.insert(placed_key(b, &bm), (b.clone(), placed.clone()));
+                let mut placed = match hit {
+                    Some(geometry) => ModelBody::with_placement(name, geometry.body.clone(), b.feature, Some(geometry)),
+                    None => {
+                        let Some(Some(fresh)) = placed_fresh.next() else {
+                            return Err(DocError::Invalid(format!("body `{}` could not be placed (its worker failed)", b.name)));
+                        };
+                        let mut placed = fresh?;
+                        placed.name = name;
+                        placed
+                    }
+                };
+                if !old_sources.is_empty()
+                    && placed.mesh.get().is_none()
+                    && b.mesh_placement.is_none()
+                    && b.mirrored_mesh.is_none()
+                    && let Some(p) = placed.mesh_placement.as_mut().and_then(Arc::get_mut)
+                    && let Some(&(old_key, old)) = old_sources.get(&(b.feature, b.name.as_str()))
+                {
+                    let (current_key, bits) = placed_key(b, &bm);
+                    if current_key != old_key
+                        && let Some((_, copy)) = placed_before.by_source.get(&(old_key, bits))
+                        && let Some(old_mesh) = copy.mesh.get()
+                        && let Some(old_input) = old.mesh.get()
+                        && let Some(old_placement) = copy.mesh_placement.as_deref()
+                        && old_placement.definition_id() == old_key
+                        && p.definition_id() == current_key
+                        && p.transform().iter().flatten().zip(old_placement.transform().iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits())
+                    {
+                        let prior =
+                            references.entry((current_key, old_key)).or_insert_with(|| Arc::new(placed_mesh::OldReference::new(old_input.clone())));
+                        {
+                            static SEEN: std::sync::Once = std::sync::Once::new();
+                            SEEN.call_once(|| {
+                                if std::env::var_os("SC320_TRACE").is_some() {
+                                    solidcraft_geom::note!("ASSY_PATH prior_candidate");
+                                }
+                            });
+                        }
+                        p.consider_reference(prior.clone(), old_mesh.clone());
+                    }
+                }
+                {
+                    static SEEN: std::sync::Once = std::sync::Once::new();
+                    SEEN.call_once(|| {
+                        if std::env::var_os("SC320_TRACE").is_some() {
+                            solidcraft_geom::note!("ASSY_PATH model_arc");
+                        }
+                    });
+                }
+                let geometry = hit.cloned().unwrap_or_else(|| Arc::new(PlacedGeometry::of(&placed)));
+                placed_now.by_source.insert(placed_key(b, &bm), (Arc::clone(definition), geometry));
+                // Both the fresh and the hit constructor just made private,
+                // empty name cells. Keep those cells and set their source once.
+                placed.names.bind_new_copy(Arc::clone(definition));
                 placed
             };
             // World states keep their previous display-only evaluation-key semantics.
             placed.key = 0;
             // With the model body's own frame, so its place is told apart from the placement's.
-            placed.source_key = b.geometry_key().unwrap_or(0);
+            placed.source_key = *source_key;
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform).into();
             placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
@@ -40937,9 +41156,6 @@ fn world_state_placed(
             placed.sheet = b.sheet;
             placed.imported = b.imported.clone();
             placed.repair_issue = b.repair_issue.clone();
-            // Placement preserves topology: face ownership remains that of the
-            // source model, including modifiers on component instances.
-            placed.names = crate::naming::NameCell::same(b);
             out.bodies.push(placed);
         }
         if primary {

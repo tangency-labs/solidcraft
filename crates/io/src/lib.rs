@@ -61,6 +61,7 @@ pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
 pub use design::import_store_identity;
+pub use design::inspect_design_link_storage_and_content_sha256;
 pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
@@ -977,18 +978,9 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }
-    let stem = std::path::Path::new(file)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Import".into());
     let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default())).collect();
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
-    let name = match (imp.tree.as_slice(), body_names.as_slice()) {
-        ([root], _) if !generic_name(&root.name) => root.name.clone(),
-        (_, [only]) if !generic_name(only) => only.clone(),
-        _ => stem,
-    };
+    let name = native_feature_name(&imp, &body_names, file);
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
     Ok(StepFeature {
         name,
@@ -1005,6 +997,29 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
         warnings: imp.warnings.clone(),
         import: imp,
     })
+}
+
+/// The native import's display name when another file contains the same
+/// design. A generic product may need the local file stem on every read.
+pub fn native_link_name(imp: &solidcraft_kernel::StepImport, file: &str) -> String {
+    let body_names = match imp.bodies.as_slice() {
+        [only] => vec![body_name(only, StepNames::default())],
+        _ => Vec::new(),
+    };
+    native_feature_name(imp, &body_names, file)
+}
+
+fn native_feature_name(imp: &solidcraft_kernel::StepImport, body_names: &[String], file: &str) -> String {
+    let stem = std::path::Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Import".into());
+    match (imp.tree.as_slice(), body_names) {
+        ([root], _) if !generic_name(&root.name) => root.name.clone(),
+        (_, [only]) if !generic_name(only) => only.clone(),
+        _ => stem,
+    }
 }
 
 /// Is this a mesh file we import (`.3mf`, `.stl`, `.obj`, `.glb`, `.gltf`, or OpenUSD's `.usd`,

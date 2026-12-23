@@ -58,8 +58,72 @@ impl ModelBody {
     }
 }
 
+// Compare actual definition meshes only on demand. Never keep a previous model.
+#[derive(Debug)]
+pub(super) struct OldReference {
+    old: Arc<Mesh>,
+    equal: OnceLock<bool>,
+}
+
+impl OldReference {
+    pub(super) fn new(old: Arc<Mesh>) -> Self {
+        Self { old, equal: OnceLock::new() }
+    }
+
+    fn matches(&self, new: &Mesh) -> bool {
+        *self.equal.get_or_init(|| {
+            let old = &*self.old;
+            // A native record match may already have installed this very Arc.
+            if std::ptr::eq(old, new) {
+                return true;
+            }
+            let points = |a: &[Vec3], b: &[Vec3]| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(u, v)| u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits() && u.z.to_bits() == v.z.to_bits())
+            };
+            // All inputs read by moved(), including per-edge flags and face IDs.
+            let Mesh { positions, normals, triangles, tri_face, edges, display_only_edges, seams, smooth_edges, sharp_edges, edge_faces } = new;
+            old.triangles == *triangles
+                && old.tri_face == *tri_face
+                && old.display_only_edges == *display_only_edges
+                && old.seams == *seams
+                && old.smooth_edges == *smooth_edges
+                && old.sharp_edges == *sharp_edges
+                && old.edge_faces == *edge_faces
+                && points(&old.positions, positions)
+                && points(&old.normals, normals)
+                && old.edges.len() == edges.len()
+                && old.edges.iter().zip(edges).all(|(a, b)| points(a, b))
+        })
+    }
+}
+
+/// For short batches of small rigid moves, amortize thread startup over
+/// several jobs. Missing, large or edge-heavy meshes keep the usual limit.
+/// Only the worker cap changes. Every placement and mesh is still evaluated.
+pub(super) fn move_workers<'a>(mut references: impl ExactSizeIterator<Item = Option<&'a Mesh>>) -> usize {
+    let count = references.len();
+    let small = |mesh: &Mesh| {
+        mesh.triangles.len() <= 8192
+            && mesh.positions.len() <= 16384
+            && mesh.normals.len() <= 16384
+            && mesh.edges.len() <= 128
+            && mesh.edges.iter().all(|edge| edge.len() <= 128)
+    };
+    if count <= 128 && references.all(|mesh| mesh.is_some_and(small)) { count.div_ceil(16).max(1) } else { 16 }
+}
+
+#[derive(Debug)]
+struct PriorCopy {
+    reference: Arc<OldReference>,
+    placed: Arc<Mesh>,
+}
+
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
+    prior: Option<std::sync::Mutex<Option<PriorCopy>>>,
     body: Body,
     mesh: Arc<OnceLock<Arc<Mesh>>>,
     /// The definition's display plans and their meshes by display quality (its own cells):
@@ -67,7 +131,7 @@ pub(super) struct PlacedMesh {
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
     plan_meshes: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
     /// The definition's own opposite hand: a copy of a copy is a rigid move of that.
-    opposite_hand: Arc<OnceLock<OppositeHand>>,
+    opposite_hand: Arc<OnceLock<Box<OppositeHand>>>,
     transform: crate::Mat,
     pub(super) tolerance: f64,
 }
@@ -93,10 +157,8 @@ impl PlacedMesh {
             Some(drawn) => (&drawn.opposite_hand, &drawn.body, crate::mat_mul(matrix, &drawn.transform)),
             None => (&source.opposite_hand, &source.body, *matrix),
         };
-        let hand = cell.get_or_init(|| OppositeHand {
-            source: body.clone(),
-            definition: ModelBody::new(String::new(), copy.clone(), source.feature),
-            matrix,
+        let hand = cell.get_or_init(|| {
+            Box::new(OppositeHand { source: body.clone(), definition: ModelBody::new(String::new(), copy.clone(), source.feature), matrix })
         });
         if !same_triangles(&hand.source, body) {
             return None;
@@ -112,6 +174,7 @@ impl PlacedMesh {
         }
         Some(match source.mesh_placement.as_deref().or(source.mirrored_mesh.as_deref()) {
             Some(original) => Self {
+                prior: None,
                 body: original.body.clone(),
                 mesh: original.mesh.clone(),
                 plans: original.plans.clone(),
@@ -121,6 +184,7 @@ impl PlacedMesh {
                 tolerance: original.tolerance,
             },
             None => Self {
+                prior: None,
                 body: source.body.clone(),
                 mesh: source.mesh.clone(),
                 plans: source.plan.clone(),
@@ -152,8 +216,40 @@ impl PlacedMesh {
         &self.transform
     }
 
+    pub(super) fn consider_reference(&mut self, reference: Arc<OldReference>, placed: Arc<Mesh>) {
+        self.prior = Some(std::sync::Mutex::new(Some(PriorCopy { reference, placed })));
+    }
+
+    /// Inspect only a mesh that is already resident, for scheduling.
+    pub(super) fn cached_reference(&self) -> Option<&Mesh> {
+        self.mesh.get().map(Arc::as_ref)
+    }
+
+    /// A scheduling hint only. Checking does not consume the candidate or
+    /// materialise any mesh. The regular mesh path still validates each copy.
+    pub(super) fn has_ready_copy(&self) -> bool {
+        let (Some(prior), Some(input)) = (&self.prior, self.mesh.get()) else {
+            return false;
+        };
+        prior.try_lock().is_ok_and(|p| p.as_ref().is_some_and(|copy| Arc::ptr_eq(input, &copy.reference.old)))
+    }
+
     pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
+        let source = reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance);
+        if let Some(prior) = self.prior.as_ref().and_then(|p| p.lock().ok()?.take())
+            && prior.reference.matches(&source)
+        {
+            {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    if std::env::var_os("SC320_TRACE").is_some() {
+                        solidcraft_geom::note!("ASSY_PATH placed_mesh");
+                    }
+                });
+            }
+            return prior.placed;
+        }
+        Arc::new(self.moved(&source))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
@@ -281,7 +377,7 @@ pub(super) enum DisplayUnit {
         plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
         /// The body's opposite hand, which may be made after the unit is held
         /// ([`DisplayUnit::hand_units`]).
-        hand: Arc<OnceLock<OppositeHand>>,
+        hand: Arc<OnceLock<Box<OppositeHand>>>,
     },
     /// A body's edge polylines: their own unit, since a body that keeps another's meshes
     /// ([`ModelBody::keep_meshes_of`]) draws its edges again.
@@ -326,15 +422,15 @@ impl DisplayUnit {
 
 /// The cell a body's opposite hand is made in, shared by the body's clones and by the placements
 /// of a definition. Its address tells it apart while it lives ([`ModelBody::display_held_ids`]).
-pub(super) type HandCell = Arc<OnceLock<OppositeHand>>;
+pub(super) type HandCell = Arc<OnceLock<Box<OppositeHand>>>;
 
 /// Calls `f` with the units of the opposite hand in `cell` and of those made from it in turn: a
 /// definition's own opposite hand is that of the copies mirrored from its copies.
-fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitOf<'a>)) {
+fn each_hand_unit<'a>(cell: &'a OnceLock<Box<OppositeHand>>, f: &mut impl FnMut(UnitOf<'a>)) {
     let mut hand = cell.get();
     while let Some(h) = hand {
         f(UnitOf::Own(&h.definition));
-        f(UnitOf::Lines(&h.definition.edge_lines));
+        f(UnitOf::Lines(&h.definition.queries.edge_lines));
         hand = h.definition.opposite_hand.get();
     }
 }
@@ -393,7 +489,7 @@ impl ModelBody {
     /// once those copies are gone. A cell not filled yet is only looked at, never filled.
     fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
         f(UnitOf::Own(self));
-        f(UnitOf::Lines(&self.edge_lines));
+        f(UnitOf::Lines(&self.queries.edge_lines));
         for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
             f(UnitOf::Placed(p));
         }
@@ -573,7 +669,7 @@ fn straight_runs(positions: &[Vec3], sides: &[(u32, u32)]) -> Vec<Vec<Vec3>> {
 pub(super) struct PlacedMeasure {
     /// The definition's body and its own measure cell (shared with the definition).
     source: Body,
-    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
+    measured: Arc<OnceLock<Box<(Body, kernel::BodyMeasure)>>>,
     /// The placed body this was made for, to tell a holder whose body was replaced.
     placed: Body,
     transform: crate::Mat,
@@ -612,7 +708,7 @@ impl PlacedMeasure {
         if !self.placed.same(body) {
             return None;
         }
-        let definition = match self.measured.get() {
+        let definition = match self.measured.get().map(Box::as_ref) {
             Some((measured, m)) if measured.same(&self.source) => m.clone(),
             _ => {
                 #[cfg(test)]
@@ -627,7 +723,7 @@ impl PlacedMeasure {
                 self.source.release_kernel_forms_since(before);
                 match measured {
                     Ok(m) => {
-                        let _ = self.measured.set((self.source.clone(), m.clone()));
+                        let _ = self.measured.set(Box::new((self.source.clone(), m.clone())));
                         m
                     }
                     Err(e) => return Some(Err(e)),
@@ -1032,6 +1128,204 @@ mod tests {
         assert!(state.bodies[0].cached_mesh().is_some(), "changed geometry warms its new definition cache");
         assert_ne!(new.bounds(), moved.bodies[0].mesh().bounds());
         assert!(Arc::ptr_eq(&old, &before.bodies[0].mesh()), "editing does not mutate older snapshots");
+    }
+
+    #[test]
+    fn repeated_placements_share_the_definition_but_not_their_name_cells() {
+        let mut doc = crate::Document::new("shared name source");
+        let component = doc.add_component(Some("Part"), 0).unwrap();
+        doc.body_components.insert("Pin".into(), component);
+        doc.occurrences[0].transform = crate::rigid(Vec3::X, Vec3::ZERO, Vec3::Z, 0.);
+        doc.add_occurrence(component, 0, crate::rigid(Vec3::Y, Vec3::ZERO, Vec3::Z, 0.)).unwrap();
+        let mut state = crate::ModelState::default();
+        let mut part = ModelBody::new("Pin".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let names = |prefix: &str| crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("{prefix}-{i}")).collect()));
+        part.names = names("before");
+        state.bodies.push(part);
+        let mut cache = super::super::PlacedBodies::default();
+        let before = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        assert_eq!(before.bodies.len(), 2);
+        let (a, b) = (&before.bodies[0], &before.bodies[1]);
+        let source = a.names.copy_source().unwrap();
+        let old_source = Arc::downgrade(source);
+        assert!(Arc::ptr_eq(source, b.names.copy_source().unwrap()));
+        assert!(!a.names.names_cell().ptr_eq(&b.names.names_cell()));
+        let mesh = a.mesh();
+
+        let mut detached = a.clone();
+        detached.names = names("detached");
+        detached.name = "Detached".into();
+        assert_eq!(crate::naming::face_names(&detached)[0], "detached-0");
+        assert_eq!(crate::naming::face_names(&state.bodies[0])[0], "before-0");
+        assert_eq!(crate::naming::face_names(b)[0], "before-0");
+
+        // A metadata edit keeps the geometry but gives both copies a new naming source.
+        state.bodies[0].names = names("after");
+        state.bodies[0].feature = 8;
+        state.bodies[0].name = "Bolt".into();
+        doc.body_components.insert("Bolt".into(), component);
+        let after = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&after.bodies[0].mesh(), &mesh));
+        for placed in &after.bodies {
+            assert_eq!(placed.feature, 8);
+            assert_eq!(placed.source_name.as_deref(), Some("Bolt"));
+            assert_eq!(crate::naming::face_names(placed)[0], "after-0");
+            assert!(!Arc::ptr_eq(source, placed.names.copy_source().unwrap()));
+        }
+        assert_eq!(crate::naming::face_names(a)[0], "before-0");
+        assert_eq!(crate::naming::face_names(b)[0], "before-0");
+        assert_eq!(a.feature, 1);
+        assert_eq!(a.name, "Pin");
+        drop(before);
+        assert!(old_source.upgrade().is_none(), "the new generation does not retain the old naming source");
+    }
+
+    #[test]
+    fn only_short_batches_of_loaded_small_meshes_share_workers() {
+        let source = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap(), 1);
+        let copy = PlacedMesh::new(&source, &crate::IDENTITY).unwrap();
+        let workers = |count| move_workers(std::iter::repeat_n(copy.cached_reference(), count));
+        assert_eq!(workers(24), 16);
+        assert!(source.cached_mesh().is_none());
+        let mesh = source.mesh();
+        assert_eq!(workers(0), 1);
+        assert_eq!(workers(1), 1);
+        assert_eq!(workers(24), 2);
+        assert_eq!(workers(128), 8);
+        assert_eq!(workers(129), 16);
+        assert_eq!(move_workers([copy.cached_reference(), None].into_iter()), 16);
+        let mut heavy = (*mesh).clone();
+        heavy.edges.push(vec![Vec3::X; 129]);
+        assert_eq!(move_workers([copy.cached_reference(), Some(&heavy)].into_iter()), 16);
+        heavy.edges.pop();
+        heavy.triangles.resize(8193, mesh.triangles[0]);
+        assert_eq!(move_workers([Some(&heavy)].into_iter()), 16);
+    }
+
+    #[test]
+    fn placement_queries_share_only_the_geometry_results() {
+        let mut doc = crate::Document::new("placement query lifetimes");
+        let component = doc.add_component(Some("Part"), 0).unwrap();
+        doc.body_components.insert("Pin".into(), component);
+        doc.occurrences[0].transform = crate::rigid(Vec3::X, Vec3::ZERO, Vec3::Z, 0.);
+        let mut state = crate::ModelState::default();
+        let shape = kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap();
+        state.bodies.push(ModelBody::new("Pin".into(), shape, 1));
+        let mut cache = crate::PlacedBodies::default();
+        let first = crate::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let a = &first.bodies[0];
+        let snapshot = a.clone();
+        assert!(!a.has_cached_volume() && !a.has_cached_measure());
+        assert!((a.volume().unwrap() - 24.).abs() < 1e-8);
+        assert!(snapshot.has_cached_volume());
+        let bounds = a.mesh_bounds();
+        let joint = a.joint_faces().unwrap();
+        let curves = a.cam_curves(|| Ok(vec![vec![Vec3::X]])).unwrap();
+        assert!(Arc::ptr_eq(&curves, &snapshot.cam_curves(|| Ok(Vec::new())).unwrap()));
+        let next = crate::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let b = &next.bodies[0];
+        assert!(!b.has_cached_volume());
+        assert!(b.mesh_bounds_made());
+        assert_eq!(b.mesh_bounds(), bounds);
+        assert!(Arc::ptr_eq(&joint, &b.joint_faces().unwrap()));
+        let independent = b.cam_curves(|| Ok(vec![vec![Vec3::Y]])).unwrap();
+        assert_eq!(independent[0][0], Vec3::Y);
+        assert_eq!(curves[0][0], Vec3::X);
+        let first_measure = a.measure().unwrap();
+        assert!(b.has_cached_measure());
+        assert_eq!(first_measure.centroid, b.measure().unwrap().centroid);
+        assert_eq!(first_measure.volume.to_bits(), b.measure().unwrap().volume.to_bits());
+
+        let old_outline = a.outline_bounds();
+        let old_exact = a.exact_box();
+        let mut changed = a.clone();
+        changed.body = kernel::box_solid(Vec3::ZERO, Vec3::new(5., 6., 7.)).unwrap();
+        assert!(!changed.has_cached_measure() && !changed.has_cached_volume());
+        assert!((changed.volume().unwrap() - 210.).abs() < 1e-8);
+        assert!((changed.measure().unwrap().volume - 210.).abs() < 1e-8);
+        assert!(!Arc::ptr_eq(&joint, &changed.joint_faces().unwrap()));
+        assert_ne!(changed.outline_bounds(), old_outline);
+        assert_ne!(changed.exact_box(), old_exact);
+        assert_eq!(a.outline_bounds(), old_outline);
+        assert_eq!(a.exact_box(), old_exact);
+        assert!((a.volume().unwrap() - 24.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn cached_indices_follow_the_shape_on_direct_replacement() {
+        let mut original = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap(), 1);
+        original.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("face-{i}")).collect()));
+        let mut changed = original.clone();
+        assert!(original.names.cached_edge_names(&original.body).is_none());
+        let edges = crate::naming::edge_name_index(&original);
+        let vertices = crate::naming::vertex_name_index(&original);
+        assert!(Arc::ptr_eq(&edges, &crate::naming::edge_name_index(&changed)));
+        assert!(Arc::ptr_eq(&vertices, &crate::naming::vertex_name_index(&changed)));
+        changed.body = kernel::box_solid(Vec3::ZERO, Vec3::new(4., 5., 6.)).unwrap();
+        assert!(changed.names.cached_edge_names(&changed.body).is_none());
+        assert!(!Arc::ptr_eq(&edges, &crate::naming::edge_name_index(&changed)));
+        assert!(!Arc::ptr_eq(&vertices, &crate::naming::vertex_name_index(&changed)));
+        assert!(Arc::ptr_eq(&edges, &crate::naming::edge_name_index(&original)));
+        assert!(Arc::ptr_eq(&vertices, &crate::naming::vertex_name_index(&original)));
+        let old = Arc::downgrade(&edges);
+        drop(edges);
+        drop(original);
+        assert!(old.upgrade().is_some());
+        drop(changed);
+        assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn cancelled_warmup_preserves_exact_prior_copies_until_the_first_read() {
+        let source = ModelBody::new("Pin".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let prior = Arc::new(OldReference::new(source.mesh()));
+        let mut state = crate::ModelState::default();
+        let mut meshes = Vec::new();
+        for delta in [Vec3::X, Vec3::Y] {
+            let matrix = crate::rigid(delta, Vec3::ZERO, Vec3::Z, 0.);
+            let mut copy = PlacedMesh::new(&source, &matrix).unwrap();
+            let old = copy.mesh();
+            copy.consider_reference(prior.clone(), old.clone());
+            assert!(copy.has_ready_copy());
+            let mut body = ModelBody::new("placed".into(), kernel::place_matrix(&source.body, matrix).unwrap(), 1);
+            body.mesh_placement = Some(Arc::new(copy));
+            state.bodies.push(body);
+            meshes.push(old);
+        }
+        state.warm_meshes(|| false);
+        assert!(state.bodies.iter().all(|b| b.mesh.get().is_none() && b.mesh_placement.as_ref().unwrap().has_ready_copy()));
+        state.warm_meshes(|| true);
+        for (placed, old) in state.bodies.iter().zip(meshes) {
+            assert!(Arc::ptr_eq(&placed.mesh(), &old));
+            assert!(!placed.mesh_placement.as_ref().unwrap().has_ready_copy());
+        }
+    }
+
+    #[test]
+    fn placements_refresh_their_finish_and_reference_tolerance() {
+        let mut doc = crate::Document::new("appearance after placement");
+        let component = doc.add_component(Some("Part"), 0).unwrap();
+        doc.body_components.insert("Pin".into(), component);
+        doc.occurrences[0].transform = crate::rigid(Vec3::Y, Vec3::ZERO, Vec3::Z, 0.);
+        let mut state = crate::ModelState::default();
+        state.bodies.push(ModelBody::new("Pin".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1));
+        let mut cache = super::super::PlacedBodies::default();
+        let initial = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let colour = Some([0.1, 0.3, 0.8]);
+        state.bodies[0].body = state.bodies[0].body.clone().with_color(colour);
+        let coloured = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        assert_eq!(coloured.bodies[0].body.color(), colour);
+        let paint = kernel::Paint { opacity: 0.6, faces: Vec::new(), name: Some("finish".into()), layer: Some("outer".into()) };
+        state.bodies[0].body = state.bodies[0].body.clone().with_paint(Some(paint.clone()));
+        let painted = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        assert_eq!(painted.bodies[0].body.paint(), Some(&paint));
+        assert_eq!(coloured.bodies[0].body.paint(), None);
+        assert_eq!(initial.bodies[0].body.color(), None);
+        state.bodies[0] = ModelBody::new("Pin".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(200., 3., 4.)).unwrap(), 2);
+        let changed = super::super::world_state_reusing(&doc, &state, &mut cache).unwrap();
+        assert_eq!(changed.bodies[0].display_tol().to_bits(), state.bodies[0].display_tol().to_bits());
+        assert_ne!(changed.bodies[0].display_tol().to_bits(), initial.bodies[0].display_tol().to_bits());
+        assert_ne!(changed.bodies[0].mesh().bounds(), initial.bodies[0].mesh().bounds());
     }
 
     #[test]

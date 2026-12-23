@@ -1596,6 +1596,17 @@ pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
 /// computing both [`read_design_link_paths_bytes`] and [`design_content_sha256`] from the same
 /// buffer while preserving each function's independent success/error semantics.
 pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<String>>, Result<String>) {
+    let (info, content) = inspect_design_link_storage_and_content_sha256(bytes);
+    (info.map(|(paths, _)| paths), content)
+}
+
+/// Also return whether the document omits the bodies of its links. With that
+/// flag, a second pass through the same bytes for kept links must be empty.
+pub fn inspect_design_link_storage_and_content_sha256(bytes: &[u8]) -> (Result<(Vec<String>, bool)>, Result<String>) {
+    fn storage(links: ComponentLinks) -> Result<(Vec<String>, bool)> {
+        let omitted = links.linked_bodies_left_out;
+        Ok((links.paths()?, omitted))
+    }
     if let Err(e) = crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64) {
         let msg = e.to_string();
         return (Err(invalid(&msg)), Err(invalid(msg)));
@@ -1610,7 +1621,7 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
         };
         let document = reader.document(max_design()).map_err(IoError::from);
         let link_paths = match &document {
-            Ok(doc) => serde_json::from_slice::<ComponentLinks>(doc).map_err(invalid).and_then(ComponentLinks::paths),
+            Ok(doc) => serde_json::from_slice::<ComponentLinks>(doc).map_err(invalid).and_then(storage),
             Err(e) => Err(IoError::Invalid(e.to_string())),
         };
         let content_sha256 = (|| -> Result<String> {
@@ -1622,7 +1633,7 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
         })();
         (link_paths, content_sha256)
     } else {
-        let link_paths = serde_json::from_slice::<ComponentLinks>(bytes).map_err(invalid).and_then(ComponentLinks::paths);
+        let link_paths = serde_json::from_slice::<ComponentLinks>(bytes).map_err(invalid).and_then(storage);
         let content_sha256 = hash_plain_json_content(bytes);
         (link_paths, content_sha256)
     }
@@ -7999,6 +8010,26 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn inspect_design_links_preserves_omission_flag_and_invalid_input() {
+        for omitted in [false, true] {
+            let mut doc = document();
+            doc.links.insert(1, solidcraft_doc::DesignLink { path: "linked.sc".into(), ..Default::default() });
+            doc.linked_bodies_left_out = omitted;
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&without_images(&doc)).unwrap()] {
+                let (info, hash) = inspect_design_link_storage_and_content_sha256(&bytes);
+                let (paths, skipped) = info.unwrap();
+                assert_eq!(skipped, omitted);
+                assert_eq!(paths, ["linked.sc"]);
+                assert_eq!(read_design_kept_links_bytes(&bytes).unwrap().is_empty(), omitted);
+                assert_eq!(hash.unwrap(), design_content_sha256(&bytes).unwrap());
+            }
+        }
+        for bad in [b"not a document".as_slice(), br#"{"format":42,"linked_bodies_left_out":true}"#] {
+            assert!(inspect_design_link_storage_and_content_sha256(bad).0.is_err());
+        }
     }
 
     #[test]
