@@ -99,13 +99,14 @@ fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
         run(&mut s, "solid.fillet", json!({"edges": [[5, w, 10], [5, w, 10.0 + h]], "radius": r}));
         // the section over the floor in strips up the wall: where its front is, `y` from the
         // block's front
+        let square = |x: f64| x * x;
         let top = w + r;
-        let foot = top - (4.0 * r * r - (h - 2.0 * r).powi(2)).sqrt();
+        let foot = top - (square(2.0 * r) - square(h - 2.0 * r)).sqrt();
         let strips = 200_000_u32;
         let section: f64 = (0..strips)
             .map(|i| {
                 let z = h * (f64::from(i) + 0.5) / f64::from(strips);
-                let front = if z < h / 2.0 { foot + (r * r - (z - r).powi(2)).sqrt() } else { top - (r * r - (z - (h - r)).powi(2)).sqrt() };
+                let front = if z < h / 2.0 { foot + (square(r) - square(z - r)).sqrt() } else { top - (square(r) - square(z - (h - r))).sqrt() };
                 (20.0 - front.max(0.0)) * h / f64::from(strips)
             })
             .sum();
