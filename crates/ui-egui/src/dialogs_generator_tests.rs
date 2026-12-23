@@ -152,6 +152,116 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
 }
 
 #[test]
+fn installed_library_generators_are_available_without_restart() {
+    use solidcraft_engine::generator::installed;
+    use std::io::Write;
+    // Environment changes belong to a child process, never to parallel tests.
+    const CHILD: &str = "SOLIDCRAFT_LIBRARY_GENERATOR_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let sandbox = std::env::temp_dir().join(format!("solidcraft-library-generator-{}", std::process::id()));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["installed_library_generators_are_available_without_restart", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", &sandbox)
+            .env("HOME", &sandbox)
+            .env("LOCALAPPDATA", &sandbox)
+            .env("SOLIDCRAFT_GENERATORS_DIR", sandbox.join("generators"))
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(sandbox);
+        assert!(status.success());
+        return;
+    }
+    let (fixture, _) = example();
+    let root = crate::workshop::library::root().unwrap();
+    let zip_path = fixture.0.join("library.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    for name in ["generator.toml", "tnut.sc"] {
+        zip.start_file(
+            format!("Catalog parts/Generators/metric-t-nut/{}", if name == "tnut.sc" { "metric-t-nut.sc" } else { name }),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let bytes = std::fs::read(fixture.0.join(name)).unwrap();
+        let bytes =
+            if name == "generator.toml" { String::from_utf8(bytes).unwrap().replace("tnut.sc", "metric-t-nut.sc").into_bytes() } else { bytes };
+        zip.write_all(&bytes).unwrap();
+    }
+    for (name, contents) in [
+        ("Catalog parts/library.toml", "folder = \"Catalog parts/\""),
+        ("Catalog parts/Generators/metric-t-nut/generator.rhai", "// optional sandboxed script"),
+        ("Catalog parts/Generators/metric-t-nut/tables/sizes.csv", "size\n40\n"),
+        ("Catalog parts/Generators/metric-t-nut/PROVENANCE.md", "Synthetic test data"),
+        ("Catalog parts/Generators/metric-t-nut/provenance/data/source.csv", "size\n40\n"),
+        ("Catalog parts/Test vendor/static.sc", "synthetic static part"),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(contents.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let mut session = solidcraft_engine_app::session();
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"], json!([]));
+    let before = installed::fingerprint();
+    crate::workshop::library::install(&zip_path, &root, "test.parts", "1.0.0").unwrap();
+    assert_ne!(before, installed::fingerprint());
+    let listing = session.execute("generator.list", &json!({})).unwrap();
+    assert_eq!(listing["generators"][0]["id"], "metric-t-nut");
+    assert_eq!(listing["generators"][0]["library"], "test.parts");
+    // Prefix lookup must discover the library package without an explicit generator id.
+    assert_eq!(installed::find_by_code(None, "TN-40").unwrap().id, "metric-t-nut");
+    assert_eq!(installed::find_by_code(installed::dir().as_deref(), "TN-40").unwrap().id, "metric-t-nut");
+    // A standalone package comes first, so selecting the library cannot pass by default.
+    let unrelated = installed::dir().unwrap().join("unrelated");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::copy(fixture.0.join("tnut.sc"), unrelated.join("tnut.sc")).unwrap();
+    let manifest = std::fs::read_to_string(fixture.0.join("generator.toml")).unwrap();
+    std::fs::write(unrelated.join("generator.toml"), manifest.replace("metric-t-nut", "unrelated").replace("TN-", "OTHER-")).unwrap();
+    // Draw the real dialog with discovery enabled, then type the library's ordering code.
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.start("generator.insert");
+    let mut d = app.dialog.clone().unwrap();
+    let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+    let ctx = egui::Context::default();
+    let frame = |g: &mut Gen| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            rows(&app, ui, g);
+        })
+        .textures_delta
+        .clear();
+    };
+    frame(g);
+    assert_eq!(g.package, 0);
+    g.code = "TN-40".into();
+    frame(g);
+    assert_eq!(g.package, 1, "standalone packages precede libraries");
+    let selected = &g.packages.as_ref().unwrap()[g.package];
+    assert_eq!(selected.package.id, "metric-t-nut");
+    assert!(selected.path.starts_with(&root));
+    assert!(g.reading.as_ref().unwrap().2.is_ok());
+    assert_eq!(commands(&app, g).unwrap()[0].1["code"], "TN-40");
+    std::fs::remove_dir_all(unrelated).unwrap();
+    session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).unwrap();
+    assert_eq!(session.model.state().bodies.len(), 1);
+    // The override still supplies standalone packages, which win a duplicate id.
+    let standalone = installed::dir().unwrap().join("metric-t-nut");
+    std::fs::create_dir_all(&standalone).unwrap();
+    for name in ["generator.toml", "tnut.sc"] {
+        std::fs::copy(fixture.0.join(name), standalone.join(name)).unwrap();
+    }
+    assert_eq!(installed::locate("metric-t-nut").unwrap(), standalone);
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(standalone).unwrap();
+    let old = installed::locate("metric-t-nut").unwrap();
+    crate::workshop::library::install(&zip_path, &root, "test.parts", "2.0.0").unwrap();
+    assert_ne!(old, installed::locate("metric-t-nut").unwrap());
+    std::fs::remove_dir_all(root.join("test.parts")).unwrap();
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"], json!([]));
+    assert!(session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).is_err());
+    drop(fixture);
+}
+
+#[test]
 fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
     solidcraft_ui_registry::isolated(|| {
         let (_dir, app, mut d) = opened();
@@ -206,5 +316,72 @@ fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
         assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:Metric T-nut")).is_some());
         assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:Alt T-nut")).is_some());
         assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:HIWIN MGN")).is_none());
+    });
+}
+
+/// The part-generators library holds generators whose codes begin with free text and whose script
+/// says which codes they make. Typing another generator's code picks that generator, also while the
+/// code is half typed, and a code the script makes picks the free-text one.
+#[test]
+fn a_generator_that_reads_any_text_does_not_take_another_ones_code() {
+    use solidcraft_engine::generator::installed;
+    let (free, _) = example();
+    std::fs::write(
+        free.0.join("generator.toml"),
+        "format = \"solidcraft-generator/2\"\nid = \"any-text\"\nname = \"Any text\"\nmodel = \"tnut.sc\"\n\
+         [parameters]\npart_type = { type = \"text\", min = 1, max = 20, escape = \"[A-Za-z0-9-]\" }\nlength = { type = \"int\", min = 20, max = 100, unit = \"mm\" }\n\
+         [[template]]\npattern = \"{part_type}\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        free.0.join("generator.rhai"),
+        "fn resolve(fields) {\n    if fields.part_type != \"NUT7\" { refuse(\"invalid\", \"not a NUT7 ordering code\"); }\n    #{ parameters: #{ length: 70 } }\n}\n",
+    )
+    .unwrap();
+    let any = Installed { path: free.0.clone(), package: Arc::new(Package::load(&free.0).unwrap()) };
+    let (_dir, app, mut d) = opened();
+    let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+    // The free-text generator comes first, so picking the other cannot pass by default.
+    g.packages.as_mut().unwrap().insert(0, any);
+    let packages = g.packages.clone().unwrap();
+    for (code, wanted) in [("TN-40", vec![1]), ("TN-4", vec![1]), ("NUT7", vec![0])] {
+        assert_eq!(installed::matching_indices(&packages, code), wanted, "{code}");
+    }
+    let ctx = egui::Context::default();
+    for (code, wanted) in [("TN-40", 1), ("NUT7", 0), ("TN-40", 1)] {
+        g.code = code.into();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            rows(&app, ui, g);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(g.package, wanted, "{code}");
+        assert!(g.reading.as_ref().unwrap().2.is_ok(), "{code}");
+    }
+}
+
+/// An open dialog walks the installed folders for changes at most once a second, not every
+/// frame: within the second it keeps what it read, and after it the walk runs again.
+#[test]
+fn the_installed_folders_are_walked_at_most_once_a_second() {
+    solidcraft_ui_registry::isolated(|| {
+        let (_dir, app, mut d) = opened();
+        let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Gen| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                rows(&app, ui, g);
+            })
+            .textures_delta
+            .clear();
+        };
+        let unwalked = vec![(PathBuf::from("not walked"), None)];
+        g.fingerprint = Some(unwalked.clone());
+        g.checked = Some(web_time::Instant::now());
+        frame(g);
+        assert_eq!(g.fingerprint.as_ref(), Some(&unwalked), "walked again within the second");
+        g.checked = web_time::Instant::now().checked_sub(FINGERPRINT_EVERY);
+        frame(g);
+        assert_ne!(g.fingerprint.as_ref(), Some(&unwalked), "not walked after the second");
     });
 }
