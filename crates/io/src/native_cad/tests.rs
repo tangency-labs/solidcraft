@@ -159,7 +159,7 @@ fn a_bare_creo_assembly_name_is_in_the_current_folder() {
 #[cfg(unix)]
 #[test]
 fn a_creo_assembly_reads_no_part_outside_the_callers_folders() {
-    let root = std::env::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
+    let root = crate::vfs::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
     let (inside, outside) = (root.join("inside"), root.join("outside"));
     std::fs::create_dir_all(&inside).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
