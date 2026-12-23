@@ -2671,3 +2671,85 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
+
+/// The tube of #37905, bore 35 and outer radius 45, 40 tall about Y, with `count` equal lugs in
+/// its bore: 20 degrees each, their top meeting the bore at y = 37.5, turned about Y from
+/// the +X side (the tube's own start) or, `aside`, from the Z axis.
+fn tube_with_lugs(count: u32, aside: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[35, 0], [45, 0], [45, 40], [35, 40]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "body_name": "Tube"}));
+    let lug = [[35.0, 37.5], [32.6, 36.0], [32.6, 32.7], [35.0, 30.3]];
+    let (plane, lug) = if aside { ("YZ", lug.map(|[x, y]| [y, x])) } else { ("XY", lug) };
+    run(&mut s, "sketch.create", json!({"plane": plane}));
+    run(&mut s, "sketch.line", json!({"points": lug, "closed": true}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "angle": "20", "operation": "join", "name": "Lug"}));
+    if count > 1 {
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Lug"], "axis": "Y", "count": count}));
+    }
+    s
+}
+
+/// The volume of [`tube_with_lugs`] with its bore's rim sharp: the tube, 40 pi (45^2 - 35^2), and
+/// each lug, a trapezium 7.2 tall on the bore and 3.3 tall at radius 32.6, turned through 20
+/// degrees: 2.4 / 6 (35 x 7.2 + 4 x 33.8 x 5.25 + 32.6 x 3.3) x pi / 9 (Simpson's rule, exact for r
+/// times a height linear in r).
+fn sharp_tube_with_lugs(count: u32) -> f64 {
+    let lug = 0.4 * (35.0 * 7.2 + 4.0 * 33.8 * 5.25 + 32.6 * 3.3) * PI / 9.0;
+    40.0 * PI * (45.0 * 45.0 - 35.0 * 35.0) + f64::from(count) * lug
+}
+
+/// What a chamfer `d` of the bore's rim takes: a triangle of area d^2 / 2, its centroid d / 3
+/// outside the bore, once round (Pappus).
+fn mouth_chamfer(d: f64) -> f64 {
+    2.0 * PI * (35.0 + d / 3.0) * d * d / 2.0
+}
+
+/// #37905: a 2.5 mm chamfer of the bore's rim ends just where the lugs' tops meet the bore. It was
+/// refused, naming 2.499 mm, for every lug clear of the bore's seam (a pattern's copies, or one lug
+/// turned aside), and built for the one lug on it. Three lugs: 32000 pi - 703.586 + 447.941 =
+/// 100275.320, the volume of the part chamfered before its lugs are joined.
+#[test]
+fn a_chamfer_that_ends_on_the_tops_of_lugs_in_its_bore_builds() {
+    let want3 = sharp_tube_with_lugs(3) - mouth_chamfer(2.5);
+    assert!((want3 - 100275.320).abs() < 1e-3, "{want3}");
+    let rim = json!([[-35, 40, 0]]);
+    for (count, aside) in [(1, false), (1, true), (2, false), (3, false)] {
+        // 2.4 stops short of the lugs, 2.5 touches them
+        for d in [2.4, 2.5] {
+            let mut s = tube_with_lugs(count, aside);
+            run(&mut s, "solid.chamfer", json!({"edges": rim, "distance": d}));
+            let want = sharp_tube_with_lugs(count) - mouth_chamfer(d);
+            let v = volume(&mut s);
+            assert!((v - want).abs() < 1e-3, "{count} lugs, aside {aside}, {d}: {v}, want {want}");
+            let bad = s.model.state().bodies[0].body.validity();
+            assert!(bad.is_empty(), "{count} lugs, aside {aside}, {d}: {bad:?}");
+        }
+        // a chamfer that runs in under the lugs is refused as before
+        let mut s = tube_with_lugs(count, aside);
+        let e = s.execute("solid.chamfer", &json!({"edges": rim, "distance": 2.6})).unwrap_err().to_string();
+        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{count} lugs, aside {aside}: {e}");
+    }
+}
+
+/// `chamfer-touching-lugs-refused-0.69.0.sc`, saved by 0.69.0: [`tube_with_lugs`] with three lugs, its
+/// rim's chamfer set by a parameter to 2.4 and the parameter then changed to 2.5, which 0.69.0
+/// refused, so the tube was saved with its rim sharp. This build makes the chamfer
+/// (`blend-chamfer-touching-a-lug.txt`). Opened, the tube is shown as saved, the rebuild says it came
+/// out differently and keeps it, and Undo shows it chamfered.
+#[test]
+fn a_chamfer_touching_lugs_refused_by_0_69_0_builds_when_opened() {
+    let sharp = sharp_tube_with_lugs(3);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-touching-lugs-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "as 0.69.0 saved it: {} against {sharp}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Tube came out differently") && said.contains("Undo"), "{said}");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = sharp - mouth_chamfer(2.5);
+    assert!((volume(&mut opened) - want).abs() < 1e-3, "chamfered: {} against {want}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
