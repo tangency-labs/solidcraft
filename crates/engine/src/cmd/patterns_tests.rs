@@ -11254,6 +11254,99 @@ fn a_rim_round_is_copied_onto_an_arc_of_the_same_circle() {
     assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
 }
 
+/// Two tabs 5 x 12 standing 8 mm above a 50 x 40 x 4 plate, 13.3333333 mm apart, with a 0.5 mm
+/// round on the first tab's top edge patterned at a pitch typed as 13.333: the copied pick is
+/// 0.0003 mm off the second tab's edge. Plate 8000 and tabs 2 x 5 x 12 x 8 = 960 make 8960; each
+/// round removes (1 - pi/4) x 0.5^2 x 12 = 0.643806: 8958.7124 mm^3 with both (8959.3562 with one).
+fn tabs_at_a_rounded_pitch_volume() -> f64 {
+    8000.0 + 2.0 * 5.0 * 12.0 * 8.0 - 2.0 * round_removes(0.5, 12.0)
+}
+
+#[test]
+fn a_round_is_copied_at_a_pitch_typed_with_rounding() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":50,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for x in [10.0, 23.3333333] {
+        run(&mut s, "solid.box", json!({"corner":[x,10,3],"length":5,"width":12,"height":9,"operation":"join","targets":["P"]}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges":[[15,16,12]],"radius":0.5,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":13.333}));
+    assert!(result["warning"].is_null(), "{result}");
+    let expected = tabs_at_a_rounded_pitch_volume();
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
+/// The design of [`a_round_is_copied_at_a_pitch_typed_with_rounding`] as the SolidCraft 0.69.0
+/// release saved it keeps both rounds when rebuilt.
+#[test]
+fn a_rounded_pitch_saved_by_0_69_0_rebuilds_with_both_rounds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-tabs-round-rounded-pitch-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    for f in &opened.doc.features {
+        let result = opened.model.result(f.id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{}: {:?} {:?}", f.name, result.error, result.warning);
+    }
+    let expected = tabs_at_a_rounded_pitch_volume();
+    assert!((volume(&mut opened) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut opened));
+}
+
+/// The volume with the 1 mm round of `picks[0]` patterned 20 mm along X on the design `build`
+/// makes, and the volume with the round picked by hand at both `picks`.
+fn patterned_and_hand_picked_rounds(build: impl Fn() -> Session, picks: [[i32; 3]; 2]) -> (f64, f64) {
+    let mut patterned = build();
+    run(&mut patterned, "solid.fillet", json!({"edges":[picks[0]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut patterned, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let mut by_hand = build();
+    run(&mut by_hand, "solid.fillet", json!({"edges":picks,"radius":1,"body":"P"}));
+    (volume(&mut patterned), volume(&mut by_hand))
+}
+
+/// Two posts with a spline side, the second's rim notched near one end: the copied spline edge
+/// is a shorter piece of the first's, with the copied pick inside it.
+#[test]
+fn a_round_is_copied_onto_a_notched_spline_edge() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+        for (name, x) in [("First", 10), ("Second", 30)] {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+            run(&mut s, "sketch.line", json!({"points":[[x, 18], [x, 10], [x + 8, 10], [x + 8, 18]]}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points":[[x + 8, 18], [x + 4, 21], [x, 18]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":13,"operation":"join","targets":["P"]}));
+        }
+        run(&mut s, "solid.box", json!({"corner":[36,16,11],"length":4,"width":8,"height":4,"operation":"cut","targets":["P"]}));
+        s
+    };
+    let (patterned, by_hand) = patterned_and_hand_picked_rounds(build, [[14, 21, 13], [34, 21, 13]]);
+    assert!((patterned - by_hand).abs() < 1e-6, "{patterned}, by hand {by_hand}");
+}
+
+/// Two through holes of radius 4, the second's rim cut open at one side: the point stored for the
+/// first rim's round can be on the part of the second rim that is gone, where the user's own pick
+/// is still on it. Each side is cut in turn, so one of them takes the stored point away.
+#[test]
+fn a_hole_round_is_copied_onto_a_rim_cut_open_at_the_side() {
+    for (corner, length, width) in [([29, 14, 0], 4, 12), ([37, 14, 0], 4, 12), ([29, 14, 0], 12, 4)] {
+        let build = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+            for x in [15, 35] {
+                run(&mut s, "solid.cylinder", json!({"radius":4,"height":4,"base":[x,20,0],"operation":"cut","targets":["P"]}));
+            }
+            run(&mut s, "solid.box", json!({"corner":corner,"length":length,"width":width,"height":4,"operation":"cut","targets":["P"]}));
+            s
+        };
+        let (patterned, by_hand) = patterned_and_hand_picked_rounds(build, [[15, 24, 4], [35, 24, 4]]);
+        assert!((patterned - by_hand).abs() < 1e-6, "{corner:?}: {patterned}, by hand {by_hand}");
+    }
+}
+
 /// The exact single-edge distance solves a chamfer pattern of `copies` matching copies makes while
 /// it checks them (counted where an edge's distance is solved, not where a search is called).
 fn chamfer_pattern_edge_solves(copies: usize) -> u64 {

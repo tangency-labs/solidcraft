@@ -8,6 +8,23 @@ pub fn copied_edge_tolerance(source: f64, target: f64, size: f64, point: [f64; 3
     (source + target + 64.0 * f64::EPSILON * size.max(max_dimension(point))).max(1e-6)
 }
 
+/// How far off a copied blend's pick or edge may be: 1% of the blend's smallest `size` (a pitch
+/// typed with rounding), and no more than 1% of `apart`, how much farther from the pick the next
+/// edge is, so a large blend never reaches a neighbour. Never less than `floor`, the
+/// [`copied_edge_tolerance`].
+#[must_use]
+pub fn copied_blend_tolerance(floor: f64, size: f64, apart: f64) -> f64 {
+    floor.max(0.01 * size.min(apart))
+}
+
+/// Whether `at` is within `tolerance` of an end of the edge from `a` to `b`. An edge whose ends
+/// meet is closed and has no end to be at.
+#[must_use]
+pub fn is_at_an_end([a, b]: [[f64; 3]; 2], at: [f64; 3], tolerance: f64) -> bool {
+    let apart = |p, q| length(sub(p, q));
+    apart(a, b) > tolerance && (apart(at, a) <= tolerance || apart(at, b) <= tolerance)
+}
+
 /// The endless curve a straight or circular edge runs on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EdgeCarrier {
@@ -56,7 +73,7 @@ pub fn copy_is_inside_the_same_carrier(
     tolerance: f64,
 ) -> bool {
     let apart = |p, q| length(sub(p, q));
-    if apart(a, b) > tolerance && (apart(at, a) <= tolerance || apart(at, b) <= tolerance) {
+    if is_at_an_end([a, b], at, tolerance) {
         return false;
     }
     match (source, copy) {
@@ -93,6 +110,15 @@ pub fn copy_is_inside_the_same_carrier(
 #[cfg(test)]
 mod edge_carrier_tests {
     use super::{EdgeCarrier, copy_is_inside_the_same_carrier};
+
+    #[test]
+    fn a_copied_blend_may_be_off_by_a_small_part_of_itself_and_of_the_way_to_the_next_edge() {
+        let t = super::copied_blend_tolerance;
+        assert_eq!(t(1e-6, 0.5, 5.0), 0.01 * 0.5);
+        // A large round beside a near edge is held to the edge.
+        assert_eq!(t(1e-6, 100.0, 0.3), 0.01 * 0.3);
+        assert_eq!(t(1e-6, 0.5, 0.0), 1e-6);
+    }
 
     #[test]
     fn a_line_of_another_length_matches_inside_its_ends_only() {

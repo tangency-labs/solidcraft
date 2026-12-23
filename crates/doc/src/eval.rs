@@ -29811,6 +29811,145 @@ fn nearest_edge_exact(body: &kernel::Body, boxes: &[kernel::EdgeBox], point: Vec
     Ok(found?)
 }
 
+/// The smallest size of the fillet or chamfer `src`: its radius or distance `r`, a variable or
+/// two-distance blend's others, and the radii a fitted one used (`used`). A size of 0 (one end of
+/// a variable round) is passed over.
+fn smallest_blend_size(vals: &BTreeMap<String, Value>, src: &Feature, r: f64, used: &[f64]) -> f64 {
+    let mut others: Vec<&crate::Expr> = Vec::new();
+    match &src.kind {
+        FeatureKind::Fillet { style, edge_radii, .. } => {
+            others.extend(edge_radii.iter());
+            match style {
+                crate::FilletStyle::TwoDistance { distance2, .. } => others.push(distance2),
+                crate::FilletStyle::Variable { radius2, mid, .. } => {
+                    others.push(radius2);
+                    others.extend(mid.iter().map(|(_, e)| e));
+                }
+                crate::FilletStyle::Spline { radii, .. } => others.extend(radii.iter()),
+                _ => {}
+            }
+        }
+        FeatureKind::Chamfer { distance2, .. } => others.extend(distance2.iter()),
+        _ => {}
+    }
+    others
+        .into_iter()
+        .filter_map(|e| val(vals, e, Kind::Length).ok())
+        .chain(used.iter().copied())
+        .chain([r])
+        .filter(|size| *size > 0.0)
+        .reduce(f64::min)
+        .unwrap_or(0.0)
+}
+
+/// What one of a patterned blend's picks finds on the source's input body.
+struct SeedPick<'a> {
+    /// The index of that body.
+    body: usize,
+    source: &'a kernel::Body,
+    edge: usize,
+    /// How far the pick is from the edge.
+    distance: f64,
+    geometry: Vec<kernel::CurveGeometry>,
+    carrier: Option<cad_geom::vector::EdgeCarrier>,
+}
+
+/// The edge of `target` (indexed by `boxes`) within `reach` of `point` that is nearest it, its
+/// distance and its nearest point, leaving out edge `but`.
+fn nearest_candidate_edge(
+    target: &kernel::Body,
+    boxes: &cad_geom::vector::BoxIndex,
+    point: Vec3,
+    reach: f64,
+    but: Option<usize>,
+) -> Result<Option<(usize, f64, [f64; 3])>> {
+    let mut nearest: Option<(usize, f64, [f64; 3])> = None;
+    for edge in boxes.candidates(point.into(), reach) {
+        if Some(edge) == but {
+            continue;
+        }
+        count_edge_solves(1);
+        if let Some(hit) = target.closest_to_point(&[], &[edge], point.into())?
+            && nearest.is_none_or(|(e, d, _)| hit.distance < d || (hit.distance == d && edge < e))
+        {
+            nearest = Some((edge, hit.distance, hit.to));
+        }
+    }
+    Ok(nearest)
+}
+
+/// Whether `target`'s edge `ce`, with the copied pick's nearest point `at` on it, is the seed's
+/// edge copied by `transform`, to within `tolerance`: a straight or circular edge on the moved
+/// seed's own line or circle with `at` inside it; any other with each of the two lying on the
+/// other, or one of them on the other and `at` inside the copy.
+fn copied_edges_match(seed: &SeedPick<'_>, target: &kernel::Body, ce: usize, at: [f64; 3], transform: &Mat, tolerance: f64) -> Result<bool> {
+    let cg = kernel::edge_geometry(target, &[ce])?;
+    let ends: Option<[[f64; 3]; 2]> = cg.first().and_then(|g| Some([g.at(0.0)?.0.into(), g.at(1.0)?.0.into()]));
+    // The two edges may differ in length: longer, shorter or notched.
+    if let Some(((from, to), ends)) = seed.carrier.zip(edge_carrier(target, ce)).zip(ends)
+        && cad_geom::vector::copy_is_inside_the_same_carrier(from.moved(|p| crate::apply_point(transform, p.into()).into()), to, ends, at, tolerance)
+    {
+        return Ok(true);
+    }
+    // Compare the loci, not curve parameters: booleans can move a circle's seam or
+    // reparameterize a copied intersection curve.
+    let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
+    let (mut seed_on_copy, mut copy_on_seed) = (true, true);
+    for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
+        let sp = seed.geometry.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
+        let cp = cg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(&inverse, p));
+        for (body, edge, point, on) in [(target, ce, sp, &mut seed_on_copy), (seed.source, seed.edge, cp, &mut copy_on_seed)] {
+            if !*on {
+                continue;
+            }
+            let Some(point) = point else {
+                *on = false;
+                continue;
+            };
+            count_edge_solves(1);
+            let hit = body.closest_to_point(&[], &[edge], point.into())?;
+            *on = hit.is_some_and(|hit| hit.distance <= tolerance);
+        }
+        if !seed_on_copy && !copy_on_seed {
+            return Ok(false);
+        }
+    }
+    Ok((seed_on_copy && copy_on_seed) || ends.is_some_and(|ends| !cad_geom::vector::is_at_an_end(ends, at, tolerance)))
+}
+
+/// Whether the copied pick `point`, `distance` from its edge on the seed's side, finds the copy of
+/// the seed's edge on `target`. A copy may be off by a small part of the blend's `size` (a pitch
+/// typed with rounding), and by no more than that part of the way to the next edge. With
+/// `alone`, the edge found must also be the only one as near.
+#[allow(clippy::too_many_arguments)]
+fn copied_pick_fits(
+    seed: &SeedPick<'_>,
+    distance: f64,
+    target: &kernel::Body,
+    boxes: &cad_geom::vector::BoxIndex,
+    point: Vec3,
+    transform: &Mat,
+    size: f64,
+    alone: bool,
+) -> Result<bool> {
+    let floor =
+        cad_geom::vector::copied_edge_tolerance(seed.source.tolerance(), target.tolerance(), seed.source.size().max(target.size()), point.into());
+    let most = cad_geom::vector::copied_blend_tolerance(floor, size, size);
+    let Some((ce, cd, at)) = nearest_candidate_edge(target, boxes, point, distance + most, None)? else { return Ok(false) };
+    if cd > distance + most {
+        return Ok(false);
+    }
+    if !alone && cd <= distance + floor && copied_edges_match(seed, target, ce, at, transform, floor)? {
+        return Ok(true);
+    }
+    let apart = nearest_candidate_edge(target, boxes, point, cd + size, Some(ce))?.map_or(size, |(_, d, _)| d - cd);
+    if alone && apart <= floor {
+        return Ok(false);
+    }
+    let allowed = cad_geom::vector::copied_blend_tolerance(floor, size, apart);
+    Ok(cd <= distance + allowed && copied_edges_match(seed, target, ce, at, transform, allowed)?)
+}
+
 /// Apply a replay plan without changing its flattened face instances.
 #[allow(clippy::too_many_arguments)]
 fn replay_planned(
@@ -30474,7 +30613,13 @@ fn replay_planned(
             let mut seed_ready = false;
             let mut seed_exact = false;
             let mut seed_unreadable = false;
-            let mut seed_picks = Vec::new();
+            let mut seed_picks: Vec<Option<SeedPick<'_>>> = Vec::new();
+            // The user's own picks, for a copy whose stored point misses (the part of a rim it was
+            // on is cut away): what each finds on a source body, looked up once.
+            let own_picks = crate::plain(edges);
+            let mut own_found: std::collections::HashMap<usize, Vec<Option<(usize, f64)>>> = std::collections::HashMap::new();
+            let mut moved_to_own_pick = false;
+            let size = smallest_blend_size(vals, src, r, st.fitted.get(&src.id).map_or(&[][..], Vec::as_slice));
             // Preflight every placement against the input topology before any blend can
             // mutate it. Each target index is built only once for this source evaluation.
             let mut source_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
@@ -30512,7 +30657,7 @@ fn replay_planned(
                         .collect::<Result<_>>()?,
                     (None, None) => found.iter().map(|p| picks.copy(st, m, *p, edge_through)).collect::<Result<_>>()?,
                 };
-                let moved_all: Vec<Vec3> = found.iter().zip(&each).map(|(p, (m, _))| crate::apply_point(m, *p)).collect();
+                let mut moved_all: Vec<Vec3> = found.iter().zip(&each).map(|(p, (m, _))| crate::apply_point(m, *p)).collect();
                 // The copies of a blend over several bodies blend each body's own edges.
                 let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
                 for (i, p) in moved_all.iter().enumerate() {
@@ -30574,9 +30719,14 @@ fn replay_planned(
                                 sd <= cad_geom::vector::copied_edge_tolerance(source.tolerance(), source.tolerance(), size, (*source_pick).into())
                             };
                             seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
-                                Some((se, sd)) if exact || on_edge(sd) => {
-                                    Some((source, se, sd, kernel::edge_geometry(source, &[se])?, edge_carrier(source, se)))
-                                }
+                                Some((edge, distance)) if exact || on_edge(distance) => Some(SeedPick {
+                                    body: source_body,
+                                    source,
+                                    edge,
+                                    distance,
+                                    geometry: kernel::edge_geometry(source, &[edge])?,
+                                    carrier: edge_carrier(source, edge),
+                                }),
                                 _ => None,
                             });
                         }
@@ -30591,14 +30741,15 @@ fn replay_planned(
                 }
                 // Only a finished check counts: after an error the copy is unchecked, whatever its
                 // other picks showed. No body changes until every copy has been checked.
-                let mut check = || -> Result<(bool, bool)> {
+                let mut check = || -> Result<(bool, bool, Vec<(usize, Vec3)>)> {
                     let mut missing = false;
                     let mut unchecked = false;
+                    let mut repicked = Vec::new();
                     for (ti, idx) in &groups {
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
-                            let Some(Some((source, se, sd, sg, carrier))) = seed_picks.get(*i) else {
+                            let Some(Some(seed)) = seed_picks.get(*i) else {
                                 // A pick that could not be checked: with a seed the copy is
                                 // skipped; without one it is blended as before, with a warning.
                                 if seed_exact {
@@ -30612,71 +30763,52 @@ fn replay_planned(
                                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
                             };
-                            let tolerance = cad_geom::vector::copied_edge_tolerance(
-                                source.tolerance(),
-                                target.tolerance(),
-                                source.size().max(target.size()),
-                                copy_pick.into(),
-                            );
-                            let mut nearest: Option<(usize, f64, [f64; 3])> = None;
-                            for edge in boxes.candidates(copy_pick.into(), sd + tolerance) {
-                                count_edge_solves(1);
-                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
-                                    && nearest.is_none_or(|(e, d, _)| hit.distance < d || (hit.distance == d && edge < e))
-                                {
-                                    nearest = Some((edge, hit.distance, hit.to));
-                                }
-                            }
-                            let Some((ce, cd, at)) = nearest else {
-                                missing = true;
-                                continue;
-                            };
-                            if cd > sd + tolerance {
-                                missing = true;
-                                continue;
-                            }
-                            let cg = kernel::edge_geometry(target, &[ce])?;
                             let transform = each.get(*i).map_or(m, |(m, _)| m);
-                            // A straight or circular edge may be longer, shorter or notched: the
-                            // copied pick has only to lie inside it, on the moved source's own line
-                            // or circle. A second mismatched pick still skips the whole copy.
-                            let ends = cg.first().and_then(|g| Some([g.at(0.0)?.0.into(), g.at(1.0)?.0.into()]));
-                            if let Some(((from, to), ends)) = carrier.zip(edge_carrier(target, ce)).zip(ends)
-                                && cad_geom::vector::copy_is_inside_the_same_carrier(
-                                    from.moved(|p| crate::apply_point(transform, p.into()).into()),
-                                    to,
-                                    ends,
-                                    at,
-                                    tolerance,
-                                )
-                            {
+                            if copied_pick_fits(seed, seed.distance, target, boxes, copy_pick, transform, size, false)? {
                                 continue;
                             }
-                            // Otherwise compare the whole loci, not curve parameters: booleans can
-                            // move a circle's seam or reparameterize a copied intersection curve.
-                            let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
-                            for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
-                                let sp = sg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
-                                let cp = cg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(&inverse, p));
-                                for (body, edge, point) in [(target, ce, sp), (*source, *se, cp)] {
-                                    let Some(point) = point else {
-                                        missing = true;
-                                        continue;
-                                    };
-                                    count_edge_solves(1);
-                                    let hit = body.closest_to_point(&[], &[edge], point.into())?;
-                                    missing |= !hit.is_some_and(|hit| hit.distance <= tolerance);
+                            // The stored point can lie on a part of the edge this copy does not
+                            // have: try the user's own picks of the same edge.
+                            let found_own = match own_found.entry(seed.body) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let near = source_boxes.get(&seed.body).map(|boxes| {
+                                        own_picks.iter().map(|q| nearest_edge_exact(seed.source, boxes, *q)).collect::<Result<Vec<_>>>()
+                                    });
+                                    e.insert(near.transpose()?.unwrap_or_default())
                                 }
+                            };
+                            let mut moved = None;
+                            for (q, hit) in own_picks.iter().zip(found_own.iter()) {
+                                let Some((_, distance)) = hit.filter(|(edge, _)| *edge == seed.edge) else { continue };
+                                let on_edge = cad_geom::vector::copied_edge_tolerance(
+                                    seed.source.tolerance(),
+                                    seed.source.tolerance(),
+                                    seed.source.size(),
+                                    (*q).into(),
+                                );
+                                if !seed_exact && distance > on_edge {
+                                    continue;
+                                }
+                                let q = crate::apply_point(transform, *q);
+                                if copied_pick_fits(seed, distance, target, boxes, q, transform, size, true)? {
+                                    moved = Some(q);
+                                    break;
+                                }
+                            }
+                            match moved {
+                                Some(q) => repicked.push((*i, q)),
+                                None => missing = true,
                             }
                         }
                     }
-                    Ok((missing, unchecked))
+                    Ok((missing, unchecked, repicked))
                 };
-                let checked = if seed_unreadable { Ok((false, true)) } else { check() };
-                let (missing, unchecked) = match checked {
+                let checked = if seed_unreadable { Ok((false, true, Vec::new())) } else { check() };
+                let (missing, unchecked, repicked) = match checked {
                     Ok(found) => found,
                     Err(e) if check_stopped(&e) => return Err(e),
-                    Err(_) => (false, true),
+                    Err(_) => (false, true, Vec::new()),
                 };
                 if missing {
                     if first_missing.is_none() {
@@ -30687,6 +30819,12 @@ fn replay_planned(
                 }
                 if unchecked {
                     append_warning(warning, format!("{} copy {}: its edges could not be checked", src.name, placement.slot.number));
+                }
+                for (i, q) in repicked {
+                    if let Some(p) = moved_all.get_mut(i) {
+                        *p = q;
+                        moved_to_own_pick = true;
+                    }
                 }
                 approved.push((placement, each, moved_all, groups));
             }
@@ -30718,7 +30856,10 @@ fn replay_planned(
             // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            // Blended together, each copy takes the stored points moved: not where one needs the
+            // user's pick instead.
             let together = copies_together
+                && !moved_to_own_pick
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
