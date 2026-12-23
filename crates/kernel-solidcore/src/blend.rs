@@ -209,7 +209,11 @@ pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], re
 /// don't see but which show as holes in the model. A fillet either closes the solid or is
 /// refused. Faces of `input` that crossed already and that the fillet carried over unchanged
 /// (a sliver an earlier boolean left far from the rounds, #1488) are not the fillet's doing.
+/// A result whose enclosed volume is not positive is refused as too large ([`inside_out`]).
 fn closed(input: &Body, b: Body) -> Result<Body> {
+    if inside_out(input, &b) {
+        return Err(too_large("the rounds are too large for the body: they would turn it inside out"));
+    }
     let after = b.crossed_faces()?;
     if after.is_empty() {
         return Ok(b);
@@ -221,6 +225,22 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
         _ => Err(KernelError::Failed(
             "fillet: the rounds would leave openings in the surface (they overlap where a wall or a face is narrower than both)".into(),
         )),
+    }
+}
+
+/// Whether the blend of a solid `input` gave `b` with no positive enclosed volume: two rounds
+/// that each overflow both their faces and meet past them can come back turned inside out, with
+/// no error and no crossed face (#33882). The volume is [`crate::measure_mass`]'s, which the body
+/// keeps, so a later measure reuses it. That measure refuses a volume that is not positive; its
+/// signed volume then decides. A sheet's blend, and a body whose volume cannot be measured at
+/// all, are left to the other checks.
+fn inside_out(input: &Body, b: &Body) -> bool {
+    if input.is_mesh() || input.is_surface() {
+        return false;
+    }
+    match crate::measure_mass(b) {
+        Ok(m) => m.volume <= 0.0,
+        Err(_) => b.ops_body().and_then(|form| form.0.volume(solidcraft_smlib::MEASURE_ACCURACY).ok()).is_some_and(|v| v <= 0.0),
     }
 }
 
@@ -2228,6 +2248,62 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
+
+    /// #35336 (#32352 and #31451 again): a block's four upright edges rounded r, then its eight
+    /// top edges r, and a pocket's four upright edges then its eight floor edges, build far from
+    /// the origin with the volume they have at it. The second round meets each upright round in a
+    /// sphere about the corner, where its rail on the top (or floor) closes to a point: the radius
+    /// of the upright round's cylinder minus the ball's is zero there. The body read back after
+    /// the first round found that cylinder again from its NURBS form, three points of each iso
+    /// circle 1e5 from the origin, so its radius came back a few units in the last place of those
+    /// coordinates off (4.99999999998545) and the rail a tiny arc, or past the axis, which the
+    /// round refused, offering 4.999943 mm. The round now reads a rail within the rounding of
+    /// those coordinates of the axis as the point it is (solidcore's `rail_below_resolution`).
+    #[test]
+    fn equal_radius_corner_rounds_build_far_from_the_origin() {
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+        // a × b × c block, its uprights and top edges rounded r: the corners are an eighth of a
+        // ball, the edges quarter cylinders
+        let crown = |a: f64, b: f64, c: f64, r: f64| {
+            (a * b - (4.0 - PI) * r * r) * (c - r)
+                + (a - 2.0 * r) * (b - 2.0 * r) * r
+                + (a + b - 4.0 * r) * 0.5 * PI * r * r
+                + 2.0 * PI / 3.0 * r * r * r
+        };
+        // the box's four upright edges at mid-height and its eight edges at `z` (the four
+        // straight ones and the four quarter arcs the first rounds left), rounded r in turn
+        let corner_rounds = |body: &Body, o: Vec3, [a, b, c]: [f64; 3], z: f64, r: f64| -> Result<Body> {
+            let up: Vec<Vec3> = [[0.0, 0.0], [a, 0.0], [0.0, b], [a, b]].iter().map(|&[x, y]| o + Vec3::new(x, y, 0.5 * c)).collect();
+            let upright = fillet(body, &up, r)?;
+            let k = r * (1.0 - FRAC_1_SQRT_2);
+            let ring = [[0.5 * a, 0.0], [0.5 * a, b], [0.0, 0.5 * b], [a, 0.5 * b], [k, k], [a - k, k], [k, b - k], [a - k, b - k]];
+            let ring: Vec<Vec3> = ring.iter().map(|&[x, y]| o + Vec3::new(x, y, z)).collect();
+            fillet(&upright, &ring, r)
+        };
+        let check = |what: &str, made: Result<Body>, want: f64| {
+            let made = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(made.validity().is_empty(), "{what}: {:?}", made.validity());
+            let got = crate::measure(&made).unwrap().volume;
+            assert!((got - want).abs() < 1e-6 * want, "{what}: volume {got}, expected {want}");
+        };
+        for o in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(30_000.0, -60_000.0, 15_000.0), Vec3::new(100_000.0, -200_000.0, 50_000.0)] {
+            for (size, r) in [([60.0, 40.0, 25.0], 5.0), ([60.0, 40.0, 25.0], 8.0), ([30.0, 30.0, 30.0], 10.0), ([0.6, 0.4, 0.25], 0.05)] {
+                let [a, b, c] = size;
+                let block = crate::box_solid(o, o + Vec3::new(a, b, c)).unwrap();
+                check(&format!("crown {size:?} r {r} at {o:?}"), corner_rounds(&block, o, size, c, r), crown(a, b, c, r));
+            }
+            // an 80 × 60 × 30 block with a 50 × 30 pocket 18 deep in its top
+            for (s, r) in [(1.0, 6.0), (1.0, 4.0), (0.01, 0.06)] {
+                let (a, b, c, wx, wy, p) = (80.0 * s, 60.0 * s, 30.0 * s, 50.0 * s, 30.0 * s, 18.0 * s);
+                let block = crate::box_solid(o, o + Vec3::new(a, b, c)).unwrap();
+                let at = o + Vec3::new(0.5 * (a - wx), 0.5 * (b - wy), c - p);
+                let tool = crate::box_solid(at, at + Vec3::new(wx, wy, p + s)).unwrap();
+                let pocketed = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+                let made = corner_rounds(&pocketed, at, [wx, wy, p], 0.0, r);
+                check(&format!("pocket s {s} r {r} at {o:?}"), made, a * b * c - crown(wx, wy, p, r));
+            }
+        }
+    }
 
     /// A blend refused (code kind 6) whose fallback fails a call of its own (kind 7) on the way
     /// to building nothing keeps its own code, not the fallback's (#24567's review: a round of
