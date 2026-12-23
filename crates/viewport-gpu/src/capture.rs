@@ -919,9 +919,10 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                                 finished.insert((key, cut), i);
                                 i
                             }
-                            // The palette is full: the face is drawn with the entry its colour
-                            // already has, as `intern` does, and no other entry's finish or cut
-                            // colour is written.
+                            // The palette is full (`MAX_PALETTE`): the face is drawn with the
+                            // entry its colour already has, or the first one where it has none,
+                            // as `intern` does. No other entry's finish or cut colour is written,
+                            // so a cut there keeps the painted colour.
                             None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
                             None => sc.color(rgba),
                         }
