@@ -1323,6 +1323,43 @@ impl SeamHeal {
     }
 }
 
+/// What `heal_face_loops` did: face loops SMLib's check refuses as running the wrong way or
+/// enclosing no area, fixed without moving any geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopHeal {
+    /// Loops of no area removed: each ran along its edges there and back, edges no other face
+    /// uses.
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl LoopHeal {
+    /// The face-loop heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.dropped_loops > 0 {
+            done.push(format!("{} face loops of no area removed", self.dropped_loops));
+        }
+        if self.reordered_faces > 0 {
+            done.push(format!("{} faces with their outer loop put first", self.reordered_faces));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
 /// A face rebuilt so SMLib takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RebuiltFace {
@@ -1394,6 +1431,9 @@ pub struct RepairReport {
     /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
     /// healed without growing tolerances.
     pub seam_healed: Option<SeamHeal>,
+    /// Face loops running the wrong way or enclosing no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// healed without moving geometry.
+    pub loop_healed: Option<LoopHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -1414,6 +1454,7 @@ impl RepairReport {
             || self.gap_repaired.is_some()
             || self.cusp_healed.is_some()
             || self.seam_healed.is_some()
+            || self.loop_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)

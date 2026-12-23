@@ -672,6 +672,9 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
         || crate::sketch_biarc_edit::owns_pointer(app, proj, p)
+        // Edit Canvas's image and grips: a press there drags the image, also where a preset's
+        // left drag on empty space orbits (OpenSCAD).
+        || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
@@ -3548,7 +3551,7 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. })
-        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size

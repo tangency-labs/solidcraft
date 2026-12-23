@@ -1337,12 +1337,18 @@ fn revolve_axes_match_the_axis_reader() {
 /// Revolve's `direction` and `convention` take what the handler reads, and its `to` is a point.
 #[test]
 fn revolve_keywords_match_the_handler() {
-    for (v, accepted) in
-        [(json!("symmetric"), true), (json!("SYMMETRIC"), true), (json!(" symmetric"), false), (json!("negative"), false), (json!(true), false)]
-    {
+    for (v, accepted) in [
+        (json!("symmetric"), true),
+        (json!("SYMMETRIC"), true),
+        (json!("positive"), true),
+        (json!("Positive"), true),
+        (json!(" symmetric"), false),
+        (json!("negative"), false),
+        (json!(true), false),
+    ] {
         assert_eq!(parse::<RevolveDirection>(v.clone()).is_some(), accepted, "{v}");
         let schema = input_schema_for::<RevolveDirection>();
-        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && v == json!("symmetric"), "schema {v}");
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && (v == json!("symmetric") || v == json!("positive")), "schema {v}");
     }
     for (v, accepted) in [
         (json!("sketch_normal"), true),
