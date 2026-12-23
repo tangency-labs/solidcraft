@@ -2540,6 +2540,159 @@ fn a_sharp_turn_of_the_source_on_a_plane_is_no_fold() {
     assert!(!pieces[0].cut, "it reaches both ends");
 }
 
+/// A span in the plane: a line's two ends, or a Bézier's control points.
+type Span = Vec<[f64; 2]>;
+
+/// A case's name, its curve's spans, how many of them are on the face (0 where that depends on where
+/// a closed curve is cut), and the ends of an open one, by y.
+type SpanCase = (&'static str, Vec<Span>, usize, Option<[[f64; 2]; 2]>);
+
+/// A curve of several spans above the flat sheet 0..10 square, projected along -z, some of its spans
+/// off the sheet altogether: a plane has no limit, so what is on the sheet goes on over those spans
+/// to the curve's own ends, not cut. Every point of the curve, dropped to z = 0, is on it.
+#[test]
+fn a_projection_past_an_edge_goes_on_over_the_spans_that_miss_the_face() {
+    let b = planar_faces(&square(0.0, 0.0, 10.0, 0.0)).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    // The circle of radius 8 about (16, 5) in four Béziers from the angle `from`: it reaches
+    // x = 8 on the sheet's side.
+    let ring = |from: f64| -> Vec<Span> {
+        (0..4)
+            .map(|q| {
+                let at = |a: f64, r: f64, along: f64| {
+                    let (s, c) = a.sin_cos();
+                    [16.0 + r * c - along * s, 5.0 + r * s + along * c]
+                };
+                let (a, z) = (
+                    from + f64::from(q) * FRAC_PI_2,
+                    from + f64::from(q + 1) * FRAC_PI_2,
+                );
+                let k = 8.0 * 0.552_284_75;
+                vec![
+                    at(a, 8.0, 0.0),
+                    at(a, 8.0, k),
+                    at(z, 8.0, -k),
+                    at(z, 8.0, 0.0),
+                ]
+            })
+            .collect()
+    };
+    let cases: Vec<SpanCase> = vec![
+        (
+            "turns past the edge",
+            vec![
+                vec![[5.0, 5.0], [8.0, 6.0], [11.0, 8.0], [13.0, 9.0]],
+                vec![[13.0, 9.0], [15.0, 10.0], [15.0, 14.0], [12.0, 16.0]],
+            ],
+            1,
+            Some([[5.0, 5.0], [12.0, 16.0]]),
+        ),
+        (
+            "starts past the edge",
+            vec![
+                vec![[12.0, 16.0], [15.0, 14.0], [15.0, 10.0], [13.0, 9.0]],
+                vec![[13.0, 9.0], [11.0, 8.0], [8.0, 6.0], [5.0, 5.0]],
+            ],
+            1,
+            Some([[5.0, 5.0], [12.0, 16.0]]),
+        ),
+        (
+            "comes back",
+            vec![
+                vec![[5.0, 3.0], [8.0, 3.0], [11.0, 2.0], [13.0, 3.0]],
+                vec![[13.0, 3.0], [15.0, 4.0], [15.0, 7.0], [13.0, 8.0]],
+                vec![[13.0, 8.0], [11.0, 9.0], [8.0, 8.0], [5.0, 8.0]],
+            ],
+            2,
+            Some([[5.0, 3.0], [5.0, 8.0]]),
+        ),
+        (
+            "straight spans with corners",
+            vec![
+                vec![[5.0, 5.0], [13.0, 5.0]],
+                vec![[13.0, 5.0], [13.0, 9.0]],
+                vec![[13.0, 9.0], [5.0, 9.0]],
+            ],
+            2,
+            Some([[5.0, 5.0], [5.0, 9.0]]),
+        ),
+        ("ring, two spans on the face", ring(0.0), 0, None),
+        ("ring, one span on the face", ring(0.25 * PI), 0, None),
+    ];
+    let mut wrong = Vec::new();
+    for (what, spans, on_face, ends) in cases {
+        let seg: Vec<Curve> = spans
+            .iter()
+            .map(|s| match s.as_slice() {
+                [a, z] => line([a[0], a[1], 10.0], [z[0], z[1], 10.0]),
+                s => Curve::Nurbs {
+                    degree: s.len() - 1,
+                    points: s.iter().map(|q| [q[0], q[1], 10.0, 1.0]).collect(),
+                    knots: [vec![0.0; s.len()], vec![1.0; s.len()]].concat(),
+                },
+            })
+            .collect();
+        let made = project_curves_past_face(&b, &order, 0, &seg, [0.0, 0.0, -1.0], 1e-6).unwrap();
+        if made.len() != 1 || made[0].cut || made[0].whole.is_none() {
+            wrong.push(format!("{what}: {made:?}"));
+            continue;
+        }
+        if on_face > 0 && made[0].on_face.len() != on_face {
+            wrong.push(format!("{what}: {} on the face", made[0].on_face.len()));
+        }
+        let (Curve::Nurbs { points, knots, .. }, [lo, hi]) = made[0].whole.as_ref().unwrap() else {
+            panic!("expected a NURBS curve, got {made:?}")
+        };
+        let whole = solidcore_record::brep::Curve::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: points
+                .iter()
+                .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+                .collect(),
+        };
+        for s in &spans {
+            for i in 0..=20 {
+                // de Casteljau
+                let (t, mut q) = (f64::from(i) / 20.0, s.clone());
+                while q.len() > 1 {
+                    q = q
+                        .windows(2)
+                        .map(|w| [0, 1].map(|n| w[0][n] + t * (w[1][n] - w[0][n])))
+                        .collect();
+                }
+                let p = [q[0][0], q[0][1], 0.0];
+                let near = solidcore_ops::curve::closest_point(&whole, p, 1e-9)
+                    .unwrap()
+                    .expect("a nearest point");
+                if near.distance > 1e-5 {
+                    wrong.push(format!("{what}: {p:?} is {} off", near.distance));
+                }
+            }
+        }
+        let read = solidcore_ops::eval_curve::ExactCurve::read(&whole).unwrap();
+        let mut got = [*lo, *hi].map(|t| {
+            let p = read.point(t).unwrap();
+            [p.x, p.y, p.z]
+        });
+        got.sort_by(|p, q| p[1].total_cmp(&q[1]));
+        match ends {
+            Some(ends) => {
+                for (g, w) in got.iter().zip(ends) {
+                    if (g[0] - w[0]).abs().max((g[1] - w[1]).abs()) > 1e-5 {
+                        wrong.push(format!("{what}: ends {got:?}"));
+                    }
+                }
+            }
+            None => {
+                if (0..3).any(|n| (got[0][n] - got[1][n]).abs() > 1e-5) {
+                    wrong.push(format!("{what}: not closed, {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A line of length 1 (x = 4, y = 5, z 1..2) projected 80 degrees off square onto the flat sheet
 /// 0..10 square at z = 0: a point at height z lands at x = 4 + z tan 80°, so it runs from
 /// x = 9.671 on the sheet to 15.343, 5.671 long, more than five times the line. A plane has no

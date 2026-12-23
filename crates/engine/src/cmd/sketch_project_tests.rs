@@ -3135,6 +3135,47 @@ fn project_to_surface_past_the_face_s_edge_goes_on_along_its_surface() {
     assert!(error.contains("past_edge"), "{error}");
 }
 
+/// Past the face's edge a spline goes on through its fit points beyond it (#34823): the box
+/// x -20..20, y -20..20, z 0..50 and, at y = -40, the spline through x, z = (-17.26, 9.668),
+/// (19.193, -0.772) and (12.732, -2.261), projected along y onto the wall y = -20. It leaves the
+/// wall through its bottom edge, z = 0, before the second point, and all of its last span is
+/// past it: the projection still ends at the third point, not cut, and so does the spline drawn
+/// the other way.
+#[test]
+fn project_to_surface_past_the_edge_goes_on_through_a_splines_fit_points() {
+    let tol = 4.0 * 70.0 * 1e-6;
+    // On XZ the sketch's y runs along world -Z, and an offset along world +Y.
+    let points = [[-17.26, -9.668], [19.193, 0.772], [12.732, 2.261]];
+    for turned in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 50}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -40}));
+        let mut points = points.to_vec();
+        if turned {
+            points.reverse();
+        }
+        let curve = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let src = s.doc.features.last().unwrap().id;
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -60}));
+        let r =
+            run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": curve}], "face": [0, -20, 20], "past_edge": true}));
+        assert!(r.get("cut_at_edge").is_none(), "turned {turned}: {r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "turned {turned}");
+        let w = &sk.wires[0].pts;
+        assert!(w.iter().all(|p| (p.y + 20.0).abs() < tol), "turned {turned}: {w:?}");
+        let mut ends = [w[0], w[w.len() - 1]];
+        ends.sort_by(|p, q| p.x.total_cmp(&q.x));
+        for (p, [x, z]) in ends.iter().zip([[-17.26, 9.668], [12.732, -2.261]]) {
+            assert!((p.x - x).abs() < tol && (p.z - z).abs() < tol, "turned {turned}: {ends:?}");
+        }
+        // It turns back past the second point, at x a little over 19.193.
+        assert!(w.iter().any(|p| p.x > 19.1), "turned {turned}: {w:?}");
+    }
+}
+
 /// Past the face's edge, a part of the curve the body itself hides stays hidden (#34823). A wall
 /// x 0..30, z 0..10 with its front at y = 10 and a window x 12..18, z 2..8 through it; an arm of
 /// the same body stands before it at y 4..7 over x 20..30. The line z = 5, x -5..35 at y = 0,
@@ -3546,6 +3587,33 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     run(&mut reopened, "doc.open", json!({"path": again}));
     run(&mut reopened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent": {"distance": "55"}}}));
     ring(&mut reopened, "saved by this build");
+}
+
+/// `projected-circle-pipe-0.70.0.sc` was saved by SolidCraft 0.70.0: the circle of radius 7 about
+/// x = 16, z = 25 projected along y onto the Cylinder command's wall (radius 20, height 50), and a
+/// pipe of 2 mm along it. 0.70.0 kept the near side as far as the wall's seam, x = 16.357, so the
+/// pipe is 85.234 mm3. Opened, and projected again after its cylinder is made taller, it still is.
+#[test]
+fn a_circle_projected_by_0_70_0_stays_as_saved() {
+    let as_saved = |s: &mut Session, what: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().filter_map(|b| b["volume_mm3"].as_f64()).collect();
+        assert!(volumes.iter().any(|v| (v - 85.234).abs() < 0.02), "{what}: {volumes:?}");
+        let st = s.model.state();
+        let wires = &st.sketches.iter().find(|k| k.name == "Sketch2").unwrap().sketch.wires;
+        assert_eq!(wires.len(), 1, "{what}");
+        let far = wires[0].pts.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((far - 16.357).abs() < 2e-3, "{what}: it runs to x = {far}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-circle-pipe-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    as_saved(&mut s, "opened");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    as_saved(&mut s, "rebuilt");
+    run(&mut s, "timeline.edit", json!({"feature": "Cylinder1", "set": {"height": "60"}}));
+    as_saved(&mut s, "projected again");
 }
 
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a

@@ -4184,6 +4184,10 @@ pub struct PastFace {
 /// (`solidcore::sweep::past_face`). A piece that cannot be continued is given as the face cuts
 /// it, never refused.
 ///
+/// A curve that misses the face altogether, next to one it runs on into (the next span of the
+/// same spline), is where that one goes on past the face: they are projected as one curve
+/// ([`runs_past_face`]).
+///
 /// # Errors
 /// As [`project_curves`].
 pub fn project_curves_past_face(
@@ -4200,7 +4204,7 @@ pub fn project_curves_past_face(
     with_body("project_curves_past_face", body, |k, b| {
         let given = parsed!(parse(k, curves));
         let face = parsed!(face_of(b, order, face));
-        let mut out = Vec::new();
+        let mut made = Vec::with_capacity(given.curves.len());
         for c in &given.curves {
             if !matches!(
                 c.kind(),
@@ -4208,33 +4212,35 @@ pub fn project_curves_past_face(
             ) {
                 return Ok(Err(Error::Argument));
             }
-            let pieces = match past_face::project_past_face(k, b, face, c, v3(direction), tolerance)
-            {
-                Ok(p) => p,
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
-                    return Ok(Err(Error::Argument))
+            made.push(parsed!(past_face_pieces(
+                k, b, face, c, direction, tolerance
+            )?));
+        }
+        let missed: Vec<bool> = made.iter().map(Vec::is_empty).collect();
+        let mut out = Vec::new();
+        for run in runs_past_face(k, curves, &given.curves, &missed, tolerance)? {
+            let mut alone = Vec::new();
+            for &i in &run {
+                alone.append(made.get_mut(i).unwrap_or(&mut Vec::new()));
+            }
+            if run.len() == 1 || alone.is_empty() {
+                out.append(&mut alone);
+                continue;
+            }
+            let one = joined_spans(curves, &run)
+                .and_then(|c| parse(k, &[c]).ok())
+                .and_then(|one| one.curves.into_iter().next());
+            let together = match one {
+                Some(c) => {
+                    past_face_pieces(k, b, face, &c, direction, tolerance)?.unwrap_or_default()
                 }
-                Err(e) => return Ok(Err(status(e))),
+                None => Vec::new(),
             };
-            for p in pieces {
-                let mut on_face = Vec::with_capacity(p.on_face.len());
-                for m in &p.on_face {
-                    match put_curve(m)? {
-                        Ok(x) => on_face.push(x),
-                        Err(e) => return Ok(Err(e)),
-                    }
-                }
-                // a continuation the record cannot hold leaves the face's pieces
-                let whole = match p.whole.as_ref().map(put_curve).transpose()? {
-                    Some(Ok(x)) => Some(x),
-                    Some(Err(_)) | None => None,
-                };
-                out.push(PastFace {
-                    on_face,
-                    whole,
-                    cut: p.cut,
-                });
+            if together.iter().any(|p| p.whole.is_some()) {
+                out.extend(together);
+            } else {
+                // the curves on the face stand, short of where the run goes
+                out.extend(alone.into_iter().map(|p| PastFace { cut: true, ..p }));
             }
         }
         Ok(if out.is_empty() {
@@ -4243,6 +4249,104 @@ pub fn project_curves_past_face(
             Ok(out)
         })
     })?
+}
+
+/// The pieces of `c` on `face` and what they go on as past it, in the record's terms; none where it
+/// misses the face.
+fn past_face_pieces(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    c: &KCurve,
+    direction: [f64; 3],
+    tolerance: f64,
+) -> solidcore::Result<Out<Vec<PastFace>>> {
+    let pieces = match past_face::project_past_face(k, b, face, c, v3(direction), tolerance) {
+        Ok(p) => p,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
+            return Ok(Err(Error::Argument))
+        }
+        Err(e) => return Ok(Err(status(e))),
+    };
+    let mut out = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let mut on_face = Vec::with_capacity(p.on_face.len());
+        for m in &p.on_face {
+            on_face.push(parsed!(put_curve(m)?));
+        }
+        // a continuation the record cannot hold leaves the face's pieces
+        let whole = match p.whole.as_ref().map(put_curve).transpose()? {
+            Some(Ok(x)) => Some(x),
+            Some(Err(_)) | None => None,
+        };
+        out.push(PastFace {
+            on_face,
+            whole,
+            cut: p.cut,
+        });
+    }
+    Ok(Ok(out))
+}
+
+/// The indices of `curves` (`made` the kernel's) in runs, each to be projected as one curve: a span
+/// that `missed` the face goes with those it meets end to end, before and after it, within
+/// `tolerance`; one on the face that meets only such others is a run of its own. The list may close
+/// on itself. An arc is a curve of its own, in no run.
+fn runs_past_face(
+    k: &Kernel,
+    curves: &[Curve],
+    made: &[KCurve],
+    missed: &[bool],
+    tolerance: f64,
+) -> solidcore::Result<Vec<Vec<usize>>> {
+    let n = curves.len();
+    let after = |i: usize| (i + 1) % n;
+    let off = |i: usize| missed.get(i).copied().unwrap_or(false);
+    let span = |i: usize| !matches!(curves.get(i), None | Some(Curve::Arc { .. }));
+    // whether each curve and the one after it are one run
+    let mut joins = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = after(i);
+        joins.push(match (made.get(i), made.get(j)) {
+            (Some(a), Some(b)) if n > 1 && (off(i) || off(j)) && span(i) && span(j) => {
+                arc::curves_meet(k, a, b, tolerance)?.is_yes()
+            }
+            _ => false,
+        });
+    }
+    // from just past a break, or from the first where the whole list is one closed run
+    let first = joins.iter().position(|j| !j).map_or(0, after);
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut on = false;
+    for step in 0..n {
+        let i = (first + step) % n;
+        match runs.last_mut() {
+            Some(run) if on => run.push(i),
+            _ => runs.push(vec![i]),
+        }
+        on = joins.get(i).copied().unwrap_or(false);
+    }
+    Ok(runs)
+}
+
+/// The spans `run` of `curves` as one curve ([`join_profile_pieces`]); `None` where they are not
+/// Béziers of one degree.
+fn joined_spans(curves: &[Curve], run: &[usize]) -> Option<Curve> {
+    let spans = run
+        .iter()
+        .map(|&i| {
+            Some(match curves.get(i)? {
+                Curve::Line { start, end } => Curve::Nurbs {
+                    degree: 1,
+                    points: [start, end].map(|p| [p[0], p[1], p[2], 1.0]).to_vec(),
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                },
+                c => c.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    join_profile_pieces(&spans).ok()
 }
 
 /// The section of record face `face` of `body` (through `order`, its record's [`Order`]) by the

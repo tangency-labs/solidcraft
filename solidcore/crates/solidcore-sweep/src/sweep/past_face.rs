@@ -64,8 +64,11 @@ use crate::topology::{Brep, FaceId};
 pub const OP: &str = "sweep::past_face";
 
 /// Samples along a projected curve, looking for the point nearest a piece's middle and for a
-/// fold.
+/// fold: at least [`SAMPLES`], and [`SPAN_SAMPLES`] for each span of a source of several, at most
+/// [`MOST_SAMPLES`] ([`Seen::of`]).
 const SAMPLES: usize = 256;
+const SPAN_SAMPLES: usize = 64;
+const MOST_SAMPLES: usize = 4096;
 
 /// The share of a curve's tangent left square to the projection, under which it has no direction
 /// seen along it: a projected curve's at a fold, bracketed to rounding; at a sharp turn of the
@@ -157,7 +160,7 @@ pub fn project_past_face(
     let mut reached: Vec<[End; 2]> = Vec::new();
     // (continuation index, a stretch of it, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
-    let seen = Seen { source: curve, dir };
+    let seen = Seen::of(curve, dir);
     for (piece, folds) in parts_between_folds(k, on, seen, near)? {
         let ivl = piece.natural_interval();
         let mid = piece.evaluate_point(k, ivl.mid())?;
@@ -171,7 +174,7 @@ pub fn project_past_face(
             Ok(())
         };
         let found = match continued.as_deref() {
-            Some(all) => nearest_on_any(k, all, mid, near)?,
+            Some(all) => nearest_on_any(k, all, mid, near, seen.samples)?,
             None => None,
         };
         let Some((i, t)) = found else {
@@ -485,7 +488,7 @@ fn closer(k: &Kernel, c: &Curve, a: f64, b: f64, near: f64) -> Result<bool> {
 fn folds(k: &Kernel, c: &Curve, seen: Seen<'_>) -> Result<Vec<f64>> {
     let mut out = turns_of(k, c, seen.dir)?;
     let ivl = c.natural_interval();
-    let step = param(ivl, 1, SAMPLES) - ivl.min();
+    let step = param(ivl, 1, seen.samples) - ivl.min();
     for t in turns_along(k, c, seen)? {
         if out.iter().all(|&o| (o - t).abs() > step) {
             out.push(t);
@@ -496,15 +499,15 @@ fn folds(k: &Kernel, c: &Curve, seen: Seen<'_>) -> Result<Vec<f64>> {
 }
 
 /// The folds of `c` seen along the projection met walking from its start to its end ([`turn_back`]):
-/// the first between each two neighbours of [`SAMPLES`] samples.
+/// the first between each two neighbours of [`Seen::samples`] samples.
 fn turns_along(k: &Kernel, c: &Curve, seen: Seen<'_>) -> Result<Vec<f64>> {
     let ivl = c.natural_interval();
     let mut out = Vec::new();
     let (first, share) = across_of(k, c, ivl.min(), seen.dir)?;
     // a curve that starts at the outline has no side of it yet
     let mut prev = (share > FOLD).then_some((ivl.min(), first));
-    for i in 1..=SAMPLES {
-        let s = param(ivl, i, SAMPLES);
+    for i in 1..=seen.samples {
+        let s = param(ivl, i, seen.samples);
         let (w, share) = across_of(k, c, s, seen.dir)?;
         if let Some((t, before)) = prev {
             if share > FOLD && w.dot(before) <= 0.0 {
@@ -660,10 +663,16 @@ fn param(ivl: Extent1d, i: usize, n: usize) -> f64 {
 }
 
 /// The curve of `all` that passes within `near` of `p`, and its parameter there.
-fn nearest_on_any(k: &Kernel, all: &[Curve], p: Point3, near: f64) -> Result<Option<(usize, f64)>> {
+fn nearest_on_any(
+    k: &Kernel,
+    all: &[Curve],
+    p: Point3,
+    near: f64,
+    samples: usize,
+) -> Result<Option<(usize, f64)>> {
     let mut best: Option<(usize, f64, f64)> = None;
     for (i, c) in all.iter().enumerate() {
-        let (t, d) = nearest_on(k, c, p)?;
+        let (t, d) = nearest_on(k, c, p, samples)?;
         if d <= near && best.is_none_or(|(_, _, bd)| d < bd) {
             best = Some((i, t, d));
         }
@@ -672,25 +681,29 @@ fn nearest_on_any(k: &Kernel, all: &[Curve], p: Point3, near: f64) -> Result<Opt
 }
 
 /// The parameter of `c` nearest `p`, and the distance ([`nearest_by`]).
-fn nearest_on(k: &Kernel, c: &Curve, p: Point3) -> Result<(f64, f64)> {
-    nearest_by(c.natural_interval(), |t| {
+fn nearest_on(k: &Kernel, c: &Curve, p: Point3, samples: usize) -> Result<(f64, f64)> {
+    nearest_by(c.natural_interval(), samples, |t| {
         Ok(c.evaluate_point(k, t)?.distance(p))
     })
 }
 
-/// Where in `ivl` the distance `dist` is least, and that distance: the nearest of [`SAMPLES`]
+/// Where in `ivl` the distance `dist` is least, and that distance: the nearest of `samples`
 /// samples, narrowed by golden section between its neighbours.
-fn nearest_by(ivl: Extent1d, dist: impl Fn(f64) -> Result<f64>) -> Result<(f64, f64)> {
+fn nearest_by(
+    ivl: Extent1d,
+    samples: usize,
+    dist: impl Fn(f64) -> Result<f64>,
+) -> Result<(f64, f64)> {
     let mut best = (0usize, f64::INFINITY);
-    for i in 0..=SAMPLES {
-        let d = dist(param(ivl, i, SAMPLES))?;
+    for i in 0..=samples {
+        let d = dist(param(ivl, i, samples))?;
         if d < best.1 {
             best = (i, d);
         }
     }
     let (mut a, mut b) = (
-        param(ivl, best.0.saturating_sub(1), SAMPLES),
-        param(ivl, (best.0 + 1).min(SAMPLES), SAMPLES),
+        param(ivl, best.0.saturating_sub(1), samples),
+        param(ivl, (best.0 + 1).min(samples), samples),
     );
     let g = 0.5 * (5f64.sqrt() - 1.0);
     let (mut x1, mut x2) = (b - g * (b - a), a + g * (b - a));
@@ -715,7 +728,7 @@ fn nearest_by(ivl: Extent1d, dist: impl Fn(f64) -> Result<f64>) -> Result<(f64, 
     Ok(if d < best.1 {
         (t, d)
     } else {
-        (param(ivl, best.0, SAMPLES), best.1)
+        (param(ivl, best.0, samples), best.1)
     })
 }
 
@@ -738,14 +751,31 @@ fn across_of(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<(Vec3, f64)> {
 struct Seen<'a> {
     source: &'a Curve,
     dir: Vec3,
+    /// How many samples a walk along it, or along what it is projected to, takes.
+    samples: usize,
 }
 
-impl Seen<'_> {
+impl<'a> Seen<'a> {
+    fn of(source: &'a Curve, dir: Vec3) -> Self {
+        let spans = match source.kind() {
+            CurveKind::BSpline(c) => c.number_of_unique_knots().unwrap_or(2).saturating_sub(1),
+            _ => 1,
+        };
+        let samples = spans
+            .saturating_mul(SPAN_SAMPLES)
+            .clamp(SAMPLES, MOST_SAMPLES);
+        Self {
+            source,
+            dir,
+            samples,
+        }
+    }
+
     /// Whether `c` at `t`, its tangent there square to the projection `w`, runs the way the source
     /// does at the point it is the projection of; `None` where either has no such direction.
     fn runs_with_source(&self, k: &Kernel, c: &Curve, t: f64, w: Vec3) -> Result<Option<bool>> {
         let p = c.evaluate_point(k, t)?;
-        let (u, _) = nearest_by(self.source.natural_interval(), |u| {
+        let (u, _) = nearest_by(self.source.natural_interval(), self.samples, |u| {
             Ok(off_line(self.source.evaluate_point(k, u)?, p, self.dir))
         })?;
         let (along, share) = across_of(k, self.source, u, self.dir)?;
@@ -854,8 +884,8 @@ fn follow(
     seen: Seen<'_>,
 ) -> Result<Option<f64>> {
     let mut prev = (t, w0);
-    for i in 1..=SAMPLES {
-        let s = param(Extent1d::from_raw(t, end), i, SAMPLES);
+    for i in 1..=seen.samples {
+        let s = param(Extent1d::from_raw(t, end), i, seen.samples);
         let w = across(k, c, s, seen.dir)?;
         // past each sharp turn of the source between the last sample and this one
         for _ in 0..TURNS {
