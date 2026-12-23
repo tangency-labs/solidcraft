@@ -844,7 +844,8 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// - every region is 0 or 1, no skin having moved over another;
 /// - the winding cannot be read (a face `sides`, from [`void_sides`], does not know);
 /// - a skin is turned inside out: a piece's bounds void on its inside now, or a hollow's material;
-/// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other.
+/// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other;
+/// - a face is gone, as where the stitching made one face of two that lie on each other.
 ///
 /// # Errors
 /// Those of the face, face use and shell queries, and of [`skins_meet`].
@@ -874,7 +875,11 @@ pub(super) fn material_past_swallowed_skins(
     let Some(depth) = region_depths(result)? else {
         return Ok(None);
     };
-    for face in bp1::faces(result, None)? {
+    let faces: BTreeSet<FaceId> = bp1::faces(result, None)?.into_iter().collect();
+    if sides.keys().any(|f| !faces.contains(f)) {
+        return Ok(None);
+    }
+    for face in faces {
         let Some(side) = sides.get(&face) else {
             return Ok(None);
         };
