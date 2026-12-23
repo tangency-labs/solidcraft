@@ -27,6 +27,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::plugin::conditions::{FieldConditions, InputConditions, validate_conditions, visible_values};
+use solidcraft_engine::plugin::dialog::{HookCall, HookReason};
 
 use crate::selection::{Accept, SelInput};
 
@@ -1566,6 +1567,9 @@ pub(crate) struct EntryDialog {
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
     hook: Option<HookState>,
+    /// What the next call of the entry's dialog hook is told: opening the form and restoring its
+    /// defaults stay the reason until a call is made.
+    hook_call: HookCall,
     pub(crate) error: Option<String>,
     /// A read entry's result, as indented JSON.
     pub(crate) result: Option<String>,
@@ -1793,6 +1797,7 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
         let entry = dialog.entry.clone();
         let generation = hook.generation;
         let schema = hook.schema.clone();
+        let call = dialog.hook_call;
         hook.submitted = Some(generation);
         hook.pending = crate::control_job::spawn(None, Default::default(), move || {
             let result = (|| {
@@ -1806,13 +1811,15 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
                 if let Some(declared) = package.manifest.runtime.as_mut().and_then(|r| r.entries.iter_mut().find(|e| e.name == entry)) {
                     declared.input_schema = schema;
                 }
-                solidcraft_engine::plugin::update_dialog(&session, &package, &entry, &values, &protected, false)
+                solidcraft_engine::plugin::update_form(&session, &package, &entry, &values, &protected, call)
             })();
             result.map_err(|e| e.to_string())
         })
         .map(|reply| (generation, reply));
         if hook.pending.is_none() {
             hook.note = true;
+        } else {
+            dialog.hook_call.reason = HookReason::Change;
         }
     }
 }
@@ -1981,6 +1988,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         session: app.session.uid,
         running: None,
         hook,
+        hook_call: HookCall::default(),
         error: None,
         result: None,
         opens,
@@ -2402,6 +2410,7 @@ fn start_file_job(app: &mut SolveApp, id: u64) {
     let (folder, approval, entry, generation) =
         (dialog.plugin.path.clone(), dialog.plugin.approval.clone(), dialog.entry.clone(), dialog.file_generation);
     let values = dialog_values(dialog);
+    let call = dialog.hook_call;
     dialog.hook_values = Some(values.clone());
     dialog.file_failed = false;
     dialog.error = None;
@@ -2414,13 +2423,19 @@ fn start_file_job(app: &mut SolveApp, id: u64) {
     let started = std::thread::Builder::new().name("import-dialog".into()).spawn(move || {
         let result = solidcraft_engine::io::vfs::scoped(scope, || {
             session.plugin_state.refresh_stored();
-            solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values)
+            solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values, call)
         })
         .map_err(|e| e.to_string());
         let _ = tx.send(result);
     });
     match started {
-        Ok(_) => dialog.file_job = Some(FileJob { generation, reply: rx }),
+        Ok(_) => {
+            dialog.file_job = Some(FileJob { generation, reply: rx });
+            // An entry with a general hook has not called it yet: this job only reads the file.
+            if dialog.hook.is_none() {
+                dialog.hook_call.reason = HookReason::Change;
+            }
+        }
         Err(error) => {
             dialog.file_failed = true;
             dialog.error = Some(error.to_string());
@@ -3714,6 +3729,7 @@ fn restore_defaults(dialog: &mut EntryDialog) {
     dialog.fields = defaults;
     dialog.error = None;
     dialog.prefill_extra = None;
+    dialog.hook_call = HookCall { reason: HookReason::Restore, restored: true };
     if let Some(hook) = &mut dialog.hook {
         hook.generation = hook.generation.wrapping_add(1);
         hook.submitted = None;

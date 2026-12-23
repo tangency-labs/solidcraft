@@ -783,7 +783,7 @@ fn storage_caller(manifest: &Manifest, rt: &RuntimeManifest) -> Option<storage::
 
 /// The shared hook path for a dialog worker and plugin.run. Hook code receives a scratch host
 /// with no file or edit grants. Complete calls propagate execution failures; a form retains its
-/// declarative state and shows a quiet note instead.
+/// declarative state and shows a quiet note instead. An open form calls [`update_form`].
 pub fn update_dialog(
     session: &Session,
     package: &Package,
@@ -792,10 +792,27 @@ pub fn update_dialog(
     protected: &BTreeSet<String>,
     complete: bool,
 ) -> Result<dialog::Update> {
+    update_dialog_with_schema(session, package, entry, values, protected, complete, &fileless_schema(package, entry)?, None)
+}
+
+/// [`update_dialog`] for an open, possibly incomplete form. A hook that asks is told why the form
+/// calls it; a run without a form has no such reason.
+pub fn update_form(
+    session: &Session,
+    package: &Package,
+    entry: &str,
+    values: &Value,
+    protected: &BTreeSet<String>,
+    call: dialog::HookCall,
+) -> Result<dialog::Update> {
+    update_dialog_with_schema(session, package, entry, values, protected, false, &fileless_schema(package, entry)?, Some(call))
+}
+
+/// The entry's input schema with its file conditions bound to no file.
+fn fileless_schema(package: &Package, entry: &str) -> Result<Value> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
-    let schema = conditions::bind_file_conditions(&declared.input_schema, None)?;
-    update_dialog_with_schema(session, package, entry, values, protected, complete, &schema)
+    Ok(conditions::bind_file_conditions(&declared.input_schema, None)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -807,6 +824,7 @@ fn update_dialog_with_schema(
     protected: &BTreeSet<String>,
     complete: bool,
     schema: &Value,
+    call: Option<dialog::HookCall>,
 ) -> Result<dialog::Update> {
     if session.disabled_plugins.contains(&package.manifest.id) {
         return Err(error("plugin is disabled"));
@@ -844,19 +862,25 @@ fn update_dialog_with_schema(
             usage: None,
             user_data: None,
         };
+        let mut input = baseline.clone();
+        if let Some(call) = call {
+            call.tell(schema, &mut input);
+        }
         let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
             &package.manifest,
             &package.component,
             entry,
-            &baseline,
+            &input,
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
         (host.messages, result)
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let (messages, result): (Vec<_>, craft_plugin::Result<String>) =
-        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }));
+    let (messages, result): (Vec<_>, craft_plugin::Result<String>) = {
+        let _ = call;
+        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }))
+    };
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
         Err(error) if complete => Err(messages::with_log(error, messages)),

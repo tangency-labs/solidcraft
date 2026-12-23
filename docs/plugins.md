@@ -649,6 +649,9 @@ general field patches described below.
 {"values":{"mode":"parts"},"file":{"name":"parts.asm","extension":"asm","size":2048,"format":"reader.convert","generation":3}}
 ```
 
+An entry that asks [why its hook is called](#why-the-form-calls-its-hook) also finds `reason` and
+`restored` here, beside `values` and `file`.
+
 `values` contains the current visible scalar inputs, including incomplete forms. The host does
 not accept file facts from option values. The hook returns JSON updates to already declared
 fields, for example after reading the part names listed by a header:
@@ -1217,6 +1220,36 @@ checked after the hook. Defaults fill omitted keys; supplied values are preserve
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
 
+#### Why the form calls its hook
+
+A form calls its hook when it opens, when something changes and when **Restore defaults** is clicked.
+To tell these apart, set `"x-solidcraft-hook-reason": true` on the entry's root `input_schema`, beside
+`x-solidcraft-field-order`. `true` is the only valid value. The hook's input then has two more keys:
+
+```json
+{"width": 1, "size": "large", "reason": "open", "restored": false}
+```
+
+| `reason` | The form calls the hook because |
+|---|---|
+| `"open"` | it was opened: the first call of each form. |
+| `"change"` | a field, the chosen file or the design changed. |
+| `"restore"` | **Restore defaults** was clicked: the first call after the click. |
+
+`restored` is `true` from a click on **Restore defaults** until the form closes. A hook keeps nothing
+between calls, and a default that a later reply leaves out goes back to the schema's. So a hook that
+fills in the user's last settings returns them on every call while `restored` is `false`, not only on
+`"open"`, and leaves them out once it is `true`.
+
+- A field changed before the form has made its `"open"` or `"restore"` call does not hide it: that call
+  keeps its reason and has the changed values.
+- The general hook gets these keys beside the form's own values, so an entry with `dialog_hook` cannot
+  also have a property named `reason` or `restored`. The manifest is refused if it does.
+- Scripts, `plugin.run` and MCP tools have no form: their hook call has neither key.
+- Without the annotation nothing changes: the hook gets the input it always got.
+- Releases before this annotation existed ignore it and send neither key. Treat a missing `reason` as
+  unknown, or set `min_host_version`.
+
 #### Start a settings dialog from saved data
 
 No extra storage binding is needed. A command entry can save, for example,
@@ -1231,7 +1264,9 @@ Return an empty patch when no saved setting exists, so the manifest's defaults s
 apply. Validate the saved value against the current field schema before suggesting it;
 old settings may no longer be valid. Use `default` for a suggestion: a user-edited field
 keeps its value. The hook can run again as other fields change, so do not assume it runs
-only once on opening.
+only once on opening. **Restore defaults** calls it too: ask for
+[the reason](#why-the-form-calls-its-hook) and return `{}` while `restored` is `true`, or the button
+fills the saved settings in again instead of the schema's defaults.
 
 For settings that follow the user between designs, use the existing
 [`user-storage@0.1` interface](#per-user-settings-user-storage01) instead. This requires

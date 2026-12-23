@@ -1194,6 +1194,7 @@ impl RuntimeManifest {
             if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
                 return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
             }
+            dialog::validate_hook_reason(&entry.input_schema, entry.dialog_hook, &field)?;
             layout::validate(&entry.input_schema, &field)?;
             validate_list_inputs(&entry.input_schema, &field)?;
             directory_read_fields(&entry.input_schema)?;

@@ -346,6 +346,21 @@ fn manifest() -> Value {
         "limits":{"fuel":100000,"memory_mib":1,"deadline_ms":5000}}})
 }
 
+/// Dialog hook code that copies its input, with ' for ", to the text at `at` in its prepared reply and
+/// closes the reply's JSON with `close`.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn echo_hook(at: usize, close: &[u8; 4]) -> String {
+    include_str!("../../../craft-plugin-wasm/src/dialog_echo_hook.wat")
+        .replace("__ECHO_AT__", &at.to_string())
+        .replace("__ECHO_END__", &u32::from_le_bytes(*close).to_string())
+}
+
+/// The input [`echo_hook`] copied into `text`.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn echoed(text: &Value) -> Value {
+    serde_json::from_str(&text.as_str().unwrap().replace('\'', "\"")).unwrap()
+}
+
 fn workspace_manifest() -> Value {
     let mut value = manifest();
     value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
@@ -3411,6 +3426,10 @@ mod native {
     }
 
     fn dialog_fixture(code: &str) -> Fixture {
+        dialog_fixture_replying(code, r#"{"width":{"default":24},"size":{"choices":["large"]}}"#)
+    }
+
+    fn dialog_fixture_replying(code: &str, reply: &str) -> Fixture {
         let f = Fixture::new("");
         let mut m = manifest();
         m["capabilities"] = json!(["commands@0.1", "dialog@0.1"]);
@@ -3420,7 +3439,6 @@ mod native {
             "size":{"type":"string","oneOf":[{"const":"small"},{"const":"large"}]}
         }}}]);
         m["runtime"]["limits"] = json!({"fuel":10000000,"memory_mib":1,"deadline_ms":250});
-        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
         let bytes = include_str!("../../../craft-plugin-wasm/src/dialog_fixture.wat")
             .replace("__PACKAGE__", "craft:plugin")
             .replace("__VERSION__", "0.2.0")
@@ -3448,6 +3466,34 @@ mod native {
         let error = s.execute("plugin.run", &args(json!({"size":"small"}))).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "params.size"), "{error}");
         assert!(s.undo.is_empty());
+    }
+
+    /// #35772: only an open form says why it calls the hook, and only to a hook that asks. A script's
+    /// run has no form to open or restore.
+    #[test]
+    fn a_dialog_hook_gets_a_reason_only_from_a_form_and_only_when_it_asks() {
+        let start = r#"{"width":{"hint":""#;
+        let f = dialog_fixture_replying(&echo_hook(8192 + start.len(), b"\"}} "), &format!("{start:<1024}"));
+        let s = Session::default();
+        let mut package = read_package(&f.path()).unwrap();
+        let (values, typed) = (json!({"width":12}), BTreeSet::from(["width".into()]));
+        let calls = [(dialog::HookReason::Open, "open"), (dialog::HookReason::Change, "change"), (dialog::HookReason::Restore, "restore")];
+        for asks in [false, true] {
+            if asks {
+                package.manifest.runtime.as_mut().unwrap().entries[0].input_schema["x-solidcraft-hook-reason"] = json!(true);
+            }
+            for (reason, name) in calls {
+                for restored in [false, true] {
+                    let update = update_form(&s, &package, "make", &values, &typed, dialog::HookCall { reason, restored }).unwrap();
+                    assert!(update.warning.is_none(), "{:?}", update.warning);
+                    let expected = if asks { json!({"width":12,"reason":name,"restored":restored}) } else { values.clone() };
+                    assert_eq!(echoed(&update.fields["width"]["hint"]), expected);
+                    assert_eq!(update.values, values, "the reason never becomes a value of the form");
+                }
+            }
+            let update = update_dialog(&s, &package, "make", &values, &typed, true).unwrap();
+            assert_eq!(echoed(&update.fields["width"]["hint"]), values, "a run without a form gives no reason");
+        }
     }
 
     /// Hook code that runs `command` with `args` through `commands.run` and ignores the reply: the
@@ -6548,7 +6594,7 @@ mod importers {
         let package = read_package(&folder).unwrap();
         let file = put(&root, "part.smp", &design());
         let options = json!({"library":library});
-        let dialog = import_dialog(&session, &folder, &package.approval, "convert", &file, 1, &options).unwrap();
+        let dialog = import_dialog(&session, &folder, &package.approval, "convert", &file, 1, &options, Default::default()).unwrap();
         assert_eq!(dialog.file.extension, "smp");
         assert!(!dialog.hook);
         assert!(!root.join("settings/plugin-user-data/smp.json").exists(), "choosing a file executes no importer");
@@ -6822,6 +6868,65 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #35772: an importer's file-aware hook that asks finds the reason beside `values` and `file`.
+    #[test]
+    fn a_file_aware_dialog_hook_that_asks_is_told_why_it_is_called() {
+        let (session, root) = installed("hook-reason", &[("smp", &["smp"], false)]);
+        let start = r#"{"fields":{"part":{"description":""#;
+        let echo = echo_hook(4096 + start.len(), b"\"}}}");
+        let reply = format!("{start:<1024}").replace('"', "\\22");
+        let hook = format!(
+            r#"(export "dialog" (func $dialog))
+    (data (i32.const 4096) "{reply}")
+    (func $dialog (param i32 i32 i32 i32) (result i32)
+      {echo}
+      i32.const 80 i32.const 0 i32.store
+      i32.const 84 i32.const 4096 i32.store
+      i32.const 88 i32.const 1024 i32.store
+      i32.const 80)
+    (func $import (;3;)"#
+        );
+        let source = include_str!("importer_fixture.wat");
+        assert!(source.contains("(func $import (;3;)"));
+        let source = source.replacen("(func $import (;3;)", &hook, 1);
+        let (prefix, _) = source.rsplit_once(')').unwrap();
+        let (package, version) = API.split_once('@').unwrap();
+        let source = format!(
+            r##"{prefix}
+  (alias core export $main "dialog" (core func $dialog-core))
+  (type $dialog-result (result $json (error $"#type6 plugin-error")))
+  (type $dialog-type (func (param "entry" string) (param "values" $json) (result $dialog-result)))
+  (func $update (type $dialog-type) (canon lift (core func $dialog-core) (memory $memory) (realloc $cabi_realloc) string-encoding=utf8))
+  (instance $dialog-export (export "json" (type $json)) (export "plugin-error" (type $"#type6 plugin-error")) (export "update-fields" (func $update)))
+  (export "__PACKAGE__/dialog-provider@__VERSION__" (instance $dialog-export)))"##
+        )
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version);
+        std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let folder = root.join("plugins/smp").to_string_lossy().into_owned();
+        let file = put(&root, "part.smp", b"header");
+        let mut manifest = importer_manifest("smp", &["smp"], false);
+        manifest["capabilities"] = json!(["formats@0.2", "dialog@0.1"]);
+        manifest["runtime"]["entries"][0]["input_schema"] = json!({"type":"object","properties":{"part":{"type":"string"}}});
+        let call = dialog::HookCall { reason: dialog::HookReason::Restore, restored: true };
+        let values = json!({"part":"plate"});
+        for asks in [false, true] {
+            if asks {
+                manifest["runtime"]["entries"][0]["input_schema"]["x-solidcraft-hook-reason"] = json!(true);
+            }
+            std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
+            let package = read_package(&folder).unwrap();
+            let form = import_dialog(&session, &folder, &package.approval, "convert", &file, 1, &values, call).unwrap();
+            let mut expected = json!({"values":values,"file":form.file});
+            if asks {
+                expected["reason"] = json!("restore");
+                expected["restored"] = json!(true);
+            }
+            assert_eq!(echoed(&form.schema["properties"]["part"]["description"]), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn importer_dialog_facts_bind_conditions_but_direct_calls_never_run_the_hook() {
         let (mut session, root) = installed("dialog-file-facts", &[("smp", &["smp", "other"], false)]);
@@ -6833,7 +6938,7 @@ mod importers {
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
         let file = put(&root, "Bracket.SMP", &design());
         let package = read_package(&folder).unwrap();
-        let dialog = import_dialog(&session, &folder, &package.approval, "convert", &file, 7, &json!({})).unwrap();
+        let dialog = import_dialog(&session, &folder, &package.approval, "convert", &file, 7, &json!({}), Default::default()).unwrap();
         assert_eq!(dialog.file.name, "Bracket.SMP");
         assert_eq!(dialog.file.extension, "smp");
         assert_eq!(dialog.file.size, std::fs::metadata(&file).unwrap().len());
@@ -6845,7 +6950,7 @@ mod importers {
         assert!(file_facts(&long_extension, "smp.convert", 7).is_err(), "extension facts are bounded");
         assert!(!dialog.hook);
         assert!(craft_plugin::check_input(&dialog.schema, &json!({})).is_err());
-        assert!(import_dialog(&session, &folder, "replaced", "convert", &file, 8, &json!({})).is_err());
+        assert!(import_dialog(&session, &folder, "replaced", "convert", &file, 8, &json!({}), Default::default()).is_err());
         let error = session.execute("file.import", &json!({"path":file,"options":{}})).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { .. })), "{error}");
         let other = put(&root, "Bracket.other", &design());
@@ -6856,17 +6961,20 @@ mod importers {
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
         assert!(session.execute("file.import", &json!({"path":file,"options":{"parts":2}})).is_ok());
         let package = read_package(&folder).unwrap();
-        assert!(import_dialog(&session, &folder, &package.approval, "convert", &file, 9, &json!({})).is_err());
+        assert!(import_dialog(&session, &folder, &package.approval, "convert", &file, 9, &json!({}), Default::default()).is_err());
         manifest["capabilities"] = json!(["formats@0.2"]);
         manifest["optional_capabilities"] = json!(["dialog@0.1"]);
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
         let package = read_package(&folder).unwrap();
-        assert!(import_dialog(&session, &folder, &package.approval, "convert", &file, 10, &json!({})).is_err(), "a supported optional hook runs");
+        assert!(
+            import_dialog(&session, &folder, &package.approval, "convert", &file, 10, &json!({}), Default::default()).is_err(),
+            "a supported optional hook runs"
+        );
         manifest["optional_capabilities"] = json!(["dialog@0.2"]);
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
         let package = read_package(&folder).unwrap();
         assert!(
-            !import_dialog(&session, &folder, &package.approval, "convert", &file, 11, &json!({})).unwrap().hook,
+            !import_dialog(&session, &folder, &package.approval, "convert", &file, 11, &json!({}), Default::default()).unwrap().hook,
             "unsupported optional hooks are ignored"
         );
         let scope = solidcraft_io::vfs::PathScope::new(vec![root.join("plugins")]);

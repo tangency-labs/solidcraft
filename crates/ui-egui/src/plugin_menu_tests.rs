@@ -4513,6 +4513,112 @@ mod native {
         root
     }
 
+    /// A form of the "hooked" plugin, just opened. Its dialog hook answers with a hint on `width` that
+    /// holds the input it was called with. `asks`: its schema asks why the hook is called.
+    fn echo_hook_form(tag: &str, asks: bool) -> (Harness, std::path::PathBuf) {
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-menu-{}-{tag}", std::process::id()));
+        let dir = root.join("hooked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut schema = json!({"type":"object","required":["width"],"properties":{
+            "width":{"type":"number","title":"Width","default":1,"minimum":1},
+            "size":{"type":"string","title":"Size","default":"large","oneOf":[{"const":"small"},{"const":"large"}]}}});
+        if asks {
+            schema["x-solidcraft-hook-reason"] = json!(true);
+        }
+        let manifest = json!({"id":"hooked","name":"Hooked","version":"0.1.0","capabilities":["commands@0.1","dialog@0.1"],"runtime":{
+            "module":"plugin.wasm","entries":[{"name":"make","effect":"read","dialog_hook":true,"input_schema":schema}],
+            "commands":["solid.box"],"limits":{"fuel":10000000,"memory_mib":1,"deadline_ms":250}}});
+        let start = r#"{"width":{"hint":""#;
+        let reply = format!("{start:<1024}");
+        let echo = include_str!("../../craft-plugin-wasm/src/dialog_echo_hook.wat")
+            .replace("__ECHO_AT__", &(8192 + start.len()).to_string())
+            .replace("__ECHO_END__", &u32::from_le_bytes(*b"\"}} ").to_string());
+        let (name, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let wat = include_str!("../../craft-plugin-wasm/src/dialog_fixture.wat")
+            .replace("__PACKAGE__", name)
+            .replace("__VERSION__", version)
+            .replace("__HOOK_CODE__", &echo)
+            .replace("__REPLY_LEN__", &reply.len().to_string())
+            .replace("__REPLY__", &reply.replace('"', "\\22"));
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        let mut h = Harness::new();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, 0);
+        (h, root)
+    }
+
+    /// The input of the next call the open form makes to its hook, which it makes exactly once.
+    fn next_hook_input(h: &mut Harness) -> Value {
+        // An edit is noticed on the first poll and sent once it has stood still.
+        poll_hooks(&mut h.app, &h.ctx);
+        let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+        if hook.pending.is_none() {
+            hook.changed_at = f64::NEG_INFINITY;
+            poll_hooks(&mut h.app, &h.ctx);
+        }
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        let (generation, reply) = dialog.hook.as_mut().unwrap().pending.take().expect("the form calls its hook");
+        let update = reply.recv().expect("the hook worker finished").unwrap();
+        assert!(update.warning.is_none(), "{:?}", update.warning);
+        assert!(apply_hook_reply(dialog, generation, update), "nothing changed meanwhile");
+        dialog.hook.as_mut().unwrap().changed_at = f64::NEG_INFINITY;
+        poll_hooks(&mut h.app, &h.ctx);
+        let dialog = h.app.plugin_menu.dialogs.last().unwrap();
+        assert!(dialog.hook.as_ref().unwrap().pending.is_none(), "one event makes one call");
+        let width = &dialog.fields.as_ref().unwrap().iter().find(|(field, _)| field.key == "width").unwrap().0;
+        serde_json::from_str(&width.hint.as_ref().expect("the hook ran").replace('\'', "\"")).unwrap()
+    }
+
+    fn type_width(h: &mut Harness, width: f64) {
+        set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "width", Input::Number(width));
+    }
+
+    /// #35772: a hook that fills a form with the user's last settings must not fill them in again
+    /// when Restore defaults is clicked, nor when a field changes after that.
+    #[test]
+    fn a_dialog_hook_that_asks_is_told_an_opened_form_a_change_and_restore_defaults_apart() {
+        let (mut h, root) = echo_hook_form("hook-reason", true);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":1.0,"reason":"open","restored":false}));
+        type_width(&mut h, 5.0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":5.0,"reason":"change","restored":false}));
+        restore_defaults(h.app.plugin_menu.dialogs.last_mut().unwrap());
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":1.0,"reason":"restore","restored":true}));
+        type_width(&mut h, 6.0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":6.0,"reason":"change","restored":true}));
+        // A form opened again starts over.
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, 0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":1.0,"reason":"open","restored":false}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A field changed before the call for opening or restoring is made does not hide that event.
+    #[test]
+    fn a_dialog_hook_still_hears_of_opening_and_restoring_when_a_field_changes_first() {
+        let (mut h, root) = echo_hook_form("hook-reason-kept", true);
+        type_width(&mut h, 5.0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":5.0,"reason":"open","restored":false}));
+        restore_defaults(h.app.plugin_menu.dialogs.last_mut().unwrap());
+        type_width(&mut h, 6.0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":6.0,"reason":"restore","restored":true}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Plugins made before the reason existed may refuse a key they do not know: they get the form's
+    /// values alone, in the same calls as ever.
+    #[test]
+    fn a_dialog_hook_that_does_not_ask_gets_the_form_values_alone() {
+        let (mut h, root) = echo_hook_form("hook-values", false);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":1.0}));
+        type_width(&mut h, 5.0);
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":5.0}));
+        restore_defaults(h.app.plugin_menu.dialogs.last_mut().unwrap());
+        assert_eq!(next_hook_input(&mut h), json!({"size":"large","width":1.0}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Write the "sample" plugin, whose panel "jobs" lists rows that run its `make` entry, to `folder`.
     fn write_panel_plugin(folder: &std::path::Path) {
         std::fs::create_dir_all(folder).unwrap();
@@ -5951,6 +6057,32 @@ fn replacing_an_importer_file_invalidates_pending_general_patches_before_reading
     assert!(dialog.file.is_none());
     assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap()["part"], "initial", "the old file's patch was discarded");
     assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap()["bodies"], json!(["prefilled"]), "the original viewport prefill survives");
+}
+
+/// #35772: an importer's file reader calls a file-aware hook but not an entry's general hook, which
+/// runs after it and must still hear that the form was opened or restored.
+#[test]
+fn only_the_job_that_calls_an_importers_hook_uses_up_its_reason() {
+    for general in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        let mut entry = importing_entry();
+        entry.dialog_hook = general;
+        h.app.plugin_menu.listed = vec![listed("sample", vec![entry])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, 0);
+        let id = h.app.plugin_menu.dialog().unwrap().id;
+        let next = |event: HookReason| if general { event } else { HookReason::Change };
+        select_file(&mut h.app, id, "part.smp".into());
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        assert!(dialog.file_job.is_some(), "the file is being read");
+        assert_eq!(dialog.hook_call, HookCall { reason: next(HookReason::Open), restored: false });
+        restore_defaults(dialog);
+        assert_eq!(dialog.hook_call, HookCall { reason: HookReason::Restore, restored: true });
+        start_file_job(&mut h.app, id);
+        let dialog = h.app.plugin_menu.dialogs.last().unwrap();
+        assert!(dialog.file_job.is_some(), "the file is read again");
+        assert_eq!(dialog.hook_call, HookCall { reason: next(HookReason::Restore), restored: true });
+    }
 }
 
 #[test]
