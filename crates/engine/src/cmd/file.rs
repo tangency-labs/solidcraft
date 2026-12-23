@@ -125,7 +125,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -138,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
+            "translate?: [x, y, z] in mm (numeric, or {\"x\", \"y\", \"z\"}; moves the new component's occurrence in the active component, after `up`, as component.insert_design takes it, including with `split_to_files`; not with `matrix`); ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
             "tolerance? (see occurrence.move); envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`); ",
             "link?: bool (default true: keep a STEP source link for Update Links; false keeps an independent copy; without a disk path the web app keeps a copy); ",
@@ -1643,14 +1644,19 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, crate::schema::insert_step::FLATTEN_MESSAGE)),
     };
     let split = split_step::read_split_flags(p, cmd, &mut options)?;
-    let placement = match p.get("matrix") {
-        None | Some(Value::Null) => None,
-        Some(m) => {
+    let (placement, placement_key) = match (p.get("matrix").filter(|v| !v.is_null()), p.get("translate").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give either matrix or translate, not both")),
+        (Some(m), None) => {
             let (numbers, names) =
                 super::component::matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
             kept = names;
-            Some(super::component::matrix::rigid(&numbers, super::component::matrix::tolerance(p, cmd)?, cmd)?)
+            (Some(super::component::matrix::rigid(&numbers, super::component::matrix::tolerance(p, cmd)?, cmd)?), "matrix")
         }
+        (None, Some(v)) => {
+            let t = super::component_link::translation(v, cmd)?;
+            (Some(solidcraft_doc::rigid(t, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)), "translate")
+        }
+        (None, None) => (None, "matrix"),
     };
     let envelope = match p.get("envelope") {
         None | Some(Value::Null) => false,
@@ -1704,7 +1710,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occ) {
             let placed = solidcraft_doc::mat_mul(&m, &o.transform);
             if !solidcraft_doc::is_placement(&placed) {
-                return Err(bad(cmd, "`matrix` moves the import out of a rigid placement within 1e9 mm"));
+                return Err(bad(cmd, format!("`{placement_key}` moves the import out of a rigid placement within 1e9 mm")));
             }
             o.transform = placed;
             if kept.iter().any(Option::is_some) {
@@ -3384,6 +3390,27 @@ fn check_design_name(cmd: &str, path: &str) -> Result<()> {
     Err(bad(cmd, format!("{path}: a .{ext} file opens as {kind}, not as a design; save the design as .{}{export}", solidcraft_io::DESIGN_EXT)))
 }
 
+/// The folder a save of `path` would write into when it is gone, else `None`. A design path that
+/// is a link is followed to where the write lands, so a link into a deleted folder is named
+/// too; only a folder the system reports as not found counts, never one it refuses to show
+/// (a permission error is left to the write's own error). A scoped save is refused first by
+/// `vfs::check`, which names the folder (#33816).
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_save_folder(path: &str) -> Option<String> {
+    let given = std::path::Path::new(path);
+    let mut target = given.to_path_buf();
+    if std::fs::symlink_metadata(given).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(link) = std::fs::read_link(given)
+    {
+        target = if link.is_absolute() { link } else { given.parent().map_or(link.clone(), |parent| parent.join(&link)) };
+    }
+    let folder = target.parent().filter(|p| !p.as_os_str().is_empty())?;
+    match std::fs::metadata(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => folder.to_str().map(str::to_string),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write(
     s: &mut Session,
@@ -3405,6 +3432,15 @@ fn write(
         return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
     }
     check_design_name(cmd, path)?;
+    // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
+    // rather than answered with the bare operating-system error of the write (#33816). A host's
+    // save (a browser's) writes nothing here: its folders are the host's own, not this disk's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if !host_saving(s)
+        && let Some(folder) = missing_save_folder(path)
+    {
+        return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
+    }
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -7175,6 +7211,53 @@ mod tests {
         assert_eq!(reply["saved_count"], 0);
         assert_eq!(reply["skipped"][0]["reason"], "read_only");
         assert!(s.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save into a folder that was deleted since the design was saved names the folder, not
+    /// just the operating-system error (#33816).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_into_a_deleted_folder_names_the_folder() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.sc").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let error = s.execute("file.save", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("no longer exists"), "{error}");
+    }
+
+    /// A host's save (a browser's) into one of the host's own folders is prepared: the folder is not
+    /// looked for on this disk, where the same path is still refused (#33816).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_save_does_not_look_for_its_folder_on_this_disk() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let params = json!({"path": "/solidcraft-host-only/abc123/part.sc"});
+        let (_, bytes) = s.scratch().prepare_host_save("file.save_as", &params).unwrap();
+        assert!(!bytes.is_empty());
+        let error = s.execute("file.save_as", &params).unwrap_err().to_string();
+        assert!(error.contains("/solidcraft-host-only/abc123 no longer exists"), "{error}");
+    }
+
+    /// A design path that is a link into a deleted folder names that folder too, and a folder
+    /// that exists is no reason to refuse (#33816).
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_into_a_deleted_folder_names_the_target_folder() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let link = dir.join("kept/part.sc");
+        std::os::unix::fs::symlink(dir.join("gone/part.sc"), &link).unwrap();
+        let folder = missing_save_folder(&link.to_string_lossy());
+        assert_eq!(folder.as_deref(), dir.join("gone").to_str());
+        assert_eq!(missing_save_folder(&dir.join("kept/other.sc").to_string_lossy()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

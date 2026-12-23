@@ -1556,6 +1556,14 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
+/// [`shell`], with each place where it left the wall thicker than asked.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+    refused("shell")
+}
+
 /// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.
 ///
 /// # Errors
