@@ -22,7 +22,10 @@
 //! caps beside it share, stay as they are and lie on the new surface. That surface ends where the
 //! wall does, at its two arcs and its two rulings, as an extruded arc's does: the face is its
 //! surface's whole box, which an operation that continues or edits a whole surface needs
-//! ([`Surface::is_whole_box`]). A wall whose arcs are
+//! ([`Surface::is_whole_box`]). It is never an inside-out surface: its normal points out from the
+//! axis, as an extruded arc's does, and a face the B-spline turned the other way is turned over
+//! instead (an inside-out cylinder continued round its axis was not proved on its own form, and
+//! was recorded as a spline). A wall whose arcs are
 //! eccentric, turned or tilted against each other, any wall across more than two sections or
 //! curved across them, and one whose replacement fails stay the B-spline they were.
 
@@ -57,7 +60,10 @@ const MOST_SLOPE: f64 = 100.0;
 pub fn ruled_walls_as_round(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Vec<FaceId> {
     let round = faces
         .iter()
-        .filter_map(|&f| Some((f, round_surface(k, b, f)?)))
+        .filter_map(|&f| {
+            let (surface, turn_over) = round_surface(k, b, f)?;
+            Some((f, surface, turn_over))
+        })
         .collect();
     walls_replaced(k, b, round)
 }
@@ -172,9 +178,10 @@ fn arcs_of(k: &Kernel, surface: &Surface, most: f64) -> Option<[Arc; 2]> {
     ])
 }
 
-/// The bounded cylinder or cone that face `f` of `b` is a ruled wall of, its natural normal the
-/// way the B-spline's points; `None` where that is not proved.
-fn round_surface(k: &Kernel, b: &Brep, f: FaceId) -> Option<Surface> {
+/// The bounded cylinder or cone that face `f` of `b` is a ruled wall of, its natural normal out
+/// from the axis, and whether the B-spline's points the other way (the face is then turned over);
+/// `None` where that is not proved.
+fn round_surface(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Surface, bool)> {
     let most = b.tolerance() * ROUND_SHARE;
     if !(most.is_finite() && most > 0.0) {
         return None;
@@ -213,7 +220,7 @@ fn round_about(
     [c0, c1]: &[Circle; 2],
     axis: Vec3,
     most: f64,
-) -> Option<Surface> {
+) -> Option<(Surface, bool)> {
     let origin = c0.centre;
     let height = (c1.centre - origin).dot(axis);
     let grows = c1.radius - c0.radius;
@@ -315,16 +322,16 @@ fn round_about(
         (unit(end - axis * end.dot(axis))?, -turn.to_degrees())
     };
     let across = axis.cross(from);
-    let inside_out = side < 0.0;
-    Some(Surface::from(if slope == 0.0 {
+    let surface = if slope == 0.0 {
         Cone::new_cylinder_bounded(
-            origin, from, across, radius, 0.0, sweep, height, false, inside_out, false,
+            origin, from, across, radius, 0.0, sweep, height, false, false, false,
         )
     } else {
         Cone::new_bounded(
-            origin, from, across, radius, c1.radius, 0.0, sweep, height, false, inside_out, false,
+            origin, from, across, radius, c1.radius, 0.0, sweep, height, false, false, false,
         )
-    }))
+    };
+    Some((Surface::from(surface), side < 0.0))
 }
 
 #[cfg(test)]

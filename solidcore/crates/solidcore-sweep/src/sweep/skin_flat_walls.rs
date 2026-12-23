@@ -21,6 +21,7 @@ use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{replace_surface, with_reused_arena_env, OldSurface};
+use crate::topology::face::p1::flip_face_orientation;
 use crate::topology::{Brep, FaceId};
 
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
@@ -67,19 +68,20 @@ fn wall_flatness(tol: f64) -> f64 {
 /// again for each face.
 pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Vec<FaceId> {
     let flat = wall_flatness(b.tolerance());
-    let planes: Vec<(FaceId, Surface)> = faces
+    let planes: Vec<(FaceId, Surface, bool)> = faces
         .iter()
-        .filter_map(|&f| Some((f, wall_plane(k, b, f, flat)?)))
+        .filter_map(|&f| Some((f, wall_plane(k, b, f, flat)?, false)))
         .collect();
     walls_replaced(k, b, planes)
 }
 
-/// Each face of `walls` given its new surface, on one snapshot of `b`, or one at a time where
+/// Each face of `walls` given its new surface (and turned over where its flag says that surface's
+/// natural normal points the other way), on one snapshot of `b`, or one at a time where
 /// that fails (see [`flat_walls_as_planes`]). Returns the faces that took theirs: none fails.
 pub(super) fn walls_replaced(
     k: &mut Kernel,
     b: &mut Brep,
-    walls: Vec<(FaceId, Surface)>,
+    walls: Vec<(FaceId, Surface, bool)>,
 ) -> Vec<FaceId> {
     if walls.is_empty() {
         return Vec::new();
@@ -88,8 +90,8 @@ pub(super) fn walls_replaced(
     let all = b.with_rollback(
         |b| {
             let mut made = Vec::new();
-            for (f, surface) in &walls {
-                replace_wall(k, b, *f, surface.clone())?;
+            for (f, surface, turn_over) in &walls {
+                replace_wall(k, b, *f, surface.clone(), *turn_over)?;
                 made.push(*f);
             }
             Ok(made)
@@ -104,13 +106,17 @@ pub(super) fn walls_replaced(
 
 /// [`walls_replaced`] one face at a time: each replacement on its own snapshot, rolled back when
 /// it fails.
-fn walls_one_by_one(k: &mut Kernel, b: &mut Brep, walls: Vec<(FaceId, Surface)>) -> Vec<FaceId> {
+fn walls_one_by_one(
+    k: &mut Kernel,
+    b: &mut Brep,
+    walls: Vec<(FaceId, Surface, bool)>,
+) -> Vec<FaceId> {
     let mut made = Vec::new();
-    for (f, surface) in walls {
+    for (f, surface, turn_over) in walls {
         k.work_counters.add_flat_wall_snapshot();
-        if b.with_rollback(|b| replace_wall(k, b, f, surface), Result::is_ok)
-            .is_ok()
-        {
+        let replaced =
+            b.with_rollback(|b| replace_wall(k, b, f, surface, turn_over), Result::is_ok);
+        if replaced.is_ok() {
             made.push(f);
         }
     }
@@ -127,8 +133,18 @@ fn wall_plane(k: &Kernel, b: &Brep, f: FaceId, flat: f64) -> Option<Surface> {
 }
 
 /// Face `f` of `b` given the surface `new`, its old surface deleted and its UV trims made from
-/// its edges ([`replace_surface`]), notifying through the kernel's reused records.
-fn replace_wall(k: &mut Kernel, b: &mut Brep, f: FaceId, new: Surface) -> Result<()> {
+/// its edges ([`replace_surface`]), notifying through the kernel's reused records. `turn_over`
+/// flips the face first, so the trims are made for the side it then faces.
+fn replace_wall(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    new: Surface,
+    turn_over: bool,
+) -> Result<()> {
+    if turn_over {
+        flip_face_orientation(b, f)?;
+    }
     with_reused_arena_env(k, b, |k, b, env| {
         let face_ref = (env.key_of)(EntityRef::Face(f));
         replace_surface(k, b, env, f, new, face_ref, OldSurface::Delete, true).map(|_| ())
