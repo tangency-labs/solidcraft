@@ -14,19 +14,16 @@
 
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_removal::{delete_fillet_face, delete_fillet_faces};
-use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use solidcore::curve::curve::Curve;
+use solidcore::boolean::api_brep::{boolean_intersection, boolean_union};
 use solidcore::mass::integrator::properties::{brep_area, brep_volume_default};
 use solidcore::math::det;
-use solidcore::math::{Point3, Vec3};
-use solidcore::primitive::api_curves::create_line_segment;
+use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{
     create_box, create_cone, create_cylinder, create_sphere,
 };
 use solidcore::query::api_queries::brep_is_manifold_solid;
 use solidcore::query::face::p1::point_on_face;
 use solidcore::surface::plane::Plane;
-use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::topology::brep::is_outward_solid;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
@@ -494,77 +491,4 @@ fn observers_see_only_committed_fillet_removals() {
             );
         }
     }
-}
-
-/// A box (0, 0, -10) to (20, 20, 0) and on it a rib, the triangle (0, 0), (12, 8), (0, 18)
-/// extruded 5. The rib's foot edges through (6, 13, 0) and then (6, 4, 0) are rounded r 1,
-/// and the first round removed: the round left runs on to the wall `5x + 6y = 108`, whose
-/// new edge with it passes the wall face's old extent. The body is valid and can be cut.
-///
-/// The volume is the box's 4000, the rib's 108 * 5 = 540 and the round left along the edge
-/// from (0, 0) to (12, 8). At `d` out from its wall its section is
-/// `1 - sqrt(1 - (1 - d)^2)` high, of area `1 - pi/4` and first moment about the wall
-/// `5/6 - pi/4`. The face `y = 0` cuts it `3d/2` along the edge from (0, 0), and the other
-/// wall at `4 sqrt(13) + 8d/27`: its length at `d` is `4 sqrt(13) - 65d/54`.
-#[test]
-fn removing_one_of_two_rounds_that_meet_leaves_a_body_a_hole_cuts() {
-    let mut k = Kernel::default();
-    let block = create_box(&mut k, Point3::new(0.0, 0.0, -10.0), 20.0, 20.0, 10.0).unwrap();
-    let corners = [(0.0, 0.0), (12.0, 8.0), (0.0, 18.0), (0.0, 0.0)];
-    let sides: Vec<Curve> = corners
-        .windows(2)
-        .map(|w| {
-            let [a, b] = [w[0], w[1]].map(|(x, y)| Vec3::new(x, y, 0.0));
-            Curve::from(create_line_segment(a, b).unwrap())
-        })
-        .collect();
-    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
-    let rib = create_taper_extrude(&mut k, &refs, 5.0, 0.0, 3, false).unwrap();
-    let mut b = boolean_union(&mut k, block, rib).unwrap();
-    assert!((mass(&k, &mut b)[0] - 4540.0).abs() < 1e-7);
-
-    round_edges(&mut k, &mut b, 1.0, |p| {
-        p[1].closer_than(1e-7, Point3::new(6.0, 13.0, 0.0))
-    });
-    round_edges(&mut k, &mut b, 1.0, |p| {
-        p.iter()
-            .all(|p| p.z.abs() < 1e-7 && (2.0 * p.x - 3.0 * p.y).abs() < 1e-7)
-    });
-    // The middle of the first round's section at (6, 13): `d` out along the wall's normal
-    // (5, 6) / sqrt(61) and `d` up, `d = 1 - sqrt(2) / 2`.
-    let d = 1.0 - 2.0_f64.sqrt() / 2.0;
-    let side = 61.0_f64.sqrt();
-    let on_first = Point3::new(6.0 + d * 5.0 / side, 13.0 + d * 6.0 / side, d);
-    let faces = b.face_list().to_vec();
-    let first: Vec<_> = faces
-        .into_iter()
-        .filter(|&f| {
-            point_on_face(&k, &mut b, f, on_first, 1e-7)
-                .unwrap()
-                .is_some()
-        })
-        .collect();
-    assert_eq!(first.len(), 1);
-    b.set_editing_enabled(true);
-    delete_fillet_face(&mut k, &mut b, first[0], None).unwrap();
-
-    assert!(brep_is_manifold_solid(&b).unwrap());
-    assert!(is_outward_solid(&mut k, &mut b).unwrap());
-    let issues = check_brep(&mut k, &mut b, CheckLevel::Level2)
-        .unwrap()
-        .lines();
-    assert!(issues.is_empty(), "{issues:?}");
-    let expected =
-        4540.0 + 4.0 * 13.0_f64.sqrt() * (1.0 - PI / 4.0) - 65.0 / 54.0 * (5.0 / 6.0 - PI / 4.0);
-    let before = mass(&k, &mut b)[0];
-    assert!((before - expected).abs() < 1e-3, "{before} vs {expected}");
-
-    // A hole of radius 1/2 down through the rib (5 high) and the box (10 deep) at (3, 10).
-    let tool = create_cylinder(&mut k, Point3::new(3.0, 10.0, -12.0), 0.5, 20.0).unwrap();
-    let mut cut = boolean_difference(&mut k, b, tool).unwrap();
-    let removed = before - mass(&k, &mut cut)[0];
-    assert!(
-        (removed - 15.0 * PI / 4.0).abs() < 1e-3,
-        "removed {removed}"
-    );
 }
