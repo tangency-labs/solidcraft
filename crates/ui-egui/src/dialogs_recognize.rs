@@ -28,8 +28,10 @@ fn definition(s: &Session, body: &str) -> Option<String> {
     let state = s.model.state();
     let b = state.body(source)?;
     let locks = &s.visibility.locked_bodies;
-    (!b.body.is_mesh() && !locks.contains(body) && !locks.contains(source) && matches!(s.doc.feature(b.feature)?.kind, FeatureKind::Import { .. }))
-        .then(|| source.to_owned())
+    (!b.body.is_mesh()
+        && !locks.iter().any(|name| name == body || name == source)
+        && matches!(s.doc.feature(b.feature)?.kind, FeatureKind::Import { .. }))
+    .then(|| source.to_owned())
 }
 
 pub(crate) fn available(s: &Session, body: &str) -> bool {
@@ -136,7 +138,19 @@ fn inspect(mut s: Session, body: &str) -> Result<List, String> {
         }
     }
     let mut list = List { definition: source, copies, ..List::default() };
-    for row in array(&reply["candidates"]) {
+    // Imported names can mention features from a different document. Only trust exact
+    // ownership by an editable feature downstream of this import in the same component.
+    let base = s.doc.feature_index(b.feature).ok_or_else(|| tr!("recognize.stale").to_owned())?;
+    let component = s.doc.model_body_component(b);
+    let editable: HashMap<_, _> = s
+        .doc
+        .features
+        .iter()
+        .skip(base + 1)
+        .filter(|f| f.component == component && !f.suppressed && matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Hole { .. }))
+        .map(|f| (f.id, &f.name))
+        .collect();
+    'rows: for row in array(&reply["candidates"]) {
         let fillet = match row["kind"].as_str() {
             Some("fillet") => true,
             Some("hole") => false,
@@ -149,6 +163,13 @@ fn inspect(mut s: Session, body: &str) -> Result<List, String> {
         let mut picks = Vec::new();
         for name in array(&row["faces"]) {
             let Some(Some(f)) = name.as_str().and_then(|n| named.get(n)) else { return Err(tr!("recognize.stale").to_owned()) };
+            if naming::face_name_exact(b, f.index)
+                && let Some(id) = name.as_str().and_then(solidcraft_engine::doc::persistent_name::made_by)
+                && let Some(label) = editable.get(&id)
+            {
+                list.skipped.push(tr!("recognize.existing", name = label.as_str()));
+                continue 'rows;
+            }
             picks.push(Sel::Face { body: body.to_owned(), index: f.index, point: f.centroid });
         }
         if picks.is_empty() {
@@ -179,8 +200,7 @@ fn inspect(mut s: Session, body: &str) -> Result<List, String> {
             list.groups.push(i..i + 1);
         }
     }
-    list.skipped =
-        array(&reply["skipped"]).iter().chain(array(&reply["unchecked"])).filter_map(|r| r["reason"].as_str().map(str::to_owned)).collect();
+    list.skipped.extend(array(&reply["skipped"]).iter().chain(array(&reply["unchecked"])).filter_map(|r| r["reason"].as_str().map(str::to_owned)));
     Ok(list)
 }
 
@@ -301,8 +321,18 @@ impl Review {
     }
 
     pub(crate) fn params(&self, s: &Session, picks: &[Sel]) -> Result<Value, String> {
+        if !self.current(s, picks) {
+            return Err(tr!("recognize.pick").to_owned());
+        }
+        let params = self.selection().ok_or_else(|| tr!("recognize.choose").to_owned())?;
+        match self.trial.as_ref().and_then(|job| job.result.get()) {
+            None => return Err(tr!("recognize.checking").to_owned()),
+            Some(Err(e)) => return Err(e.clone()),
+            Some(Ok(trial)) if !trial.skipped.is_empty() => return Err(tr!("recognize.retry").to_owned()),
+            _ => {}
+        }
         self.checked(s, picks)?;
-        self.selection().ok_or_else(|| tr!("recognize.choose").to_owned())
+        Ok(params)
     }
 
     pub(crate) fn take(&self, s: &Session, picks: &[Sel]) -> Result<ComputedCommands, String> {
@@ -499,6 +529,24 @@ mod tests {
 
     fn finished<T>(result: T) -> Arc<Job<T>> {
         Arc::new(Job { result: OnceLock::from(Ok(result)), progress: Arc::default() })
+    }
+
+    #[test]
+    fn recognize_only_the_features_still_in_the_import() {
+        let mut h = crate::scenario::Harness::new();
+        if !registered() {
+            return;
+        }
+        let app = &mut h.app;
+        app.run("solid.box", json!({"length":40,"width":24,"height":10,"body_name":"Plate"})).unwrap();
+        app.run("solid.hole", json!({"position":[12,12,10],"diameter":6,"depth":4})).unwrap();
+        app.run("body.remove_history", json!({"body":"Plate"})).unwrap();
+        app.run("solid.fillet", json!({"edges":[[40,0,5]],"radius":3})).unwrap();
+        let list = inspect(app.session.scratch(), "Plate").unwrap();
+        assert_eq!(list.rows.len(), 1, "{list:?}");
+        assert_eq!(list.rows[0].depth.as_deref(), Some("4 mm"));
+        assert!(!list.rows[0].fillet);
+        assert!(list.skipped.iter().any(|message| message.contains("Fillet")), "{list:?}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "en": {
-    "recognize.title": "Recognize Imported Features",
+    "recognize.title": "Recognize Features",
     "recognize.body": "Body",
     "recognize.pick": "Select an imported solid or one of its faces.",
     "recognize.reading": "Finding holes and fillets…",
@@ -21,10 +21,11 @@
     "recognize.all": "All features",
     "recognize.group": "Show",
     "recognize.shared": "Editing this definition affects all {count} occurrences.",
-    "recognize.plan": "Timeline preview"
+    "recognize.plan": "Timeline preview",
+    "recognize.existing": "Edit {name} directly in the timeline."
   },
   "de": {
-    "recognize.title": "Importierte Features erkennen",
+    "recognize.title": "Merkmale erkennen",
     "recognize.body": "Körper",
     "recognize.pick": "Wählen Sie einen importierten Volumenkörper oder eine seiner Flächen aus.",
     "recognize.reading": "Bohrungen und Verrundungen werden gesucht…",
@@ -45,10 +46,11 @@
     "recognize.all": "Alle Features",
     "recognize.group": "Anzeigen",
     "recognize.shared": "Die Änderung betrifft alle {count} Exemplare.",
-    "recognize.plan": "Vorschau der Zeitleiste"
+    "recognize.plan": "Vorschau der Zeitleiste",
+    "recognize.existing": "{name} direkt in der Zeitleiste bearbeiten."
   },
   "ja": {
-    "recognize.title": "インポートした形状のフィーチャを認識",
+    "recognize.title": "フィーチャを認識",
     "recognize.body": "ボディ",
     "recognize.pick": "インポートしたソリッドまたはその面を選択してください。",
     "recognize.reading": "穴とフィレットを検索中…",
@@ -69,10 +71,11 @@
     "recognize.all": "すべてのフィーチャ",
     "recognize.group": "表示",
     "recognize.shared": "この定義の編集は {count} 個のインスタンスすべてに反映されます。",
-    "recognize.plan": "タイムラインのプレビュー"
+    "recognize.plan": "タイムラインのプレビュー",
+    "recognize.existing": "タイムラインで {name} を直接編集できます。"
   },
   "zh": {
-    "recognize.title": "识别导入的特征",
+    "recognize.title": "识别特征",
     "recognize.body": "实体",
     "recognize.pick": "选择导入的实体或其中一个面。",
     "recognize.reading": "正在查找孔和圆角…",
@@ -93,10 +96,11 @@
     "recognize.all": "全部特征",
     "recognize.group": "显示",
     "recognize.shared": "编辑此定义将影响全部 {count} 个实例。",
-    "recognize.plan": "时间线预览"
+    "recognize.plan": "时间线预览",
+    "recognize.existing": "可直接在时间线上编辑 {name}。"
   },
   "ko": {
-    "recognize.title": "가져온 피처 인식",
+    "recognize.title": "피처 인식",
     "recognize.body": "바디",
     "recognize.pick": "가져온 솔리드 또는 해당 면을 선택하세요.",
     "recognize.reading": "구멍과 필렛을 찾는 중…",
@@ -117,10 +121,11 @@
     "recognize.all": "모든 피처",
     "recognize.group": "표시",
     "recognize.shared": "이 정의를 편집하면 {count}개 인스턴스 모두에 적용됩니다.",
-    "recognize.plan": "타임라인 미리보기"
+    "recognize.plan": "타임라인 미리보기",
+    "recognize.existing": "타임라인에서 {name}을(를) 직접 편집하세요."
   },
   "vi": {
-    "recognize.title": "Nhận dạng đặc tính đã nhập",
+    "recognize.title": "Nhận dạng đặc tính",
     "recognize.body": "Khối",
     "recognize.pick": "Chọn một khối đặc đã nhập hoặc một mặt của khối đó.",
     "recognize.reading": "Đang tìm lỗ và góc bo…",
@@ -141,10 +146,11 @@
     "recognize.all": "Tất cả đặc tính",
     "recognize.group": "Hiển thị",
     "recognize.shared": "Chỉnh sửa này ảnh hưởng đến cả {count} phiên bản.",
-    "recognize.plan": "Xem trước dòng thời gian"
+    "recognize.plan": "Xem trước dòng thời gian",
+    "recognize.existing": "Chỉnh sửa trực tiếp {name} trên dòng thời gian."
   },
   "ar": {
-    "recognize.title": "التعرف على الميزات المستوردة",
+    "recognize.title": "التعرّف على الميزات",
     "recognize.body": "الجسم",
     "recognize.pick": "اختر جسمًا صلبًا مستوردًا أو أحد أوجهه.",
     "recognize.reading": "جارٍ البحث عن الثقوب والتدويرات…",
@@ -165,10 +171,11 @@
     "recognize.all": "جميع الميزات",
     "recognize.group": "عرض",
     "recognize.shared": "سيؤثر هذا التعديل على جميع النسخ وعددها {count}.",
-    "recognize.plan": "معاينة المخطط الزمني"
+    "recognize.plan": "معاينة المخطط الزمني",
+    "recognize.existing": "حرّر {name} مباشرةً في المخطط الزمني."
   },
   "he": {
-    "recognize.title": "זיהוי תכונות מיובאות",
+    "recognize.title": "זיהוי תכונות",
     "recognize.body": "גוף",
     "recognize.pick": "בחרו גוף מוצק מיובא או אחת מהפאות שלו.",
     "recognize.reading": "מחפש חורים ועיגולים…",
@@ -189,10 +196,12 @@
     "recognize.all": "כל התכונות",
     "recognize.group": "הצגה",
     "recognize.shared": "השינוי יחול על כל {count} המופעים.",
-    "recognize.plan": "תצוגה מקדימה של ציר הזמן"
+    "recognize.plan": "תצוגה מקדימה של ציר הזמן",
+    "recognize.existing": "ניתן לערוך את {name} ישירות בציר הזמן."
   },
   "en-GB": {
-    "recognize.title": "Recognise Imported Features",
-    "recognize.plan": "Timeline preview"
+    "recognize.title": "Recognize Features",
+    "recognize.plan": "Timeline preview",
+    "recognize.existing": "Edit {name} directly in the timeline."
   }
 }

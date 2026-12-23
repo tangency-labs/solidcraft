@@ -1902,7 +1902,8 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         }
         v.push(act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "body": b })));
         if crate::dialogs_recognize::available(&app.session, &b) {
-            v.push(cmd(app, crate::dialogs_recognize::COMMAND, "Recognize Imported Features").with(json!({ "body": b })));
+            // Keep recognition with the body tools, visible even in a short window.
+            v.insert(1, cmd(app, crate::dialogs_recognize::COMMAND, "Recognize Imported Features").with(json!({ "body": b })));
         }
         // Its features give way to one base feature holding the body as it is (#18698).
         let solid = crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| !m.body.is_mesh());
