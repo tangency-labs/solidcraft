@@ -55,6 +55,9 @@ fn error(s: impl Into<String>) -> EngineError {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Grants {
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<craft_plugin::programs::Approval>,
     /// Exact manifest and component approved at install. Legacy records require re-approval.
     #[serde(default)]
     pub package_hash: Option<String>,
@@ -831,6 +834,10 @@ fn update_dialog_with_schema(
         let host = SolidCraftHost {
             session: scratch,
             input_folders: Vec::new(),
+            program_declarations: Vec::new(),
+            program_approvals: Vec::new(),
+            program_dirs: Vec::new(),
+            program_attempts: 0,
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
@@ -1066,6 +1073,7 @@ fn run_package(
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
         if read_only {
             // After the last grant-store refresh, so nothing can restore write access.
+            grants.programs.clear();
             for folder in &mut grants.folders {
                 folder.write = false;
             }
@@ -1084,6 +1092,10 @@ fn run_package(
         let host = SolidCraftHost {
             session: scratch,
             input_folders,
+            program_declarations: rt.permissions.programs.clone(),
+            program_approvals: grants.programs.clone(),
+            program_dirs: Vec::new(),
+            program_attempts: 0,
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
@@ -1150,6 +1162,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
+pub mod programs;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod run_failures;
 pub mod storage;
@@ -1172,6 +1185,10 @@ pub use tools::{explain_importer, explain_named, missing_grant, structured_error
 pub struct SolidCraftHost {
     pub session: Session,
     input_folders: Vec<FileGrant>,
+    program_declarations: Vec<craft_plugin::programs::Program>,
+    program_approvals: Vec<craft_plugin::programs::Approval>,
+    program_dirs: Vec<programs::Scratch>,
+    program_attempts: usize,
     transaction: Option<Session>,
     sketch_exits: Vec<Option<u64>>,
     /// The last view command in this run. Cleared on rollback, like `sketch_exits`.
@@ -1549,6 +1566,33 @@ impl PluginHost for SolidCraftHost {
         }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
+    fn run_program(
+        &mut self,
+        name: &str,
+        args: &[String],
+        limit: std::time::Duration,
+    ) -> std::result::Result<craft_plugin::programs::Output, craft_plugin::programs::Error> {
+        if self.session.plugin_state.workspace_hook || self.session.plugin_state.listener_design.is_some() {
+            return Err(craft_plugin::programs::Error::new("permission_denied", "automatic hooks cannot run programs"));
+        }
+        let declaration = self
+            .program_declarations
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| craft_plugin::programs::Error::new("permission_denied", "program not declared"))?;
+        let approval = self
+            .program_approvals
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| craft_plugin::programs::Error::new("permission_denied", "program not granted"))?;
+        if self.program_attempts >= 16 {
+            return Err(craft_plugin::programs::Error::new("limit_exceeded", "at most 16 program calls per run"));
+        }
+        self.program_attempts += 1;
+        let (output, scratch) = programs::run(declaration, approval, args, limit, || self.is_cancelled())?;
+        self.program_dirs.push(scratch);
+        Ok(output)
+    }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         self.groups.clone()
     }
@@ -1572,6 +1616,9 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn authorize_file_path(&self, path: &Path, write: bool) -> craft_plugin::Result<()> {
+        if !write && self.program_dirs.iter().any(|d| path.starts_with(&d.0)) {
+            return Ok(());
+        }
         if let Some(scope) = solidcraft_io::vfs::current_scope() {
             // A write may make folders that do not exist yet (`write-file`): its nearest existing
             // ancestor must be in scope, as with `check_new`. A read needs the whole path to exist.

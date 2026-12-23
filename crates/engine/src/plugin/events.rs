@@ -131,6 +131,7 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
             runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));
             runtime.permissions.files.clear();
             runtime.permissions.command_groups.clear();
+            runtime.permissions.programs.clear();
             if let Some(entry) = runtime.entries.iter_mut().find(|entry| entry.name == listener.entry) {
                 // The host supplies the event envelope, independently of user entry inputs.
                 entry.input_schema = json!({"type":"object"});

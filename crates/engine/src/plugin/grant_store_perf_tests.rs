@@ -90,6 +90,7 @@ impl Rng {
 fn random_grants(rng: &mut Rng, base: &Path) -> Grants {
     let mut grants = Grants {
         package_hash: Some(format!("{:064x}", rng.next())),
+        programs: Vec::new(),
         command_groups: ["app", "doc", "file", "plugin"].iter().filter(|_| rng.below(2) == 0).map(|g| g.to_string()).collect(),
         ..Default::default()
     };

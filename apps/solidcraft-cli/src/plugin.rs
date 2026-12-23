@@ -432,6 +432,7 @@ fn case_grants(manifest: &Manifest, approval: &str, tests: &Path, work: &Path, c
         folders.push(FileGrant { name: folder.name.clone(), folder: path, read: folder.read, write: folder.write });
     }
     let grants = Grants {
+        programs: Vec::new(),
         package_hash: Some(approval.to_string()),
         command_groups: wanted.command_groups.clone(),
         folders,

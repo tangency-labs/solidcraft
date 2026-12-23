@@ -1,0 +1,56 @@
+{
+  "ar": {
+    "cmd.plugin.approve_program": "الموافقة على برنامج الإضافة",
+    "plugin_program.approve": "الموافقة على البرنامج",
+    "plugin_program.approved": "{name}: {path} (الإصدار {version})",
+    "plugin_program.consent": "السماح لـ {name} في {path}؟ هذا البرنامج غير معزول ويمكنه الوصول إلى ملفات حسابك. ستُسجّل هويته وإصداره.",
+    "plugin_program.missing": "البرنامج غير موجود",
+    "plugin_program.path": "المسار الكامل للبرنامج",
+    "plugin_program.review": "مراجعة الموافقة على البرنامج"
+  },
+  "en": {
+    "cmd.plugin.approve_program": "Approve Plugin Program",
+    "plugin_program.approve": "Approve program",
+    "plugin_program.approved": "{name}: {path} (version {version})",
+    "plugin_program.consent": "Allow {name} at {path}? This program is not sandboxed and can access your account files. Its identity and version will be recorded.",
+    "plugin_program.missing": "Program not found",
+    "plugin_program.path": "Absolute program path",
+    "plugin_program.review": "Review program approval"
+  },
+  "he": {
+    "cmd.plugin.approve_program": "אישור תוכנית לתוסף",
+    "plugin_program.approve": "אישור תוכנית",
+    "plugin_program.approved": "{name}: {path} (גרסה {version})",
+    "plugin_program.consent": "לאפשר את {name} בנתיב {path}? התוכנית אינה מבודדת ויכולה לגשת לקובצי החשבון שלך. הזהות והגרסה יישמרו.",
+    "plugin_program.missing": "התוכנית לא נמצאה",
+    "plugin_program.path": "נתיב מלא לתוכנית",
+    "plugin_program.review": "בדיקת אישור התוכנית"
+  },
+  "ja": {
+    "cmd.plugin.approve_program": "プラグインのプログラムを承認",
+    "plugin_program.approve": "プログラムを承認",
+    "plugin_program.approved": "{name}: {path}（バージョン {version}）",
+    "plugin_program.consent": "{path} の {name} を許可しますか？このプログラムは隔離されず、アカウントのファイルにアクセスできます。識別情報とバージョンを記録します。",
+    "plugin_program.missing": "プログラムが見つかりません",
+    "plugin_program.path": "プログラムの絶対パス",
+    "plugin_program.review": "プログラムの承認を確認"
+  },
+  "vi": {
+    "cmd.plugin.approve_program": "Phê duyệt chương trình cho tiện ích",
+    "plugin_program.approve": "Phê duyệt chương trình",
+    "plugin_program.approved": "{name}: {path} (phiên bản {version})",
+    "plugin_program.consent": "Cho phép {name} tại {path}? Chương trình này không được cách ly và có thể truy cập tệp tài khoản. Danh tính và phiên bản sẽ được ghi lại.",
+    "plugin_program.missing": "Không tìm thấy chương trình",
+    "plugin_program.path": "Đường dẫn tuyệt đối của chương trình",
+    "plugin_program.review": "Xem lại phê duyệt chương trình"
+  },
+  "zh": {
+    "cmd.plugin.approve_program": "批准插件程序",
+    "plugin_program.approve": "批准程序",
+    "plugin_program.approved": "{name}：{path}（版本 {version}）",
+    "plugin_program.consent": "允许位于 {path} 的 {name} 吗？此程序不受沙盒隔离，可以访问你的账户文件。系统将记录其身份和版本。",
+    "plugin_program.missing": "未找到程序",
+    "plugin_program.path": "程序的绝对路径",
+    "plugin_program.review": "检查程序批准"
+  }
+}
