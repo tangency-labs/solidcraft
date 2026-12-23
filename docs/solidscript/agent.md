@@ -1,11 +1,13 @@
 # File-based agent workflow
 
+For a runnable workflow today, use [SKILL.md](SKILL.md). The native tool supports `check SOURCE [EXPRESSION] --json` with scalar results and a measured witness for edge margin.
+
 **Target interface.** The commands in this page describe the intended CLI. For the current implementation use the [parser](../../tools/solidscript/README.md) or the [native tool](../../tools/solidscript-native/README.md). Existing [SolidCraft CLI options](../book/src/guide/cli-reference.md) continue to work on their supported inputs.
 
 ## Working on a design
 
 1. Identify the target definition by file and name. Read its dependencies, relevant interface contracts and project preferences. Identify inputs, editable owners, existing requirements and the actual manufacturing process. Record unresolved assumptions without inventing part tolerances.
-2. Choose the smallest edit. Modify the source directly, keeping names, equations, references, comments and IDs. Never generate a replacement from a screenshot. Do not change a requirement to turn a failing result green without an explicit change of engineering intent.
+2. Choose the smallest edit. Modify the source directly, keeping equations, references and comments. Use an explicit rename when changing names. Keep the generated identity map with its native revision and leave it to the tool to update. Never generate a replacement from a screenshot. Do not change a requirement to turn a failing result green without an explicit change of engineering intent.
 3. Build in scratch, check the candidate, inspect relevant views or sections and compare affected geometry. Read the location and ownership of any rejection. Change the driver and verify again. If a user changed a file, reread it and rebase the intended edit.
 4. Report material changes, the limiting measurement, evidence scope and remaining uncertainty. Keep unsatisfied results visible. Stage exports only on request. A design can be checked in a clean checkout without an open GUI, a network connection or MCP.
 
@@ -27,7 +29,7 @@ Register these as typed engine commands and share handlers with the app. Propose
 
 ## Results and failures
 
-For `--json` emit one UTF-8 JSON object on stdout, with optional progress on stderr. A receipt includes schema version, operation, immutable revision for each dependency, capability versions, affected IDs, diagnostics, typed measurements, evidence methods and outputs. A successful command must identify the exact source revision it evaluated. Sort diagnostics by file, byte range, code and feature ID. Bytes are zero-based, spans half-open. Line and column are one-based with Unicode scalar columns. Report diagnostic source and instance path, including the definition and call site for a custom feature. Send information about blocked operations without duplicating a root error for every descendant.
+For `--json` emit one UTF-8 JSON object on stdout, with optional progress on stderr. A receipt includes schema version, operation, immutable revision for each dependency, capability versions, affected declaration paths, diagnostics, typed measurements, evidence methods and outputs. A successful command must identify the exact source revision it evaluated. Sort diagnostics by file, byte range, code and declaration path. Bytes are zero-based, spans half-open. Line and column are one-based with Unicode scalar columns. Report diagnostic source and instance path, including the definition and call site for a custom feature. Send information about blocked operations without duplicating a root error for every descendant.
 
 Example of a single failed requirement entry for the rail after setting `bias` to 4 mm.
 
@@ -38,7 +40,7 @@ Example of a single failed requirement entry for the rail after setting `bias` t
   "line": 19,
   "label": "edge_land",
   "status": "fail",
-  "feature": "20",
+  "feature": "GuideRail.ports",
   "witness": { "slot": 4, "side": "right" },
   "actual": { "lo": 5, "hi": 5, "unit": "mm" },
   "operator": ">=",

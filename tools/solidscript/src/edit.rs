@@ -248,9 +248,8 @@ mod tests {
         assert!(matches!(set_literal(&src, &src, "Rail.span", "5"), Err(EditError::Unsupported)));
     }
 
-    const SRC: &str =
-        "solidscript 1\r\npart Plate {\r\n\tparam span = 7mm\r\n\t@id(10) stock = box(span, 8mm, 2 * span) // ±\r\n}\r\npart Other {}\r\n";
-    const ADD: &str = "@id(22) raised = solid.offset_face(faces: [stock.top], distance: -2  mm)";
+    const SRC: &str = "solidscript 1\r\npart Plate {\r\n\tparam span = 7mm\r\n\tstock = box(span, 8mm, 2 * span) // ±\r\n}\r\npart Other {}\r\n";
+    const ADD: &str = "raised = solid.offset_face(faces: [stock.top], distance: -2  mm)";
 
     #[test]
     fn append_and_adjust_are_byte_reversible() {

@@ -1,6 +1,6 @@
 # Conformance and implementation order
 
-**What counts as implemented** • A feature needs an executable test against the native evaluator and an edit or replay test wherever applicable. The [lab](../../tools/solidscript/README.md) tests source syntax and patching only. The geometric values below are analytical expectations for future integration tests.
+**What counts as implemented** • A feature needs an executable test against the native evaluator and an edit or replay test wherever applicable. The [lab](../../tools/solidscript/README.md) tests source syntax and patching only. The native test `rail_fixture_uses_real_hole_axes_and_outer_walls` compares the rebuilt bores, edge land, volume and pass or fail result against the analytical expectations below.
 
 ## Fixture R • rail
 
@@ -21,7 +21,7 @@ Require the original volume within a declared absolute tolerance of 0.00001 mm³
 
 ## Current native fixture
 
-Use [plate.solid](examples/plate.solid) for the first executable round trip. The original volume is 120 × 36 × 8 = 34,560 mm³. A parameter edit from 8 to 10 mm and a separate 2 mm offset each produce 43,200 mm³. Only the latter carries a second feature. Collapse that result to a single native base. Another 2 mm push should yield 51,840 mm³ in both history-free and tracked modes, with one and two features respectively. A reverse edit to the original gauge must preserve the original unit and all unrelated bytes. The [native tool](../../tools/solidscript-native/README.md) documents supported inputs. The rail below remains a broader acceptance target.
+Use [plate.solid](examples/plate.solid) for the first executable round trip. The original volume is 120 × 36 × 8 = 34,560 mm³. A parameter edit from 8 to 10 mm and a separate 2 mm offset each produce 43,200 mm³. Only the latter carries a second feature. Collapse that result to a single native base. Another 2 mm push should yield 51,840 mm³ in both history-free and tracked modes, with one and two features respectively. A reverse edit to the original gauge must preserve the original unit and all unrelated bytes. The [native tool](../../tools/solidscript-native/README.md) documents supported inputs. The rail exercises a second native profile with two native features per authored hole row.
 
 ## Executable milestones
 
@@ -37,15 +37,24 @@ Use [plate.solid](examples/plate.solid) for the first executable round trip. The
 
 ## Regression families
 
-- **Text.** Keep comments, names, mixed unit spellings, blank lines and unrelated byte ranges. Updating a quantity changes only its numeric token. Recognize a decimal and exponent. Reject unknown versions, suffixes, duplicated IDs or arguments, overlong input, deep nesting and untrusted expansion.
-- **References.** Rename with an ID, reorder independent declarations, split a face, suppress and restore a patterned instance, reduce a count below a referenced station and change component configuration. Resolve by identity or refuse. Check downstream references in the last valid document after every refusal.
+- **Text.** Keep comments, names, mixed unit spellings, blank lines and unrelated byte ranges. Updating a quantity changes only its numeric token. Recognize a decimal and exponent. Reject unknown versions, suffixes, duplicated declarations or arguments, overlong input, deep nesting and untrusted expansion.
+- **References.** Rename by qualified name, reorder independent declarations, split a face, suppress and restore a patterned instance, reduce a count below a referenced station and change component configuration. Resolve by identity or refuse. Check downstream references in the last valid document after every refusal.
 - **Editing.** Compare three equal-position constructions with different controls. An explicit point edit replaces one coordinate. A translation control moves the entire pattern. A pitch control holds its center. A generated sample with no inverse declines the edit. A shared dimension must disclose affected consumers. Attempt a same-file stale write and conflicting imported revisions.
 - **Engineering.** Use exact boundary, violated, strict equality, straddling interval, missing material, stale solver result, omitted body, sampled motion and verified motion cases. Repeat on mixed representations. Report the verified range and witness.
 - **Resource handling.** Reject an import cycle or a path outside the project grant. Interrupt an evaluation, exhaust a declared budget and reopen with a corrupted cache. Confirm no surviving scratch reference or output side effect.
 - **Equivalence.** Run the same source on desktop, CLI and supported web backends. Compare definitions, named selections, dimensions, topology, physical readings, warnings, requirement coverage and cold replay. Record any capability differences.
 
-## First implementation assignment
+## Run the current acceptance tests
 
-Start from the checked-in syntax lab. Work on S1 end to end. Read repository instructions and confirm the actual command schemas before binding operations. Keep app defaults, production serialization and existing agent interfaces unchanged. Add only the dependencies needed by each layer. Prefer a minimal verified mapping over broad empty command stubs.
+```sh
+cargo test --locked --manifest-path tools/solidscript/Cargo.toml
+cargo test --locked -j 1 --manifest-path tools/solidscript-native/Cargo.toml
+```
 
-Deliver the native tests, a reproducible command transcript and an example rejection with a source location. Report exact commands run, failures, missing coverage and the revision tested. If the current native pattern command cannot preserve an expression or a role, demonstrate the failing case and extend the narrowest owning layer. Never replace the pattern with unrelated uneditable solids. Keep independent migration and UI work separate from the critical geometry test.
+The native tests rebuild R0 through R7, including the failing requirements, and check the cylinders again after a cold container read. They also change pitch, count, bias, thickness and diameter in a live native session. The 7 mm boundary passes. An additional 0.0000001 mm shift fails. Geometry comparisons in the tests allow the fixture tolerances above. Requirement evaluation uses the unrounded kernel result with no added tolerance.
+
+Use the [agent guide](SKILL.md) for a reproducible file edit and the [native commands](../../tools/solidscript-native/README.md) for an example rejection with a source location. In the JSON output the left operand of `edge_land` identifies which station and side constrained the row. Kernel recovery can return 7.000000000000009 mm for the nominal 7 mm limit. The prototype uses floating-point comparisons. This fixture does not establish interval certification for an arbitrary threshold.
+
+## Next implementation assignment
+
+Extend S2 with verified bounds and an indeterminate result. Keep the current scalar receipt distinguishable from any certified result. Exercise S3 through the desktop application, starting with selection of the seed or pattern, editing a supported parameter and detecting a conflicting external edit. A manual pull currently supports a saved native rename and public numeric edits. A desktop watcher and coordinated undo remain open. Keep the editable pattern and its identities intact. Test cancellation and a stale source before broadening support.

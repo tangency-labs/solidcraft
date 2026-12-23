@@ -30,6 +30,8 @@ pub enum ExprKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Argument {
     pub label: Option<String>,
+    /// Exact keyword argument name, excluding the colon and adjacent trivia.
+    pub label_span: Option<Range<usize>>,
     pub value: ExprId,
 }
 
@@ -167,21 +169,22 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         let mut labels = HashSet::new();
         while !self.take(")") {
-            let label = if self.labeled() {
+            let (label, label_span) = if self.labeled() {
                 let offset = self.token().start;
                 let name = self.context_name()?;
                 if !labels.insert(name) {
                     return Err(at(self.source, offset, "duplicate argument"));
                 }
+                let span = offset..self.end;
                 self.advance();
-                Some(name.to_owned())
+                (Some(name.to_owned()), Some(span))
             } else if !labels.is_empty() {
                 return Err(self.error("positional argument after named argument"));
             } else {
-                None
+                (None, None)
             };
             let value = self.expression()?;
-            args.push(Argument { label, value });
+            args.push(Argument { label, label_span, value });
             if self.take(")") {
                 break;
             }

@@ -27,7 +27,7 @@ query six_faces(body: Body) -> Bool {
 part BoreFixture {
   param span = 120mm
   param bore = 8mm
-  @id(10) plate = bored_blank(span, bore)
+  plate = bored_blank(span, bore)
 }
 ```
 

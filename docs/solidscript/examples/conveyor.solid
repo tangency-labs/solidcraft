@@ -13,7 +13,7 @@ part Sleeve {
     param diameter = 32mm
     param height = 24mm
     profile = Ring(diameter: diameter)
-    @id(10) tube = extrude(profile, distance: height)
+    tube = extrude(profile, distance: height)
     bore = axis(tube.inner_wall)
 }
 
@@ -28,8 +28,8 @@ part Frame {
         let centers = [[0mm, -21mm], [0mm, 21mm]]
         mounts = pattern circle(diameter: 5.5mm) at centers
     }
-    @id(10) plate = extrude(base, distance: thickness)
-    @id(20) pin = boss(plate.top, center: [0mm, 0mm], d: pin_d, height: 26mm)
+    plate = extrude(base, distance: thickness)
+    pin = boss(plate.top, center: [0mm, 0mm], d: pin_d, height: 26mm)
     shaft = axis(pin.wall)
 }
 

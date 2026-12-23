@@ -24,9 +24,8 @@ definition  = ( "part" | "assembly" ), name, block
             | "sketch", name, [ "on", expr ], block
             | "drawing", name, "of", reference, block
             | stub ;
-block       = "{", { NL }, { [ identity ], statement, end }, "}" ;
+block       = "{", { NL }, { statement, end }, "}" ;
 end         = ( NL | ";" | before_close ), { NL } ;
-identity    = "@", "id", "(", uint, ")" ;
 reference   = name, { access } ;
 access      = ".", identifier | "[", expr, "]" ;
 expr        = and_expr, { "||", and_expr } ;
@@ -85,7 +84,7 @@ scale       = "scale", expr ;
 placement   = "above" | "below" | "beside" | "left_of" | "right_of" | "from" ;
 ```
 
-In the tables, `n` is a new name, `r` a reference, `e` an expression and `f(...)` a call. Square brackets around a clause make it optional. A statement can carry a leading `@id(42)` except for parameters, locals, requirements, overrides, suppression and drawing standards. IDs are positive unsigned 64-bit integers and unique across the whole owning definition, including nested blocks. Names are unique among siblings. The same ID in two different parts is legal.
+In the tables, `n` is a new name, `r` a reference, `e` an expression and `f(...)` a call. Square brackets around a clause make it optional. A declaration uses its name within its enclosing block. The same name in two different parts is legal.
 
 | Scope | Syntax | Meaning |
 |---|---|---|
@@ -144,6 +143,14 @@ opaque    = "{", balanced_text, "}" ;
 
 A stub appears in the outline with its kind, name and location. The CLI returns a failure status and refuses edit previews for files containing stubs. Unknown top-level names and malformed headers are syntax errors. A future procedure profile can define logic inside `feature` without changing the declarative part or assembly grammar.
 
+## Names and references
+
+Name the feature once. In `stock = box(span, 36mm, gauge)`, `stock` is its name within the part. `stock.top` references one output role. Use `Plate.stock` to tell the refactoring tool which declaration to edit. For an occurrence such as `bracket = Plate()`, `bracket.stock.top` follows that same declaration.
+
+The [rename operation](../../tools/solidscript/README.md) rewrites bound uses, including constructor arguments, configuration assignments, downstream dimensions and references through pattern members. It leaves unrelated names, native command names, strings and comments alone. A rename that would change which declaration another expression references fails.
+
+The native tool maintains SolidCraft's numeric feature identities in [private revision state](document.md#identities-and-evaluation). Source files require no number allocation. To migrate early annotated source see [the upgrade command](../../tools/solidscript/README.md).
+
 ## Checks
 
 A feature is validated when constructed. An inspection reads the finished design, including any later direct edits. A measurement such as `check volume(stock)` reports a quantity. A comparison such as `check economy: volume(stock) <= 45000mm3` reports both operands and a verdict. The same comparison after `require` guards publication. The [plate fixture](examples/plate.solid) uses both. The native tool can evaluate a one-off check without changing the file. It does not execute a second copy of the design for each check.
@@ -157,7 +164,6 @@ A feature is validated when constructed. An inspection reads the finished design
 | Named feature | A typed native history operation. The expression must produce a feature under the current profile. Its named output and roles can be used later. |
 | `check` | Report a value or an advisory comparison. A failed advisory lets the designer continue with a warning. |
 | `require` | Persistent Boolean predicate with no construction effects. Labeled predicates have unique stable diagnostic names. Unlabeled predicates use their source location for reporting. |
-| `@id(n)` | Optional stable positive unsigned 64-bit identity for the feature within this definition. Decimal spellings with leading zeroes denote the same value. |
 
 Names, including labels, are unique within their block. A reference to a local declaration must follow it. Resolve locals, then registered constants and catalog names. Reject a declaration which would hide a reserved name. A member access is a role lookup on a typed result. An identifier such as `stock.top` never implies global face search. Resolve each argument by position or name exactly once, positional arguments first. Reject unknown keywords, repeated arguments, missing required inputs and wrong lengths. Keep the original argument order for edits.
 
@@ -196,7 +202,7 @@ part IndexPlate {
         constrain vertical(axis)
     }
     blank = extrude(profile.outside, distance: 12mm)
-    @id(33) bores = hole(blank.top, at: circular(count: 6, radius: pcd / 2), d: 5mm)
+    bores = hole(blank.top, at: circular(count: 6, radius: pcd / 2), d: 5mm)
     finish = fillet(bores.outer_vertical_edges, radius: 3mm)
     require centers: count(bores.walls) == 6
 }

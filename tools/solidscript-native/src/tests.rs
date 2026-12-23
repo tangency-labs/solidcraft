@@ -4,7 +4,7 @@ use solidcraft_doc::FeatureKind;
 use solidcraft_io::{read_design, write_design_container};
 
 const PLATE: &str = include_str!("../../../docs/solidscript/examples/plate.solid");
-const RAISE: &str = "@id(20) raised = solid.offset_face(faces: [stock.top], distance: 2mm)";
+const RAISE: &str = "raised = solid.offset_face(faces: [stock.top], distance: 2mm)";
 
 fn reopen(rev: &Revision) -> Session {
     let data = rev.model.as_ref().or(rev.base.as_ref()).unwrap();
@@ -143,4 +143,150 @@ fn through_hole_survives_collapse() {
     let collapsed = apply(&drilled.source, None, Action::Collapse).unwrap();
     volume(&reopen(&collapsed), expected);
     assert_eq!(reopen(&collapsed).doc.features.len(), 1);
+}
+
+#[test]
+fn tracked_rename_round_trips_without_source_ids() {
+    let original = apply(PLATE, None, Action::Track(RAISE)).unwrap();
+    let updated = original.snapshot().apply(Action::Rename("Plate.stock", "slab")).unwrap();
+    assert_eq!(updated.source, original.source.replace("stock", "slab"));
+    assert!(!updated.source.contains("@id"));
+    let from_source = original.snapshot().apply(Action::Pull(updated.model.as_ref().unwrap())).unwrap();
+    assert_eq!(from_source.source, updated.source);
+    assert_eq!(from_source.identities, updated.identities);
+    let mut wrong = reopen(&updated);
+    wrong.doc_mut().features[0].body_names = vec!["other".into()];
+    assert!(original.snapshot().apply(Action::Pull(&write_design_container(&wrong.doc).unwrap())).is_err());
+    let old = reopen(&original);
+    let new = reopen(&updated);
+    assert_eq!(original.snapshot().faces().unwrap(), updated.snapshot().faces().unwrap());
+    for feature in &old.doc.features {
+        assert_eq!(feature.param_names, new.doc.feature(feature.id).unwrap().param_names);
+    }
+    assert_eq!(new.doc.feature(1).unwrap().name, "slab");
+    let undo = updated.snapshot().apply(Action::Rename("slab", "stock")).unwrap();
+    assert_eq!(undo.source, original.source);
+    // The interim name is now retired, but the original feature and its
+    // dimensions must still be in their original native slots.
+    let restored = reopen(&undo);
+    for feature in &old.doc.features {
+        let current = restored.doc.feature(feature.id).unwrap();
+        assert_eq!(current.name, feature.name);
+        assert_eq!(current.param_names, feature.param_names);
+    }
+    assert!(undo.snapshot().apply(Action::Rename("raised", "slab")).is_err());
+    let named = undo.snapshot().apply(Action::Rename("Plate", "Deck")).unwrap();
+    assert!(named.source.contains("part Deck"));
+    let built = named.snapshot().apply(Action::Build).unwrap();
+    volume(&reopen(&built), 43200.0);
+
+    let manual = Snapshot { text: &updated.source, ..original.snapshot() };
+    assert!(manual.apply(Action::Build).is_err());
+    let rebound = manual.apply(Action::Rebind("stock", "slab")).unwrap();
+    assert_eq!(rebound.identities, updated.identities);
+    assert!(manual.apply(Action::Rebind("raised", "slab")).is_err());
+    assert!(manual.apply(Action::Pull(original.model.as_ref().unwrap())).is_err());
+    let modified = original.source.clone() + "// revised\n";
+    assert!(Snapshot { text: &modified, ..original.snapshot() }.apply(Action::Pull(original.model.as_ref().unwrap())).is_err());
+}
+
+#[test]
+fn editor_rename_survives_native_rebuild_and_dependent_edit() {
+    let original = apply(PLATE, None, Action::Track(RAISE)).unwrap();
+    let mut edit = reopen(&original);
+    edit.execute("timeline.rename", &json!({"feature":1,"name":"blank"})).unwrap();
+    edit.execute("parameters.change", &json!({"name":"gauge","expression":"7 mm"})).unwrap();
+    let bytes = write_design_container(&edit.doc).unwrap();
+    let changed = original.snapshot().apply(Action::Pull(&bytes)).unwrap();
+    assert_eq!(changed.path_change, Some(("Plate.stock".into(), "blank".into())));
+    assert_eq!(changed.source, original.source.replace("stock", "blank").replace("8mm", "7mm"));
+    volume(&reopen(&changed), 38880.0);
+    let new = changed.snapshot().apply(Action::Argument("raised", "distance", "3")).unwrap();
+    volume(&reopen(&new), 43200.0);
+    assert_eq!(reopen(&new).doc.feature(1).unwrap().name, "blank");
+    assert!(original.snapshot().apply(Action::Rename("stock", "raised")).is_err());
+}
+
+const RAIL: &str = include_str!("../../../docs/solidscript/examples/rail.solid");
+const CASES: &str = include_str!("../../../docs/solidscript/examples/rail-cases.json");
+
+#[test]
+fn rail_fixture_uses_real_hole_axes_and_outer_walls() {
+    let cases: serde_json::Value = serde_json::from_str(CASES).unwrap();
+    let original = apply(RAIL, None, Action::Build).unwrap();
+    for case in cases["cases"].as_array().unwrap() {
+        let mut src = RAIL.to_owned();
+        for (key, value) in case["params"].as_object().unwrap() {
+            let number = solidscript_lab::split_quantity(value.as_str().unwrap()).unwrap().0;
+            src = edit::set_literal(&src, &src, key, number).unwrap();
+        }
+        let snapshot = Snapshot { text: &src, ..original.snapshot() };
+        let (input, session) = snapshot.open().unwrap_or_else(|e| panic!("{}: {e}", case["id"]));
+        let readings = checks::evaluate(&input, &session, None).unwrap();
+        let report = margin::measure(&session).unwrap();
+        if case["id"] == "R1" {
+            assert_eq!(readings[0].evidence["left"]["witness"]["side"], "right");
+            assert_eq!(readings[0].evidence["left"]["witness"]["slot"], 4);
+            assert!((readings[0].evidence["left"]["value"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        }
+        let persisted = snapshot::encode(&session).unwrap();
+        let mut cold = Session::new(read_design(&persisted).unwrap());
+        cold.refresh();
+        let after = margin::measure(&cold).unwrap();
+        assert_eq!(after.centers, report.centers);
+        assert_eq!(after.margin, report.margin);
+        let expected = case["x_mm"].as_array().unwrap();
+        assert!((report.margin - case["margin_mm"].as_f64().unwrap()).abs() < 1e-6, "{}", case["id"]);
+        assert!((report.diameter - 6.0).abs() < 1e-6);
+        assert_eq!(report.centers.len(), expected.len());
+        let mut centers = report.centers;
+        centers.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        for (center, x) in centers.iter().zip(expected) {
+            assert!((center[0] - x.as_f64().unwrap()).abs() < 1e-6 && center[1].abs() < 1e-6);
+        }
+        let target = case["volume_mm3"].as_f64().unwrap();
+        assert!((session.model.state().bodies[0].measure().unwrap().volume - target).abs() < 1e-5);
+        assert_eq!(readings[0].passed, Some(case["expected"] == "pass"), "{}: {}", case["id"], readings[0]);
+        assert_eq!(readings[0].line, Some(19));
+        assert_eq!(checks::enforce(&readings).is_ok(), case["expected"] == "pass");
+    }
+}
+
+#[test]
+fn row_rename_keeps_native_seed_pattern_and_driver() {
+    let initial = apply(RAIL, None, Action::Build).unwrap();
+    let longer = initial.snapshot().apply(Action::Set("span", "124")).unwrap();
+    let report = margin::measure(&reopen(&longer)).unwrap();
+    assert!((report.margin - 11.0).abs() < 1e-6);
+    assert!((report.centers[0][0] + 48.0).abs() < 1e-6);
+    let renamed = initial.snapshot().apply(Action::Rename("GuideRail.ports", "vents")).unwrap();
+    assert!(renamed.source.contains("edge_margin(vents, stock)"));
+    assert!(!renamed.source.contains("::seed"));
+    let from_source = initial.snapshot().apply(Action::Pull(renamed.model.as_ref().unwrap())).unwrap();
+    assert_eq!(from_source.source, renamed.source);
+    assert_eq!(from_source.identities, renamed.identities);
+    let mut wrong = reopen(&renamed);
+    wrong.doc_mut().features[1].name = "unrelated::seed".into();
+    assert!(initial.snapshot().apply(Action::Pull(&write_design_container(&wrong.doc).unwrap())).is_err());
+    let mut edited = reopen(&renamed);
+    let seed = &edited.doc.features[1];
+    let pattern = &edited.doc.features[2];
+    assert_eq!(seed.id, 2);
+    assert_eq!(pattern.id, 3);
+    assert!(matches!(pattern.kind, FeatureKind::Pattern { .. }));
+    assert_eq!(pattern.name, "vents");
+    edited.execute("parameters.change", &json!({"name":"bias","expression":"2 mm"})).unwrap();
+    let bytes = write_design_container(&edited.doc).unwrap();
+    let updated = renamed.snapshot().apply(Action::Pull(&bytes)).unwrap();
+    assert!(updated.source.contains("bias = 2mm"));
+    assert!((margin::measure(&reopen(&updated)).unwrap().margin - 7.0).abs() < 1e-6);
+    let Err(near) = updated.snapshot().apply(Action::Set("bias", "2.0000001")) else { panic!("requirement was relaxed by the fixture tolerance") };
+    assert!(near.contains("edge_land"), "{near}");
+    let Err(message) = updated.snapshot().apply(Action::Set("bias", "4")) else { panic!("invalid rail published") };
+    assert!(message.contains("edge_land") && message.contains("line 19"), "{message}");
+    for (param, value) in [("qty", "2.5"), ("qty", "0"), ("pitch", "3"), ("bias", "23")] {
+        assert!(updated.snapshot().apply(Action::Set(param, value)).is_err());
+    }
+    assert!(check(&RAIL.replace("port_d = 6mm", "port_d = -1mm"), None, None).is_err());
+    assert!(updated.snapshot().check(Some("edge_margin(ports, stock)")).is_err());
 }

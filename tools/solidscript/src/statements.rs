@@ -75,20 +75,15 @@ impl Parser<'_> {
             if self.peek().is_empty() {
                 return Err(self.error("expected '}'"));
             }
+            let legacy = self.peek() == "@";
+            if legacy {
+                self.legacy_id()?;
+            }
             let start = self.token().start;
-            let id = if self.take("@") {
-                let n = self.feature_id()?;
-                if !self.ids.insert(n) {
-                    return Err(at(self.source, start, "duplicate id in definition"));
-                }
-                Some(n)
-            } else {
-                None
-            };
             let mut item = Item {
                 kind: Kind::Feature,
                 name: String::new(),
-                id,
+                name_span: None,
                 span: start..start,
                 rhs: start..start,
                 values: Vec::new(),
@@ -97,8 +92,7 @@ impl Parser<'_> {
             self.statement(scope, &mut item)?;
             item.span.end = self.end;
             item.rhs.end = self.end;
-            if id.is_some()
-                && matches!(item.kind, Kind::Param | Kind::Let | Kind::Check | Kind::Require | Kind::Override | Kind::Suppress | Kind::Standard)
+            if legacy && matches!(item.kind, Kind::Param | Kind::Let | Kind::Check | Kind::Require | Kind::Override | Kind::Suppress | Kind::Standard)
             {
                 return Err(at(self.source, start, "this statement cannot have an id"));
             }
@@ -114,8 +108,15 @@ impl Parser<'_> {
         Ok(items)
     }
 
-    fn binding(&mut self, item: &mut Item) -> Result<(), Error> {
+    fn item_name(&mut self, item: &mut Item) -> Result<(), Error> {
+        let start = self.token().start;
         item.name = self.name()?.to_owned();
+        item.name_span = Some(start..self.end);
+        Ok(())
+    }
+
+    fn binding(&mut self, item: &mut Item) -> Result<(), Error> {
+        self.item_name(item)?;
         self.need("=", "expected '=' after name")?;
         item.rhs.start = self.token().start;
         Ok(())
@@ -195,7 +196,7 @@ impl Parser<'_> {
             }
             "check" | "require" if !variant => {
                 if self.labeled() {
-                    item.name = self.name()?.to_owned();
+                    self.item_name(item)?;
                     self.advance();
                     item.rhs.start = self.token().start;
                 }
@@ -203,7 +204,7 @@ impl Parser<'_> {
                 if word == "check" { Kind::Check } else { Kind::Require }
             }
             "sketch" if model => {
-                item.name = self.name()?.to_owned();
+                self.item_name(item)?;
                 self.need("on", "expected 'on' before the sketch support")?;
                 item.rhs.start = self.token().start;
                 item.values.push(self.expression()?);
@@ -247,7 +248,7 @@ impl Parser<'_> {
                 Kind::Ground
             }
             "config" | "pose" if model && (word == "config" || scope == Assembly) => {
-                item.name = self.name()?.to_owned();
+                self.item_name(item)?;
                 item.rhs.start = self.token().start;
                 item.children = self.block(if word == "pose" { Pose } else { Config })?;
                 if word == "pose" { Kind::Pose } else { Kind::Config }
@@ -294,7 +295,7 @@ impl Parser<'_> {
                 Kind::Sheet
             }
             "view" | "section" | "detail" => {
-                item.name = self.name()?.to_owned();
+                self.item_name(item)?;
                 item.rhs.start = self.token().start;
                 let placement = match word {
                     "section" => {

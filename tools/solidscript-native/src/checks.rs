@@ -1,6 +1,7 @@
 //! Read-only statements run against the final rebuilt body. A check is a
 //! measurement or advisory comparison. A requirement must be a comparison.
 use crate::{replay::Input, values};
+use serde_json::json;
 use solidcraft_doc::{
     DocError,
     expr::{self, Kind as Dimension, Value},
@@ -13,8 +14,10 @@ use std::collections::{BTreeMap, HashSet};
 pub struct Reading {
     pub label: String,
     pub detail: String,
+    pub line: Option<usize>,
     pub required: bool,
     pub passed: Option<bool>,
+    pub evidence: serde_json::Value,
 }
 
 impl std::fmt::Display for Reading {
@@ -25,12 +28,19 @@ impl std::fmt::Display for Reading {
             (true, Some(false)) => "FAIL",
             (false, Some(false)) => "WARN",
         };
-        write!(f, "{status} {}  {}", self.label, self.detail)
+        write!(f, "{status} {}  {}", self.label, self.detail)?;
+        if let Some(line) = self.line
+            && self.passed == Some(false)
+        {
+            write!(f, " (line {line})")?;
+        }
+        Ok(())
     }
 }
 
 struct Context {
     binding: String,
+    row: Option<(String, crate::margin::Report)>,
     params: BTreeMap<String, Value>,
     names: HashSet<String>,
     measures: solidcraft_kernel::BodyMeasure,
@@ -42,6 +52,15 @@ impl Context {
             id = *inner;
         }
         let result = if let ExprKind::Call { callee, args } = input.kind(id)? {
+            if input.spelling(*callee)? == "edge_margin" {
+                let [row, stock] = args.as_slice() else { return Err("expected edge_margin(row, stock)".into()) };
+                let (name, margin) = self.row.as_ref().ok_or("no measurable linear hole row")?;
+                if row.label.is_some() || stock.label.is_some() || input.spelling(row.value)? != name || input.spelling(stock.value)? != self.binding
+                {
+                    return Err(format!("expected edge_margin({name}, {})", self.binding));
+                }
+                return Ok(Value::length(margin.margin));
+            }
             let [arg] = args.as_slice() else { return Err("measurement needs one body".into()) };
             if arg.label.is_some() || input.spelling(arg.value)? != self.binding {
                 return Err(format!("expected the stock binding '{}'", self.binding));
@@ -51,7 +70,7 @@ impl Context {
                 "volume" => Value::of_kind(Dimension::Volume, m.volume),
                 "area" => Value::of_kind(Dimension::Area, m.area),
                 "face_count" => Value::num(m.faces as f64),
-                _ => return Err("supported measurements are volume, area and face_count".into()),
+                _ => return Err("supported measurements are volume, area, face_count and edge_margin(row, stock)".into()),
             }
         } else {
             let text = values::formula(input.text, &input.file, id, &self.names)?;
@@ -62,6 +81,23 @@ impl Context {
             return Err("unsupported dimension or non-finite result".into());
         }
         Ok(result)
+    }
+
+    fn evidence(&self, input: &Input<'_>, mut id: ExprId, value: Value) -> Result<serde_json::Value, String> {
+        while let ExprKind::Group(inner) = input.kind(id)? {
+            id = *inner;
+        }
+        let mut evidence = json!({"value": value.v, "unit": unit(value), "expression": input.spelling(id)?});
+        if let ExprKind::Call { callee, .. } = input.kind(id)?
+            && input.spelling(*callee)? == "edge_margin"
+            && let Some((name, report)) = &self.row
+        {
+            evidence["witness"] = json!({
+                "feature": name, "slot": report.slot, "side": report.side,
+                "center_mm": report.centers.get(report.slot), "diameter_mm": report.diameter,
+            });
+        }
+        Ok(evidence)
     }
 
     fn read(&self, input: &Input<'_>, item: &Item) -> Result<Reading, String> {
@@ -88,25 +124,33 @@ impl Context {
                 ">" => a.v > b.v,
                 _ => a.v >= b.v,
             };
-            return Ok(Reading { label, required, passed: Some(passed), detail: format!("{} {op} {}", show(a), show(b)) });
+            let evidence = json!({
+                "left": self.evidence(input, *left, a)?, "operator": op, "right": self.evidence(input, *right, b)?
+            });
+            return Ok(Reading { label, line: None, required, evidence, passed: Some(passed), detail: format!("{} {op} {}", show(a), show(b)) });
         }
         if required {
             return Err("require needs a comparison".into());
         }
-        Ok(Reading { label, required, passed: None, detail: show(self.value(input, id)?) })
+        let value = self.value(input, id)?;
+        Ok(Reading { label, line: None, required, passed: None, evidence: self.evidence(input, id, value)?, detail: show(value) })
+    }
+}
+
+fn unit(v: Value) -> &'static str {
+    match v.kind() {
+        Some(Dimension::Length) => "mm",
+        Some(Dimension::Area) => "mm²",
+        Some(Dimension::Volume) => "mm³",
+        Some(Dimension::Angle) => "rad",
+        Some(Dimension::Mass) => "g",
+        _ => "",
     }
 }
 
 fn show(v: Value) -> String {
-    let unit = match v.kind() {
-        Some(Dimension::Length) => " mm",
-        Some(Dimension::Area) => " mm²",
-        Some(Dimension::Volume) => " mm³",
-        Some(Dimension::Angle) => " rad",
-        Some(Dimension::Mass) => " g",
-        _ => "",
-    };
-    format!("{}{unit}", v.v)
+    let u = unit(v);
+    if u.is_empty() { v.v.to_string() } else { format!("{} {u}", v.v) }
 }
 
 pub(crate) fn evaluate(input: &Input<'_>, session: &Session, extra: Option<&str>) -> Result<Vec<Reading>, String> {
@@ -123,10 +167,17 @@ pub(crate) fn evaluate(input: &Input<'_>, session: &Session, extra: Option<&str>
     if measures.measured_by == "mesh" {
         return Err("native measures unavailable".into());
     }
-    let ctx = Context { binding, params, names, measures };
+    let row = match input.row()? {
+        Some(name) => Some((name.to_owned(), crate::margin::measure(session)?)),
+        None => None,
+    };
+    let ctx = Context { binding, row, params, names, measures };
     let mut results = Vec::new();
     for item in part.items.iter().filter(|i| matches!(i.kind, Kind::Check | Kind::Require)) {
-        results.push(ctx.read(input, item).map_err(|e| format!("check at byte {}: {e}", item.span.start))?);
+        let line = input.text.get(..item.span.start).ok_or("invalid check span")?.bytes().filter(|c| *c == b'\n').count() + 1;
+        let mut reading = ctx.read(input, item).map_err(|e| format!("check at line {line}: {e}"))?;
+        reading.line = Some(line);
+        results.push(reading);
     }
     if let Some(query) = extra {
         if query.len() > 4096 {

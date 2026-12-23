@@ -1,6 +1,6 @@
 //! Lower a closed set of SolidScript operations to the same session commands as the editor.
 //! Never forward an arbitrary source path, command ID, or object to the engine.
-use crate::{digest, snapshot, values};
+use crate::{digest, identity::Registry, snapshot, values};
 use serde_json::{Value, json};
 use solidcraft_doc::naming;
 use solidcraft_engine::{Session, geom::PlaneGeom};
@@ -39,7 +39,7 @@ impl<'a> Input<'a> {
         self.file.expressions.get(id).and_then(|e| self.text.get(e.span.clone())).ok_or_else(|| "invalid expression span".into())
     }
 
-    fn operation(&self, item: &Item) -> Result<(&'a str, &[Argument])> {
+    pub(crate) fn operation(&self, item: &Item) -> Result<(&'a str, &[Argument])> {
         let [root] = item.values.as_slice() else { return Err("expected one operation".into()) };
         let ExprKind::Call { callee, args } = self.kind(*root)? else { return Err("expected a native feature call".into()) };
         Ok((self.spelling(*callee)?, args))
@@ -55,9 +55,26 @@ impl<'a> Input<'a> {
             .is_some_and(|(name, _)| name == "base")
     }
 
-    pub fn run(&self, bytes: Option<&[u8]>) -> Result<Session> {
+    // This native profile can prove an edge margin for exactly one row of
+    // through holes in an axis-aligned box. Refuse additional operations.
+    pub fn row(&self) -> Result<Option<&str>> {
+        let features: Vec<_> = self.part()?.items.iter().filter(|i| i.kind == Kind::Feature).collect();
+        for item in &features {
+            if matches!(self.operation(item)?.0, "hole" | "solid.hole") {
+                let [stock, row] = features.as_slice() else { return Err("a linear hole row requires exactly one box and one row".into()) };
+                if !matches!(self.operation(stock)?.0, "box" | "solid.box") || item.name != row.name {
+                    return Err("a linear hole row requires box stock first".into());
+                }
+                return Ok(Some(&row.name));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn run(&self, bytes: Option<&[u8]>, ids: &mut Registry) -> Result<Session> {
         solidcraft_engine_app::install();
         let part = self.part()?;
+        let row = self.row()?;
         let mut items = part.items.iter();
         let mut body = None;
         let mut session = if self.needs_base() {
@@ -82,7 +99,11 @@ impl<'a> Input<'a> {
             let result = match item.kind {
                 Kind::Param | Kind::Let => self.parameter(&mut session, &mut known, item),
                 Kind::Require | Kind::Check => continue,
-                Kind::Feature => self.feature(&mut session, &known, &mut body, item),
+                Kind::Feature if row == Some(item.name.as_str()) => crate::row::build(self, &mut session, &known, item, ids),
+                Kind::Feature => {
+                    ids.prepare(&mut session, &item.name)?;
+                    self.feature(&mut session, &known, &mut body, item)
+                }
                 _ => Err(format!("unsupported native statement {:?}", item.kind)),
             };
             result.map_err(|e| format!("{} at byte {}: {e}", item.name, item.span.start))?;
@@ -90,6 +111,7 @@ impl<'a> Input<'a> {
         if body.is_none() {
             return Err("part has no stock".into());
         }
+        ids.finish(&mut session)?;
         Ok(session)
     }
 
@@ -200,7 +222,7 @@ impl<'a> Input<'a> {
     }
 }
 
-fn execute(session: &mut Session, command: &str, params: Value) -> Result<()> {
+pub(crate) fn execute(session: &mut Session, command: &str, params: Value) -> Result<()> {
     let count = session.doc.features.len();
     session.execute(command, &params).map_err(|e| e.to_string())?;
     if let Some(reason) = session.model.results.iter().find_map(|r| r.error.as_ref().or(r.warning.as_ref())) {
@@ -213,9 +235,9 @@ fn execute(session: &mut Session, command: &str, params: Value) -> Result<()> {
 }
 
 // Resolve positional and named arguments exactly once, even for a mixed call.
-struct Slots<'a>(HashMap<&'a str, ExprId>);
+pub(crate) struct Slots<'a>(HashMap<&'a str, ExprId>);
 impl<'a> Slots<'a> {
-    fn new(args: &[Argument], fields: &'a [&'a str]) -> Result<Self> {
+    pub(crate) fn new(args: &[Argument], fields: &'a [&'a str]) -> Result<Self> {
         let mut slots = HashMap::new();
         for (i, arg) in args.iter().enumerate() {
             let field = if let Some(label) = &arg.label {
@@ -232,7 +254,7 @@ impl<'a> Slots<'a> {
     fn take(&mut self, field: &str) -> Option<ExprId> {
         self.0.remove(field)
     }
-    fn require(&mut self, field: &str) -> Result<ExprId> {
+    pub(crate) fn require(&mut self, field: &str) -> Result<ExprId> {
         self.take(field).ok_or_else(|| format!("missing argument '{field}'"))
     }
 }

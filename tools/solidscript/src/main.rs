@@ -2,33 +2,45 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
-use solidscript_lab::{DefinitionKind, Item, SourceFile, edit::set_literal, parse_file};
+use solidscript_lab::{DefinitionKind, Item, SourceFile, edit::set_literal, parse_file, rename::rename, upgrade_legacy_ids};
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: solidscript-lab parse FILE | set FILE PARAM_PATH NUMBER";
-    let (path, change) = match args {
-        [cmd, file] if cmd == "parse" => (file, None),
-        [cmd, file, name, value] if cmd == "set" => (file, Some((name, value))),
-        _ => return Err(usage.into()),
+    enum Action<'a> {
+        Parse,
+        Set(&'a str, &'a str),
+        Rename(&'a str, &'a str),
+        Upgrade,
+    }
+
+    let (path, action) = match args {
+        [cmd, path] if cmd == "parse" => (path, Action::Parse),
+        [cmd, path] if cmd == "upgrade" => (path, Action::Upgrade),
+        [cmd, path, name, value] if cmd == "set" => (path, Action::Set(name, value)),
+        [cmd, path, target, name] if cmd == "rename" => (path, Action::Rename(target, name)),
+        _ => return Err("usage: solidscript-lab parse FILE | set FILE PARAM_PATH NUMBER | rename FILE PATH NEW_NAME | upgrade FILE".into()),
     };
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut src = String::new();
     file.take(1024 * 1024 + 1).read_to_string(&mut src).map_err(|e| format!("{path}: {e}"))?;
     let mut out = io::stdout().lock();
-    if let Some((name, value)) = change {
-        let edited = set_literal(&src, &src, name, value).map_err(|e| format!("{path}: {e}"))?;
-        return out.write_all(edited.as_bytes()).map_err(|e| e.to_string());
-    }
-    let doc = parse_file(&src).map_err(|e| format!("{path}:{e}"))?;
-    outline(&doc, &mut out).map_err(|e| e.to_string())?;
-    if doc.has_stubs() {
-        return Err(format!("{path}: unsupported definitions in outline"));
-    }
-    Ok(())
+    let edited = match action {
+        Action::Parse => {
+            let doc = parse_file(&src).map_err(|e| format!("{path}:{e}"))?;
+            outline(&doc, &mut out).map_err(|e| e.to_string())?;
+            if doc.has_stubs() {
+                return Err(format!("{path}: unsupported definitions in outline"));
+            }
+            return Ok(());
+        }
+        Action::Set(name, value) => set_literal(&src, &src, name, value).map_err(|e| format!("{path}: {e}"))?,
+        Action::Rename(target, name) => rename(&src, &src, target, name).map_err(|e| format!("{path}: {e}"))?,
+        Action::Upgrade => upgrade_legacy_ids(&src).map_err(|e| format!("{path}:{e}"))?,
+    };
+    out.write_all(edited.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn outline(doc: &SourceFile, out: &mut impl Write) -> io::Result<()> {
@@ -73,7 +85,9 @@ mod tests {
     fn rail_has_a_precise_round_trip() {
         let src = include_str!("../../../docs/solidscript/examples/rail.solid");
         let doc = solidscript_lab::parse(src).unwrap();
-        assert_eq!(doc.items.iter().filter_map(|x| x.id).collect::<Vec<_>>(), [10, 20]);
+        let features: Vec<_> =
+            doc.items.iter().filter(|x| x.kind == solidscript_lab::Kind::Feature).map(|x| &src[x.name_span.clone().unwrap()]).collect();
+        assert_eq!(features, ["stock", "ports"]);
         let edit = set_literal(src, src, "bias", "4").unwrap();
         assert_eq!(edit, src.replacen("bias = 0mm", "bias = 4mm", 1));
         assert_eq!(set_literal(&edit, &edit, "bias", "0").unwrap(), src);

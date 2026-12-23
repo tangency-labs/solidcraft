@@ -8,7 +8,17 @@ SolidScript is a proposal for the editable source of a SolidCraft design. A pers
 
 ## Run an editable part today
 
-[plate.solid](examples/plate.solid) runs through the [native tool](../../tools/solidscript-native/README.md). It demonstrates three ways to increase thickness. Change the gauge, append a face offset, or freeze the part and push the face on the frozen body. Open the native output in SolidCraft and compare the histories. The tool also supports a narrow return path for edited numeric parameters.
+Give an agent [SKILL.md](SKILL.md) and a checkout of this branch to run the edit and check loop locally.
+
+[plate.solid](examples/plate.solid) runs through the [native tool](../../tools/solidscript-native/README.md). It demonstrates three ways to increase thickness. Change the gauge, append a face offset, or freeze the part and push the face on the frozen body. Open the native output in SolidCraft and compare the histories. The tool can also bring back literal parameter changes and a timeline or parameter rename from a saved native document.
+
+### Rename by name
+
+```sh
+cargo run --quiet --locked --manifest-path tools/solidscript/Cargo.toml -- rename docs/solidscript/examples/conveyor.solid Frame.base.width side
+```
+
+The output changes the sketch input and all of its uses, including `rollers[0].frame.base.side` in the assembly check. For [linked files and native history](../../tools/solidscript-native/README.md), use the native tool. Keep `design.solid` and its generated `.solidcraft-ids` together when preserving references across revisions. Numeric identifiers stay out of the language.
 
 ## The rail acceptance target
 
@@ -25,8 +35,8 @@ part GuideRail {
     param qty = 5
     let port_d = 6mm
 
-    @id(10) stock = box(span, 36mm, gauge)
-    @id(20) ports = hole(
+    stock = box(span, 36mm, gauge)
+    ports = hole(
         stock.top,
         at: linear(count: qty, pitch: pitch, center: [bias, 0mm]),
         d: port_d
@@ -48,16 +58,16 @@ Open [conveyor.solid](examples/conveyor.solid) to see six definitions in one fil
 
 | Surface | Status |
 |---|---|
-| [Native replay](../../tools/solidscript-native/README.md) | Single-body box stock, cylinder cuts and joins, direct face operations, checks, native save and reopen, parameter write-back and collapse. |
-| [Standalone Rust lab](../../tools/solidscript/README.md) | File and expression trees, nested outlines and byte-preserving numeric parameter previews. It has no application dependency. |
+| [Native replay](../../tools/solidscript-native/README.md) | Single-body box stock, cylinder cuts and joins, linear hole rows, direct face operations, JSON checks, native save and reopen, parameter write-back, stable native IDs, rename and collapse. |
+| [Standalone Rust lab](../../tools/solidscript/README.md) | File and expression trees, nested outlines, scoped rename across declared links and byte-preserving numeric parameter previews. It has no application dependency. |
 | [Core language](language.md) | Syntax for parts, sketches, patterns, assemblies, configurations, poses and drawings. Native operation signatures and behavior remain proposals. |
-| [Document and editor](document.md) | Proposed identity, selection, edit, validation, packaging and collaboration rules. |
+| [Document and editor](document.md) | Native identity rules and proposed selection, edit, validation, packaging and collaboration behavior. |
 | [Kernel operations](kernel.md) | Proposed typed calls, authored features, pure queries, topology lineage and explicit jobs. |
 | [Coverage](coverage.md) | Target scope, current registry inventory and criteria for declaring support. |
 | [Conformance](conformance.md) | Independent analytical references and implementation sequence. |
 | [Agent workflow](agent.md) | File editing, proposed CLI contract and diagnostics. |
 
-A successful parse proves only that a document has the recognized structure. The native tool executes a smaller subset and rejects unsupported statements. The rail and conveyor are parser fixtures until their operations are bound. No app file readers, defaults, runtime commands, TSX work or existing storage formats change in this experiment.
+A successful parse proves only that a document has the recognized structure. The native tool executes a smaller subset and rejects unsupported statements. The rail uses a native seed hole and a rectangular pattern. The conveyor and the linked [station](examples/station.solid) exercise source editing and reference resolution only. No app file readers, defaults, runtime commands, TSX work or existing storage formats change in this experiment.
 
 ## Architecture decisions
 
@@ -74,4 +84,4 @@ Keep the language close to SolidCraft while the feature model is moving. The sta
 
 Follow the [architecture](../architecture.md) and [layer rules](../layers.md). The syntax layer consumes text. The document layer resolves dimensions, identities and feature dependencies. IO owns packages and grants for assets. Engine commands own session transactions. The CLI, desktop, web and any MCP interface are clients. Geometry decisions go through the kernel. Existing [expressions](../../crates/doc/src/expr.rs), [face naming](../../crates/doc/src/naming.rs), [sketch pattern identities](../../crates/sketch/src/pattern.rs) and [container handling](../design-container.md) are integration points.
 
-The immediate implementation target is the [conformance sequence](conformance.md). The language version, names and file extension remain proposals until the first native round trip is proven.
+The immediate implementation target is the [conformance sequence](conformance.md). The language version, names and file extension remain proposals during the prototype period.

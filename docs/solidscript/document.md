@@ -1,6 +1,6 @@
 # Document, edits and persistence
 
-**Proposed contract.** This document defines behavior that must agree across a headless process, the graphical editor and an agent patching files directly. The [native tool](../../tools/solidscript-native/README.md) exercises numeric edits, single-feature appends, parameter write-back and native base snapshots on a single solid.
+**Proposed contract.** This document defines behavior that must agree across a headless process, the graphical editor and an agent patching files directly. The [native tool](../../tools/solidscript-native/README.md) exercises parameter edits, feature appends, scoped renames, editable hole rows and native base snapshots on a single solid. Project commands propagate source renames through linked files.
 
 ## One owner per model
 
@@ -18,7 +18,15 @@ Persist the editable source and the minimum extra native state that has no recon
 
 ## Identities and evaluation
 
-A definition has a project-relative key that can be changed by an explicit move transaction. Within it, an explicit `@id` survives renaming, edits and reordering. For handwritten source without an ID, a local feature name supplies temporary identity. Before saving a reference that must survive renaming, materialize durable IDs in the same reviewed transaction. Reserve existing identifiers, keep the native mapping and reject conflicting or recycled IDs. A hand rename without an ID that could invalidate a dependent cannot be inferred from proximity. Offer an explicit rebind.
+Use project path, definition and lexical names for source references. The name `Plate.stock` identifies the declaration, while an occurrence path selects one instance. A caller changing an identifier should submit an explicit rename across the set of affected files. The editor first resolves the names in the original files, patches only the bound tokens and resolves the result again. Every reference must still reach the same declaration. A source-only project rename has no effect on closed files omitted by the caller.
+
+The native prototype stores a generated `.solidcraft-ids` next to `design.solid`. Keep the pair together when committing or copying an editable native revision. The map records its version, source digest, owner, operation types, current bindings, retired names and generated dimension slots. A checksum detects corruption. It does not establish trust. The map contains no feature arguments or executable instructions. A clean rebuild from standalone text starts a fresh native history. Retain the map if external data depends on existing native IDs.
+
+Mapping happens before each command creates its feature. Changing a parameter keeps its consumers' IDs. Independent features may move in the timeline without changing their native IDs or dimension names. An explicit rename transfers the original ID, and renaming back can reclaim an earlier spelling of that same feature. Deleting a feature retires its ID and name. The evaluator refuses changed operation kinds and ambiguous remove-plus-add edits. After a deliberate manual rename, use `rebind` to declare the old and new names. A replacement made in one unobserved edit with the same name and operation is indistinguishable from changing the existing feature. To express replacement, commit the deletion first and use a fresh name.
+
+These guarantees cover features and generated dimensions in the supported native part subset. A split or merged face still needs independent topology resolution. Freezing a body explicitly starts a new history. External documents that use the old topology need review.
+
+### Target behavior for generated geometry
 
 A native operation can expand into helper features. Record `(owner, role, element key)` for each. A pattern member is identified by its owning feature and declared station key. In the initial linear profile slots are numbered from the first station in declaration order. Changing the count moves the positions of surviving slots. If an edit removes a referenced slot, surface the broken dependency. Never reinterpret a deleted slot as its nearest neighbor. A change to the ordering policy needs an explicit mapping. A face reference adds the occurrence path and verified native lineage. A split needs a set-valued selector or a unique disambiguator.
 

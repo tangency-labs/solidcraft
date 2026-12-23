@@ -9,8 +9,8 @@ part GuideRail {
     param qty = 5
     let port_d = 6mm
 
-    @id(10) stock = box(span, 36mm, gauge)
-    @id(20) ports = hole(
+    stock = box(span, 36mm, gauge)
+    ports = hole(
         stock.top,
         at: linear(count: qty, pitch: pitch, center: [bias, 0mm]),
         d: port_d

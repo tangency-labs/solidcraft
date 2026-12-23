@@ -11,6 +11,8 @@ use std::ops::Range;
 pub mod edit;
 mod expr;
 mod lexer;
+pub mod links;
+pub mod rename;
 mod statements;
 
 pub use expr::{Argument, Expr, ExprId, ExprKind};
@@ -81,6 +83,8 @@ impl StubKind {
 pub struct Definition {
     pub kind: DefinitionKind,
     pub name: String,
+    /// The definition name alone, excluding its keyword and any trivia.
+    pub name_span: Range<usize>,
     pub span: Range<usize>,
     /// Exact source between braces, including trivia and any unsupported syntax.
     pub body: Range<usize>,
@@ -141,11 +145,12 @@ pub struct Item {
     pub kind: Kind,
     /// Empty for statements without a binding.
     pub name: String,
+    /// The name alone, including a label or short override target when present.
+    pub name_span: Option<Range<usize>>,
     /// Complete statement, excluding trailing separator and outer trivia.
     pub span: Range<usize>,
     /// Expression or payload, excluding leading and trailing trivia.
     pub rhs: Range<usize>,
-    pub id: Option<u64>,
     /// Expression roots in source order, excluding child statements.
     pub values: Vec<ExprId>,
     pub children: Vec<Item>,
@@ -220,16 +225,31 @@ pub fn split_quantity(value: &str) -> Option<(&str, &str)> {
     rest.is_empty().then_some((number, unit))
 }
 
+// Collected only by the explicit upgrader. Old numbers never enter the AST.
+#[derive(Default)]
+struct LegacyIds {
+    enabled: bool,
+    seen: HashSet<u64>,
+    remove: Vec<Range<usize>>,
+}
+
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token<'a>>,
     pos: usize,
     end: usize,
     expressions: Vec<Expr>,
-    ids: HashSet<u64>,
+    legacy: LegacyIds,
 }
 
 impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Result<Self, Error> {
+        if source.len() > MAX_BYTES {
+            return Err(at(source, 0, "source exceeds 1 MiB"));
+        }
+        Ok(Self { source, tokens: lex(source)?, pos: 0, end: 0, expressions: Vec::new(), legacy: LegacyIds::default() })
+    }
+
     fn token(&self) -> Token<'a> {
         self.tokens.get(self.pos).copied().unwrap_or(Token { text: "", start: self.source.len() })
     }
@@ -284,13 +304,32 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + 1).is_some_and(|t| t.text == ":")
     }
 
-    fn feature_id(&mut self) -> Result<u64, Error> {
+    fn legacy_id(&mut self) -> Result<(), Error> {
+        let start = self.token().start;
+        let first = self.pos;
+        if !self.legacy.enabled {
+            return Err(self.error("use a scoped name instead of @id. Run 'solidscript-lab upgrade FILE' to preview a migration"));
+        }
+        self.advance();
         self.need("id", "expected id after '@'")?;
         self.need("(", "expected '(' after id")?;
         let id = self.peek().parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| self.error("expected positive integer id"))?;
         self.advance();
         self.need(")", "expected ')' after id")?;
-        Ok(id)
+        let next = self.token().start;
+        if !self.legacy.seen.insert(id) {
+            return Err(at(self.source, start, "duplicate id in definition"));
+        }
+        // The lexer skips comments and line breaks within parentheses. Preserve
+        // all of them by deleting only tokens in a multiline annotation.
+        let span = self.source.get(start..self.end).ok_or_else(|| at(self.source, start, "invalid annotation span"))?;
+        if span.contains(['\n', '\r']) {
+            let tokens = self.tokens.get(first..self.pos).ok_or_else(|| at(self.source, start, "invalid annotation tokens"))?;
+            self.legacy.remove.extend(tokens.iter().map(|t| t.start..t.start + t.text.len()));
+        } else {
+            self.legacy.remove.push(start..next);
+        }
+        Ok(())
     }
 
     fn signature(&mut self) -> Result<(), Error> {
@@ -324,8 +363,10 @@ impl<'a> Parser<'a> {
             keyword => DefinitionKind::Stub(StubKind::keyword(keyword).ok_or_else(|| self.error("expected a definition"))?),
         };
         self.advance();
+        let name_start = self.token().start;
         let name = self.name()?.to_owned();
-        self.ids.clear();
+        let name_span = name_start..self.end;
+        self.legacy.seen.clear();
         let mut subject = None;
         let scope = match kind {
             DefinitionKind::Part => Scope::Part,
@@ -356,15 +397,23 @@ impl<'a> Parser<'a> {
                     return Err(self.error("expected a reserved block"));
                 }
                 self.advance();
-                return Ok(Definition { kind, name, span: start..self.end, body: block.start + 1..self.end - 1, subject, items: Vec::new() });
+                return Ok(Definition {
+                    kind,
+                    name,
+                    name_span,
+                    span: start..self.end,
+                    body: block.start + 1..self.end - 1,
+                    subject,
+                    items: Vec::new(),
+                });
             }
         };
         let body_start = self.token().start + 1;
         let items = self.block(scope)?;
-        Ok(Definition { kind, name, span: start..self.end, body: body_start..self.end - 1, subject, items })
+        Ok(Definition { kind, name, name_span, span: start..self.end, body: body_start..self.end - 1, subject, items })
     }
 
-    fn file(mut self) -> Result<SourceFile, Error> {
+    fn file(&mut self) -> Result<SourceFile, Error> {
         self.lines();
         self.need("solidscript", "expected solidscript header")?;
         self.need("1", "expected version 1")?;
@@ -384,7 +433,7 @@ impl<'a> Parser<'a> {
             }
             self.lines();
             if self.peek().is_empty() {
-                return Ok(SourceFile { definitions, expressions: self.expressions });
+                return Ok(SourceFile { definitions, expressions: std::mem::take(&mut self.expressions) });
             }
         }
     }
@@ -393,10 +442,31 @@ impl<'a> Parser<'a> {
 /// Parse definitions and preserve explicitly reserved blocks. A caller requiring
 /// a fully understood design must check SourceFile::has_stubs before proceeding.
 pub fn parse_file(source: &str) -> Result<SourceFile, Error> {
-    if source.len() > MAX_BYTES {
-        return Err(at(source, 0, "source exceeds 1 MiB"));
+    Parser::new(source)?.file()
+}
+
+/// Remove only well-formed, formerly valid statement annotations. Return a
+/// new source snapshot and leave strings, comments and opaque bodies alone.
+/// The legacy prototype never persisted a mapping from these IDs to native IDs.
+pub fn upgrade_legacy_ids(source: &str) -> Result<String, Error> {
+    let ranges = {
+        let mut parser = Parser::new(source)?;
+        parser.legacy.enabled = true;
+        parser.file()?;
+        parser.legacy.remove
+    };
+    if ranges.is_empty() {
+        return Ok(source.to_owned());
     }
-    Parser { source, tokens: lex(source)?, pos: 0, end: 0, expressions: Vec::new(), ids: HashSet::new() }.file()
+    let mut result = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for range in ranges {
+        result.push_str(source.get(cursor..range.start).ok_or_else(|| at(source, cursor, "invalid annotation span"))?);
+        cursor = range.end;
+    }
+    result.push_str(source.get(cursor..).ok_or_else(|| at(source, cursor, "invalid annotation span"))?);
+    parse_file(&result)?;
+    Ok(result)
 }
 
 /// Parse exactly one part. Use parse_file for a whole design.
@@ -426,25 +496,112 @@ mod tests {
              param span = -120.5 mm  ; // length\r\n\
              let half = span / 2\r\n\
              stock = box(span, 36mm, 8mm)\r\n\
-             @id(20) ports = {call}   // holes\r\n\
+             ports = {call}   // holes\r\n\
              require land: edge_margin(ports, stock) >= 7mm\r\n\
              require span != 0mm\r\n}}"
         );
         let doc = parse(&src)?;
         assert_eq!(doc.name, "Rail");
-        let actual: Vec<_> = doc.items.iter().map(|item| (item.kind, item.name.as_str(), item.id, &src[item.rhs.clone()])).collect();
+        let actual: Vec<_> =
+            doc.items.iter().map(|item| (item.kind, item.name.as_str(), item.name_span.clone().map(|s| &src[s]), &src[item.rhs.clone()])).collect();
         assert_eq!(
             actual,
             [
-                (Kind::Param, "span", None, "-120.5 mm"),
-                (Kind::Let, "half", None, "span / 2"),
-                (Kind::Feature, "stock", None, "box(span, 36mm, 8mm)"),
-                (Kind::Feature, "ports", Some(20), call),
-                (Kind::Require, "land", None, "edge_margin(ports, stock) >= 7mm"),
+                (Kind::Param, "span", Some("span"), "-120.5 mm"),
+                (Kind::Let, "half", Some("half"), "span / 2"),
+                (Kind::Feature, "stock", Some("stock"), "box(span, 36mm, 8mm)"),
+                (Kind::Feature, "ports", Some("ports"), call),
+                (Kind::Require, "land", Some("land"), "edge_margin(ports, stock) >= 7mm"),
                 (Kind::Require, "", None, "span != 0mm"),
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn names_are_scoped_and_preserve_exact_spans() -> Result<(), Error> {
+        let source = r#"// Ø
+solidscript 1
+part Rail {
+    param width = 20mm
+    sketch left on XY { rim = circle(width) }
+    sketch right on XY { rim = circle(width) }
+    config Alternate { width = 11mm }
+}
+assembly Set {
+    rail = Rail(width // same spelling as the input
+                  : 40mm)
+    ground rail
+}
+drawing Print of Set {
+    sheet First = A4 { view front at [0mm,0mm] }
+    sheet Second = A4 { view front at [0mm,0mm] }
+}
+study Test of Rail { this is opaque }
+"#;
+        fn check_spans(src: &str, items: &[Item]) {
+            for item in items {
+                let name = item.name_span.clone().map(|range| &src[range]);
+                assert_eq!(name, (!item.name.is_empty()).then_some(item.name.as_str()));
+                check_spans(src, &item.children);
+            }
+        }
+        let parsed = parse_file(source)?;
+        for def in &parsed.definitions {
+            assert_eq!(&source[def.name_span.clone()], def.name);
+            check_spans(source, &def.items);
+        }
+        let root = parsed.definitions[1].items[0].values[0];
+        let ExprKind::Call { args, .. } = &parsed.expressions[root].kind else { panic!("expected a call") };
+        assert_eq!(&source[args[0].label_span.clone().unwrap()], "width");
+        for conflict in [
+            source.replace("sketch right", "sketch left"),
+            source.replace("width = 11mm", "width = 11mm; width = 12mm"),
+            source.replace("sheet Second", "sheet First"),
+            source.replace("ground rail", "joint rail = rigid(a, b)"),
+            source.replace("study Test", "study Rail"),
+        ] {
+            assert!(parse_file(&conflict).unwrap_err().message.contains("duplicate"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_old_sources_preserves_every_other_byte() -> Result<(), Error> {
+        let src = "// @id(3) 日本語\r\nsolidscript 1\r\npart Body {\r\n\t@id(10) stock = box() // @id(3)\r\n\
+                   @ id ( 11 )\tsketch p on XY { @id(12)a = point() }\r\n\
+                   material \"@id(4)\"\r\n}\r\npart Also { @id(10) stock = box() }\r\n\
+                   study Stress of Body { @id(10) raw = 100N }";
+        let diagnostic = parse_file(src).unwrap_err();
+        assert_eq!((diagnostic.line, diagnostic.column), (4, 2));
+        assert!(diagnostic.message.contains("upgrade"));
+        let upgraded = upgrade_legacy_ids(src)?;
+        assert_eq!(upgraded, src.replace("@id(10) stock", "stock").replace("@ id ( 11 )\t", "").replace("@id(12)a", "a"));
+        assert_eq!(upgrade_legacy_ids(&upgraded)?, upgraded);
+        assert!(parse_file(&upgraded)?.has_stubs());
+        let multiline = part("@id(// keep me\r\n1) a = box()");
+        assert_eq!(upgrade_legacy_ids(&multiline)?, part("// keep me\r\n a = box()"));
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_refuses_invalid_ids_placements_and_name_collisions() {
+        for bad in [
+            "@id(0) a = box()",
+            "@id(18446744073709551616) a = box()",
+            "@id(-1) a = box()",
+            "@id(1) a = box(); @id(01) b = box()",
+            "@id(3) sketch p on XY { @id(3) q = line() }",
+            "@id(1) a = box(); @id(2) a = box()",
+            "@id(1) let dim = 5mm",
+            "@id(1) check true",
+            "@id(1) @id(2) a = box()",
+            "a = @id(1) box()",
+            "@other(1) a = box()",
+            "@id(1)",
+        ] {
+            assert!(upgrade_legacy_ids(&part(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -549,10 +706,10 @@ mod tests {
             sketch plan on XY {
                 axis = line([0mm,0mm], [0mm,12mm], construction: true)
                 keep length(axis) == 12mm
-                @id(1) ring = circle(radius: 20mm)
+                ring = circle(radius: 20mm)
             }
             blank = solid.extrude(plan.ring, distance: 8mm)
-            @id(2) pattern bolts = circular(count: 4, radius: 14mm) {
+            pattern bolts = circular(count: 4, radius: 14mm) {
                 hole(blank.top, d: 3mm)
                 rim = chamfer(blank.top, distance: 0.25mm)
             }
@@ -566,7 +723,7 @@ mod tests {
         );
         let doc = parse(&src)?;
         assert_eq!(doc.items[1].children[1].kind, Kind::Keep);
-        assert_eq!(doc.items[3].id, Some(2));
+        assert_eq!(&src[doc.items[3].name_span.clone().unwrap()], "bolts");
         assert_eq!(doc.items[3].children.len(), 2);
         assert_eq!(doc.items[6].children[0].kind, Kind::Suppress);
         assert_eq!(doc.items[6].children[1].kind, Kind::Override);

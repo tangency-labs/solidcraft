@@ -1,0 +1,15 @@
+solidscript 1
+
+assembly Station {
+    use bed = part("plate.solid", definition: Plate, gauge: 8mm)
+    ground bed
+}
+
+drawing Shop of Station {
+    standard ISO
+    sheet A3
+    view front at [105mm, 150mm]
+    section A through Station.bed.stock.top
+    dimension Station.bed.gauge
+    note "Check the stock before assembly." at [20mm, 30mm]
+}
