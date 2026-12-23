@@ -53,6 +53,83 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// solidcraft#34784: a box of 60 x 40 x 20 with a pocket of 30 x 20 x 10 and curvature rounds of
+/// size 2 on the three edges at one bottom corner of the pocket, set back 3 and filled, whose fill
+/// cannot be extended by 2. An outer wall is moved or drafted: no face at the corner moves, so the fill
+/// stays as it is and the move adds or takes off its slab, or its wedge, exactly. Every such move was refused, since the
+/// corner's faces were extended all the same.
+#[test]
+fn a_wall_moves_away_from_a_curvature_corner_that_cannot_be_extended() {
+    all_fixes();
+    let rounded = || {
+        let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+        let pocket = make_box([15.0, 10.0, 10.0], [30.0, 20.0, 15.0]).unwrap();
+        let b = crate::boolean::boolean(b, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = [[30.0, 30.0, 10.0], [45.0, 20.0, 10.0], [45.0, 30.0, 15.0]];
+        let edges = edges.map(|p| edge_at(&b, p));
+        let corner = Point3::new(45.0, 30.0, 10.0);
+        let vertex = {
+            let b = b.lock();
+            let at = |&v: &_| {
+                let p = b.vertex(v).unwrap().point;
+                [p.x - corner.x, p.y - corner.y, p.z - corner.z]
+                    .iter()
+                    .all(|d| d.abs() < 1e-9)
+            };
+            b.vertex_list().iter().position(at).unwrap()
+        };
+        let setback = crate::SetBack {
+            vertex,
+            distance: 3.0,
+        };
+        let sizes = [2.0; 3];
+        blend(
+            &b,
+            Blend::Curvature,
+            &edges,
+            &sizes,
+            &[setback],
+            Corners::Filled,
+        )
+        .unwrap();
+        b
+    };
+    let wall = |b: &Body, o: &Order| face(b, o, |e| e.max().x < 1e-9);
+    let whole = volume(&rounded());
+    let holds = |b: &Body, want: f64, what: &str| {
+        assert!(
+            (volume(b) - want).abs() < 1e-5,
+            "{what}: {} not {want}",
+            volume(b)
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+    };
+    for by in [2.0, 0.1, -2.0, 10.0] {
+        let b = rounded();
+        let o = order(&b);
+        offset_faces(&b, &o, &[wall(&b, &o)], by).unwrap_or_else(|e| panic!("{by}: {e}"));
+        holds(&b, whole + by * 800.0, "offset");
+    }
+    let b = rounded();
+    let o = order(&b);
+    let up = [0.0, 0.0, 1.0];
+    super::draft(
+        &b,
+        &o,
+        &[wall(&b, &o)],
+        [0.0; 3],
+        up,
+        up,
+        0.099_668_652_491_162_04,
+    )
+    .unwrap();
+    // the wall leans in 1 in 10 from the bottom up: a wedge 2 wide at the top
+    holds(&b, whole - 0.5 * 20.0 * 2.0 * 40.0, "draft");
+}
+
 /// #36844: a ring (radius 10 to 20, 5 high, its walls one full turn each) with a bore of radius 1 through
 /// one side of it at mid height, shelled 1 with its bottom or its outer wall open. The bore's
 /// wall grows to radius 2 and runs out through the cavity's roof (and floor) by half: the outline
