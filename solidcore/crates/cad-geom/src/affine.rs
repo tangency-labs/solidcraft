@@ -533,6 +533,46 @@ mod tests {
     }
 
     #[test]
+    fn rigid_matches_use_the_long_baseline_in_every_pick_order() {
+        use crate::rigid_match::{Reference::Point, fit};
+        let turn = rotation([0.; 3], [0., 0., 1.], 0.2).unwrap();
+        let m = then(&turn, &translation_of([30.; 3])).unwrap();
+        let points = [[0.; 3], [5e-7, 0., 0.], [0., 200., 0.]];
+        let [a, b, c] = points.map(|p| (Point(p), Point(apply_point(&m, p))));
+        for order in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            let pose = fit(&order, 1e-7).expect("all orders of the same three points fit");
+            assert_eq!(pose.turns, 0);
+            for p in points {
+                assert!(
+                    vector::length(vector::sub(
+                        apply_point(&pose.matrix, p),
+                        apply_point(&m, p)
+                    )) <= 1e-7
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rigid_matches_distinguish_tilted_planes_from_parallel_planes() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (o, z, n) = ([0.; 3], [0., 0., 1.], [1e-10, 0., 1.]);
+        let base = (Plane(o, z), Plane(o, z));
+        let shift = |v| (Plane(o, v), Plane([0., 0., 1e-6], v));
+        let pose = fit(&[base, shift(n)], 1e-7).expect("sliding along X satisfies both planes");
+        assert_eq!(pose.slides, 1);
+        assert!((apply_point(&pose.matrix, o)[0] - 10000.).abs() < 1e-7);
+        assert!(fit(&[base, shift(z)], 1e-7).is_none());
+    }
+
+    #[test]
     fn rigid_matches_infer_roll_from_distinct_points_and_parallel_lines() {
         use crate::rigid_match::{Reference::*, fit};
         let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);

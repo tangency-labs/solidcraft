@@ -71,6 +71,39 @@ fn moving(app: &SolveApp, d: &Dialog, from: &Sel) -> Result<Moving, String> {
     Ok(Moving { bodies, paths: Vec::new() })
 }
 
+impl Moving {
+    // Match ownership at the placement where the feature is actually shown.
+    // Two copies share a construction feature id, but only one may be moving.
+    fn contains(&self, app: &SolveApp, sel: &Sel) -> Option<bool> {
+        let session = &app.session;
+        let carries = |at: &[u64]| self.paths.iter().any(|path| at.starts_with(path));
+        let feature = match sel {
+            Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+                if feature.is_none()
+                    && !self.paths.is_empty()
+                    && let Some(datum) = solidcraft_engine::origins::datum(name)
+                {
+                    return Some(carries(&datum.path));
+                }
+                let state = session.model.state();
+                let c = state.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?;
+                if self.paths.is_empty() {
+                    // A body Move carries constructions built solely on moved bodies.
+                    return (!c.bodies.is_empty() && c.bodies.iter().all(|body| self.bodies.contains(body))).then_some(true);
+                }
+                c.feature
+            }
+            Sel::PlacedSketchPoint { path, .. } if !self.paths.is_empty() => return Some(carries(path)),
+            Sel::SketchCurve { .. } if !self.paths.is_empty() => dialogs::picks_sketch(app, std::slice::from_ref(sel), None)?,
+            Sel::ExternalSketchPoint { sketch, .. } if !self.paths.is_empty() => *sketch,
+            Sel::SketchPoint { id } if !self.paths.is_empty() => id.split_once(':')?.0.parse().ok()?,
+            _ => return body(sel).map(|name| self.bodies.iter().any(|b| b == name)),
+        };
+        let component = session.doc.feature(feature)?.component;
+        Some(carries(&session.feature_path(component)))
+    }
+}
+
 // Entity indices and saved points address the unchanged model. The viewport
 // takes a snap on the moved preview back to that model at pick time.
 fn reference(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Reference> {
@@ -138,15 +171,7 @@ impl Draft {
             Some(m) => m.clone(),
             None => moving(app, d, a)?,
         };
-        let on_moving = |s: &Sel| match s {
-            Sel::Plane { name, feature: None } | Sel::Axis { name, feature: None } | Sel::ConstructionPoint { name, feature: None }
-                if !objects.paths.is_empty() =>
-            {
-                solidcraft_engine::origins::datum(name).map(|datum| objects.paths.iter().any(|path| datum.path.starts_with(path)))
-            }
-            _ => body(s).map(|name| objects.bodies.iter().any(|b| b == name)),
-        };
-        if on_moving(a) == Some(false) || on_moving(b) == Some(true) {
+        if objects.contains(app, a) == Some(false) || objects.contains(app, b) == Some(true) {
             return Err(tr!("align.wrong_side").to_owned());
         }
         let Some((from, mut to)) = reference(app, d, a).zip(reference(app, d, b)) else {

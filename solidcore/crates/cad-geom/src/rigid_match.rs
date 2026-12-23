@@ -105,15 +105,16 @@ impl Turn {
             return Some(());
         };
         if self.fixed.is_none() && length(cross(x, a)) > ANGLE && length(cross(u, b)) > ANGLE {
-            let [_, y, z] = unit_ortho_vectors(x, Some(a)).ok()?;
-            let [_, v, w] = unit_ortho_vectors(u, Some(b)).ok()?;
+            let [x, y, z] = unit_ortho_vectors(x, Some(a)).ok()?;
+            let [u, v, w] = unit_ortho_vectors(u, Some(b)).ok()?;
             let image = |e| {
-                add(
+                let direction = add(
                     add(scaled(u, dot(e, x)), scaled(v, dot(e, y))),
                     scaled(w, dot(e, z)),
-                )
+                );
+                length_and_unit(direction).map(|(_, unit)| unit)
             };
-            self.fixed = Some(affine::about([0.; 3], image(X), image(Y), image(Z)));
+            self.fixed = Some(affine::about([0.; 3], image(X)?, image(Y)?, image(Z)?));
         }
         Some(())
     }
@@ -162,17 +163,35 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
         if let Some(d) = a.direction() {
             turn.add(d, b.direction()?)?;
         }
-        if turn.fixed.is_none() {
-            for &(s, t) in &pairs {
-                if let (Some(d), Some(e)) = (s.separation(a), t.separation(b))
-                    && length(d) > tolerance
-                    && length(e) > tolerance
-                {
-                    turn.add(length_and_unit(d)?.1, length_and_unit(e)?.1)?;
+        pairs.push((a, b));
+    }
+
+    // A short baseline magnifies subtraction error into a turn that can miss
+    // distant points. Use the longest baseline, then the greatest perpendicular
+    // separation for roll. A picked direction takes precedence over either.
+    for _ in 0..2 {
+        if turn.fixed.is_some() {
+            break;
+        }
+        let mut best = None;
+        let mut longest = tolerance;
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            for &(s, t) in pairs.iter().take(i) {
+                let (Some(d), Some(e)) = (s.separation(a), t.separation(b)) else {
+                    continue;
+                };
+                let lever = match turn.first {
+                    Some((x, u)) => length(cross(x, d)).min(length(cross(u, e))),
+                    None => length(d).min(length(e)),
+                };
+                if lever > longest {
+                    longest = lever;
+                    best = Some((d, e));
                 }
             }
         }
-        pairs.push((a, b));
+        let Some((d, e)) = best else { break };
+        turn.add(length_and_unit(d)?.1, length_and_unit(e)?.1)?;
     }
 
     let (rotation, turns) = turn.matrix()?;
@@ -191,7 +210,8 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
                 }
             }
             if basis.len() < 3
-                && length(free) > ANGLE
+                // A tiny independent normal component can fix a long slide.
+                && length(free) > affine::FRAME_LEAN
                 && let Some((_, unit)) = length_and_unit(free)
             {
                 shift = add(shift, scaled(unit, dot(n, sub(need, shift)) / dot(n, unit)));

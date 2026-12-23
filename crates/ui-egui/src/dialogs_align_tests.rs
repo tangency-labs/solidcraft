@@ -93,6 +93,34 @@ fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
 }
 
 #[test]
+fn cumulative_snap_requires_a_stationary_construction_target() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6,"body_name":"Body"})).unwrap();
+    let mark = h.app.run("construct.point.vertex", json!({"point":{"point":[9,0,0]},"name":"Mark"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    let pair = |h: &mut Harness, x: f64, feature| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let body = st.bodies.iter().find(|b| (b.mesh().bounds().min.x - x).abs() < 1e-7).unwrap().name.clone();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[1].items = vec![Sel::Vertex { body, point: Vec3::new(x, 0., 0.) }];
+        d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Mark".into(), feature }];
+        apply_commands(&h.app, h.app.dialog.as_ref().unwrap())
+    };
+    for feature in [Some(mark), None] {
+        assert!(pair(&mut h, 0., feature).unwrap_err().contains("fixed target"));
+        // The same marker on the first instance stays put when moving the copy.
+        let commands = pair(&mut h, 40., feature).unwrap();
+        assert_eq!(commands[0].1["path"], json!([copy]));
+        assert_eq!(commands[0].1["matrix"][3], json!(-31.0));
+    }
+}
+
+#[test]
 fn cumulative_snap_moves_only_the_picked_occurrences_in_one_undo_step() {
     let mut h = Harness::new();
     let comp = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();
