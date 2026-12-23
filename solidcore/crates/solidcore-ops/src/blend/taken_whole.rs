@@ -24,7 +24,9 @@
 //! material beside its own edge, and two blends meeting at a vertex whose third edge stays sharp
 //! meet where each one's surface crosses the other's, which is what the intersection keeps. So
 //! every picked edge is convex and each of its ends a vertex of three edges, two of them picked
-//! (the face's), and the blends have one size.
+//! (the face's), and the blends have one size. The third edge is convex too: at an inside corner
+//! of the face (a plus's) a blend alone ends at the corner, where the blends together go on to
+//! meet, and the intersection would keep the wedge between.
 //!
 //! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
 //! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
@@ -35,7 +37,10 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
-use super::{blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, InTurn, SplitEnds};
+use super::{
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, EdgeOverflow, InTurn,
+    SplitEnds,
+};
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
@@ -53,7 +58,7 @@ impl AttributeHandlers for TakenWholeMade {}
 /// which the kernel refused as taking polygon faces whole exactly at their limit, built as the
 /// module says. `body` takes the result; the faces the blends made, by index in its face list.
 /// `None`, `body` untouched, where the blends are not such (two sizes, fewer than two edges, an
-/// edge concave or curved, an end not a mitre of two picked edges), a blend alone is refused
+/// edge concave or curved, an end not a mitre of two picked edges at a convex corner), a blend alone is refused
 /// or an intersection gives nothing.
 ///
 /// # Errors
@@ -114,6 +119,11 @@ pub(super) fn at_limit_apart(
                 if at.len() != 3 || picks != 2 {
                     return Ok(Ok(None));
                 }
+                for third in at.into_iter().filter(|x| !picked.contains(x)) {
+                    if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, third)? {
+                        return Ok(Ok(None));
+                    }
+                }
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
@@ -125,6 +135,9 @@ pub(super) fn at_limit_apart(
     // the caller's judge is asked of the body it keeps ([`done`] below)
     let inner = BlendOptions {
         judge: None,
+        // rounds asked together roll past a face lower than their radius; one asked alone keeps
+        // that face's far edge, another shape
+        edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
     let mut out: Option<Body> = None;
