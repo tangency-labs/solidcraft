@@ -20982,7 +20982,7 @@ fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
 /// had, and its volume.
 fn revolved_top_moved(top: crate::sweep::Curve, degrees: f64, d: f64) -> f64 {
     all_fixes();
-    let b = revolved_under(top, degrees.to_radians());
+    let b = revolved_under(top, degrees / 180.0 * PI);
     let o = order(&b);
     let picked = face(&b, &o, |x| x.min.z > 15.0);
     if let Err(e) = offset_faces(&b, &o, &[picked], d) {
@@ -21019,7 +21019,7 @@ fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
     for d in [1.0, -1.0, 0.01] {
         let full = revolved_top_moved(spline(), 360.0, d) / 2.0 / PI;
         for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0] {
-            let angle = degrees.to_radians();
+            let angle = degrees / 180.0 * PI;
             let (got, want) = (revolved_top_moved(spline(), degrees, d), full * angle);
             assert!(
                 (got - want).abs() < 0.02 * angle,
