@@ -2262,6 +2262,7 @@ mod barrel_join;
 mod bent_rod_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod box_near_rounded_bore_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
