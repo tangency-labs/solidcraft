@@ -284,6 +284,8 @@ pub(super) fn entity_name(f: &Iges, seq: usize) -> Option<&str> {
             let points = k1.checked_add(1)?.checked_mul(k2.checked_add(1)?)?.checked_mul(4)?;
             knots.checked_add(points)?.checked_add(14)?
         }
+        // A ruled surface: its two curves, DIRFLG and DEVFLG.
+        118 => 5,
         // A bounded surface: its type, surface and N boundaries.
         143 => count(3)?.checked_add(4)?,
         // A trimmed surface: its surface, N1, N2 inner boundaries and its outer one.

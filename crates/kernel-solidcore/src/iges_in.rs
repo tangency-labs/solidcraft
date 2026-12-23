@@ -1175,16 +1175,20 @@ impl<'a> Tr<'a> {
 
     /// The point of a B-spline (128) or ruled (118) surface at parameters (u, v) of the file,
     /// placed as `surface` places it. A ruled surface's (u, v) run from 0 to 1: u along its two
-    /// curves, v across from the first to the second.
+    /// curves, v across from the first to the second, and its point is `(1 - v) C1(u) + v C2(u)`
+    /// (IGES §4.17). The net's edges v = v0 and v = v1 are the two curves themselves, but between
+    /// rational curves of unequal weights its v is not the file's v, so the point is taken on the
+    /// two edges and joined as the file joins them.
     fn surface_point(&self, seq: i64, xf: &Xf, u: f64, v: f64) -> R<V3> {
         let net = self.net(seq, xf)?;
-        let (u, v) = if self.de(seq)?.typ == 118 {
+        let none = || "surface cannot be evaluated".to_string();
+        if self.de(seq)?.typ == 118 {
             let ((u0, u1), (v0, v1)) = (net.u_range(), net.v_range());
-            (u0 + (u1 - u0) * u, v0 + (v1 - v0) * v)
-        } else {
-            (u, v)
-        };
-        net.point(u, v).ok_or_else(|| "surface cannot be evaluated".into())
+            let u = u0 + (u1 - u0) * u;
+            let (a, b) = (net.point(u, v0).ok_or_else(none)?, net.point(u, v1).ok_or_else(none)?);
+            return Ok(add(mul(a, 1.0 - v), mul(b, v)));
+        }
+        net.point(u, v).ok_or_else(none)
     }
 
     /// The control net of a B-spline (128) or ruled (118) surface entity, placed by `xf` and
@@ -1263,7 +1267,7 @@ impl<'a> Tr<'a> {
             126 => {
                 let nb = self.nurbs_curve(c, &cx)?;
                 Ok(if nb.pts.iter().all(|h| (h[3] - 1.0).abs() <= 1e-12) {
-                    Curve::Spline { knots: nb.knots, points: nb.pts.iter().map(|h| [h[0], h[1], h[2]]).collect() }
+                    Curve::Spline { knots: nb.knots, points: nb.pts.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect() }
                 } else {
                     Curve::RationalSpline { knots: nb.knots, homogeneous: nb.pts }
                 })
