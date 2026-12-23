@@ -1069,7 +1069,7 @@ fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
 /// `browser.isolate`: Isolate on the selection, for its key (#3504): placements when components
 /// are selected, else the bodies the selection names.
 fn isolate_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    if bool_(p, "clear").unwrap_or(false) {
+    if flag(p, "clear", "browser.isolate")? {
         return unisolate_all(s, &json!({}));
     }
     // Select All's whole-body scope counts as its bodies.
@@ -1365,6 +1365,16 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// The yes or no parameter `key`, off when it is left out. Anything else is refused, so a flag
+/// written as `"true"` or `1` is not read as off and left out of what the call does.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1376,7 +1386,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if contents && p.get("tree_folders").is_none() {
         return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder"));
     }
-    if bool_(p, "unisolate").unwrap_or(false) {
+    let isolate = flag(p, "isolate", cmd)?;
+    if flag(p, "unisolate", cmd)? {
         return unisolate(s, p, visible);
     }
     // `changed` counts the settings the call really changes, not the targets it names.
@@ -1444,7 +1455,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
-        if bool_(p, "isolate").unwrap_or(false) {
+        if isolate {
             if !visible {
                 return Err(bad(cmd, "isolate requires visible:true"));
             }
@@ -1523,7 +1534,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
         );
     }
-    if bool_(p, "isolate").unwrap_or(false) {
+    if isolate {
         return isolate_bodies(s, p, visible);
     }
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
@@ -3489,7 +3500,7 @@ enum Aside {
 }
 
 /// The history marker at `marker`, and the model built to it.
-fn set_marker(s: &mut Session, marker: Option<usize>) {
+pub(super) fn set_marker(s: &mut Session, marker: Option<usize>) {
     if s.doc.marker != marker {
         let before = s.doc.clone();
         s.doc_mut().marker = marker;
@@ -5375,6 +5386,41 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": false}));
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
         assert_eq!(s.visibility.hidden_bodies, ["C"], "and nothing is shown");
+    }
+
+    /// An `isolate`, `unisolate` or `clear` that is not true or false is refused with its name. It
+    /// used to be read as off, so `isolate: "true"` showed the body without hiding the rest, and
+    /// `clear: 1` on `browser.isolate` isolated the selection instead of ending the Isolate.
+    #[test]
+    fn an_isolate_flag_that_is_not_true_or_false_is_refused_not_read_as_off() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        s.selection = vec![crate::Sel::Face { body: "B".into(), index: 0, point: Default::default() }];
+        for clear in [json!("true"), json!(1), json!([true])] {
+            let error = s.execute("browser.isolate", &json!({"clear": clear})).unwrap_err().to_string();
+            assert!(error.contains("`clear` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        for isolate in [json!("true"), json!(1), json!({})] {
+            let error = s.execute("browser.visibility", &json!({"items": ["B"], "visible": true, "isolate": isolate})).unwrap_err().to_string();
+            assert!(error.contains("`isolate` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": true, "isolate": true}));
+        assert_eq!(s.visibility.hidden_bodies, ["A"]);
+        for unisolate in [json!("true"), json!(1)] {
+            let error = s.execute("browser.visibility", &json!({"visible": true, "unisolate": unisolate})).unwrap_err().to_string();
+            assert!(error.contains("`unisolate` must be true or false"), "{error}");
+            assert_eq!(s.visibility.hidden_bodies, ["A"], "the Isolate is still in effect");
+        }
+        // A flag left out, null or false is a plain show, as before.
+        for isolate in [json!(null), json!(false)] {
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true, "isolate": isolate}));
+            assert!(s.visibility.hidden_bodies.is_empty(), "shown, nothing else hidden");
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        }
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     /// #8120: a body hidden before the Isolate and renamed during it stays hidden after Unisolate,

@@ -1353,6 +1353,35 @@ fn a_reduced_top_round_saved_by_0_67_1_keeps_its_size() {
     stays_as_saved_until_its_size_changes("cut-corner-top-round-reduce-0.67.1.sc", "Top round", 0.853, saved_volume, now);
 }
 
+/// `mitred-end-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a bar lofted under a top that
+/// bends inside one smooth face, its end mitred 20 degrees, and a 1 mm round along the end's top
+/// edge. The ball's contact on the top turns where the top starts to bend, and 0.69.0 refused the
+/// round for that kink ("SMLib's result is not a closed solid"). Opened now, the round is split
+/// there and builds: the rebuild says the body came out differently, keeps it as saved, and Undo
+/// shows the rounded one with the round's two faces, 5.637 mm3 smaller (as
+/// `a_round_is_split_where_a_mitred_end_turns_its_rail` in solidcore measures it).
+#[test]
+fn a_round_kinked_by_a_mitred_end_saved_by_0_69_0_now_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mitred-end-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("6 faces saved, 8 rebuilt"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.model.results.iter().find(|r| r.name == "End round").expect("the round");
+    // (a warning is left: the parameter that mitred the end moved the edge picked, so it was found
+    // by its geometry)
+    assert!(round.error.is_none(), "{:?}", round.error);
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    let taken = saved - volume(&mut opened);
+    assert!((taken - 5.636797).abs() < 1e-3, "{taken}");
+}
+
 /// The design of `cut-corner-consume-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.2, its top front, chamfer and right edges and the chamfer's two uprights
 /// then rounded 1 with fit reduce.
@@ -1484,7 +1513,7 @@ fn the_patterned_copies_of_a_reduced_round_saved_by_0_69_0_keep_its_size() {
 /// `reduced-prism-*-0.69.0.sc`, saved by SolidCraft 0.69.0: a prism of n sides, its corners on a
 /// circle of radius R, 31 high, its uprights rounded with fit reduce (a hexagon on 10 asked 9 and
 /// got 8.66, a pentagon on 7.7 asked 6.3 and got 6.229), then its top moved out 1. This version
-/// builds what was asked, and the pentagon's last step fails on that. Opened, the design is live
+/// builds what was asked. Opened, the design is live
 /// (no saved body stands in for it) and has the saved size; a taller prism has other edges and
 /// faces, so its round is worked out again, and says so; undone, it has the saved size again. The
 /// section is n R^2 sin(2 pi / n) / 2 - r^2 (n tan(pi / n) - pi).
@@ -1632,17 +1661,36 @@ fn a_reduced_round_saved_by_0_69_0_grows_with_its_part() {
 }
 
 /// `reduced-round-narrow-end-0.69.0.sc` and the same with a 1 mm shell, saved by SolidCraft 0.69.0:
-/// two edges asked for 8 beside a narrow slanted end and rounded 5.018. The volumes are 0.69.0's.
+/// a 20 thick tab, 60 x 20, then two 45 degree bevels 3 long down to a 2 x 14 end, 25580 mm³. Its
+/// two long bottom edges asked for 8 and were rounded r = 5.018. A round takes
+/// `A(t) = r q - (q sqrt(r² - q²) + r² asin(q / r)) / 2`, `q = r - t`, of the section at a depth `t`
+/// into the bevel. 0.69.0 let the bevel's plane run on into the narrow end, `t` from 0 to r, 0.28
+/// too much in all; the round stops where the bevel does (#33634), `t` from 0 to 3:
+/// 25580 - 2 (60 A(0) + ∫ A) = 24919.717129. So the size is kept, the body opens as saved and
+/// says that it came out differently, and Undo takes the right one.
+///
+/// The 1 mm wall is exactly half the 2 mm end, which the shell refuses on any such step, so Undo
+/// shows its error; at 0.9 it builds, the same closed form with the cavity's round of r - 0.9.
 #[test]
-fn a_reduced_round_at_a_narrow_end_saved_by_0_69_0_keeps_its_size_and_its_shell() {
-    for (file, want) in [("reduced-round-narrow-end", 24919.4371), ("reduced-round-narrow-end-shell", 4117.9317)] {
+fn a_reduced_round_at_a_narrow_end_saved_by_0_69_0_keeps_its_size_and_ends_at_the_bevel() {
+    let round = 24_919.717_128_6;
+    for (file, saved, shelled) in
+        [("reduced-round-narrow-end", 24_919.437_062_87, None), ("reduced-round-narrow-end-shell", 4_117.931_706_4, Some(3_725.0640575))]
+    {
         let (mut s, said) = opened_as_saved(&format!("{file}-0.69.0.sc"));
-        assert!(!said.contains("differently"), "{file}: {said}");
-        let mut again = read_again(&s);
-        for s in [&mut s, &mut again] {
-            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
-            assert!((volume(s) - want).abs() < 1e-3, "{file}: {}", volume(s));
-        }
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "{file} is kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(radii(&s, "Fillet1"), Some(vec![5.018, 5.018]), "{file}");
+        let want = if let Some(want) = shelled {
+            run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.9"}}));
+            want
+        } else {
+            round
+        };
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        assert!((volume(&mut s) - want).abs() < 1e-6, "{file} rebuilt: {} vs {want}", volume(&mut s));
     }
 }
 

@@ -247,7 +247,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         set_shown(s, &[twin.id], true);
         s.section_hatch = hatch;
         s.refresh_display();
-        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": arr(twin.normal), "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
             made["slice"] = json!(t);
         }
@@ -364,7 +364,7 @@ fn reply(s: &Session, made: Value) -> Value {
     let planes: Vec<Value> = all
         .iter()
         .map(|(c, hidden)| {
-            let mut v = json!({"id": c.id, "origin": c.origin, "normal": c.normal, "hidden": hidden});
+            let mut v = json!({"id": c.id, "origin": c.origin, "normal": arr(c.normal), "hidden": hidden});
             if let Some(t) = s.section_slices.get(&c.id) {
                 v["slice"] = json!(t);
             }
@@ -374,6 +374,11 @@ fn reply(s: &Session, made: Value) -> Value {
     let made = if s.section.is_empty() && s.section_hidden.is_empty() { Value::Null } else { made };
     json!({"section": made, "planes": planes, "folder": s.section_folder})
 }
+
+/// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
+/// in size, as every other place and direction (`params::vec3`).
+const PLANE_ORIGIN: &str = "the plane's `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)";
+const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] of numbers (each below 1e9 in size)";
 
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
@@ -406,13 +411,11 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
         Some(o @ Value::Object(_)) => {
             let origin = match o.get("origin") {
                 None => Vec3::ZERO,
-                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, "the plane's `origin` must be [x, y, z]"))?,
+                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, PLANE_ORIGIN))?,
             };
-            let n = o
-                .get("normal")
-                .and_then(crate::params::vec3)
-                .and_then(|n| n.normalized())
-                .ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
+            // A normal that is not three numbers within the limit is not called zero.
+            let given = o.get("normal").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, PLANE_NORMAL))?;
+            let n = given.normalized().ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
             (origin, n, None)
         }
         _ => return Err(bad(cmd, "`plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),
@@ -427,8 +430,10 @@ fn axis_component(v: Vec3, i: usize) -> f64 {
     }
 }
 
+/// A vector as the replies give it, with plain zeros: `+ 0.0` turns a negative zero (one a plane
+/// of an older version kept) into 0.
 fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
+    [v.x + 0.0, v.y + 0.0, v.z + 0.0]
 }
 
 /// Every plane of the section by id, hidden ones included.
