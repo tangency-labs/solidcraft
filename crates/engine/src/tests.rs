@@ -2352,6 +2352,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod tspline_sheets_saved;
 mod window_round_saved;
 mod xz_plane;
 
