@@ -6,7 +6,9 @@
 
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
+use solidcraft_kernel_api::op_values::{
+    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -610,6 +612,14 @@ pub fn blend_between(
 /// Always, in the stub build.
 pub fn as_surface(_body: &Body) -> Result<Body> {
     refused("as surface")
+}
+
+/// The closed shells of a surface body round material again.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_closed_shells(_body: &Body) -> Result<Body> {
+    refused("fill closed shells")
 }
 
 /// Faces of a body, picked by points on them, copied out as a surface body.
@@ -1885,12 +1895,13 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
     refused("boundary patch")
 }
 
-/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
-/// along the loop plane's normal, the sheet's edges kept.
+/// The one-face sheet of a planar loop raised to a smooth dome, `crown` times the loop's size high
+/// along the loop plane's normal, the sheet's edges kept and the plane kept along them to the
+/// highest of `orders`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64, _orders: &[Continuity]) -> Result<Body> {
     refused("crown loop sheet")
 }
 
@@ -2039,6 +2050,28 @@ pub fn loft_sheet_space_with_rails_joined(
     _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails joined")
+}
+
+/// `loft_sheet_space_with_rails_joined` without rails, with connectors given as points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_space_connected(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _faced: bool,
+    _homogeneous_spacing: bool,
+) -> Result<Body> {
+    refused("loft sheet space connected")
+}
+
+/// The point at a fraction of a 3D sketch curve, as a loft connector's point on it is placed.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Option<Vec3>> {
+    refused("space loft curve point")
 }
 
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
