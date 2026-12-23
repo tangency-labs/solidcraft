@@ -2061,7 +2061,8 @@ mod tests {
     /// from -10 to 80 degrees, 10 high, and a wall running 50 in from its edge at -10 degrees. A
     /// chamfer of 35 reaches a chord of 35 along the cylinder, 2 asin(35 / 200) = 20.2 degrees, so
     /// to 10.2 degrees. A hole of radius 3 (1.7 degrees each way) at 0 degrees is in the middle of
-    /// what it takes, though outside the box round the seam and the bevel, and is refused; at 14
+    /// what it takes, though outside the box round the seam and the bevel, and is refused, naming
+    /// the distance that stops short of it; at 14
     /// and at 60 degrees it is clear and stays: the area is that of the chamfer without a hole
     /// less what the hole took off the cylinder.
     #[test]
@@ -2107,7 +2108,9 @@ mod tests {
             one_surface(&s, "Wall", 3, chamfered - lost, &format!("hole at {deg} degrees"));
         }
         let e = model(Some(0.0)).execute("surface.chamfer", &chamfer).expect_err("a hole in the band").to_string();
-        assert!(e.contains("a hole in a surface reaches into the blend's band"), "{e}");
+        // Its near edge is asin(3 / 100) before 0 degrees, a chord of 200 sin((10 - 1.7191) / 2)
+        // = 14.44 from the edge at -10 degrees.
+        assert!(e.contains("the largest distance that fits is 14.4"), "{e}");
     }
 
     /// The bodies beside `kept`, by name.
