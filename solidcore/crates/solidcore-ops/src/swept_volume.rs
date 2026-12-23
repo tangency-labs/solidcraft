@@ -22,10 +22,12 @@ use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refu
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
-    Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
+    Brep as Record, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Region, Shell,
+    Surface,
 };
 
 use crate::body::Body;
+use crate::face_surface::{Exact, FaceSurface};
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
 
@@ -40,8 +42,7 @@ const ACROSS_ITSELF: &str =
     "swept volume: a face this motion may carry across itself is not swept yet";
 
 /// Why a swept volume put together from its parts is refused.
-const NOT_JOINED: &str =
-    "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
+const NOT_JOINED: &str = "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
 
 /// No reach: for asking only what kind of characteristic a surface has.
 const NO_REACH: Reach<'static> = Reach {
@@ -101,6 +102,8 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let motion = motion.checked().map_err(refused)?;
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     let (cut, traced) = cut_at_characteristics(body, &motion)?;
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
@@ -112,6 +115,106 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         (e, None) if unjoined(&e) => Error::Unsupported(NOT_JOINED),
         (e, None) => e,
     })
+}
+
+/// `body` with each face held by its definition (a fillet's round, a screw-swept wall), which has
+/// no surface kind of its own, on the surface it is: the torus a round between coaxial faces is
+/// (the round of a mill's rim), which the kernel certifies the face's NURBS form on
+/// ([`FaceSurface::exact`]), or else that NURBS form. `None` where no face is so held.
+///
+/// # Errors
+/// [`Error::Unsupported`] with the reason where a face cannot be so read; a cancel or a spent
+/// budget as it comes.
+fn rounds_read(body: &Body) -> Result<Option<Body>> {
+    try_rounds_read(body).map_err(|e| match e {
+        Error::Cancelled | Error::OutOfFuel { .. } => e,
+        _ => Error::Unsupported(
+            "swept volume: a rounded face of the tool has no surface the sweep can read; sweep the tool with that edge left sharp, or draw the round in its profile",
+        ),
+    })
+}
+
+/// [`rounds_read`], its errors as they come.
+///
+/// # Errors
+/// Those of [`Body::to_record`], [`FaceSurface::of`] and [`Body::from_record_bare`].
+fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
+    let (mut record, _) = body.to_record()?;
+    let mut read = Vec::new();
+    for (i, face) in record.faces.iter().enumerate() {
+        let (Surface::Blend { .. } | Surface::Sweep { .. }, Some(form)) =
+            (&face.surface, &face.nurbs)
+        else {
+            continue;
+        };
+        let tori = torus_labels(FaceSurface::of(&record, i)?.exact(), form);
+        read.push((i, tori, form.clone()));
+    }
+    if read.is_empty() {
+        return Ok(None);
+    }
+    let mut over = Vec::new();
+    for (i, tori, form) in read {
+        let face = record.faces.get_mut(i).ok_or(Error::Exception)?;
+        (face.surface, face.nurbs) = match tori {
+            Some([with, against]) => {
+                over.push((i, against));
+                (with, Some(form))
+            }
+            None => (form, None),
+        };
+    }
+    let (read, _) = Body::from_record_bare(&record, false, &[])?;
+    // a torus is kept only where it turns the way its form does: the others are turned over
+    let (kept, _) = read.to_record()?;
+    over.retain(|&(i, _)| !kept.faces.get(i).is_some_and(is_torus));
+    if over.is_empty() {
+        return Ok(Some(read));
+    }
+    for (i, against) in over {
+        record.faces.get_mut(i).ok_or(Error::Exception)?.surface = against;
+    }
+    let (turned, _) = Body::from_record_bare(&record, false, &[])?;
+    let tori = |r: &Record| r.faces.iter().filter(|f| is_torus(f)).count();
+    if tori(&turned.to_record()?.0) < tori(&kept) {
+        return Ok(Some(read));
+    }
+    Ok(Some(turned))
+}
+
+/// Whether `face` is on a torus.
+fn is_torus(face: &Face) -> bool {
+    matches!(face.surface, Surface::Torus { .. })
+}
+
+/// The record's torus a round is ([`Exact::Torus`]), turning about its axis and against it, its
+/// longitude from the seam of `form`, its NURBS form ([`kernel::torus_frames_from_seam`]); `None`
+/// for a face that is no torus.
+fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
+    let (
+        &Exact::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+        Surface::RationalSpline { homogeneous, .. },
+    ) = (exact, form)
+    else {
+        return None;
+    };
+    let corner = *homogeneous.first()?.first()?;
+    let frames = kernel::torus_frames_from_seam(centre, axis, corner)?;
+    Some(frames.map(|f| Surface::Torus {
+        frame: Frame {
+            origin: f.origin,
+            x_axis: f.x_axis,
+            y_axis: f.y_axis,
+        },
+        major_radius: major,
+        minor_radius: minor,
+        tube_start: 0.0,
+    }))
 }
 
 /// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
@@ -134,6 +237,8 @@ fn unjoined(e: &Error) -> bool {
 /// Those of [`swept_volume`] but the ones of joining the parts.
 pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let motion = motion.checked().map_err(refused)?;
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     let (cut, _) = cut_at_characteristics(body, &motion)?;
     let sorted = sort(&cut, &motion)?;
     parts_from_cut(&cut, &sorted, &motion)
@@ -148,7 +253,10 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     if envelope_embeds(cut, &sorted, motion)? {
         // the envelope shell bounds the swept volume
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
-        return assemble(&sorted, motion, &kept, false, &sorted.front, false);
+        let swept = assemble(&sorted, motion, &kept, false, &sorted.front, false)?;
+        if reads_back(&swept)? {
+            return Ok(swept);
+        }
     }
     // otherwise the solid united with the prism of each front face
     let bodies = parts_from_cut(cut, &sorted, motion)?;
@@ -157,7 +265,7 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
     for order in [bodies, backwards] {
         match crate::boolean::union_all(order).and_then(|swept| {
-            let whole = bounds_the_sweep(&swept, cut, motion)?;
+            let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
             Ok(whole.then_some(swept))
         }) {
             Ok(Some(swept)) => return Ok(swept),
@@ -196,6 +304,39 @@ fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Bo
         bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
     }
     Ok(bodies)
+}
+
+/// Whether the kernel can read `swept` back from its own record: the record passes its checks,
+/// each pcurve covers its edge ([`crate::record_check::pcurves_cover_edges`]) and the kernel
+/// builds it. A body that fails is held here but not once it is recorded, where a measure or the
+/// next operation would be the first to say so.
+///
+/// # Errors
+/// A cancel and spent fuel.
+fn reads_back(swept: &Body) -> Result<bool> {
+    use crate::record_check::{pcurves_cover_edges, validate_built};
+    let read = swept.to_record().and_then(|(record, _)| {
+        if validate_built(&record).is_err() || !pcurves_cover_edges(&record) {
+            return Ok(false);
+        }
+        Body::from_record(&record, true).map(|_| true)
+    });
+    match read {
+        Err(e) if stops(&e) => Err(e),
+        read => Ok(read.unwrap_or(false)),
+    }
+}
+
+/// `swept`, refused by name where the kernel cannot read it back ([`reads_back`]).
+///
+/// # Errors
+/// [`Error::Unsupported`] ([`NOT_JOINED`]); those of [`reads_back`].
+fn read_back(swept: Body) -> Result<Body> {
+    if reads_back(&swept)? {
+        Ok(swept)
+    } else {
+        Err(Error::Unsupported(NOT_JOINED))
+    }
 }
 
 /// Whether the boundary of `swept` is free of what the swept volume of `solid` under `motion`
@@ -1228,6 +1369,8 @@ pub enum PathPiece {
 /// [`Error::Argument`] for no piece; [`Error::Unsupported`] for an arc of a body that is not such
 /// a solid of revolution; those of [`swept_volume`] and [`crate::boolean::union_all`].
 pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     if path.is_empty() {
         return Err(Error::Argument);
     }
@@ -1270,7 +1413,7 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     // side, then united at once
     let swept =
         crate::session::map_parallel(pieces, |(placed, motion)| swept_volume(&placed, &motion))?;
-    crate::boolean::union_all(swept)
+    crate::boolean::union_all(swept).and_then(read_back)
 }
 
 /// Whether `e` stops the work (a cancel, spent fuel) and must pass up whatever else was tried.
@@ -1378,7 +1521,9 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 ///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
 ///   bodies' transforms and [`crate::boolean::union_all`].
 pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
-    match along_curve_at_once(body, path) {
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
+    match along_curve_at_once(body, path).and_then(read_back) {
         Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
             // it is a slide the kernel takes, and what may build instead is another length
@@ -1460,7 +1605,7 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 ///   a ball or such a prism (its envelope under such a motion is not built yet), a motion that does not move a ball, a
 ///   path that does not fit, a section the kernel refuses, loops not shown to bound what the
 ///   section sweeps, a region the kernel does not extrude (a hole in it close to the
-///   tolerance), and those of [`swept_volume_along_curve`] (a prism the motion does not
+///   tolerance), a result the kernel cannot read back ([`read_back`]), and those of [`swept_volume_along_curve`] (a prism the motion does not
 ///   move sweeps only itself, and is returned as itself);
 /// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
@@ -1632,7 +1777,7 @@ fn swept_prism(
     if on_ends != 2 * loops.len() {
         return Err(Error::Unsupported(NOT_EXTRUDED));
     }
-    Ok(swept)
+    read_back(swept)
 }
 
 fn unsupported_moved() -> Error {
@@ -1975,6 +2120,8 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let Ok(Motion::Screw { angle, .. }) = motion.checked() else {
         return Ok(None);
     };
+    let read = rounds_read(tool)?;
+    let tool = read.as_ref().unwrap_or(tool);
     let (cut, _) = cut_at_characteristics(tool, motion)?;
     let sorted = sort(&cut, motion)?;
     let record = &sorted.record;
