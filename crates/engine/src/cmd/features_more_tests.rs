@@ -666,6 +666,19 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+#[test]
+fn rib_and_web_growth_offset_between_two_touching_ends() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        run(&mut s, command, json!({"sketch":"RibSketch","curves":["l1"],"thickness":4,"growth_offset":"1 mm"}));
+        // Moving the diagonal 1 mm toward the corner shortens both 20 mm legs by sqrt(2).
+        let leg = 20.0 - std::f64::consts::SQRT_2;
+        assert_eq!(measure(&mut s)["body_count"], 1, "{command}");
+        let v = volume(&mut s);
+        assert!(rel(v, 7500.0 + 2.0 * leg * leg) < 1e-6, "{command}: {v}");
+    }
+}
+
 /// The same 20 mm line at Z = 20, drawn on a vertical section or on the rim.
 fn divider_layout(direction: &str) -> Session {
     let mut s = Session::default();

@@ -568,9 +568,16 @@ fn rib_growth_axis(
                 let Some(at) = cad_geom::polyline::polyline_point_at(&line, f64::from(i) / 24.) else { continue };
                 let mut hit = false;
                 for body in &st.bodies {
-                    if let Some((_, d)) = body.body.ray_meeting(at, side)? {
-                        nearest = nearest.min(d);
-                        hit = true;
+                    match body.body.ray_meeting(at, side) {
+                        Ok(Some((_, d))) => {
+                            nearest = nearest.min(d);
+                            hit = true;
+                        }
+                        Ok(None) => {}
+                        // A ray starting on the support is undefined. That contact
+                        // favours neither side, so let the rest of the run decide.
+                        Err(_) if matches!(body.body.classify_point(at), Ok(kernel::PointClass::OnBoundary)) => {}
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 reached += usize::from(hit);
