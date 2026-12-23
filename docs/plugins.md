@@ -170,14 +170,42 @@ The example face name must be replaced with one from the inspected body.
 The reply is `{body, results}`, with one result per point in input order:
 `{"class":"inside"}`, `{"class":"outside"}`, or
 `{"class":"on","face":"…","normal":[nx,ny,nz]}`. Classification uses exact trimmed
-geometry at the body's modelling tolerance. Holes and cavities are outside material;
-a hole wall's unit normal points into the hole and a boss wall's points away from
+geometry. The query assigns the body's modelling tolerance to each point. In the
+interior of a face, the gap can be as large as that tolerance plus the face's own
+tolerance. For example, when both are 0.00001 mm, a point 0.00002 mm from a flat
+face on either side still counts as `on`.
+
+At a vertex the test adds the body and vertex tolerances and checks each axis
+separately. A point 0.000012 mm beyond a box corner on each axis can therefore
+count as `on` even though its distance from the corner is about 0.0000208 mm.
+The reported face supplies the normal for that vertex hit.
+
+Holes and cavities are outside material.
+A hole wall's unit normal points into the hole and a boss wall's points away from
 its axis. Face names use the persistent naming system shared with `model.faces`.
 At an edge or vertex, `face` selects which incident face supplies the normal;
 otherwise the first containing face in `model.faces` order is used. Every `on`
 point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
+
+## Measuring distance to a body
+
+The read-only command `inspect.distance_to_body` accepts the same `body` and
+`points` parameters as `inspect.classify_points`. For example, for a 10 mm cube
+named Block with its minimum corner at the origin, call it with
+
+```json
+{"body":"Block","points":[[2,5,5],[13,5,5]]}
+```
+
+The reply contains `body` and a `results` array in input order. Each result gives
+`distance_mm`, the `closest` world-space point on the trimmed surface and the
+persistent `face` name from `model.faces`. Here the first distance is −2 mm at
+`[0,5,5]` and the second is 3 mm at `[10,5,5]`. Distances are negative in
+material, positive outside it (including holes) and zero on the boundary at the
+body's modelling tolerance. At a shared edge or vertex the result identifies
+one incident face. Mesh bodies and open surfaces return an error.
 
 ## Installing
 
@@ -191,6 +219,13 @@ exactly one plugin `.zip` among the release's files, in a stable, versioned rele
 repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
 GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
+Object entries in `runtime.entries` may include optional `title` (1..80 characters) and
+`description` (at most 240 characters). Both are trimmed plain text; control characters are
+refused. Plugins supply their own translated text, as with other labels. The install review
+shows the title and description, falling back to the entry id when no title is supplied.
+**Details** reveals the ids. Legacy string entries and object entries without these fields
+keep their existing behaviour. These metadata fields add no runtime capability or permissions.
+
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
 Each folder shows its requested read/write access. When updating an installed plugin, a stored folder
@@ -393,7 +428,7 @@ slots, except entries that only serve a docked panel: an entry that a panel in `
 (a button, a toolbar item, a form change, a list or table action) is left out of the group and
 the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
 ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
-**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (in the app's File menu, File › Settings › Plugins… opens it; on macOS, choose SolidCraft › Preferences…, then Plugins): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
@@ -1171,10 +1206,12 @@ budgets are at most 10,000,000 fuel, 16 MiB memory and 250 ms, further capped by
 Compilation and execution happen on the command worker, outside the window thread.
 
 The dialog debounces changes for 120 ms. It remains interactive while waiting and drops replies
-from older generations. Run uses the current fields: valid inputs remain runnable while the hook
-is pending, and an invalid or missing value keeps Run off. A user's edited field is
-never overwritten by the hook's `value` or `default`. A timeout, trap or error leaves the
-declarative fields in place with a quiet note.
+from older generations. Run pressed while the hook is pending waits for its reply and then sends
+the fields with the hook's values in them; Cancel gives up that run. An invalid or missing value
+keeps Run off. A user's edited field is never overwritten by the hook's `value` or `default`. A
+timeout, trap or error leaves the declarative fields in place with a quiet note. Run then says
+that the plugin did not send its values and runs nothing; pressed again, it sends the fields as
+shown.
 
 Scripts, `plugin.run` and namespaced MCP plugin tools call the same hook once before executing
 the entry. Tool schemas accept omitted keys for hook defaults; the original required fields are
@@ -1251,8 +1288,12 @@ key is the argument the plugin receives. The design follows the
 ```
 
 - **What it takes.** `accept` lists one or more of `profile`, `edge`, `face`, `body`,
-  `sketch_point` and `sketch_curve`. Sketch points and curves are picked with their sketch, because
-  ids repeat from one sketch to the next. A profile field takes profiles from any number of
+  `sketch_point`, `sketch_curve` and `vertex`. Sketch points and curves are picked with their sketch, because
+  ids repeat from one sketch to the next. A `vertex` field takes a body's vertices, the snap
+  points that hovering an edge or a face wakes (a hole's centre, an edge's middle and ends, a
+  face's centre), the design's origin and the snap points of a sketch curve (its middle, ends and
+  centre), so a plugin can take a run of points clicked on the model, such as the corners
+  of a route. A component's origin is not taken there; with the dialog's Preview the result follows each click. A profile field takes profiles from any number of
   sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
@@ -1265,7 +1306,10 @@ key is the argument the plugin receives. The design follows the
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,
   `{"type": "profile", "sketch": 2, "index": 0}`,
   `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}` and
-  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`, in pick order. `items`, if given,
+  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}` and
+  `{"type": "vertex", "body": "Body1", "point": [x, y, z]}` (the world point; a snap point's
+  `body` is the one it was woken on; a point on no body, such as the origin or a sketch line's
+  middle, has `"body": ""`), in pick order. `items`, if given,
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
@@ -1281,7 +1325,9 @@ key is the argument the plugin receives. The design follows the
   the view or changing the selection does not. Picking runs no plugin code; Run sends the picks
   through the same `plugin.run` request. Programs calling `plugin.run` pass the same references
   themselves; nothing fills them from the selection. Populated forms for editing stored operations
-  retain stale picks and validate them beside their fields, so they can be corrected.
+  retain stale picks and validate them beside their fields, so they can be corrected. A vertex
+  pick is the exception: it keeps the world point it was picked at, and the check only asks that
+  its body is still there (or that it names none), so a corner that has moved since is not seen.
 
 ### Seating a custom fastener
 
@@ -1686,6 +1732,11 @@ in its group or vertical split and scrolls in the height that is left, so a butt
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
 
+Events run one at a time, in the order they happen. While a `change` waits and nothing else is
+queued after it, a newer `change` of the same field replaces it, so quick changes can skip the
+values in between and the plugin runs for the latest one. A run that has started is not stopped,
+and `press`, `select` and `edit` events are never replaced.
+
 When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
 permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
 **Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
@@ -1698,8 +1749,8 @@ The host keeps one failure per plugin, in memory only, and forgets it when the a
 
 With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
 controls, drawn by the same functions as the built-in panels. The design is in
-[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
-[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is in the JSON Schema
+[crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json).
 
 ```json
 {"widget": {"controls": {"root":
@@ -1711,14 +1762,19 @@ controls, drawn by the same functions as the built-in panels. The design is in
 ```
 
 For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
-`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`controls` case yet, so a component's `ui-provider.describe` can't return one, and the entries of a
+plugin with such a panel don't run (#36013). Each node has a
 `control` and an `id` that is unique in the panel. A prop is a flag, a number,
 text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
 naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
-Rust plugins can build the tree with the generated `panel!` macro in
+Rust plugins can build the tree with the `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+`"ui_version": 3` is not available yet: its panels show "This panel needs a newer SolidCraft". It will
+take a tree of calls to the kit's own functions, listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md).
 
 ## Live screens on a face
 
@@ -1831,7 +1887,7 @@ outside the granted folders was refused ends the run, even when the plugin handl
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
-A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and is refused, naming the folder that needs write access, when its `split_folder` (by default the STEP file's folder) is read-only. Replies name the file by its full path.
+A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step`, `drawing.image.add`, `drawing.title_block.logo`, `drawing.template.import`, `drawing.open_file`, or `drawing.create` / `drawing.template.apply` with a template file needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and `drawing.template.import` reads its SVG from a read-only grant while writing its template only to a writable grant; writing to a read-only folder is refused, naming the folder that needs write access. `drawing.create` and `drawing.template.apply` need the `file` group only when given an external template or source file (not for blank or built-in templates). Replies name the file by its full path. Note that a failed host command rolls back the active transaction and ends the run.
 
 With `doc` granted, `doc.info` tells a plugin which design it runs on: `path` (null until first
 saved), `read_only`, `unsaved`, `disk` (`{len, modified_ns}`, `modified_ns` a decimal string) and
@@ -2261,6 +2317,12 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
+- **Key order.** `storage.set` and `storage.patch` save the main document as JSON with each
+  object's keys sorted by name, so `storage.get` returns `{"a": 2, "b": 1}` after you set
+  `{"b": 1, "a": 2}`. A document that no write has touched keeps its saved bytes, and
+  `storage.get-document` returns them unchanged. Array order is kept.
+  Data whose meaning depends on the order of an object's keys should be stored as an array of
+  entries instead.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says
   `format` is lower than `plugin_format`, the data is from an older version of the plugin: the
   plugin reads it, converts it and writes it back, which saves it in the new format as one undo
@@ -2271,6 +2333,13 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+- **Save As, insert and Package.** The data belongs to the design file it is saved in. Save As
+  copies it to the new file. Package with history keeps it, and Package without history
+  (`keep_history: false`) leaves it out and names the plugins in its reply's `left_out`. A design
+  inserted as a linked component keeps its data in its own file: the assembly doesn't receive it,
+  so `storage.get` in the assembly reads only the assembly's own. A plugin that needs to know
+  which item a component is can keep that under its reverse-DNS key in the design's properties
+  (`document.metadata`), which the component does receive (user guide, "Design properties").
 
 
 ## Precompile for repeated CLI imports
@@ -2306,3 +2375,9 @@ Rust guest bindings with `wit_bindgen::generate!` against the current WIT (or
 TypeScript bindings with `jco types`) to call it. Host bindings are generated by
 Wasmtime from that same WIT during the build; sample guests need rebuilding only
 when they choose to use the new function.
+
+Command discovery exposes each built-in command's default `ribbon` placements through
+`engine.commands` (see [the control protocol](control-protocol.md)). Use these
+placements to describe where a command lives; its legacy `panel` category and
+command label can differ from the ribbon's group and button caption. This is
+catalogue metadata and requires no new plugin capability or manifest field.
