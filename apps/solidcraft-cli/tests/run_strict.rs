@@ -67,10 +67,8 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
 }
 
-/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
-#[test]
-fn run_and_eval_report_import_refusals_even_when_quiet() {
-    let dir = Scratch::new();
+/// Paths for a complete and a partial import, and the exact warning for the missing box.
+fn step_inputs(dir: &Scratch) -> (PathBuf, PathBuf, String) {
     let script = dir.0.join("boxes.json");
     let valid = dir.0.join("boxes.step");
     let partial = dir.0.join("partial.step");
@@ -102,7 +100,14 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
     let refusal = format!("solid 'Rejected': not imported: shell #{shell_id} has no faces");
     assert!(opened["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains(&refusal))), "{opened}");
     assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{opened}");
+    (valid, partial, refusal)
+}
 
+/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
+#[test]
+fn run_and_eval_report_import_refusals_even_when_quiet() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
     for mode in ["run", "eval"] {
         let control = cli().arg(mode).arg(&valid).output().unwrap();
         let stderr = String::from_utf8_lossy(&control.stderr);
@@ -125,7 +130,7 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
                 let output = command.output().unwrap();
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let case = format!("{mode}, --in={use_in}, --quiet={quiet}");
-                // This change reports partial imports; it does not change their exit status.
+                // By default a partial import still succeeds.
                 assert!(output.status.success(), "{case}: {stderr}");
                 assert_eq!(stderr.matches(&refusal).count(), 1, "{case}: {stderr}");
                 assert!(stderr.contains("partial.step: warning:"), "{case}: {stderr}");
@@ -140,6 +145,192 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
             }
         }
     }
+}
+
+#[test]
+fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+
+    for mode in ["run", "eval", "inspect"] {
+        let control = cli().args([mode, "--fail-on-import-warnings"]).arg(&valid).output().unwrap();
+        assert!(control.status.success(), "{mode}: {}", String::from_utf8_lossy(&control.stderr));
+        let measured: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(measured["bodies"].as_array().unwrap().len(), 2);
+
+        for with_script in [false, true] {
+            let mut command = cli();
+            command.args([mode, "--fail-on-import-warnings"]);
+            if with_script {
+                command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+            }
+            command.arg(&partial).arg("--json-out").arg(&report);
+            if mode == "run" {
+                command.arg("--save").arg(&save).arg("--out").arg(&export);
+                if with_script {
+                    command.arg("--results");
+                }
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{mode}, with_script={with_script}: {stderr}");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert_eq!(stderr.matches(&refusal).count(), 1, "{case}");
+            assert!(stderr.contains("--fail-on-import-warnings"), "{case}");
+            assert!(output.stdout.is_empty(), "{case}");
+            for path in [&save, &export, &report, &marker] {
+                assert!(!path.exists(), "{case} wrote {path:?}");
+            }
+        }
+    }
+
+    let control = cli().args(["run", "--fail-on-import-warnings", "--in"]).arg(valid).arg(script).arg("--results").output().unwrap();
+    assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
+}
+
+/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
+/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
+/// read and on a reused import alike. The reader takes this block as it is, and the check fails
+/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+#[test]
+fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
+    let dir = Scratch::new();
+    let part = dir.0.join("block.step");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_vertex_off_its_edges.step"), &part).unwrap();
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+    let needs_repair = "block.step: warning: solid 'GapVertex_b01': needs repair before it can be modelled: SMLib's check fails it: ";
+    let kept_imports = |cache: &PathBuf| match std::fs::read_dir(cache) {
+        Ok(entries) => entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count(),
+        Err(_) => 0,
+    };
+
+    // The reader has no warning for the block: its reply alone lets the import through.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
+
+    // By default the command goes on with the part, and keeps the import for the next run.
+    let kept = dir.0.join("kept-imports");
+    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
+    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+
+    for mode in ["run", "eval", "inspect"] {
+        for with_script in [false, true] {
+            for reused in [false, true] {
+                let cache = if reused { kept.clone() } else { dir.0.join(format!("fresh-imports-{mode}-{with_script}")) };
+                assert_eq!(kept_imports(&cache), usize::from(reused), "{mode}, with_script={with_script}: the imports there are to reuse");
+                let mut command = cli();
+                command.args([mode, "--fail-on-import-warnings"]).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &cache);
+                if with_script {
+                    command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+                }
+                command.arg(&part).arg("--json-out").arg(&report);
+                if mode == "run" {
+                    command.arg("--save").arg(&save).arg("--out").arg(&export);
+                    if with_script {
+                        command.arg("--results");
+                    }
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, with_script={with_script}, reused={reused}: {stderr}");
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert_eq!(stderr.matches(needs_repair).count(), 1, "{case}");
+                assert!(stderr.contains("block.step: stopping on import warnings (--fail-on-import-warnings)"), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                for path in [&save, &export, &report, &marker] {
+                    assert!(!path.exists(), "{case} wrote {path:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Without the font next to the design, changing the text parameter changes the outlines.
+#[test]
+fn missing_sketch_font_warns_and_can_stop_an_export() {
+    let dir = Scratch::new();
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"rev","expression":"R0","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Label"}},
+        {"command":"sketch.text","params":{"text_expression":"rev","at":[0,0],"height":10,"font":"Label.ttf"}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"solid.extrude","params":{"sketch":"Label","distance":1}}
+    ]});
+    std::fs::write(dir.0.join("label.json"), script.to_string()).unwrap();
+    let saved = cli().current_dir(&dir.0).args(["run", "label.json", "--save", "label.sc"]).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let check = |mode: &str, extra: &[&str]| {
+        let mut cmd = cli();
+        cmd.current_dir(&dir.0).arg(mode).args(extra);
+        if mode == "run" {
+            cmd.args(["--in", "label.sc", "--param", "rev=R1"]);
+        } else {
+            cmd.arg("label.sc");
+        }
+        cmd.output().unwrap()
+    };
+    for mode in ["eval", "run"] {
+        let clean = check(mode, &["--fail-on-missing-fonts"]);
+        assert!(clean.status.success(), "{mode}: {}", String::from_utf8_lossy(&clean.stderr));
+        assert!(!String::from_utf8_lossy(&clean.stderr).contains("Label.ttf"));
+    }
+    std::fs::remove_file(font).unwrap();
+    for mode in ["eval", "run"] {
+        let normal = check(mode, if mode == "run" { &["--out", "normal.stl"] } else { &[] });
+        let stderr = String::from_utf8_lossy(&normal.stderr);
+        assert!(normal.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("built-in font"), "{mode}: {stderr}");
+        assert_eq!(stderr.matches("warning:").count(), 1, "{mode}: {stderr}");
+        if mode == "eval" {
+            let report: Value = serde_json::from_slice(&normal.stdout).unwrap();
+            let warning = report["timeline"][0]["warning"].as_str().unwrap();
+            assert!(stderr.contains(warning), "{stderr} omits {warning}");
+        }
+        let mut strict = vec!["--fail-on-missing-fonts", "--allow-errors", "--quiet"];
+        if mode == "run" {
+            strict.extend(["--out", "strict.stl", "--save", "strict.sc"]);
+        }
+        let stopped = check(mode, &strict);
+        let stderr = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("--fail-on-missing-fonts"), "{mode}: {stderr}");
+    }
+    assert!(dir.0.join("normal.stl").metadata().unwrap().len() > 0);
+    assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
+}
+
+#[test]
+fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
+    let dir = Scratch::new();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"label","expression":"AB","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY"}},
+        {"command":"sketch.text","params":{"text_expression":"label","at":[0,0],"height":10}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"parameters.change","params":{"name":"label","expression":"A Ⅱ B"}}
+    ]});
+    let path = dir.0.join("glyph.json");
+    std::fs::write(&path, script.to_string()).unwrap();
+    let out = cli().args(["eval", "--fail-on-missing-fonts"]).arg(path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["timeline"][0]["warning"].as_str().unwrap().contains("no glyph"), "{report}");
 }
 
 #[test]
@@ -417,22 +608,30 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
     }
 }
 
-/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer.
+/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer. The
+/// section's bottom edge runs from y = -(7.55 - rise) to y = -(7.55 + rise) over 4.7862, so a
+/// Ø15.10 cylinder leaves a slit on it that ends in a tip of radius 7.55 * 2 rise / 4.7862, half
+/// way along the edge. The kernel holds the radius to a ten-thousandth of the slit's size, 2.394.
+/// With a rise of 0.0001 the tip is 3.15e-4, over 2.39e-4: the cut is made (#29630), and what is
+/// left is the prism's 910.03472 less the integral of 2 sqrt(r^2 - y^2) over the section, in closed
+/// form 846.063239004. With a rise of 0.00005 the tip is 1.58e-4, and the refusal names the face.
 #[test]
 fn grazing_cut_names_the_original_selectable_face() {
     let cases = [
-        (15.10, false, Some("F2:side:l2"), 0.0),
-        (15.10, true, Some("F2:side:l1"), 0.0),
-        (15.09, false, None, 846.3059867290938),
-        (15.11, false, None, 845.8286778246106),
+        (15.10, 0.00005, false, Some("F2:side:l2"), 0.0),
+        (15.10, 0.00005, true, Some("F2:side:l1"), 0.0),
+        (15.10, 0.0001, false, None, 846.063239004219),
+        (15.10, 0.0001, true, None, 846.063239004219),
+        (15.09, 0.0001, false, None, 846.3059867290938),
+        (15.11, 0.0001, false, None, 845.8286778246106),
     ];
     let hint_prefix = "Near-tangent cut at face `";
     let mut missing_hints = Vec::new();
     for mode in ["each_step", "each_feature"] {
-        for (diameter, reordered, face, volume) in cases {
+        for (diameter, rise, reordered, face, volume) in cases {
             let dir = Scratch::new();
             // Rotate the DXF entity order without changing the section geometry.
-            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -7.5499), (2.3928, -7.5501));
+            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -(7.55 - rise)), (2.3928, -(7.55 + rise)));
             let mut edges = [(a, b), (b, c), (c, a)];
             if reordered {
                 edges.rotate_left(1);
@@ -440,7 +639,7 @@ fn grazing_cut_names_the_original_selectable_face() {
             let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
             for ((x0, y0), (x1, y1)) in edges {
                 use std::fmt::Write as _;
-                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0").unwrap();
+                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0:.5}\n30\n0\n11\n{x1}\n21\n{y1:.5}\n31\n0").unwrap();
             }
             dxf.push_str("0\nENDSEC\n0\nEOF\n");
             std::fs::write(dir.0.join("section.dxf"), dxf).unwrap();
@@ -458,7 +657,7 @@ fn grazing_cut_names_the_original_selectable_face() {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let label = format!("{mode}, diameter {diameter}, reordered={reordered}");
+            let label = format!("{mode}, diameter {diameter}, rise {rise}, reordered={reordered}");
             if let Some(face) = face {
                 assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
                 assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");

@@ -1,0 +1,1 @@
+blend: an equal chamfer refused between flat faces whose ends are flat (one that runs on into an earlier chamfer) is cut as the half-space its plane bounds, where the part is convex all along the cut
