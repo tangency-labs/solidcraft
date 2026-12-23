@@ -12030,6 +12030,91 @@ fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves()
     }
 }
 
+#[test]
+fn features_follow_the_curve_a_fillet_or_chamfer_draws_across_a_corner() {
+    // Two 30 mm legs, 10 high. A round of radius 5 replaces 10 mm of them with a quarter circle,
+    // a 5 mm chamfer with a 7.07 mm line.
+    let cases = [
+        ("surface.extrude", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+        ("surface.extrude", "sketch.chamfer.equal_distance", json!({"a": "a", "b": "b", "distance": 5}), 50.0 + 5.0 * std::f64::consts::SQRT_2),
+        ("solid.extrude", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+        ("solid.pipe", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+    ];
+    for (feature, command, args, length) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = match feature {
+            "solid.pipe" => json!({"path_sketch": "Path", "path": ["a", "b"], "diameter": 2, "operation": "new", "body_name": "B"}),
+            "solid.extrude" => {
+                json!({"sketch": "Path", "thin": true, "curves": ["a", "b"], "thickness": 1, "distance": 10, "operation": "new", "body_name": "B"})
+            }
+            _ => json!({"sketch": "Path", "curves": ["a", "b"], "distance": 10, "body_name": "B"}),
+        };
+        run(&mut s, feature, params);
+        // One body, and its size per mm of path.
+        let size = |s: &Session| -> f64 {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 1, "{feature} {command}");
+            let m = solidcraft_kernel::measure(&bodies[0].body).unwrap();
+            if m.volume.abs() > 1.0 { m.volume } else { m.area }
+        };
+        let whole = size(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{feature} {command}: {report}");
+        let now = size(&s);
+        assert!((now - whole * length / 60.0).abs() < 0.01 * whole, "{feature} {command}: {now} of {whole}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((size(&s) - whole).abs() < 1e-3 * whole, "{feature} {command}: undo");
+    }
+    // A radius that uses up the 5 mm wall between `a` and `c`: the list trades it for the round.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 5]], "ids": ["w"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 5], [60, 5]], "ids": ["c"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ["a", "w", "c"], "distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.fillet", json!({"a": "a", "b": "w", "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    assert!((area - 10.0 * (55.0 + 2.5 * std::f64::consts::PI)).abs() < 0.5, "{area}");
+    // A pipe along two drawn 3D lines follows the bend's arc.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Route"}));
+    let lines = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 0], [30, 0, 30]]}));
+    let (a, b) = (lines["curves"][0].clone(), lines["curves"][1].clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Route", "path": [a, b], "diameter": 2, "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Route"}));
+    run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let volume = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    assert!((volume - std::f64::consts::PI * (50.0 + 2.5 * std::f64::consts::PI)).abs() < 0.5, "{volume}");
+    // A list that names one side only is that one curve still.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ["a"], "distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    assert!((area - 250.0).abs() < 0.1, "{area}");
+}
+
 /// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
 /// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
 /// them is not.

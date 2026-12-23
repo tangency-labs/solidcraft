@@ -902,6 +902,33 @@ fn connector_watch(sk: &Sketch, doc: &solidcraft_doc::Document, sketch: Option<u
     Some((sketch, sk.clone()))
 }
 
+/// The ids of the sketch's curves that are not construction: what a corner can use up.
+fn drawn_ids(sk: &Sketch) -> Vec<String> {
+    sk.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect()
+}
+
+/// A Fillet or Chamfer drew `joins` across corners: the features that list both sides of a corner
+/// list its curve too ([`solidcraft_doc::Document::follow_joined_curve`]), so a path, a wall or a
+/// sheet along the corner keeps its whole run. `drawn` is [`drawn_ids`] from before the edit.
+fn follow_corners(doc: &mut solidcraft_doc::Document, sketch: Option<u64>, drawn: &[String], sk: &Sketch, joins: &[String]) {
+    let Some(sketch) = sketch else { return };
+    let gone: Vec<String> =
+        drawn.iter().filter(|id| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_none_or(|c| c.construction)).cloned().collect();
+    let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends()).and_then(|(a, b)| Some([sk.point(a)?, sk.point(b)?]));
+    for new in joins {
+        let Some(ci) = sk.curve_index(new) else { continue };
+        let Some(at) = ends(ci) else { continue };
+        let sides = at.map(|p| {
+            (0..sk.curves.len())
+                .filter(|&i| i != ci && ends(i).is_some_and(|e| e.iter().any(|q| q.dist(p) <= ENDPOINT_JOIN)))
+                .filter_map(|i| sk.curves.get(i).filter(|c| !c.construction).map(|c| c.id.clone()))
+                .collect::<Vec<_>>()
+        });
+        let [a, b] = &sides;
+        doc.follow_joined_curve(sketch, [a, b], &gone, new);
+    }
+}
+
 fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
     if let Some((sketch, before)) = watch {
         doc.follow_loft_connectors(sketch, &before, after);
@@ -4068,12 +4095,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
+        let drawn = drawn_ids(sk);
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
             && let Some((la, lb)) = parallel_pair(sk, q, cmd)?
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
             return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
         }
         // A corner symmetric to another is rounded with it (#18075).
@@ -4107,6 +4136,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
+        follow_corners(doc, design_sketch, &drawn, sk, &arcs);
         Ok((arcs, cons, pname, kept_json(kept), released, used_up))
     })?;
     let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up) = out;
@@ -4735,6 +4765,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
             refuse_group_corner(sk, q, cmd)?;
         }
         let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
+        let drawn = drawn_ids(sk);
         // Every corner is cut alike, in one edit: a corner that can't be cut refuses them all.
         // A corner named twice (its point, then its two lines, say) would be cut again where
         // the first cut left a new corner, so it is refused. Two lines that share no end are
@@ -4786,7 +4817,9 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
             lines.push(l);
             kept.push(k);
         }
-        Ok((ids_of(sk, &lines), kept_json(kept), released))
+        let lines = ids_of(sk, &lines);
+        follow_corners(doc, design_sketch, &drawn, sk, &lines);
+        Ok((lines, kept_json(kept), released))
     })?;
     let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(
