@@ -1360,6 +1360,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let hidden = s.visibility.hidden_bodies.clone();
         s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     }
+    // And the same placements, folders and origins inside it (#37526).
+    let from = if p.get("path").is_some() { occurrence_path(s, p, src.id, cmd)? } else { [s.doc.first_path(src.parent), vec![src.id]].concat() };
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    let source = s.visibility.clone();
+    s.hide_copied_placements(&source, (&from, &to), Some, true);
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 

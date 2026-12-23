@@ -170,6 +170,19 @@ impl VisibilityIndex {
 /// The bodies' names in the placed design, by body and placement ([`Session::placed_body_names`]).
 pub(crate) type PlacedNames = std::collections::HashMap<(String, Vec<u64>), String>;
 
+/// What hidden browser groups hide inside a placement ([`Session::hidden_in_groups`]).
+#[derive(Default)]
+pub(crate) struct HiddenInGroups {
+    /// Bodies, by name in the placed design.
+    pub bodies: Vec<String>,
+    /// Placements, by path.
+    pub occurrences: Vec<Vec<u64>>,
+    /// Sketches, by feature id.
+    pub sketches: Vec<u64>,
+    /// Construction geometry, by name.
+    pub construction: Vec<String>,
+}
+
 /// How much of their own opacity the bodies drawn below 100% keep ([`Session::display_opacity`]),
 /// by name in the placed design.
 pub(crate) struct OpacityCache {
@@ -787,6 +800,89 @@ impl Session {
         if hid {
             self.refresh_display();
         }
+    }
+
+    /// A copy of the placement `from` placed at `to` hides and shows what is inside it as `from`
+    /// does in `source` (#37526): the placements in it, their folders, and their origins. The copy
+    /// itself is shown. `occurrence` names a placement's copy (`None`: not copied), and `groups`
+    /// says that the copy is in the same browser groups, as another placement of a component is.
+    pub(crate) fn hide_copied_placements(
+        &mut self,
+        source: &solidcraft_doc::Visibility,
+        (from, to): (&[u64], &[u64]),
+        occurrence: impl Fn(u64) -> Option<u64>,
+        groups: bool,
+    ) {
+        if source.hidden_occurrences.is_empty()
+            && source.hidden_folders.is_empty()
+            && source.shown_component_origins.is_empty()
+            && source.hidden_origin.is_empty()
+        {
+            return;
+        }
+        fn add<T: PartialEq>(list: &mut Vec<T>, item: T) {
+            if !list.contains(&item) {
+                list.push(item);
+            }
+        }
+        let copied = |path: &[u64]| -> Option<Vec<u64>> {
+            let inside = path.strip_prefix(from)?.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>()?;
+            Some([to, &inside].concat())
+        };
+        let v = &mut self.visibility;
+        for path in source.hidden_occurrences.iter().filter(|path| path.len() > from.len()).filter_map(|path| copied(path)) {
+            add(&mut v.hidden_occurrences, path);
+        }
+        for key in &source.hidden_folders {
+            let Some((scope, folder)) = key.rsplit_once('/') else { continue };
+            let group = folder.strip_prefix('g').is_some_and(|id| id.parse::<u64>().is_ok());
+            let path = scope.strip_prefix("o:").and_then(|ids| ids.split('/').map(|id| id.parse().ok()).collect::<Option<Vec<u64>>>());
+            if let Some(path) = path.filter(|_| groups || !group).and_then(|path| copied(&path)) {
+                add(&mut v.hidden_folders, format!("{}/{folder}", Self::folder_scope(&path)));
+            }
+        }
+        for path in source.shown_component_origins.iter().filter_map(|path| copied(path)) {
+            add(&mut v.shown_component_origins, path);
+        }
+        for (path, item) in source.hidden_origin.iter().filter_map(|name| crate::origins::item(name)) {
+            if let Some(path) = copied(&path) {
+                add(&mut v.hidden_origin, crate::origins::key(&path, item));
+            }
+        }
+        self.refresh_display();
+    }
+
+    /// What the hidden browser groups inside the placement `from` hide, for a copy that is not in
+    /// those groups (`names`: the bodies' names now).
+    pub(crate) fn hidden_in_groups(&self, names: &PlacedNames, from: &[u64]) -> HiddenInGroups {
+        let mut out = HiddenInGroups::default();
+        if self.visibility.hidden_folders.is_empty() || self.doc.browser_groups.is_empty() {
+            return out;
+        }
+        let mut drawn = std::collections::BTreeSet::new();
+        for (component, path, _) in self.doc.placements() {
+            if !path.starts_with(from) {
+                continue;
+            }
+            // A component's sketches and planes are drawn at its first placement only.
+            let first = drawn.insert(component);
+            let scope = Self::folder_scope(&path);
+            let hidden = |folder: &str, item: &str| self.item_hiding_group(&scope, component, folder, item).is_some();
+            for f in self.doc.features.iter().filter(|f| first && f.component == component) {
+                let id = f.id.to_string();
+                if hidden("sketches", &id) {
+                    out.sketches.push(f.id);
+                }
+                if hidden("construction", &id) {
+                    out.construction.push(f.name.clone());
+                }
+            }
+            for o in self.doc.occurrences.iter().filter(|o| o.parent == component && hidden("components", &o.id.to_string())) {
+                out.occurrences.push([path.as_slice(), &[o.id]].concat());
+            }
+            out.bodies.extend(names.iter().filter(|((body, at), _)| *at == path && hidden("bodies", body)).map(|(_, world)| world.clone()));
+        }
+        out
     }
 
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
@@ -1505,14 +1601,18 @@ impl Session {
         if self.visibility.hidden_folders.is_empty() {
             return None;
         }
-        let hidden = |key: String| self.folder_hidden(&key).then_some(key);
-        hidden(format!("{scope}/{folder}")).or_else(|| {
-            self.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder && g.has_item(item)).find_map(|g| {
-                // A hidden group hides the groups inside it.
-                std::iter::successors(Some(g.id), |id| self.doc.browser_group(*id).and_then(|g| g.parent))
-                    .take(solidcraft_doc::MAX_GROUP_NESTING + 1)
-                    .find_map(|id| hidden(format!("{scope}/g{id}")))
-            })
+        let key = format!("{scope}/{folder}");
+        if self.folder_hidden(&key) { Some(key) } else { self.item_hiding_group(scope, component, folder, item) }
+    }
+
+    /// The tree key of the nearest hidden group around an item, whatever its folder is.
+    fn item_hiding_group(&self, scope: &str, component: u64, folder: &str, item: &str) -> Option<String> {
+        self.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder && g.has_item(item)).find_map(|g| {
+            // A hidden group hides the groups inside it.
+            std::iter::successors(Some(g.id), |id| self.doc.browser_group(*id).and_then(|g| g.parent))
+                .take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+                .map(|id| format!("{scope}/g{id}"))
+                .find(|key| self.folder_hidden(key))
         })
     }
 

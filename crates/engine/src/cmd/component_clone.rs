@@ -1709,7 +1709,7 @@ fn build_to(
         Vec::new()
     };
     let links_before = scratch.doc.assembly.links.len();
-    let (mut notices, joint_map) =
+    let (mut notices, joint_map, origin_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
@@ -2143,6 +2143,32 @@ fn build_to(
             |o| occurrences.get(&o).copied(),
         );
     }
+    let mut grouped_sketches = Vec::new();
+    // So it does with the placements in it, their folders and origins, and its joints and planes (#37526).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+        let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        let mut hidden = s.visibility.clone();
+        // The copy is in no browser group, so what a hidden group hides is hidden one by one.
+        if !hidden.hidden_folders.is_empty() && !s.doc.browser_groups.is_empty() {
+            let before = s.placed_body_names();
+            let grouped = s.hidden_in_groups(&before, &from);
+            hidden.hidden_occurrences.extend(grouped.occurrences);
+            hidden.hidden_origin.extend(grouped.construction);
+            scratch.hide_copied_bodies(&before, &grouped.bodies, (&from, &clone_path), |b| bodies.get(b).cloned(), |o| occurrences.get(&o).copied());
+            grouped_sketches = grouped.sketches;
+        }
+        scratch.hide_copied_placements(&hidden, (&from, &clone_path), |o| occurrences.get(&o).copied(), false);
+        let v = &mut scratch.visibility;
+        v.hidden_joints.extend(hidden.hidden_joints.iter().filter_map(|id| joint_map.get(id)));
+        v.hidden_joint_origins.extend(hidden.hidden_joint_origins.iter().filter_map(|name| origin_map.get(name).cloned()));
+        for name in &hidden.hidden_origin {
+            if let Some(new) = names.get(name)
+                && !v.hidden_origin.contains(new)
+            {
+                v.hidden_origin.push(new.clone());
+            }
+        }
+    }
     // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
     // are so in the copy too.
     if !origin.other_design && into.is_none() {
@@ -2150,6 +2176,12 @@ fn build_to(
         for list in [&mut v.hidden_sketches, &mut v.shown_sketches, &mut v.hidden_profiles, &mut v.shown_dimensions] {
             let copied: Vec<u64> = list.iter().filter_map(|id| features.get(id).copied()).collect();
             list.extend(copied);
+        }
+        for new in grouped_sketches.iter().filter_map(|id| features.get(id)) {
+            v.shown_sketches.retain(|id| id != new);
+            if !v.hidden_sketches.contains(new) {
+                v.hidden_sketches.push(*new);
+            }
         }
     }
     for (old, new) in &features {

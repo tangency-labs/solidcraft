@@ -1110,7 +1110,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     scope.assembly.origins.retain(|o| o.origin.occurrences().all(|o| mapped(&o)));
     scope.assembly.contact_sets.retain(|c| c.occurrences.iter().all(mapped));
     scope.assembly.exploded.retain(|v| v.moves.iter().all(|(o, _)| mapped(o)));
-    let (mut notices, joints) =
+    let (mut notices, joints, _) =
         super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &sc.occurrences, &features, &body_map)?;
     // Extracted joints receive new ids. References to joints outside the extracted part go away.
     for group in &mut part.timeline_groups {

@@ -5259,3 +5259,191 @@ fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
     assert_eq!(r["reverted"], true, "{r}");
     assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
 }
+
+/// Machine holds Arm, which holds Pin twice; Pin has a body, a sketch and a plane, and Machine a joint
+/// between two more parts. Their occurrences: Machine, Arm, Pin, Pin.
+fn machine() -> (Session, [u64; 4]) {
+    let mut s = Session::default();
+    let (machine_part, machine) = created(&mut s, "Machine");
+    let (arm_part, arm) = created(&mut s, "Arm");
+    let (pin_part, pin) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Peg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-12, -8], "p1": [12, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Above"}));
+    let again = run(&mut s, "occurrence.copy", json!({"component": pin_part, "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": machine_part}));
+    for name in ["Rail", "Cart"] {
+        created(&mut s, name);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": machine_part}));
+    }
+    run(&mut s, "joint.origin", json!({"name": "Datum", "occurrence": "Rail:1", "point": [0, 0, 0]}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Rail:1", "b": "Cart:1", "name": "Slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let parent = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().parent;
+    assert_eq!([parent(arm), parent(pin), parent(again)], [machine_part, arm_part, arm_part]);
+    (s, [machine, arm, pin, again])
+}
+
+/// What the placement `root` and everything in it shows, in the order of the design, without the
+/// names a copy has of its own.
+fn shown_inside(s: &Session, root: &[u64]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut paths = vec![(root.to_vec(), "root".to_string())];
+    while let Some((path, at)) = paths.pop() {
+        let placement = s.occurrence_placement(&path).unwrap();
+        let mut say = |what: &str, shown: bool| out.push(format!("{at} {what} {shown}"));
+        say("placement", s.occurrence_visible(&path));
+        let scope = Session::folder_scope(&path);
+        for folder in ["bodies", "sketches", "construction"] {
+            say(folder, !s.folder_hidden(&format!("{scope}/{folder}")));
+        }
+        say("origin", s.visibility.shown_component_origins.contains(&path));
+        say("origin X", !s.visibility.hidden_origin.contains(&crate::origins::key(&path, "X")));
+        for body in &placement.bodies {
+            say("body", s.body_visible(&body.world));
+        }
+        // A component's sketches and planes are drawn at its first placement only.
+        let drawn = s.feature_path(placement.component) == path;
+        for f in s.doc.features.iter().filter(|f| drawn && f.component == placement.component) {
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }) {
+                say("sketch", !s.visibility.hidden_sketches.contains(&f.id) && !s.feature_folder_hidden_at(f.id, &path, "sketches"));
+            } else if f.kind.is_construction() {
+                say("plane", !s.visibility.hidden_origin.contains(&f.name) && !s.feature_folder_hidden_at(f.id, &path, "construction"));
+            }
+        }
+        for (k, o) in s.doc.occurrences.iter().filter(|o| o.parent == placement.component).enumerate() {
+            paths.push(([path.as_slice(), &[o.id]].concat(), format!("{at}/{k}")));
+        }
+    }
+    out
+}
+
+/// #37526: a copy of an assembly looks like its source: the placements, folders, groups and origins
+/// hidden or shown inside it are so in the copy, for Paste New, Paste and Mirror. The copy of a hidden
+/// placement is shown, as before.
+#[test]
+fn a_copied_assembly_hides_inside_what_its_source_hides() {
+    for command in ["component.paste_new", "occurrence.copy", "component.mirror"] {
+        for case in ["placement", "nested placement", "folders", "groups", "groups in the second"] {
+            let (mut s, [machine, arm, pin, again]) = machine();
+            let component = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().component;
+            let feature = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().id.to_string();
+            match case {
+                "placement" => drop(run(&mut s, "browser.visibility", json!({"paths": [[machine, arm]], "visible": false}))),
+                "nested placement" => drop(run(&mut s, "browser.visibility", json!({"paths": [[machine, arm, again]], "visible": false}))),
+                "folders" => {
+                    let keys = [
+                        format!("o:{machine}/{arm}/{pin}/sketches"),
+                        format!("o:{machine}/{arm}/{pin}/construction"),
+                        format!("o:{machine}/{arm}/{again}/bodies"),
+                    ];
+                    run(&mut s, "browser.visibility", json!({"tree_folders": keys, "visible": false}));
+                    s.visibility.shown_component_origins.push(vec![machine, arm]);
+                    s.visibility.hidden_origin.push(crate::origins::key(&[machine, arm], "X"));
+                }
+                _ => {
+                    let mut keys = Vec::new();
+                    let (sketch, plane) = (feature(&s, "Outline"), feature(&s, "Above"));
+                    for (folder, item) in [("bodies", "Peg".to_string()), ("sketches", sketch), ("construction", plane)] {
+                        let part = component(&s, pin);
+                        let outer = run(&mut s, "browser.group", json!({"component": part, "folder": folder, "items": []}))["group"].clone();
+                        run(&mut s, "browser.group", json!({"component": part, "parent": outer, "items": [item]}));
+                        let holder = if case == "groups" { pin } else { again };
+                        keys.push(format!("o:{machine}/{arm}/{holder}/g{outer}"));
+                    }
+                    if case == "groups" {
+                        let holder = component(&s, arm);
+                        let group = run(&mut s, "browser.group", json!({"component": holder, "folder": "components", "items": [again.to_string()]}));
+                        keys.push(format!("o:{machine}/{arm}/g{}", group["group"]));
+                    }
+                    run(&mut s, "browser.visibility", json!({"tree_folders": keys, "visible": false}));
+                }
+            }
+            let source = shown_inside(&s, &[machine]);
+            let plain = shown_inside(&self::machine().0, &[machine]);
+            assert_ne!(source, plain, "{command}, {case}: something is hidden");
+            let before = s.visibility.clone();
+            let params = match command {
+                "component.mirror" => json!({"components": [machine.to_string()], "plane": "YZ", "symmetry": "X"}),
+                "component.paste_new" => json!({"component": component(&s, machine), "occurrence": machine, "translate": [100, 0, 0]}),
+                _ => json!({"occurrence": machine, "translate": [100, 0, 0]}),
+            };
+            let made = run(&mut s, command, params);
+            let copy = made["occurrence"].as_u64().or_else(|| made["occurrences"][0].as_u64()).unwrap();
+            assert_eq!(shown_inside(&s, &[machine]), source, "{command}, {case}: the source stays as it was");
+            // Another placement of the same parts draws their sketches and planes at the first one only.
+            let mut want = source.clone();
+            want.retain(|line| command == "component.paste_new" || !(line.contains(" sketch ") || line.contains(" plane ")));
+            assert_eq!(shown_inside(&s, &[copy]), want, "{command}, {case}: {:?}", s.visibility);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility, before, "{command}, {case}: undo takes the copy's away");
+
+            run(&mut s, "browser.visibility", json!({"paths": [[machine]], "visible": false}));
+            let params = json!({"occurrence": machine, "component": component(&s, machine), "translate": [100, 0, 0]});
+            if command != "component.mirror" {
+                let copy = run(&mut s, command, params)["occurrence"].as_u64().unwrap();
+                assert!(s.occurrence_visible(&[copy]) && !s.occurrence_visible(&[machine]), "{command}, {case}: the copy itself is shown");
+            }
+        }
+    }
+}
+
+/// #37526: Paste New hides the copies of the joints, joint origins and planes its source hides.
+#[test]
+fn paste_new_hides_the_joints_and_planes_its_source_hides() {
+    let (mut s, [machine, ..]) = machine();
+    let joint = s.doc.assembly.joints[0].id;
+    s.visibility.hidden_joints.push(joint);
+    s.visibility.hidden_joint_origins.push("Datum".into());
+    s.visibility.hidden_origin.push("Above".into());
+    run(&mut s, "component.paste_new", json!({"component": "Machine", "occurrence": machine, "translate": [100, 0, 0]}));
+    let copy = |names: Vec<String>, of: &str| names.into_iter().find(|n| n != of && n.starts_with(of)).unwrap();
+    let (new_joint, new_origin) = (s.doc.assembly.joints[1].id, copy(s.doc.assembly.origins.iter().map(|o| o.name.clone()).collect(), "Datum"));
+    let new_plane = copy(s.doc.features.iter().map(|f| f.name.clone()).collect(), "Above");
+    assert_eq!(s.visibility.hidden_joints, [joint, new_joint]);
+    assert_eq!(s.visibility.hidden_joint_origins, ["Datum".to_string(), new_origin]);
+    assert_eq!(s.visibility.hidden_origin, ["Above".to_string(), new_plane]);
+}
+
+/// #37526: an opposite-hand part hides the mirrored copy of each body its source hides, one by one, by
+/// a group or by the Bodies folder.
+#[test]
+fn an_opposite_hand_part_hides_the_bodies_its_source_hides() {
+    for case in ["body", "group", "folder"] {
+        let mut s = Session::default();
+        let (part, source) = created(&mut s, "Clamp");
+        for (name, x) in [("Jaw", 0), ("Screw", 20), ("Pad", 40)] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let hide = match case {
+            "body" => json!({"items": ["Screw"], "visible": false}),
+            "folder" => json!({"tree_folders": [format!("o:{source}/bodies")], "visible": false}),
+            _ => {
+                let group = run(&mut s, "browser.group", json!({"component": part, "folder": "bodies", "items": ["Screw"]}));
+                json!({"tree_folders": [format!("o:{source}/g{}", group["group"])], "visible": false})
+            }
+        };
+        run(&mut s, "browser.visibility", hide);
+        let made = run(&mut s, "component.mirror", json!({"components": ["Clamp"], "plane": "YZ", "as": "opposite_hand"}));
+        let copy = made["occurrences"][0].as_u64().unwrap();
+        // The mirrored Screw is the one in the middle, whichever name it has.
+        let mut seen: Vec<(f64, bool)> = s
+            .occurrence_placement(&[copy])
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| {
+                let world = s.world_state().unwrap();
+                let x = solidcraft_kernel::measure(&world.body(&b.world).unwrap().body).unwrap().centroid.x;
+                (x, s.body_visible(&b.world))
+            })
+            .collect();
+        seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let shown: Vec<bool> = seen.iter().map(|(_, shown)| *shown).collect();
+        assert_eq!(shown, if case == "folder" { [false; 3] } else { [true, false, true] }, "{case}: {:?}", s.visibility);
+    }
+}

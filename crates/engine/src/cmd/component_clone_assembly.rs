@@ -306,17 +306,18 @@ pub(super) fn clone_assembly(
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    clone_assembly_with_joint_ids(doc, source, occurrences, features, bodies).map(|(messages, _)| messages)
+    clone_assembly_with_joint_ids(doc, source, occurrences, features, bodies).map(|(messages, ..)| messages)
 }
 
-/// The copied joint identity map is also needed when extracting saved timeline folders.
+/// The copied joint identity map is also needed when extracting saved timeline folders. Last, the
+/// joint origins copied, by name, with their copies' names.
 pub(super) fn clone_assembly_with_joint_ids(
     doc: &mut Document,
     source: &Document,
     occurrences: &BTreeMap<u64, u64>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
-) -> Result<(Vec<String>, BTreeMap<u64, u64>)> {
+) -> Result<(Vec<String>, BTreeMap<u64, u64>, BTreeMap<String, String>)> {
     budget(&source.assembly)?;
     budget(&doc.assembly)?;
     validate_map(occurrences)?;
@@ -348,6 +349,7 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut a = doc.assembly.clone();
     let mut messages = Vec::new();
     let mut origin_names = a.origins.iter().map(|o| o.name.clone()).collect();
+    let mut origins = BTreeMap::new();
     for old in &source.assembly.origins {
         if !occurrences.contains_key(&old.origin.occurrence) {
             continue;
@@ -355,6 +357,7 @@ pub(super) fn clone_assembly_with_joint_ids(
         if let Some(new) = origin(&old.origin, occurrences, features, bodies, doc) {
             let mut item = old.clone();
             item.name = unique_name(&old.name, &mut origin_names)?;
+            origins.insert(old.name.clone(), item.name.clone());
             item.origin = new;
             a.origins.push(item);
         } else {
@@ -499,7 +502,7 @@ pub(super) fn clone_assembly_with_joint_ids(
     budget(&a)?;
     doc.next_id = item_id.checked_add(1).ok_or_else(|| invalid("assembly identifier space is exhausted"))?;
     doc.assembly = a;
-    Ok((messages, joints))
+    Ok((messages, joints, origins))
 }
 
 #[cfg(test)]
