@@ -1,0 +1,1 @@
+make: a spline curve's zero first derivative, where non-zero tangents are asked, is replaced by the direction of its first non-zero derivative on the side evaluated, also when only one derivative is asked for; it was zero then, and with two its sign went by the half of the interval (#33566)

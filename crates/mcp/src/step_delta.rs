@@ -21,7 +21,8 @@
 //! and its change; the design's body count and total volume and its change; `problems` (a body
 //! that no longer encloses a volume, one that can no longer be measured, a feature that fails now
 //! and did not before) with `valid` true when there are none; and `warnings` (the command's own
-//! warning, note or notice, and the measure's notes on the bodies it touched). Two figures are
+//! warning, note or notice, each feature whose warning a parameter change gave or changed, and the
+//! measure's notes on the bodies it touched). Two figures are
 //! equal within the tolerance `batch` with `report: true` uses (`batch_report::REL_TOL`).
 //!
 //! A command that keeps no undo step (a read, a view change) changes no geometry, so it gets no
@@ -115,7 +116,10 @@ fn note_is_content(command: &str) -> bool {
     command.starts_with("markup.") || command.split('.').any(|part| part == "note")
 }
 
-/// The command's own warnings: `warning`, `note` and `notice.message` of its reply.
+/// The command's own warnings: `warning`, `note` and `notice.message` of its reply, then each
+/// entry of `warnings`: a text as it is, and a feature's warning (`{feature, warning}`, as
+/// `parameters.change` lists them) as `feature: warning`. A feature whose warning ended (`null`)
+/// warns of nothing.
 fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let note = if note_is_content(command) { &Value::Null } else { &reply["note"] };
@@ -125,7 +129,11 @@ fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
         }
     }
     if let Some(list) = reply["warnings"].as_array() {
-        out.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+        out.extend(list.iter().filter_map(|w| match (w.as_str(), w["feature"].as_str(), w["warning"].as_str()) {
+            (Some(s), _, _) => Some(s.to_string()),
+            (None, Some(feature), Some(s)) => Some(format!("{feature}: {s}")),
+            _ => None,
+        }));
     }
     out
 }
@@ -160,6 +168,19 @@ mod tests {
         assert_eq!(reply_warnings("drawing.note.add", &reply), ["w"]);
         assert_eq!(reply_warnings("markup.add", &json!({"note": "fix the hole"})), Vec::<String>::new());
         assert_eq!(reply_warnings("solid.hole", &json!({"note": "measured from the entry face"})), ["measured from the entry face"]);
+    }
+
+    /// A parameter change lists the features whose warning it gave, changed or ended as
+    /// `{feature, warning}` (#29849): a feature that warns now reaches the delta with its name, one
+    /// whose warning ended does not, and a plain text in the same list is kept.
+    #[test]
+    fn a_parameter_change_s_feature_warnings_reach_the_delta() {
+        let reply = json!({"warnings": [
+            {"feature": "Block", "warning": "the profile crosses itself"},
+            {"feature": "Hole1", "warning": null},
+            "w"
+        ]});
+        assert_eq!(reply_warnings("parameters.change", &reply), ["Block: the profile crosses itself", "w"]);
     }
 
     /// In-process the session works the delta out itself, measuring only the bodies a step
