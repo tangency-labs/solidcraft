@@ -2302,6 +2302,7 @@ mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod threaded_rod_shell_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
