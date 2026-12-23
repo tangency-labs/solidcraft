@@ -1255,6 +1255,51 @@ impl PoleLoopBall {
             }
         }
     }
+    /// The same ball with no vertex loop at its pole: the sphere's face is bounded by rims alone.
+    fn bounded_by_rims(centre: [f64; 3], radius: f64) -> Self {
+        Self { bounds: Vec::new(), ..Self::new(centre, radius) }
+    }
+    /// A flat cut across the unit `d` (`x` a unit direction square to it) at `h` from the centre.
+    fn cut(&mut self, d: [f64; 3], x: [f64; 3], h: f64) {
+        let c = self.centre;
+        let at = [c[0] + h * d[0], c[1] + h * d[1], c[2] + h * d[2]];
+        let (rim, _) = self.circle(at, d, x, (self.radius * self.radius - h * h).sqrt());
+        let hole = self.bound(&[(rim, false)], true);
+        self.bounds.push(hole);
+        let a = self.w.axis(at, d, x);
+        let plane = self.w.add(format!("PLANE('',#{a})"));
+        let disc = self.bound(&[(rim, true)], true);
+        let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+        self.faces.push(disc);
+    }
+    /// A round hole along the unit `d` that narrows from radius `r` at the sphere to `foot` at a
+    /// flat floor, at `floor` along `d` from the centre: its wall one cone face (a cylinder's
+    /// where the two are the same) between its two rims, written without a seam line.
+    fn tapered(&mut self, d: [f64; 3], x: [f64; 3], [r, foot]: [f64; 2], floor: f64) {
+        let h = (self.radius * self.radius - r * r).sqrt();
+        let c = self.centre;
+        let at = |s: f64| [c[0] + s * d[0], c[1] + s * d[1], c[2] + s * d[2]];
+        let (top, _) = self.circle(at(h), d, x, r);
+        let (bottom, _) = self.circle(at(floor), d, x, foot);
+        let hole = self.bound(&[(top, false)], true);
+        self.bounds.push(hole);
+        let a = self.w.axis(at(floor), d, x);
+        // A cone is placed at its smaller end, its axis the way it widens.
+        let wall = if r == foot {
+            self.w.add(format!("CYLINDRICAL_SURFACE('',#{a},{r:?})"))
+        } else if r > foot {
+            self.w.add(format!("CONICAL_SURFACE('',#{a},{foot:?},{:?})", (r - foot).det_atan2(h - floor)))
+        } else {
+            let a = self.w.axis(at(h), d.map(|c| -c), x);
+            self.w.add(format!("CONICAL_SURFACE('',#{a},{r:?},{:?})", (foot - r).det_atan2(h - floor)))
+        };
+        let (upper, lower) = (self.bound(&[(top, true)], true), self.bound(&[(bottom, false)], true));
+        let wall = self.w.add(format!("ADVANCED_FACE('',(#{upper},#{lower}),#{wall},.F.)"));
+        let plane = self.w.add(format!("PLANE('',#{a})"));
+        let disc = self.bound(&[(bottom, true)], true);
+        let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+        self.faces.extend([wall, disc]);
+    }
     /// On a ball about the origin, a square pocket 2 `half` wide about the −y axis, from the sphere in to a flat floor at
     /// y = −`floor`: its rim four arcs of the sphere's circles in the planes x = ±`half` and
     /// z = ±`half`, its walls and floor planes. Each face's loop is put counter-clockwise about
@@ -1446,6 +1491,240 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
     check("a square pocket along -y", file.file(), 6, true, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #34324: the same ball with neither a seam nor a vertex loop, its sphere's face bounded by the
+/// rims of its holes alone, each run clockwise about the outward normal. Such a face was taken for
+/// what one rim encloses, and the solid came in as the pieces cut out of the ball. One rim bounds
+/// the sphere's two sides alike, so the wall beside it has to say that it runs the right way
+/// round: a cylinder's or a cone's, with a seam line or between its two rims alone. Two rims or
+/// more bound one face only, the sphere less what they enclose.
+///
+/// The ball of radius R loses, for a hole of radius r from the sphere at h = √(R² − r²) to a floor
+/// of radius f at a from the centre, the cap π(R − h)²(2R + h)/3 and the cone's frustum
+/// π(h − a)(r² + rf + f²)/3 (a cylinder for f = r); its surface loses the cap's 2πR(R − h) for
+/// the wall's π(r + f)√((h − a)² + (r − f)²) and the floor's πf². A flat cut is the hole whose
+/// floor is its rim's plane.
+#[test]
+fn a_ball_with_holes_written_without_a_seam_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    // What a hole takes from the ball's volume, and what it adds to its area.
+    let hole = |r: f64, foot: f64, floor: f64| {
+        let h = (radius * radius - r * r).sqrt();
+        let cap = radius - h;
+        (
+            PI * cap * cap * (2.0 * radius + h) / 3.0 + PI * (h - floor) * (r * r + r * foot + foot * foot) / 3.0,
+            PI * (r + foot) * (h - floor).det_hypot(r - foot) + PI * foot * foot - 2.0 * PI * radius * cap,
+        )
+    };
+    let flat = |at: f64| hole((radius * radius - at * at).sqrt(), (radius * radius - at * at).sqrt(), at);
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let tilted = unit([-0.2, 1.0, 0.3]);
+    let across = unit([tilted[1], -tilted[0], 0.0]);
+    let slanted = unit([-1.0, 0.3, 0.4]);
+    let beside = unit([slanted[1], -slanted[0], 0.0]);
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let minus = |a: [f64; 3]| a.map(|c| -c);
+    let ball = |centre: [f64; 3], holes: &dyn Fn(&mut PoleLoopBall)| {
+        let mut file = PoleLoopBall::bounded_by_rims(centre, radius);
+        holes(&mut file);
+        file.file()
+    };
+    let (origin, far) = ([0.0; 3], [3000.0, -2000.0, 1000.0]);
+    type Holes<'a> = &'a dyn Fn(&mut PoleLoopBall);
+    let cases: [(&str, [f64; 3], Holes, usize, Vec<(f64, f64)>); 13] = [
+        ("a blind hole", origin, &|b| b.bore(y, z, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
+        ("a blind hole, tilted, far from the origin", far, &|b| b.bore(tilted, across, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
+        ("its wall without a seam", origin, &|b| b.tapered(y, z, [r, r], 6.0), 3, vec![hole(r, r, 6.0)]),
+        ("a hole that narrows", origin, &|b| b.tapered(slanted, beside, [r, 1.0], 6.0), 3, vec![hole(r, 1.0, 6.0)]),
+        ("a hole that widens", origin, &|b| b.tapered(slanted, beside, [r, 4.0], 6.0), 3, vec![hole(r, 4.0, 6.0)]),
+        (
+            "two flat cuts",
+            origin,
+            &|b| {
+                b.cut(x, y, 8.0);
+                b.cut(y, z, 8.0);
+            },
+            3,
+            vec![flat(8.0), flat(8.0)],
+        ),
+        (
+            "two blind holes",
+            origin,
+            &|b| {
+                b.bore(y, z, r, Some(6.0));
+                b.bore(slanted, beside, r, Some(5.0));
+            },
+            5,
+            vec![hole(r, r, 6.0), hole(r, r, 5.0)],
+        ),
+        (
+            "a narrowing hole and a cut far larger",
+            origin,
+            &|b| {
+                b.tapered(tilted, across, [r, 1.0], 6.0);
+                b.cut(minus(slanted), beside, 1.0);
+            },
+            4,
+            vec![hole(r, 1.0, 6.0), flat(1.0)],
+        ),
+        ("a cut on each of four sides", origin, &|b| [x, y, minus(x), minus(y)].into_iter().for_each(|d| b.cut(d, z, 8.0)), 5, vec![flat(8.0); 4]),
+        (
+            "a blind hole on each of six sides, off the sphere's axis",
+            origin,
+            &|b| {
+                let third = unit([
+                    tilted[1] * across[2] - tilted[2] * across[1],
+                    tilted[2] * across[0] - tilted[0] * across[2],
+                    tilted[0] * across[1] - tilted[1] * across[0],
+                ]);
+                for (d, e) in [(tilted, across), (across, third), (third, tilted)] {
+                    b.tapered(d, e, [r, r], 8.0);
+                    b.tapered(minus(d), e, [r, r], 8.0);
+                }
+            },
+            13,
+            vec![hole(r, r, 8.0); 6],
+        ),
+        // About the first cut, along +x, the others together reach every angle: four of them 30° from
+        // the plane square to +x on its side, each 25° from centre to rim, and four 30° from it on the
+        // other side, in between. So the seam starts from another cut.
+        (
+            "nine cuts",
+            origin,
+            &|b| {
+                b.cut(x, y, radius * 20.0_f64.to_radians().det_cos());
+                for k in 0..8 {
+                    let (up, (s, c)) = (if k % 2 == 0 { 0.5 } else { -0.5 }, (22.5 + 45.0 * f64::from(k)).to_radians().det_sin_cos());
+                    let level = 0.75_f64.sqrt();
+                    b.cut([up, level * s, level * c], [0.0, c, -s], radius * 25.0_f64.to_radians().det_cos());
+                }
+            },
+            10,
+            std::iter::once(flat(radius * 20.0_f64.to_radians().det_cos())).chain(vec![flat(radius * 25.0_f64.to_radians().det_cos()); 8]).collect(),
+        ),
+        ("a cut flat", origin, &|b| b.cut(y, z, 8.0), 2, vec![flat(8.0)]),
+        ("a square pocket", origin, &|b| b.square_pocket(2.0, 6.0), 6, Vec::new()),
+    ];
+    let mut failed = Vec::new();
+    for (case, centre, holes, faces, taken) in cases {
+        let imp = match step_import(&ball(centre, holes)) {
+            Ok(imp) => imp,
+            Err(e) => {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
+        };
+        let body = imp.bodies.first();
+        let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+        let m = body.and_then(|b| measure(&b.body).ok());
+        let volume = 4.0 / 3.0 * PI * radius.det_powi(3) - taken.iter().map(|t| t.0).sum::<f64>();
+        let area = 4.0 * PI * radius * radius + taken.iter().map(|t| t.1).sum::<f64>();
+        // The pocket's walls are cut by the sphere: its volume lies between its prism's to the
+        // rim's corners, at √(R² − 8), and to the sphere's top.
+        let fits = m.as_ref().is_some_and(|m| {
+            m.faces == faces
+                && if taken.is_empty() {
+                    volume - 16.0 * (radius - 6.0) < m.volume && m.volume < volume - 16.0 * ((radius * radius - 8.0).sqrt() - 6.0)
+                } else {
+                    rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6
+                }
+        });
+        let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+        if !closed || !fits || !sound {
+            failed.push(format!(
+                "{case}: closed {closed}, {:?} against {faces} faces, volume {volume}, area {area}: {:?}",
+                m.map(|m| (m.faces, m.volume, m.area)),
+                imp.warnings
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
+/// parallel to the axis and written with no seam (#34324). The seam it gets lies on a quarter line
+/// of the revolution, the first that the cuts leave clear: they are put across the first, the
+/// second and the third, and across two at once. Squashing scales every volume by 3/5: the ball
+/// less the cap past a plane at 3 from the centre is 448π/3, and less those past two planes at 4,
+/// 472π/3.
+#[test]
+fn a_revolved_ellipse_cut_flat_and_written_without_a_seam_imports_whole() {
+    use std::f64::consts::PI;
+    let (whole, two) = (0.6 * 448.0 * PI / 3.0, 0.6 * 472.0 * PI / 3.0);
+    for (what, cuts, volume) in [
+        ("across the profile", &[(0.0_f64, 3.0_f64)][..], whole),
+        ("a quarter turn on", &[(90.0, 3.0)], whole),
+        ("half a turn on", &[(180.0, 3.0)], whole),
+        ("across two quarter lines", &[(45.0, 3.0)], whole),
+        ("two cuts", &[(0.0, 4.0), (90.0, 4.0)], two),
+    ] {
+        let mut w = Entities::default();
+        let a = w.axis([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let profile = w.add(format!("ELLIPSE('',#{a},5.,3.)"));
+        let (o, z) = (w.add("CARTESIAN_POINT('',(0.,0.,0.))"), w.add("DIRECTION('',(0.,0.,1.))"));
+        let axis = w.add(format!("AXIS1_PLACEMENT('',#{o},#{z})"));
+        let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{profile},#{axis})"));
+        let (mut bounds, mut faces) = (Vec::new(), Vec::new());
+        for &(angle, h) in cuts {
+            let (s, c) = angle.to_radians().det_sin_cos();
+            let (d, along) = ([c, s, 0.0], [-s, c, 0.0]);
+            let r = (25.0 - h * h).sqrt();
+            let at = [h * c, h * s, 0.0];
+            let a = w.axis(at, d, along);
+            let rim = w.add(format!("ELLIPSE('',#{a},{r:?},{:?})", 0.6 * r));
+            let v = w.vertex([at[0] + r * along[0], at[1] + r * along[1], 0.0]);
+            let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{rim},.T.)"));
+            let plane = w.add(format!("PLANE('',#{a})"));
+            faces.push(w.face(&[(rim, true)], plane));
+            let e = w.add(format!("ORIENTED_EDGE('',*,*,#{rim},.F.)"));
+            let l = w.add(format!("EDGE_LOOP('',(#{e}))"));
+            bounds.push(format!("#{}", w.add(format!("FACE_BOUND('',#{l},.T.)"))));
+        }
+        faces.push(w.add(format!("ADVANCED_FACE('',({}),#{surface},.T.)", bounds.join(","))));
+        let imp = step_import(&w.solid(&faces)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("needs repair")), "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+    }
+}
+
+/// A rim that a file writes the wrong way round is still repaired beside a round wall (#34324): a
+/// peg of radius 3 and height 4 with a dome of a sphere of radius 5, the sphere's axis across the
+/// peg. Its sphere's rim runs counter-clockwise about the outward normal round the dome, or is
+/// written clockwise, as the rest of the sphere's would be. The wall is the right way round and
+/// runs the rim the same way as the sphere's face there, so the dome stays: the cylinder's 36π and
+/// the cap's π·1²·(3·5 − 1)/3, so 122π/3.
+#[test]
+fn a_domed_peg_whose_domes_rim_is_written_the_wrong_way_keeps_its_dome() {
+    use std::f64::consts::PI;
+    for (what, way) in [("the right way round", true), ("the wrong way round", false)] {
+        let mut b = PoleLoopBall::bounded_by_rims([0.0; 3], 5.0);
+        let (d, x) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let (top, _) = b.circle([0.0, 4.0, 0.0], d, x, 3.0);
+        let (bottom, _) = b.circle([0.0; 3], d, x, 3.0);
+        let rim = b.bound(&[(top, way)], true);
+        b.bounds.push(rim);
+        let a = b.w.axis([0.0; 3], d, x);
+        let (cylinder, plane) = (b.w.add(format!("CYLINDRICAL_SURFACE('',#{a},3.)")), b.w.add(format!("PLANE('',#{a})")));
+        let (upper, lower) = (b.bound(&[(top, false)], true), b.bound(&[(bottom, true)], true));
+        let base = b.bound(&[(bottom, false)], true);
+        let wall = b.w.add(format!("ADVANCED_FACE('',(#{upper},#{lower}),#{cylinder},.T.)"));
+        let base = b.w.add(format!("ADVANCED_FACE('',(#{base}),#{plane},.F.)"));
+        b.faces.extend([wall, base]);
+        let imp = step_import(&b.file()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        assert_eq!(imp.warnings.iter().any(|w| w.contains("1 faces turned over")), !way, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, 122.0 * PI / 3.0) < 1e-6, "{what}: volume {}", m.volume);
+    }
 }
 
 /// A 30 × 30 × 10 block with a Ø14 hole through it, its top edge rounded at 1 mm, as SolidCraft
@@ -1742,6 +2021,29 @@ fn parallel_curved_import_keeps_face_colours_and_exact_display_meshes() {
     assert!(serial.bodies.iter().all(|b| b.color == Some([0.2, 0.4, 0.6])));
     assert!(serial.bodies.iter().all(|b| b.body.paint().is_some_and(|p| !p.faces.is_empty())));
     for workers in [2, 3, 8] {
+        assert_same_import(&serial, &step_import_with_workers(&text, workers).unwrap());
+    }
+}
+
+/// An import reads and orients its solids on every hardware thread up to
+/// [`parallel::MOST_WORKERS`], not at most eight, and a window shared out between more than eight
+/// workers imports exactly as one thread does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_import_reads_its_solids_on_up_to_32_threads() {
+    let hardware = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!(parallel::workers(), hardware.min(parallel::MOST_WORKERS));
+    let bodies: Vec<_> = (0..20)
+        .map(|i| {
+            let at = Vec3::new(i as f64 * 20.0, 0.0, 0.0);
+            if i % 2 == 0 { cylinder(at, Vec3::Z, 2.0 + 0.25 * i as f64, 12.0).unwrap() } else { rounded_box(1 + i % 3) }
+        })
+        .collect();
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "twenty solids").unwrap();
+    let serial = step_import_with_workers(&text, 1).unwrap();
+    assert_eq!(serial.bodies.len(), 20);
+    assert!(serial.warnings.is_empty(), "{:?}", serial.warnings);
+    for workers in [12, 16, 20] {
         assert_same_import(&serial, &step_import_with_workers(&text, workers).unwrap());
     }
 }
@@ -3095,6 +3397,34 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// A part whose length unit the file leaves out, or writes so it cannot be sized, is read as it
+/// always was (a millimetre, or the metre of an unknown prefix); the import's warnings now say so,
+/// with the size it read. A unit that can be read says nothing.
+#[test]
+fn a_length_unit_the_file_cannot_state_is_named_in_the_warnings() {
+    let part = |unit: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(20, unit);
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        step_import(&t).unwrap().warnings
+    };
+    assert!(part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").is_empty());
+    let prefix = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.WIBBLE.,.METRE.))");
+    assert_eq!(prefix.len(), 1, "{prefix:?}");
+    assert!(
+        prefix[0].contains("representation context #20") && prefix[0].contains(".WIBBLE.") && prefix[0].contains("1000 mm per unit"),
+        "{prefix:?}"
+    );
+    let radian = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))");
+    assert!(radian.iter().any(|w| w.contains("length unit #22") && w.contains("1 mm per unit")), "{radian:?}");
+    let none = part("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
+    assert!(none.iter().any(|w| w.contains("names no length unit") && w.contains("1 mm per unit")), "{none:?}");
+}
+
 /// A cube part (in cm) placed twice in a millimetre assembly: the file asks one brep item for
 /// two bodies.
 fn two_instance_assembly() -> String {
@@ -3732,12 +4062,16 @@ fn bodies_know_their_product_and_instance() {
     let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0), "Plate-1".into()), (2, at(20.0), "Post-1".into()), (2, at(30.0), "Post-2".into())],
@@ -3970,6 +4304,73 @@ fn assembly_cycles_are_bounded() {
     // Every product is somebody's component: the solid is still imported (outside the tree).
     let imp = r.unwrap();
     assert_eq!(imp.bodies.len(), 1);
+}
+
+/// Three products and the usages given: a file whose products no top-level product may reach.
+fn unreached_file(usages: &str) -> StepImport {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "A");
+    t += &product(70, "B");
+    t += &product(90, "Top");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += usages;
+    t += TAIL;
+    step_import(&t).unwrap()
+}
+
+fn unreached_warning(imp: &StepImport) -> String {
+    imp.warnings.iter().find(|w| w.contains("not reachable from any top-level product")).cloned().unwrap_or_default()
+}
+
+/// Products that are components of one another, with nothing above them, have no structure to read: the solid
+/// comes in, and the warning says the structure was left out and that they contain one another.
+#[test]
+fn an_assembly_cycle_with_no_top_level_product_is_said() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("2 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+    assert!(w.contains("(first #50, \"A\")"), "{w}");
+}
+
+/// A product that hangs off such a loop is cut off too, and the loop is still named.
+#[test]
+fn a_product_under_a_rootless_cycle_is_counted_and_the_cycle_named() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#70,#90,$);\n",
+    );
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("3 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+}
+
+/// A chain under a product the file does not define is cut off without any loop: the warning must not say one.
+#[test]
+fn an_orphan_chain_is_not_called_a_cycle() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#999,#50,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#50,#70,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(w.starts_with("2 product definition(s) are not reachable from any top-level product (first #50, \"A\")"), "{w}");
+    assert!(!w.contains("one another"), "{w}");
+}
+
+/// The same loop under a top-level product is walked and has its own warning: nothing is cut off.
+#[test]
+fn a_cycle_under_a_top_level_product_is_not_called_unreachable() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#90,#50,$);\n",
+    );
+    assert_eq!(unreached_warning(&imp), "");
 }
 
 #[test]
@@ -4568,8 +4969,24 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let ruled_area = |r: f64| 0.5 * (r * (r * r + c * c).sqrt() + c * c * (r + (r * r + c * c).sqrt()).det_ln());
     let volume = height * (outer * outer - inner * inner) / 2.0 * angle;
     let area = (outer + inner) * height * angle + 2.0 * (outer - inner) * height + 2.0 * angle * (ruled_area(outer) - ruled_area(inner));
+    // Each Bezier arc of a helix runs inside its circle, by r(1 − cos h − θ·sin h/4) at its middle
+    // (θ = 15°, h = θ/2): 3.666e-5 mm on the outer wall, 2.444e-5 on the inner, where the file
+    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the most
+    // on the outer wall. Samples at sixteenths of an edge land on every third knot, where the
+    // helix is on its circle, and found no gap (#17740).
+    let (theta, h) = (TAU / 24.0, TAU / 48.0);
+    let sag = outer * (1.0 - h.det_cos() - theta * h.det_sin() / 4.0);
+    let imp = step_import(&t).unwrap();
+    let note = imp.warnings.first().cloned().unwrap_or_default();
+    let most: f64 = note
+        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces by more than 0.000001 mm: their tolerances are the gaps they have (up to ")
+        .and_then(|rest| rest.strip_suffix(" mm)"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(f64::NAN);
+    // The note prints three digits: its value is twice the sag, less its rounding, to 1 % over.
+    assert!((2.0 * sag * 0.999..2.0 * sag * 1.01).contains(&most), "{note:?}: twice the sag is {:e}", 2.0 * sag);
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
-    assert_closed_measures(&t, volume, area, &[], true);
+    assert_closed_measures(&t, volume, area, &[&note], true);
 }
 
 /// No warning that a face was left out or that the solid came in as surfaces.
@@ -6783,7 +7200,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(!can.face_origin.contains(&45));
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': imported as surfaces: ")), "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': left out: ") && w.contains("face #45")), "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    // Only the lid is not imported: the recovery read left it out, so it is named; the solid is not lost.
+    let lost: Vec<&str> = imp.warnings.iter().map(String::as_str).filter(|w| w.contains("not imported")).collect();
+    assert_eq!(lost, ["solid 'Can': face #45 not imported: excluded while recovering the remaining faces"], "{:?}", imp.warnings);
     // The bottom, the wall and the cavity's ball.
     let mut kept = can.face_origin.clone();
     kept.sort_unstable();
@@ -7039,7 +7458,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         // Measured on the sphere to 1e-5.
         assert!(rel(m.volume, volume) < 1e-4, "{lower_first}: volume {} vs {volume}", m.volume);
         assert!(rel(m.area, area) < 1e-4, "{lower_first}: area {} vs {area}", m.area);
-        let meshed = b.body.faces(0.005).unwrap();
+        let mesh = b.body.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         for half in [56, 66] {
             let fi = b.face_origin.iter().position(|f| *f == half).unwrap();
             let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[fi].nurbs else {
@@ -7048,7 +7467,15 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
             assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{lower_first}: face #{half}'s form spans {u_knots:?}");
             // Each half is a zone of the sphere 2c high, halved: pi r 2c.
             let want = pi * r * 2.0 * c;
-            assert!(rel(meshed[fi].area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {} of {want}", meshed[fi].area);
+            let area: f64 = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.tri_face)
+                .filter(|(_, face)| **face as usize == fi)
+                .filter_map(|(t, _)| mesh.tri(t))
+                .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+                .sum();
+            assert!(rel(area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {area} of {want}");
         }
     }
 }
@@ -8020,6 +8447,112 @@ fn a_round_whose_edges_the_stated_tolerance_cannot_tell_apart_joins_after_import
     let want = 1.6 * 2.4 * 0.65 + 0.4 * 0.15 - (1.0 - std::f64::consts::PI / 4.0) * r * r * 0.4;
     let m = measure(&joined).unwrap();
     assert!(rel(m.volume, want) < 1e-9, "volume {} want {want}", m.volume);
+}
+
+/// An imported prism whose top edge from a corner on the plane y = 0 to a corner V2 runs
+/// 0.0094 mm off that plane at V2, V2's point sitting 0.0047 mm off it with a tolerance of
+/// 0.0097 mm (its edges end 0.0047 mm from its point), as a part read at a coarse stated
+/// tolerance comes. The plane through the first corner takes V2 for a point on it (V2's ball
+/// reaches it), and also crosses V2's other top edge 0.0094 mm from V2's point, inside that
+/// ball. The split refused: V2, grown to cover its edges' ends on the plane, reached the crossing
+/// as a vertex it does not bound ("a merged vertex needs tolerance 0.0189 ... reaches a vertex
+/// it does not bound"). The crossing is V2, and the prism splits in two.
+#[test]
+fn a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part() {
+    let poly = [(-3.0, -5.0), (6.0, -5.0), (6.0, 3.0), (3.584, 0.336), (3.287, -0.0094), (0.0, 0.0), (-3.0, 3.0)];
+    let n = poly.len();
+    let mut corners: Vec<[f64; 3]> = poly.iter().map(|&(x, y)| [x, y, 0.0]).collect();
+    corners.extend(poly.iter().map(|&(x, y)| [x, y, -1.0]));
+    let top: Vec<usize> = (0..n).collect();
+    let bottom: Vec<usize> = (0..n).rev().map(|i| i + n).collect();
+    let sides: Vec<[usize; 4]> = (0..n).map(|a| [a + n, (a + 1) % n + n, (a + 1) % n, a]).collect();
+    let mut cycles: Vec<&[usize]> = vec![&top, &bottom];
+    cycles.extend(sides.iter().map(|s| &s[..]));
+    let mut rec = polyhedron_record(&corners, &cycles, 0.005);
+    let v2 = rec.vertices.iter_mut().find(|v| v.point == [3.287, -0.0094, 0.0]).unwrap();
+    v2.point = [3.287, -0.0047, 0.0];
+    v2.tolerance = 0.0097;
+    let prism = Body::from_record(rec).unwrap();
+    let area: f64 = (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>() / 2.0;
+    let parts = crate::ops::split_by_plane(&prism, &Plane::from_normal(Vec3::ZERO, Vec3::Y).unwrap()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parts.len(), 2);
+    let volume: f64 = parts.iter().map(|p| measure(p).unwrap().volume).sum();
+    assert!(rel(volume, area) < 1e-4, "volume {volume} want {area}");
+}
+
+/// The prism of `a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part`
+/// with the edges' ends at (3.287, -0.0094) as there, and the points of the top and the bottom
+/// corner `offset` from them, at a tolerance of 0.0097 mm; with the profile and V2's point.
+fn loose_corner_prism(offset: (f64, f64)) -> (Body, Vec<(f64, f64)>, [f64; 3]) {
+    let end = (3.287, -0.0094);
+    let point = [end.0 + offset.0, end.1 + offset.1, 0.0];
+    let poly = vec![(-3.0, -5.0), (6.0, -5.0), (6.0, 3.0), (3.584, 0.336), end, (0.0, 0.0), (-3.0, 3.0)];
+    let n = poly.len();
+    let mut corners: Vec<[f64; 3]> = poly.iter().map(|&(x, y)| [x, y, 0.0]).collect();
+    corners.extend(poly.iter().map(|&(x, y)| [x, y, -1.0]));
+    let top: Vec<usize> = (0..n).collect();
+    let bottom: Vec<usize> = (0..n).rev().map(|i| i + n).collect();
+    let sides: Vec<[usize; 4]> = (0..n).map(|a| [a + n, (a + 1) % n + n, (a + 1) % n, a]).collect();
+    let mut cycles: Vec<&[usize]> = vec![&top, &bottom];
+    cycles.extend(sides.iter().map(|s| &s[..]));
+    let mut rec = polyhedron_record(&corners, &cycles, 0.005);
+    for v in rec.vertices.iter_mut().filter(|v| v.point[0] == end.0 && v.point[1] == end.1) {
+        v.point = [point[0], point[1], v.point[2]];
+        v.tolerance = 0.0097;
+    }
+    (Body::from_record(rec).unwrap(), poly, point)
+}
+
+/// A box whose corner sits on the loose corner V2's own point (where a snap puts it), cut from,
+/// intersected with and joined to the prism, keeps the results it had before a split along
+/// that corner's edge stopped being refused (#24694): the second try that split takes runs only
+/// after a refusal, so these, which build at once, are as before. Each result is valid and holds
+/// the volume of the prism's profile clipped to the box's footprint, within the corner's
+/// tolerance.
+#[test]
+fn a_box_on_a_loose_corner_cuts_intersects_and_joins_as_before() {
+    let area = |p: &[(f64, f64)]| (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f64>() / 2.0;
+    // the profile clipped to the half planes x >= x0 and y >= y0 (the box reaches past the rest)
+    let clip = |p: Vec<(f64, f64)>, inside: &dyn Fn((f64, f64)) -> f64| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let (da, db) = (inside(a), inside(b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+            }
+        }
+        out
+    };
+    let cases = [
+        ((0.0, -0.0047), BoolOp::Cut),
+        ((0.0, -0.0047), BoolOp::Intersect),
+        ((0.0, -0.0047), BoolOp::Union),
+        ((0.0047, 0.0), BoolOp::Cut),
+        ((0.0047, 0.0), BoolOp::Union),
+        ((0.0, 0.003), BoolOp::Union),
+    ];
+    for (offset, op) in cases {
+        let (prism, poly, p) = loose_corner_prism(offset);
+        let prism_volume = area(&poly);
+        let block = box_solid(Vec3::new(p[0], p[1], -2.0), Vec3::new(9.0, 7.0, 1.0)).unwrap();
+        let (x0, y0) = (p[0], p[1]);
+        let common = area(&clip(clip(poly, &|q| q.0 - x0), &|q| q.1 - y0));
+        let want = match op {
+            BoolOp::Cut => prism_volume - common,
+            BoolOp::Intersect => common,
+            _ => prism_volume + (9.0 - x0) * (7.0 - y0) * 3.0 - common,
+        };
+        let out = boolean(&prism, &block, op).unwrap_or_else(|e| panic!("{offset:?} {op:?}: {e}")).unwrap();
+        let check = out.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{offset:?} {op:?}: {check}");
+        let volume = measure(&out).unwrap().volume;
+        assert!((volume - want).abs() < 0.01, "{offset:?} {op:?}: volume {volume} want {want}");
+    }
 }
 
 /// A closed polyhedron record from its corners and its faces (cycles of corner indices,
@@ -9027,6 +9560,103 @@ fn a_shoulder_cone_flatter_than_smlib_names_a_cone_imports_closed() {
     let volume = pi * (36.0 * 10.0 + 5.99 * 5.99 * 10.0);
     assert_closed_solid(&shaft_with_flat_cone_shoulder(1e-3), 5, volume);
     assert_closed_solid(&shaft_with_flat_cone_shoulder(5e-5), 5, volume);
+}
+
+/// A shoulder whose cone's semi-angle is a rounding error from zero — the 3.49E-14 rad a
+/// leadscrew file writes, and the 6.9e-13 of SolidCraft's own export (#33823) — is read as the
+/// cylinder it is within the file's tolerance, and the shaft closes with its volume of
+/// revolution.
+#[test]
+fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
+    let r = 6.0_f64;
+    let volume = std::f64::consts::PI * r * r * 20.0;
+    let shaft = |semi_angle: f64| {
+        // The top ring exactly on the cone as written: r plus 10 mm of tan(semi-angle).
+        let r_top = r + 10.0 * semi_angle.det_tan();
+        let mut w = Entities::default();
+        let ring = |w: &mut Entities, r: f64, z: f64| {
+            let v = w.vertex([r, 0.0, z]);
+            let a = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let c = w.add(format!("CIRCLE('',#{a},{r:?})"));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"))
+        };
+        let (c0, c1, c2) = (ring(&mut w, r, 0.0), ring(&mut w, r, 10.0), ring(&mut w, r_top, 20.0));
+        let place = |w: &mut Entities, z: f64| w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let down = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let bottom_plane = w.add(format!("PLANE('',#{down})"));
+        let (a0, a1, a2) = (place(&mut w, 0.0), place(&mut w, 10.0), place(&mut w, 20.0));
+        let cyl_out = w.add(format!("CYLINDRICAL_SURFACE('',#{a0},{r:?})"));
+        let cone = w.add(format!("CONICAL_SURFACE('',#{a1},{r:?},{semi_angle:?})"));
+        let top_plane = w.add(format!("PLANE('',#{a2})"));
+        let faces = [
+            step_face_with_bounds(&mut w, &[&[(c0, false)]], bottom_plane, true),
+            step_face_with_bounds(&mut w, &[&[(c0, true)], &[(c1, false)]], cyl_out, true),
+            step_face_with_bounds(&mut w, &[&[(c1, true)], &[(c2, false)]], cone, true),
+            step_face_with_bounds(&mut w, &[&[(c2, true)]], top_plane, true),
+        ];
+        with_file_tolerance(w.solid(&faces))
+    };
+    assert_closed_solid(&shaft(3.49e-14), 4, volume);
+    assert_closed_solid(&shaft(6.9e-13), 4, volume);
+}
+
+/// The same shoulder written as two faces instead of one band: each half wall is a face of one
+/// loop — the lower half circle, the ruling up at one split, the upper half circle back and the
+/// ruling down at the other — so the cone is two one-loop faces that wind nothing round the
+/// axis. Both read as the cylinders they are within the file's tolerance, and the shaft closes
+/// with its volume of revolution (#33823).
+#[test]
+fn a_shaft_shoulder_cone_split_in_two_imports_closed() {
+    let r = 6.0_f64;
+    let volume = std::f64::consts::PI * r * r * 20.0;
+    let shaft = |semi_angle: f64| {
+        // The top ring exactly on the cone as written: r plus 10 mm of tan(semi-angle).
+        let r_top = r + 10.0 * semi_angle.det_tan();
+        let mut w = Entities::default();
+        // The bottom ring, closed as one edge: the bottom face and the wall share it.
+        let v0 = w.vertex([r, 0.0, 0.0]);
+        let a0 = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let ring0 = w.add(format!("CIRCLE('',#{a0},{r:?})"));
+        let c0 = w.add(format!("EDGE_CURVE('',#{v0},#{v0},#{ring0},.T.)"));
+        // The shoulder's two rings, each split at angles 0 and π into a half circle each way.
+        let split = |w: &mut Entities, r: f64, z: f64| {
+            let (ve, vw) = (w.vertex([r, 0.0, z]), w.vertex([-r, 0.0, z]));
+            let a = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let c = w.add(format!("CIRCLE('',#{a},{r:?})"));
+            let (arc_e, arc_w) = (w.add(format!("EDGE_CURVE('',#{ve},#{vw},#{c},.T.)")), w.add(format!("EDGE_CURVE('',#{vw},#{ve},#{c},.T.)")));
+            ((ve, [r, 0.0, z]), (vw, [-r, 0.0, z]), arc_e, arc_w)
+        };
+        let ((e1, p1), (w1, q1), arc1_e, arc1_w) = split(&mut w, r, 10.0);
+        let ((e2, p2), (w2, q2), arc2_e, arc2_w) = split(&mut w, r_top, 20.0);
+        // The two rulings between the splits: straight lines on the cone at angles 0 and π.
+        let rule_e = step_line_edge(&mut w, (e1, p1), (e2, p2));
+        let rule_w = step_line_edge(&mut w, (w1, q1), (w2, q2));
+        let down = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let bottom_plane = w.add(format!("PLANE('',#{down})"));
+        let a_wall = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cyl_out = w.add(format!("CYLINDRICAL_SURFACE('',#{a_wall},{r:?})"));
+        let cone = |w: &mut Entities| {
+            let a = w.axis([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.add(format!("CONICAL_SURFACE('',#{a},{r:?},{semi_angle:?})"))
+        };
+        let (cone_a, cone_b) = (cone(&mut w), cone(&mut w));
+        let a_top = w.axis([0.0, 0.0, 20.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top_plane = w.add(format!("PLANE('',#{a_top})"));
+        let faces = [
+            step_face_with_bounds(&mut w, &[&[(c0, false)]], bottom_plane, true),
+            // The wall: the closed bottom ring, then the shoulder's lower ring run backwards
+            // as one loop (its two halves in reverse, as the band's upper loop was).
+            step_face_with_bounds(&mut w, &[&[(c0, true)], &[(arc1_w, false), (arc1_e, false)]], cyl_out, true),
+            // Each shoulder half: one loop of the lower half circle, the ruling up, the upper
+            // half circle back and the ruling down.
+            step_face_with_bounds(&mut w, &[&[(arc1_e, true), (rule_w, true), (arc2_e, false), (rule_e, false)]], cone_a, true),
+            step_face_with_bounds(&mut w, &[&[(arc1_w, true), (rule_e, true), (arc2_w, false), (rule_w, false)]], cone_b, true),
+            step_face_with_bounds(&mut w, &[&[(arc2_e, true), (arc2_w, true)]], top_plane, true),
+        ];
+        with_file_tolerance(w.solid(&faces))
+    };
+    assert_closed_solid(&shaft(3.49e-14), 5, volume);
+    assert_closed_solid(&shaft(6.9e-13), 5, volume);
 }
 
 type P3 = [f64; 3];
@@ -12202,7 +12832,7 @@ fn product_with_metadata() -> String {
     t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
     t += &cube_entities();
     t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
-    t += "#51=PRODUCT('Bracket','Bracket','Wspornik produktu',(#52));\n";
+    t += "#51=PRODUCT('BR-1042','Bracket','Wspornik produktu',(#52));\n";
     t += "#52=PRODUCT_CONTEXT('',#9,'mechanical');\n";
     t += "#53=PRODUCT_DEFINITION_FORMATION('B','formacja',#51);\n";
     t += "#50=PRODUCT_DEFINITION('BR-1042','Wspornik',#53,#8);\n";
@@ -12255,7 +12885,7 @@ fn step_import_header_metadata() {
 #[test]
 fn step_import_keeps_numeric_part_numbers_and_revisions() {
     let text = product_with_metadata()
-        .replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", "PRODUCT_DEFINITION('1042','Wspornik',")
+        .replace("PRODUCT('BR-1042',", "PRODUCT('1042',")
         .replace("PRODUCT_DEFINITION_FORMATION('B','formacja',", "PRODUCT_DEFINITION_FORMATION('2','formacja',");
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
@@ -12266,10 +12896,10 @@ fn step_import_keeps_numeric_part_numbers_and_revisions() {
 #[test]
 fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
     let long = "x".repeat(5000);
-    let text = product_with_metadata().replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", &format!("PRODUCT_DEFINITION('{long}','Wspornik',"));
+    let text = product_with_metadata().replace("PRODUCT('BR-1042',", &format!("PRODUCT('{long}',"));
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
-    assert_eq!(root.metadata.part_number, "Bracket", "the product id is the fallback");
+    assert_eq!(root.metadata.part_number, "R-77", "the drawing number is the fallback when the product id exceeds the metadata limit");
 }
 
 /// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface
@@ -12556,6 +13186,40 @@ mod kept_decode_on_threads {
     }
 }
 
+/// A spline profile keeps its knot parameter even when the boundary window is
+/// unwrapped to another period. A complete ring torus has V=2π²Rr², A=4π²Rr.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [(9., 0.), (9., 2.), (7., 2.), (5., 2.), (5., 0.), (5., -2.), (7., -2.), (9., -2.), (9., 0.)];
+    let mut text = String::from(HEAD);
+    text += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
+    for (i, (x, z)) in points.iter().enumerate() {
+        text += &format!("#{}=CARTESIAN_POINT('',({x},0.,{z}));\n", 101 + i);
+    }
+    text += "#100=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#101,#102,#103,#104,#105,#106,#107,#108,#109),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(10.,11.,12.,13.,14.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()";
+    text += &format!("RATIONAL_B_SPLINE_CURVE((1.,{w:.16},1.,{w:.16},1.,{w:.16},1.,{w:.16},1.))REPRESENTATION_ITEM(''));\n");
+    text += "#5=AXIS1_PLACEMENT('',#1,#2);\n#6=SURFACE_OF_REVOLUTION('',#100,#5);\n#7=VERTEX_POINT('',#101);\n#8=CIRCLE('',#4,9.);\n#9=EDGE_CURVE('',#7,#7,#100,.T.);\n#10=EDGE_CURVE('',#7,#7,#8,.T.);\n";
+    text += "#11=ORIENTED_EDGE('',*,*,#10,.T.);\n#12=ORIENTED_EDGE('',*,*,#9,.T.);\n#13=ORIENTED_EDGE('',*,*,#10,.F.);\n#14=ORIENTED_EDGE('',*,*,#9,.F.);\n#15=EDGE_LOOP('',(#11,#12,#13,#14));\n#16=FACE_OUTER_BOUND('',#15,.T.);\n#17=ADVANCED_FACE('',(#16),#6,.T.);\n#18=CLOSED_SHELL('',(#17));\n#19=MANIFOLD_SOLID_BREP('Ring',#18);\n#20=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#19),#80);\n";
+    text += &context(80, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    text += TAIL;
+    assert_closed_measures(&text, 2. * PI * PI * 7. * 4., 4. * PI * PI * 7. * 2., &[], false);
+}
+
+/// Recovery must identify an unreadable face even when the rest of the solid imports.
+#[test]
+fn an_unbuildable_step_face_is_named_in_recovery_warnings() {
+    let text = WASHER.replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
+    let imported = step_import(&text).unwrap();
+    assert!(imported.bodies.iter().any(|b| !b.closed));
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("face #") && (w.contains("not imported") || w.contains("left out"))),
+        "{:?}",
+        imported.warnings,
+    );
+}
+
 /// Exact circular rims on a rational periodic wall exercise seam splitting with
 /// the circle's quarter-arc parameter, independently of the wall's parameter.
 fn rational_seam_end_tube_file() -> String {
@@ -12829,6 +13493,25 @@ ENDSEC;
 END-ISO-10303-21;
 "#
     )
+}
+
+#[test]
+fn step_import_product_identifiers_ignore_view_ids_and_placeholders() {
+    for (product, view, revision, pn, rev) in [
+        ("PN-P-001", "design", "B", "PN-P-001", "B"),
+        ("UNKNOWN", "UNKNOWN", "ANY", "", ""),
+        ("", "design", "", "", ""),
+        ("B", "design", "B", "B", "B"),
+    ] {
+        let text = product_with_metadata()
+            .replace("PRODUCT('BR-1042',", &format!("PRODUCT('{product}',"))
+            .replace("PRODUCT_DEFINITION('BR-1042',", &format!("PRODUCT_DEFINITION('{view}',"))
+            .replace("FORMATION('B',", &format!("FORMATION('{revision}',"))
+            .replace("'drawing_number','R-77'", "'drawing_number','UNKNOWN'");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.tree[0].metadata.part_number, pn);
+        assert_eq!(imp.tree[0].metadata.revision, rev);
+    }
 }
 
 /// The read's one walk over the entities also counts the solid and tessellated items its

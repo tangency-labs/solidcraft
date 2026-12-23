@@ -94,27 +94,24 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
     )?;
     let mut drivers = influence.clone();
     if let Some(symmetry) = &form.symmetry {
-        // Author one target per pair: sending conflicting targets for both partners would
-        // average away the drag normal to the mirror plane in the engine's constraint step.
-        for (&id, &w) in &drivers.clone() {
-            let partner = *symmetry.partners.get(id).ok_or_else(|| message("forms.soft.invalid_source"))?;
-            let peer = drivers.get(&partner).copied().unwrap_or(0.0);
-            let weight = w.max(peer);
-            influence.insert(id, weight);
-            influence.insert(partner, weight);
-            if partner != id {
-                let keep = if w > peer
-                    || (w == peer && app.forms_prototype.selected.contains(&id) && !app.forms_prototype.selected.contains(&partner))
-                {
-                    id
-                } else if peer > w || (w == peer && app.forms_prototype.selected.contains(&partner) && !app.forms_prototype.selected.contains(&id)) {
-                    partner
-                } else {
-                    id.min(partner)
-                };
-                drivers.remove(&if keep == id { partner } else { id });
-                drivers.insert(keep, weight);
+        // Author one target per group of copies: sending conflicting targets for several of them
+        // would average away part of the drag in the engine's constraint step.
+        let selected = &app.forms_prototype.selected;
+        for &id in drivers.clone().keys() {
+            let orbit = symmetry.orbit(id).map_err(|_| message("forms.soft.invalid_source"))?;
+            let weight = |v: &usize| drivers.get(v).copied().unwrap_or(0.0);
+            let strongest = orbit.iter().map(weight).fold(0.0, f64::max);
+            let keep = orbit
+                .iter()
+                .copied()
+                .filter(|v| drivers.contains_key(v))
+                .max_by(|a, b| weight(a).total_cmp(&weight(b)).then(selected.contains(a).cmp(&selected.contains(b))).then(b.cmp(a)))
+                .unwrap_or(id);
+            for v in orbit {
+                influence.insert(v, strongest);
+                drivers.remove(&v);
             }
+            drivers.insert(keep, strongest);
         }
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {

@@ -37,6 +37,7 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(&[body]))
 }
 
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
@@ -51,6 +52,7 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(bodies))
 }
 
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
