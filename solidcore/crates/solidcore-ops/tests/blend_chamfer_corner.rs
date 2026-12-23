@@ -2118,8 +2118,8 @@ fn a_small_round_after_the_chamfer_into_a_leaning_end_builds() {
 /// the end's upright, or, with the top drawn as two curves, the chamfer was refused as too large.
 /// Now the distance `d` and the angle `a` hold on both, and at every station of the arc between
 /// them: at a wedge `w` the other setback is `d sin a / sin(w + a)`, and by the mm the chamfer
-/// takes the triangle of the two setbacks. The wedge is square along the top and 90 degrees less
-/// the lean along the upright.
+/// takes the triangle of the two setbacks. The wedge is square along the top. Along the upright the
+/// faces run from the edge along -x and along (sin lean, cos lean), 90 degrees and the lean apart.
 #[test]
 fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
     use solidcore_ops::BooleanOp;
@@ -2160,7 +2160,7 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
                 let want = 10.0 * by_mm(square);
                 assert!((top - want).abs() < 1e-6, "{what}: top {top} vs {want}");
                 let upright = taken([-6.0, -9.0, 1.0], [12.0, 3.0, 4.0]);
-                let want = 4.0 * by_mm(square - lean);
+                let want = 4.0 * by_mm(square + lean);
                 assert!(
                     (upright - want).abs() < 1e-6,
                     "{what}: upright {upright} vs {want}"
