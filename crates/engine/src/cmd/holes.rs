@@ -24,8 +24,10 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Document, FeatureKind, ModelBody, ThreadInfo};
-use solidcraft_feature_holes::hole_stacks_data::Options;
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, ThreadInfo};
+use solidcraft_feature_holes::hole_stacks;
+use solidcraft_feature_holes::hole_stacks_api::HoleStacksRefused;
+use solidcraft_feature_holes::hole_stacks_data::{Options, Stacks};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -249,6 +251,35 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
         .map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// The hole stacks among `bodies` of the state `st`, as the kernel reads them, with the bore of
+/// each modelled internal thread whole: its groove leaves the faces only strips of the wall.
+pub(super) fn stacks_of(doc: &Document, st: &ModelState, bodies: &[&ModelBody], o: &Options) -> std::result::Result<Stacks, HoleStacksRefused> {
+    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
+    for t in st.modelled_threads.values().flatten().filter(|t| t.internal) {
+        body_threads.entry(t.body.as_str()).or_default().push((t, true));
+    }
+    let whole: Vec<Vec<hole_stacks::Bore>> = bodies
+        .iter()
+        .map(|b| {
+            let Some(threads) = body_threads.get(b.name.as_str()) else { return Vec::new() };
+            threaded_bores(doc, b, threads, &mut Sources::default())
+                .into_iter()
+                .map(|t| hole_stacks::Bore {
+                    point: t.at,
+                    axis: t.axis,
+                    d: t.d,
+                    t: [0.0, t.depth],
+                    slot: None,
+                    faces: t.crest.into_iter().collect(),
+                    rims: Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    let solids: Vec<&Body> = bodies.iter().map(|b| &b.body).collect();
+    solidcraft_feature_holes::hole_stacks_route::hole_stacks_with(&solids, &whole, o)
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
