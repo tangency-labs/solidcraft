@@ -387,6 +387,49 @@ fn linked_designs_bring_their_canvases_and_decals() {
     }
 }
 
+/// A square image stretched to twice its width (`canvas.edit` `height`) and then anchored to a
+/// frame sketch drawn round it comes in through Insert Design from the frame's bottom-left
+/// corner at its picture's own shape, square, as an anchored image does (told as stretched):
+/// the stretch set before the anchor gives it no other height in the assembly.
+#[test]
+fn a_stretched_image_anchored_to_a_frame_comes_in_at_its_own_shape() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(10u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("stretched-anchored-insert");
+    let file = dir.join("tag.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0,0,0]}));
+    let tag = run(
+        &mut source,
+        "canvas.insert",
+        json!({"path": crate::tests::image_file(&png), "plane": "XY", "center": [20,20], "width": 8, "name": "Tag"}),
+    )["canvas"]
+        .as_u64()
+        .unwrap();
+    run(&mut source, "canvas.edit", json!({"canvas": tag, "height": 16}));
+    run(&mut source, "canvas.frame_sketch", json!({"canvas": tag}));
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
+    };
+    let len = |v: cad_values::Vec3| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let frame = corners(&source, "Tag");
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    let [bl, br, _, tl] = corners(&s, "Tag");
+    let (wide, high) = (len(br - bl), len(tl - bl));
+    assert!((wide - high).abs() < 1e-6, "square, as its picture: {wide} by {high}");
+    assert!((bl.x - frame[0].x - 100.0).abs() < 1e-6 && (bl.y - frame[0].y).abs() < 1e-6, "{bl:?} from {:?}", frame[0]);
+    if len(frame[3] - frame[0]) > len(frame[1] - frame[0]) + 1e-6 {
+        assert!(inserted["warnings"].to_string().contains("stretched"), "{inserted}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
 /// them: one the design no longer has leaves the assembly with it, one the design gained arrives,
 /// and a canvas added to the linked component by hand stays, since the link never brought it. A
