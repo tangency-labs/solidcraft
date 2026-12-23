@@ -281,6 +281,9 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, #37378) whether a skin of the body moved over another whole
+    /// ([`Self::skin_swallowed`]).
+    skin_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -453,6 +456,7 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            skin_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1148,6 +1152,18 @@ impl OffsetExecutive {
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
     pub(crate) fn blunt_end_made(&self) -> bool {
         self.blunt_end_made
+    }
+
+    /// Says that a skin of the body moved over another whole, and the regions were kept by
+    /// their winding.
+    pub(super) fn set_skin_swallowed(&mut self) {
+        self.skin_swallowed = true;
+    }
+
+    /// Whether the offset moved a skin of the body over another whole (a piece past the walls of
+    /// the hollow it lies in): the moved faces may then all lie inside the material and be gone.
+    pub(crate) fn skin_swallowed(&self) -> bool {
+        self.skin_swallowed
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {

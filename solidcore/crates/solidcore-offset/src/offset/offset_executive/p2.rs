@@ -3074,6 +3074,7 @@ impl OffsetExecutive {
                     super::breakthrough::material_past_swallowed_skins(&result, &void_sides)?
                 {
                     // (not upstream, #37378) a skin moved over another whole
+                    self.set_skin_swallowed();
                     (material, true)
                 } else {
                     let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
@@ -3141,8 +3142,10 @@ impl OffsetExecutive {
                 }
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
-                // alone is
-                if super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // alone is (not one that closed and lies inside another piece's material now)
+                if !self.skin_swallowed()
+                    && super::breakthrough::moved_skin_lost(&result, &moved_skin)?
+                {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -5333,6 +5336,17 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, false).map(drop)
+}
+
+/// [`local_operation_simple`], and whether it moved a skin of the body over another whole
+/// ([`OffsetExecutive::skin_swallowed`]): the faces moved may then be gone.
+pub(crate) fn local_operation_simple_swallowing(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<crate::surface::surface::Surface>,
+) -> Result<bool> {
     local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
 }
 
@@ -5342,11 +5356,11 @@ pub(crate) fn local_operation_simple_for_thread(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
     rounded_seam_joined: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
     {
-        return Ok(());
+        return Ok(false);
     }
     let saved_key = b.key();
     b.set_key(attributes::original_key(EntityRef::Brep(BrepId::from_index(0))).key);

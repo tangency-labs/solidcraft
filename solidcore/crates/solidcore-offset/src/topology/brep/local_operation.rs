@@ -1554,9 +1554,11 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    local_operation_for_thread(k, b, faces, surfaces, notifications, false)
+    local_operation_for_thread(k, b, faces, surfaces, notifications, false).map(drop)
 }
 
+/// [`local_operation`], and whether it moved a skin of the body over another whole
+/// ([`OffsetExecutive::skin_swallowed`]).
 pub(crate) fn local_operation_for_thread(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1564,7 +1566,7 @@ pub(crate) fn local_operation_for_thread(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
     rounded_seam_joined: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1617,7 +1619,7 @@ pub(crate) fn local_operation_for_thread(
         r => r,
     };
     let refused = match first {
-        Ok(Some(())) => return Ok(()),
+        Ok(Some(swallowed)) => return Ok(swallowed),
         Ok(None) => {
             return Err(broken(
                 "unturned local_operation_on returned None without cone-seam clearing",
@@ -1647,7 +1649,7 @@ pub(crate) fn local_operation_for_thread(
             attempt,
             rounded_seam_joined,
         ) {
-            Ok(Some(())) => return Ok(()),
+            Ok(Some(swallowed)) => return Ok(swallowed),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
         }
@@ -1685,7 +1687,7 @@ fn attempted(
     notifications: &mut OffsetNotifications<'_>,
     attempt: Attempt<'_>,
     rounded_seam_joined: bool,
-) -> Result<Option<()>> {
+) -> Result<Option<bool>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     let records = notifications.records.clone();
     let attributes = notifications.attributes.clone();
@@ -1702,10 +1704,10 @@ fn attempted(
                     rounded_seam_joined,
                 )
             },
-            |r| matches!(r, Ok(Some(()))),
+            |r| matches!(r, Ok(Some(_))),
         )
     }));
-    if !matches!(done, Ok(Ok(Some(())))) {
+    if !matches!(done, Ok(Ok(Some(_)))) {
         *notifications.records = records;
         *notifications.attributes = attributes;
     }
@@ -1766,7 +1768,7 @@ fn local_operation_on(
     notifications: &mut OffsetNotifications<'_>,
     attempt: Attempt<'_>,
     rounded_seam_joined: bool,
-) -> Result<Option<()>> {
+) -> Result<Option<bool>> {
     // (not upstream) the input as it was before anything changes, its standing measured only
     // where the final gate (`refuse_unsound`) needs it to hold the operation to what it adds
     let mut input = InputStanding::of(b)?;
@@ -2039,6 +2041,7 @@ fn local_operation_on(
     if let Attempt::BluntEndsExact(made) = attempt {
         made.set(executive.blunt_end_made());
     }
+    let swallowed = executive.skin_swallowed();
     drop(executive);
     let new_brep = offset.and_then(|mut new_brep| {
         // the offset B-rep's objects carry what the offset gave them
@@ -2102,7 +2105,7 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
-    Ok(Some(()))
+    Ok(Some(swallowed))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
