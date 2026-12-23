@@ -264,10 +264,12 @@ fn knots_refused(what: &str, tol: f64) -> impl Fn(NetEditRefused) -> DocError + 
     move |why| match why {
         NetEditRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("{what}: {words}"))),
         NetEditRefused::PastTolerance { face, bound } => DocError::Invalid(format!(
-            "{what}: the kernel can only certify face {face} within {bound:.3e} mm of where it was, past the tolerance of {tol} mm (past_tolerance)"
+            "{what}: the kernel can only certify {} within {bound:.3e} mm of where it was, past the tolerance of {tol} mm (past_tolerance)",
+            crate::face_numbers::face(face)
         )),
         NetEditRefused::Rational { face } => DocError::Invalid(format!(
-            "{what}: face {face} is on a rational surface, which a knot edit does not take; Rebuild Surface refits it to a non-rational net first (rational)"
+            "{what}: {} is on a rational surface, which a knot edit does not take; Rebuild Surface refits it to a non-rational net first (rational)",
+            crate::face_numbers::face(face)
         )),
         why => DocError::Invalid(format!("{what}: {why} ({})", why.code())),
     }
