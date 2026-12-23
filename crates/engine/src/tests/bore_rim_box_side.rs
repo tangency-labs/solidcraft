@@ -36,12 +36,13 @@ fn material([bore, height, chamfer]: [f64; 3], width: f64, [near, far]: [f64; 2]
 
 /// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 kept the two
 /// crossings apart at one vertex and refused all five: an edge between them shorter than its
-/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0.
+/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0. In the last
+/// two they are 0.019 and 0.0135 mm apart, too far for one vertex: 0.69.0 refused those, 0.70.0 not.
 #[test]
 fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     // [outside, bore, height, chamfer], the box's corner and sizes, the axis its side faces along
     type Case = ([f64; 4], [f64; 3], [f64; 3], usize, &'static str);
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             [14.597706276681706, 5.839082510672682, 40.0, 0.5],
             [2.1109134063070236, -11.692162804137539, -39.8],
@@ -53,6 +54,8 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
         ([6.0, 3.0, 20.0, 0.6], [1.933629653997007, -4.638628738913502, -14.0], [1.0663687592210471, 9.182670184766767, 15.5], 0, "cut"),
         ([5.1, 3.0, 20.0, 0.6], [-3.818019417549073, 1.8661132087460168, -19.76], [7.636038835098146, 1.1338840731570965, 21.26], 1, "cut"),
         ([15.0, 7.5, 40.0, 1.5], [-7.4999995478216555, -12.083162698234007, -41.2], [3.3732151043229717, 24.166325396468014, 38.7], 0, "intersect"),
+        ([12.75, 7.5, 27.5, 0.5], [3.682168377252433, -9.599200888631925, -28.7], [3.81782561860719, 19.19840177726385, 28.45], 0, "intersect"),
+        ([12.75, 7.5, 27.5, 1.0], [-9.545117728157049, -7.499996938653323, -19.25], [19.090235456314097, 5.635605032746781, 20.75], 1, "intersect"),
     ];
     for (n, ([outside, bore, height, chamfer], corner, size, axis, operation)) in cases.into_iter().enumerate() {
         let mut s = Session::default();
@@ -80,4 +83,31 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
         assert!(rel(volume, expected) < 1e-7, "case {n}: {volume}, expected {expected}");
         assert!(s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "case {n}");
     }
+}
+
+/// #37299. A box of 12.6 x 2.7 x 37.5 mm whose side stops 0.0000012 mm inside a bore of 5.003 mm, in
+/// a design saved by 0.70.0, which kept the two pieces beside the bore joined by the 0.007 mm wide
+/// strip between the crossings. It opens as saved; rebuilt, the pieces are apart, as 0.69.0 made them,
+/// with the same material.
+#[test]
+fn a_design_0_70_0_saved_with_the_pieces_joined_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bore-rim-box-side-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let corner = [2.3238208790412536, 2.3238208790412536 + 2.678968536391457];
+    let bottom = -37.99944188526888;
+    let expected = material([5.002790573655601, 40.0, 1.0005581147311202], 12.590971867271687, corner, [bottom, bottom + 37.49916282790332]);
+    let holds = |s: &mut Session, when: &str, bodies: usize| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], bodies, "{when}: {m}");
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(volume, expected) < 1e-7, "{when}: {volume}, expected {expected}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    holds(&mut s, "opened as 0.70.0 saved it", 1);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    holds(&mut s, "kept as saved", 1);
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "rebuilt", 2);
 }
