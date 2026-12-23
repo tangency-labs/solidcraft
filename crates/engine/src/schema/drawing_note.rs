@@ -90,24 +90,24 @@ fn align_schema(_: &mut SchemaGenerator) -> Schema {
 pub enum AnchorParam {
     /// A sheet, by id or name.
     Sheet(#[serde(deserialize_with = "sheet_ref")] String),
+    /// A view id or unambiguous label in the open drawing; ids take priority.
     View(ViewIdParam),
     /// An edge of the view's model: its leader ends on the edge's middle.
     Edge {
+        /// A view id or unambiguous label in the open drawing; ids take priority.
         view: ViewIdParam,
         edge: EdgeParam,
     },
     /// A corner or a centre of the view's model: its leader ends there.
     Corner {
+        /// A view id or unambiguous label in the open drawing; ids take priority.
         view: ViewIdParam,
         corner: CornerParam,
     },
     /// A centre annotation of the view, by its id: {mark}, {line}, {line_end: {line, end: a or b}}
     /// or {circle}. Its leader ends on the mark's or the circle's centre, the line's own end, or the
     /// line's middle.
-    Centre {
-        view: ViewIdParam,
-        centre: CentrePickParam,
-    },
+    Centre { view: ViewIdParam, centre: CentrePickParam },
 }
 
 /// Another leader of a note on a view, picked as its anchor's edge, corner or centre annotation is.

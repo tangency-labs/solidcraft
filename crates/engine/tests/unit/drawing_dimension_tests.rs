@@ -146,6 +146,7 @@ impl Fixture {
             centre: false,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }
     }
@@ -474,6 +475,7 @@ fn one_piece_of_a_name_is_that_edge() {
         centre: true,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
@@ -613,6 +615,7 @@ fn a_holes_centre_is_found_through_its_rim() {
         centre: true,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre = |f: &mut Fixture, direction| {
@@ -650,6 +653,7 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
         centre: true,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre =

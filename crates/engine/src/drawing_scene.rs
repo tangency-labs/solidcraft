@@ -689,14 +689,21 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
-    line_in(s, sheet, point_mm, band_mm, true)
+    line_in(s, sheet, point_mm, band_mm, true, false)
 }
 
 /// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
 /// the provider has drawn it beside the window. For a pick that follows the pointer, which must
 /// not draw a view on the window's thread each time the pointer moves.
 pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
-    line_in(s, sheet, point_mm, band_mm, false)
+    line_in(s, sheet, point_mm, band_mm, false, false)
+}
+
+/// A dimension pick on a non-section view. Prefer the nearest hidden stroke in the band,
+/// then a hidden edge covered by a different body. Otherwise use the normal pick.
+/// A hover (draw = false) reads only the sheet as it currently shows.
+pub fn line_preferring_hidden(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, draw, true)
 }
 
 /// Whether view `view`, as last drawn, has a line a click can pick ([`line_at`]): a stroke a body
@@ -711,7 +718,7 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
 }
 
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
-fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -735,17 +742,29 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
     // model source compete for a model pick, even when a decoration is painted over that edge.
-    let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
-    let Some((at, distance_mm)) = nearest_indexed_stroke(pickable, point_mm - centre, band_mm) else { return Ok(None) };
-    let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
-    else {
-        return Ok(None);
+    let pickable = || group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
+    let point = point_mm - centre;
+    // Section edges belong to the cut solid, not necessarily the original model.
+    let prefer_hidden = prefer_hidden && entry.view.cut.is_none();
+    let hidden = if prefer_hidden {
+        // A dashed model stroke has one continuous path, including its gaps.
+        let dashed = pickable().filter(|(_, item)| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+        nearest_indexed_stroke(dashed, point, band_mm)
+    } else {
+        None
     };
-    let path = match group.items.get(at) {
-        // Moved as the sheet draws it ([`moved`]).
-        Some(Item::Stroke { path, .. }) => shifted(path, centre),
-        _ => Vec::new(),
+    let Some((at, distance_mm)) = hidden.or_else(|| nearest_indexed_stroke(pickable(), point, band_mm)) else { return Ok(None) };
+    let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
+    let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
+    let (shown, source, distance_mm, path) = if prefer_hidden
+        && hidden.is_none()
+        && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
+    {
+        (back, edge, distance, shifted(&[seg], centre))
+    } else {
+        (shown, source, distance_mm, shifted(path, centre))
     };
+    let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
@@ -1788,6 +1807,25 @@ impl Drawn {
 struct Owners {
     bodies: Vec<Shown>,
     items: Vec<Option<(usize, Source)>>,
+    covered_edges: Vec<(usize, Source, Seg2)>,
+}
+
+impl Owners {
+    /// The nearest exact edge behind the ordinary pick. Do not swap a body's front and
+    /// rear rims or reach past the selected stroke to another edge nearby.
+    fn covered_under(&self, front: usize, point: Vec2, band: f64, distance: f64) -> Option<(usize, Source, Seg2, f64)> {
+        let mut best = None;
+        for &(shown, source, seg) in &self.covered_edges {
+            if shown == front || !seg.bounds().inflated(band).contains(point) {
+                continue;
+            }
+            let d = seg.point_at(seg.closest_param(point)).dist(point);
+            if d <= band && d <= distance + solidcraft_geom::EPS && best.is_none_or(|(_, _, _, nearest)| d < nearest) {
+                best = Some((shown, source, seg, d));
+            }
+        }
+        best
+    }
 }
 
 /// A dimension's lines for a sheet scene, centred on its view, and how it read; or a note's or a
@@ -2150,7 +2188,13 @@ fn draw(
             if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
+            // These paths have not been clipped to a detail or shortened at a break.
+            let covered_edges = if request.hidden && view.cut.is_none() && view.detail.is_none() && view.breaks.is_none() {
+                lines.made.covered_edges
+            } else {
+                Vec::new()
+            };
+            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
@@ -4145,6 +4189,8 @@ pub struct Cache {
     prepared: Option<Box<PreparedBodies>>,
     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
     section_prepared: SectionCaches,
+    /// Held only between building a new section and accepting or rolling back its command.
+    pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -5946,12 +5992,52 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
 /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
 /// here, so each says the same of a view.
 fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    let cache = &mut s.drawing_scenes;
-    if cache.drawing != Some(d.id) {
-        cache.take_kept(d.id);
-        cache.drawing = Some(d.id);
-    }
+    s.drawing_scenes.select_drawing(d.id);
     keep_what_shows_the_same(s, on, state);
+}
+
+impl Cache {
+    fn select_drawing(&mut self, drawing: u64) {
+        if self.drawing != Some(drawing) {
+            self.take_kept(drawing);
+            self.drawing = Some(drawing);
+        }
+    }
+}
+
+pub(crate) struct StagedSection {
+    drawing: u64,
+    id: u64,
+    cut: Cut,
+    measured: MeasuredSection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_STAGED_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The outer command can still reject the edit. Leave the live cache and its eviction order alone.
+pub(crate) fn stage_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+    s.drawing_scenes.staged_section = Some(Box::new(StagedSection { drawing, id, cut: cut.clone(), measured }));
+    #[cfg(test)]
+    if CANCEL_STAGED_SECTION.replace(false) {
+        solidcraft_doc::progress::current().unwrap().cancel();
+    }
+}
+
+/// Lend only a committed cut to its first draw. A nested command can still be rolled back by its caller.
+pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
+    let cache = &mut s.drawing_scenes;
+    let StagedSection { drawing, id, cut, measured } = staged;
+    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) {
+        return;
+    }
+    cache.select_drawing(drawing);
+    let mut section = cache.section_prepared.take(id, &cut);
+    section.measured = Some(measured);
+    cache.section_prepared.keep(id, section);
+    cache.keep_within(SHEET_KEPT_BYTES);
 }
 
 /// Sets the text of each dimension and note on `on` that waited for its font, once the search has

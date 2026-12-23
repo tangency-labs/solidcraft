@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id; enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
+            "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
             "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed centre line along ",
             "the axis of each round feature it sees from the side (a body's cylinder and cone faces on one axis, more than half a turn round it: one line ",
             "over a stepped shaft or a counterbored hole), the drawing's centre style's extension past each end (2 mm unless ",
@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HIDE_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id; at: [x, y] on its sheet, paper mm from the lower-left corner; band_mm?: 0 to 50, 1 when left out. Hides the automatic centre mark ",
+            "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); at: [x, y] on its sheet, paper mm from the lower-left corner; band_mm?: 0 to 50, 1 when left out. Hides the automatic centre mark ",
             "or line of the view drawn nearest the point, within the band, by excluding its first rim (as drawing.auto_center_mark.exclude does), so it ",
             "stays hidden when the view's kinds change. A bolt circle or a hole grid's centre line goes when its holes' marks are hidden. One undo step. ",
             "The answer is inspect's."
@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?, kinds?, own_kinds?, ",
+            "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?, kinds?, own_kinds?, ",
             "grid_lines?: [{ends, marks}], bolt_circles?: [{centre, diameter, ",
             "marks}], no_bolt_circle?: [{body?, path?, holes, why}]}: the saved exclusions and their reference statuses, and, when automatic marks are ",
             "on, why the current model cannot be scanned for them, the bolt circles the view's holes make (model millimetres; read before exclusions, ",
@@ -101,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXCLUDE_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id; edge: model edge pick with optional occurrence path: a rim of a centre mark (an arc's too, whatever the view's kinds draw now), ",
+            "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: model edge pick with optional occurrence path: a rim of a centre mark (an arc's too, whatever the view's kinds draw now), ",
             "or of a round feature whose centre line it drops. ",
             "Refused on a view that draws another configuration or position. One undo step."
         )),
@@ -111,18 +111,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&INCLUDE_CONTRACT)
         .output(output_schema_for::<RuleResult>)
-        .params("view: id; reference: saved exclusion as returned by inspect, even when lost; allowed on a view that draws another configuration or position, to clean up a saved rule. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); reference: saved exclusion as returned by inspect, even when lost; allowed on a view that draws another configuration or position, to clean up a saved rule. One undo step."),
 ];
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SetParams = crate::schema::read(SET, p)?;
-    let id = request.view.0;
     if request.kinds.is_some() && request.inherit {
         return Err(bad(SET, "give kinds or inherit, not both"));
     }
     if !request.enabled && (request.kinds.is_some() || request.inherit) {
         return Err(bad(SET, "kinds belong to automatic marks that are on: give them with enabled true"));
     }
+    let id = request.view.resolve(s, SET)?;
     let changed = s.edit_drawing(SET, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(SET, "the drawing has no such view"))?;
         let before = d.views.get(i).ok_or_else(|| bad(SET, "the view no longer exists"))?.centre_marks.clone();
@@ -216,7 +216,7 @@ fn defaults(s: &mut Session, p: &Value) -> Result<Value> {
 /// of its sheet is hidden, by excluding the first of its rims; one undo step.
 fn hide(s: &mut Session, p: &Value) -> Result<Value> {
     let request: HideParams = crate::schema::read(HIDE, p)?;
-    let id = request.view.0;
+    let id = request.view.resolve(s, HIDE)?;
     let band = request.band_mm.unwrap_or(1.0);
     if !(band.is_finite() && (0.0..=MAX_AUTO_MARK_BAND_MM).contains(&band)) {
         return Err(bad(HIDE, format!("band_mm is 0 to {MAX_AUTO_MARK_BAND_MM} mm")));
@@ -266,12 +266,13 @@ pub(crate) fn start_new_views(d: &mut solidcraft_doc::drawing::Drawing, views: &
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ViewParams = crate::schema::read(INSPECT, p)?;
-    answer(s, INSPECT, request.view.0, false)
+    let id = request.view.resolve(s, INSPECT)?;
+    answer(s, INSPECT, id, false)
 }
 
 fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ExcludeParams = crate::schema::read(EXCLUDE, p)?;
-    let id = request.view.0;
+    let id = request.view.resolve(s, EXCLUDE)?;
     let view = s.drawing(EXCLUDE)?.view(id).ok_or_else(|| bad(EXCLUDE, "the drawing has no such view"))?;
     if view.centre_marks.is_none() {
         return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
@@ -297,7 +298,7 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn include(s: &mut Session, p: &Value) -> Result<Value> {
     let request: IncludeParams = crate::schema::read(INCLUDE, p)?;
-    let id = request.view.0;
+    let id = request.view.resolve(s, INCLUDE)?;
     let reference: ModelEdge = serde_json::from_value(request.reference).map_err(|e| bad(INCLUDE, e.to_string()))?;
     let changed = s.edit_drawing(INCLUDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(INCLUDE, "the drawing has no such view"))?;

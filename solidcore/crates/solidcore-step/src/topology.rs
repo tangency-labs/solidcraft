@@ -606,6 +606,36 @@ fn read_with<'a>(
     }
 }
 
+/// The notes with the faces left out for one reason named together: a part with many narrow
+/// faces says so once, not once for each, so the import's other warnings stay in sight.
+fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
+    /// Faces named by their number; the rest are counted.
+    const NAMED: usize = 10;
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for note in notes {
+        let face = note.strip_prefix("face #").and_then(|rest| rest.split_once(" not imported: ")).map(|(id, why)| (id.to_owned(), why.to_owned()));
+        let Some((id, why)) = face else {
+            out.push((None, vec![note]));
+            continue;
+        };
+        match out.iter_mut().find(|(reason, _)| reason.as_deref() == Some(why.as_str())) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((Some(why), vec![id])),
+        }
+    }
+    out.into_iter()
+        .map(|(why, ids)| match why {
+            None => ids.concat(),
+            Some(why) if ids.len() == 1 => format!("face #{} not imported: {why}", ids.concat()),
+            Some(why) => {
+                let named = ids.iter().take(NAMED).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                let more = if ids.len() > NAMED { format!(" and {} more", ids.len() - NAMED) } else { String::new() };
+                format!("{} faces not imported: {why} (faces {named}{more})", ids.len())
+            }
+        })
+        .collect()
+}
+
 fn read_at<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -626,12 +656,42 @@ fn read_at<'a>(
     let (ids, kind) = item_shells(ex, item)?;
     let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
+    let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
         shells.push(faces);
+        if let Ok((listed, _)) = shell_faces(ex, s) {
+            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+        }
     }
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    // Check provenance after all cleanup, including faces deliberately left out by a
+    // recovery read. A successful build must never hide a missing source face.
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).map(
+        |mut solid| {
+            let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            for (listed, resolved) in expected {
+                let (source, reason) = match resolved {
+                    Ok(source) if imported.contains(&source) => continue,
+                    Ok(source) => {
+                        let reason = if left_out.contains(&listed) || left_out.contains(&source) {
+                            "excluded while recovering the remaining faces"
+                        } else {
+                            "not retained by shell assembly"
+                        };
+                        (source, reason.to_string())
+                    }
+                    Err(error) => (listed, format!("could not resolve listed face: {error}")),
+                };
+                let prefix = format!("face #{source} not imported:");
+                if !solid.notes.iter().any(|note| note.starts_with(&prefix)) {
+                    solid.notes.push(format!("{prefix} {reason}"));
+                }
+            }
+            solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
+            solid
+        },
+    );
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
@@ -706,6 +766,11 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
     let e = entity(ex, item)?;
@@ -728,8 +793,14 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
+            // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
+            // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            match (closed.is_empty(), open.is_empty()) {
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
+                (false, false) => Ok((open, Kind::Model)),
+            }
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.
@@ -1594,7 +1665,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             crate::geom::Surface::Sphere { position, radius } => {
                 self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
             }
-            crate::geom::Surface::BSpline(b) if !loops.is_empty() => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
             _ => Err(unsupported("a face without an edge loop")),
         }
     }

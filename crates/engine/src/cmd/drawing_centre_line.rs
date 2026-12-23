@@ -30,13 +30,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id; a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(BETWEEN, "Add Center Line Between Edges", crate::checked!("drawing.center_line.between", between))
         .icon("new")
         .in_drawing()
         .contract(&BETWEEN_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id; a and b: straight edge picks; overshoot_mm: extension on paper at each end. Parallel edges get the line midway between them, other edges the line halving the angle between them; either runs over the length both edges share in the view. Refused when an edge isn't straight or is seen end on, when the edges lie on one line or share no length, or when it names one edge twice. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: straight edge picks; overshoot_mm: extension on paper at each end. Parallel edges get the line midway between them, other edges the line halving the angle between them; either runs over the length both edges share in the view. Refused when an edge isn't straight or is seen end on, when the edges lie on one line or share no length, or when it names one edge twice. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Line", crate::checked!("drawing.center_line.edit", edit))
         .icon("edit")
         .in_drawing()
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
     let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {
@@ -78,7 +78,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 fn between(s: &mut Session, p: &Value) -> Result<Value> {
     let request: BetweenParams = crate::schema::read(BETWEEN, p)?;
     let record = s.drawing(BETWEEN)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, BETWEEN)?;
     record.view(view).ok_or_else(|| bad(BETWEEN, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", BETWEEN)?;
     let resolve = |edge: &crate::schema::drawing_dimension::EdgeParam| {
