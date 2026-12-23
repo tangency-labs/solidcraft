@@ -568,6 +568,14 @@ fn a_try_split_at_crossings_keeps_nothing_on_a_body_changed_since_the_first() {
 }
 
 #[test]
+fn a_try_with_joined_seams_keeps_nothing_on_a_body_changed_since_the_first() {
+    keeps_nothing_on_a_changed_body(&Error::NoRoom, |body, blend| {
+        // as a session says it saw a seam inside the blend's band and left it there
+        or_join_band_seams(body, |_| (blend(), true))
+    });
+}
+
+#[test]
 fn a_try_without_the_concave_trim_keeps_nothing_on_a_body_changed_since_the_first() {
     keeps_nothing_on_a_changed_body(&Error::NoRoom, |body, blend| {
         ConcaveTrim::run_or_retry(body, |trim| {
