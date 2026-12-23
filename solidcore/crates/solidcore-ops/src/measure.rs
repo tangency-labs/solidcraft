@@ -6418,6 +6418,40 @@ pub(crate) mod tests {
         );
     }
 
+    /// An order that does not list one of the body's faces is refused: the answer would leave
+    /// that face out without saying so.
+    #[test]
+    fn area_samples_refuse_an_order_that_misses_a_face() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let mut o = kernel_order(&b);
+        o.faces.pop();
+        assert!(matches!(
+            b.area_samples(&o, 0.5, 1000),
+            Err(Error::Argument)
+        ));
+    }
+
+    /// The sampling asks whether it is cancelled at least once a point, so a stop is heard
+    /// within one point's work however long a line across a face is.
+    #[test]
+    fn area_samples_poll_for_a_stop_at_every_point() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let o = kernel_order(&b);
+        let token = crate::cancel::CancelToken::after_polls(u64::MAX);
+        let s = crate::cancel::within(&token, || b.area_samples(&o, 0.1, 1_000_000)).unwrap();
+        // a × b into ⌈a / 0.1⌉ × ⌈b / 0.1⌉ pieces, give or take one a side by rounding
+        let inside = s.points.iter().filter(|p| p.area > 0.0).count();
+        assert!(inside >= 2 * (20 * 30 + 20 * 40 + 30 * 40), "{inside}");
+        let polls = token.polls().unwrap();
+        assert!(
+            polls >= s.points.len() as u64,
+            "{polls} polls for {} points",
+            s.points.len()
+        );
+    }
+
     /// A cylinder of radius 6 and height 4: its wall's points lie on it and stand for its
     /// area 2π·6·4 = 48π up to the midpoint rule's error, which is of second order in the
     /// spacing (its wall's area element varies along the arcs of its rational parametrisation): at

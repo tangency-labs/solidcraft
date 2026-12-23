@@ -7120,6 +7120,17 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
     }
 
+    /// Area samples asked for under a stopped token end as `Stopped`, not with the points.
+    #[test]
+    fn area_samples_stop_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
+    }
+
     /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
     /// a caller tells it from a refusal and passes it on. A re-entered call stays `Failed`, as
     /// before, so the callers that fall back from a failure still do. The rest keep their kinds.
