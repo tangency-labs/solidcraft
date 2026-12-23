@@ -960,7 +960,10 @@ fn a_shell_says_which_inside_corners_it_left_sharp() {
                 let word = if rounds.len() == 1 { "face" } else { "faces" };
                 let why = format!("their remaining round radius ({left} mm) is below the supported limit (0.00008 mm)");
                 let remedy = "Make the outer round equal to the wall, or larger than it by at least the limit.";
-                format!("Some inside corners were left sharp because {why}. {remedy} Outer rounds: {word} {}.", list.join(", "))
+                format!(
+                    "Some inside corners were left sharp because {why}. {remedy} Outer rounds: {word} {} of the body before the shell.",
+                    list.join(", ")
+                )
             });
             assert_eq!(said(&s), want, "{case}");
         }

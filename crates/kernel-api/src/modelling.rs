@@ -279,7 +279,8 @@ impl std::fmt::Display for ThickWall {
 /// smaller than any the kernel builds (tangency-labs/solidcraft#30027).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharpInside {
-    /// The round's face, by index in the body's face order; none where the body does not say which.
+    /// The round's face, by index in the face order of the body shelled; none where the body does not
+    /// say which.
     pub face: Option<usize>,
     /// A point of the round.
     pub at: Vec3,
@@ -318,8 +319,10 @@ impl ShellNotes {
             let text = format!("{v:.digits$}");
             text.trim_end_matches('0').trim_end_matches('.').to_owned()
         };
-        // six decimals, or as many as show that something is left and that it is below the limit
-        let digits = (6..15).find(|&d| mm(low, d) != "0" && mm(high, d) != mm(least, d)).unwrap_or(15);
+        // six decimals, or as many as show that something is left, that it is below the limit, and
+        // the limit itself: rounded down it would not be enough
+        let whole = |v: f64, d: usize| mm(v, d).parse::<f64>().is_ok_and(|said| (said - v).abs() <= 1e-6 * v);
+        let digits = (6..15).find(|&d| mm(low, d) != "0" && mm(high, d) != mm(least, d) && whole(least, d)).unwrap_or(15);
         let (low, high, least) = (mm(low, digits), mm(high, digits), mm(least, digits));
         let radius = if low == high { low } else { format!("{low} to {high}") };
         let mut said = format!(
@@ -332,7 +335,8 @@ impl ShellNotes {
                 0 => String::new(),
                 n => format!(" and {n} more"),
             };
-            said.push_str(&format!(" Outer rounds: {} {listed}{more}.", if faces.len() == 1 { "face" } else { "faces" }));
+            let word = if faces.len() == 1 { "face" } else { "faces" };
+            said.push_str(&format!(" Outer rounds: {word} {listed}{more} of the body before the shell."));
         }
         Some(said)
     }
@@ -778,27 +782,37 @@ mod tests {
 
     /// Shell's note of the sharp inside corners (#30027) says a radius just under the limit, or next
     /// to nothing, with the digits that tell it from both, gives several radii as a range, and lists
-    /// each round once, twelve at most. Without a face it names none, and without a corner it is
+    /// each round once, twelve at most, by its face before the shell. Without a face it names none, and without a corner it is
     /// not said.
     #[test]
     fn the_note_of_sharp_inside_corners_tells_the_radius_from_the_limit() {
-        let said = |corners: &[(f64, Option<usize>)]| {
-            let sharp_inside = corners.iter().map(|&(radius, face)| SharpInside { face, at: Vec3::new(0.0, 0.0, 0.0), radius, least: 0.00008 });
+        let under = |least: f64, corners: &[(f64, Option<usize>)]| {
+            let sharp_inside = corners.iter().map(|&(radius, face)| SharpInside { face, at: Vec3::new(0.0, 0.0, 0.0), radius, least });
             ShellNotes { walls: Vec::new(), sharp_inside: sharp_inside.collect() }.said()
         };
-        let note = |radius: &str, faces: &str| {
+        let said = |corners: &[(f64, Option<usize>)]| under(0.00008, corners);
+        let note_under = |least: &str, radius: &str, faces: &str| {
             vec![format!(
-                "Some inside corners were left sharp because their remaining round radius ({radius} mm) is below the supported limit (0.00008 mm). \
+                "Some inside corners were left sharp because their remaining round radius ({radius} mm) is below the supported limit ({least} mm). \
                  Make the outer round equal to the wall, or larger than it by at least the limit.{faces}"
             )]
         };
+        let note = |radius: &str, faces: &str| note_under("0.00008", radius, faces);
         assert_eq!(said(&[]), Vec::<String>::new());
         assert_eq!(said(&[(0.00002, None)]), note("0.00002", ""));
-        assert_eq!(said(&[(0.0000799, Some(4))]), note("0.0000799", " Outer rounds: face 4."));
-        assert_eq!(said(&[(0.0000000004, Some(4))]), note("0.0000000004", " Outer rounds: face 4."));
-        assert_eq!(said(&[(0.00005, Some(9)), (0.00001, Some(4)), (0.00001, Some(4))]), note("0.00001 to 0.00005", " Outer rounds: faces 4, 9."));
+        assert_eq!(said(&[(0.0000799, Some(4))]), note("0.0000799", " Outer rounds: face 4 of the body before the shell."));
+        assert_eq!(said(&[(0.0000000004, Some(4))]), note("0.0000000004", " Outer rounds: face 4 of the body before the shell."));
+        assert_eq!(
+            said(&[(0.00005, Some(9)), (0.00001, Some(4)), (0.00001, Some(4))]),
+            note("0.00001 to 0.00005", " Outer rounds: faces 4, 9 of the body before the shell.")
+        );
+        // a limit of more digits is not said rounded down
+        assert_eq!(under(0.0000104, &[(0.000005, None)]), note_under("0.0000104", "0.000005", ""));
         let many: Vec<_> = (0..14).map(|face| (0.00002, Some(face))).collect();
-        assert_eq!(said(&many), note("0.00002", " Outer rounds: faces 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more."));
+        assert_eq!(
+            said(&many),
+            note("0.00002", " Outer rounds: faces 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more of the body before the shell.")
+        );
     }
 
     /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
