@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) mod draft;
+mod driven;
 mod extrusion_preview;
 mod freeze;
 mod objects;
@@ -18,6 +19,7 @@ mod topology;
 mod transform_job;
 pub mod validation;
 
+pub use driven::DrivenShift;
 pub use extrusion_preview::{ExtrusionPreview, ExtrusionResponse};
 pub use objects::Part;
 pub use transform_job::{BrowserTransform, FormTargetSpace, FormTransformJob, FormTransformStamp, PreparedFormTransform};
@@ -47,6 +49,7 @@ struct Snapshot {
     /// sides of Make Independent Form hold one: no other step changes the operation.
     finish_operation: Option<Option<String>>,
     frozen: BTreeSet<usize>,
+    driven: Vec<DrivenShift>,
 }
 
 #[derive(Clone)]
@@ -130,6 +133,8 @@ pub struct Form {
     /// Edit Face in Form mode: the cage is a face's control net, and Finish adds an Edit Face
     /// feature (`surface.edit_face`) instead of a Form. Not saved with any Form.
     pub edit_face: Option<Box<EditFaceSource>>,
+    /// Edit Face in Form mode: the moves given as expressions, which Finish keeps as they are.
+    pub driven: Vec<DrivenShift>,
     pub editing_feature: Option<u64>,
     pub surface: Arc<SurfacePreview>,
     pub levels: usize,
@@ -456,6 +461,7 @@ impl Form {
             frozen,
             result,
             edit_face: None,
+            driven: Vec::new(),
             editing_feature,
             surface: Arc::new(surface),
             levels,
@@ -1056,6 +1062,7 @@ impl Form {
             hierarchy: self.hierarchy.clone(),
             finish_operation: None,
             frozen: self.frozen.clone(),
+            driven: self.driven.clone(),
         })
     }
     fn set_local(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
@@ -1364,6 +1371,7 @@ impl Form {
         self.parameters = snap.parameters;
         self.symmetry = snap.symmetry;
         self.frozen = snap.frozen;
+        self.driven = snap.driven;
         self.response = None;
         self.levels = snap.levels;
         self.install_surface(surface);

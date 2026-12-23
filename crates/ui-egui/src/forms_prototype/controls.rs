@@ -343,8 +343,13 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     let titles: [String; 3] =
         [msg!("forms.prototype.translation"), msg!("forms.prototype.rotation"), msg!("forms.prototype.scale")].map(|s| app.tr(s).to_owned());
     let apply = tr!(app, "forms.prototype.transform").to_owned();
+    let edit_face = combine_preview::edit_face(app);
+    let kept_help = tr!(app, "forms.edit_face.kept_help").to_owned();
     let fields = &mut app.forms_prototype.controls;
-    ui.label(&titles[0]);
+    let title = ui.label(&titles[0]);
+    if edit_face {
+        title.backing_on_hover_text(kept_help);
+    }
     inputs(ui, &labels, &mut fields.translation);
     ui.label(&titles[1]);
     inputs(ui, &labels, &mut fields.rotation);
@@ -355,6 +360,40 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     if response.clicked() {
         transform(app, ui.ctx());
     }
+    kept_moves(app, ui);
+}
+/// The moves of an open Edit Face that keep their expressions, one line each.
+fn kept_moves(app: &SolveApp, ui: &mut egui::Ui) {
+    let Some(form) = app.session.forms_prototype.as_ref().filter(|form| !form.driven.is_empty()) else { return };
+    ui.label(tr!(app, "forms.edit_face.kept_moves"));
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let axes = labels(app);
+    for shift in &form.driven {
+        let count = shift.shares.len();
+        let key = if count == 1 { "forms.selection.point_one" } else { "forms.selection.points" };
+        let points = locale.format(key, &[("count", &count.to_string())]);
+        let offsets: Vec<String> =
+            axes.iter().zip(&shift.by).filter(|(_, by)| by.as_str().trim() != "0").map(|(axis, by)| format!("{axis} {by}")).collect();
+        let line = tr!(locale, "forms.edit_face.kept_move", points = &points, offsets = &offsets.join(locale.text("forms.selection.separator")));
+        let shown = ui.add(egui::Label::new(line).wrap());
+        crate::scenario::publish_target("forms_kept_move", shown.rect);
+    }
+}
+/// Whether the exact move is one an open Edit Face keeps as typed: a distance names a parameter.
+fn keeps_expressions(app: &SolveApp) -> bool {
+    combine_preview::edit_face(app)
+        && app.forms_prototype.controls.translation.iter().any(|text| !solidcraft_engine::doc::expr::references(text).is_empty())
+}
+/// The exact move of an open Edit Face, kept as the expressions typed.
+fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3]) {
+    // A plain number is in mm here, as in the fields' other uses.
+    let by = app.forms_prototype.controls.translation.clone().map(|text| match text.trim().parse::<f64>() {
+        Ok(number) => json!(number),
+        Err(_) => json!(text),
+    });
+    let points = if targets.control { "control" } else { "surface" };
+    let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points});
+    run(app, "form.edit_face.move", params);
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
@@ -661,6 +700,14 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     };
+    // A distance that names a parameter is kept. Any turn or scale beside it is made first, about
+    // the same centre, as one transform makes them.
+    let kept = keeps_expressions(app);
+    if kept && r.iter().all(|v| *v == 0.0) && s.iter().all(|v| *v == 1.0) {
+        move_by_expressions(app, targets, dirs);
+        return;
+    }
+    let t = if kept { [0.0; 3] } else { t };
     let positions: Option<Vec<_>> = targets
         .points
         .iter()
@@ -678,8 +725,8 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         finish::command(app, ctx, command, params);
         #[cfg(target_arch = "wasm32")]
         transform_job::one_shot(app, ctx, if targets.control { FormTargetSpace::Control } else { FormTargetSpace::Surface }, params);
-    } else {
-        run(app, command, params);
+    } else if run(app, command, params) && kept {
+        move_by_expressions(app, targets, dirs);
     }
 }
 
@@ -791,6 +838,69 @@ mod tests {
             app.run("form.prototype.undo", json!({})).unwrap();
             assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
         }
+    }
+
+    /// Edit Face's card, a cylinder's side (radius 10, height 20) with the points round its top
+    /// picked: a plain distance moves them and keeps nothing; a distance that names a parameter goes
+    /// on as typed, with a scale made first in the same click, and is listed. Finish makes the
+    /// frustum with its top of radius 15 pushed over by 1 mm and the parameter, and it follows.
+    #[test]
+    fn an_exact_move_of_edit_face_keeps_a_distance_that_names_a_parameter() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("parameters.add", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        let top: Vec<usize> = points.iter().enumerate().filter(|(_, p)| (p.z - 20.0).abs() < 1e-9).map(|(id, _)| id).collect();
+        let ctx = egui::Context::default();
+        let apply = |app: &mut SolveApp, by: &str, scale: &str| {
+            app.forms_prototype.selected = top.iter().copied().collect();
+            app.forms_prototype.elements = top.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.controls.translation[0] = by.into();
+            app.forms_prototype.controls.scale = [scale.into(), scale.into(), "1".into()];
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| numeric(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let at = crate::scenario::handle_at("forms_apply_transform").unwrap();
+            draw(crate::test_support::pointer(at, true));
+            draw(crate::test_support::pointer(at, false));
+            draw(Vec::new());
+            assert!(app.status.is_none(), "{by}: {:?}", app.status);
+        };
+        apply(&mut app, "1", "1");
+        assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty(), "a plain distance keeps no expression");
+        apply(&mut app, "lean", "1.5");
+        let driven = app.session.forms_prototype.as_ref().unwrap().driven.clone();
+        assert_eq!(driven.iter().map(|d| d.by[0].as_str()).collect::<Vec<_>>(), ["lean"]);
+        assert!(crate::scenario::handle_at("forms_kept_move").is_some(), "the kept move is listed");
+        app.run("form.prototype.commit", json!({})).unwrap();
+        let leans = |app: &SolveApp, lean: f64| {
+            let state = app.session.model.state();
+            let body = state.body("Can").unwrap();
+            let mass = solidcraft_kernel::measure(&body.body).unwrap();
+            // The height part t up is a circle of radius 10 + 5t, over by t times the push, whatever
+            // the push: the volume is pi h (r^2 + r R + R^2) / 3, and the centroid is over by the
+            // push times (the integral of t (10 + 5t)^2) / (that of (10 + 5t)^2) = 43 / 76.
+            let frustum = std::f64::consts::PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+            let over = (1.0 + lean) * 43.0 / 76.0;
+            assert!((mass.centroid.x - over).abs() < 1e-5, "lean {lean}: centroid x = {}, want {over}", mass.centroid.x);
+            let volume = mass.volume;
+            assert!((volume - frustum).abs() <= 1e-6 * frustum, "{volume}, want {frustum}");
+        };
+        leans(&app, 2.0);
+        app.run("parameters.change", json!({"name": "lean", "expression": "5 mm"})).unwrap();
+        leans(&app, 5.0);
     }
 
     fn click_topology(app: &mut SolveApp, ctx: &egui::Context, tool: &str) {
