@@ -57,18 +57,25 @@ class WarmTarget(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "c")
 
-    def run_ci(self, *builds, writer=False):
-        """One CI run; returns [(exit code, the crates it compiled)] and sets self.warm."""
+    def run_ci(self, *builds, writer=False, at="HEAD", old=False):
+        """One CI run of commit `at`; returns [(exit code, the crates it compiled)] and sets self.warm.
+
+        `old`: as with the script from before .warm-times on a disk without its files. It leaves the
+        checkout's times, so everything is built, and writes .warm-index."""
         shutil.rmtree(self.work, ignore_errors=True)
         self.git("clone", "-q", self.repo, self.work, at=self.dir)
+        self.git("checkout", "-q", at, at=self.work)
         disk = self.disk if writer else os.path.join(self.dir, "clone")
         if not writer:
             subprocess.run(["cp", "-a", self.disk, disk], check=True)
         os.rename(disk, os.path.join(self.work, "target"))
         out = os.path.join(self.dir, "output")
         open(out, "w", encoding="utf-8").close()
-        subprocess.run([sys.executable, "-I", SCRIPT, "prepare", "--target", "target", *(["--writer"] if writer else [])],
-                       cwd=self.work, check=True, capture_output=True, env={**os.environ, "GITHUB_OUTPUT": out})
+        if old:
+            open(os.path.join(self.work, "target", ".warm-index"), "w", encoding="utf-8").close()
+        else:
+            subprocess.run([sys.executable, "-I", SCRIPT, "prepare", "--target", "target", *(["--writer"] if writer else [])],
+                           cwd=self.work, check=True, capture_output=True, env={**os.environ, "GITHUB_OUTPUT": out})
         with open(out, encoding="utf-8") as f:
             self.warm = f.read().strip() == "warm=true"
         env = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "RUSTC_WRAPPER")}
@@ -136,6 +143,28 @@ class WarmTarget(unittest.TestCase):
         self.assertTrue(self.warm)
         self.assertEqual(self.run_ci(MAIN, writer=True), [(0, {"base", "other", "user"})])
         self.assertEqual([n for n in os.listdir(self.disk) if n.startswith(".warm")], [".warm-times"])
+        self.assertEqual(self.run_ci(MAIN), [(0, set())])
+
+    def test_a_rerun_of_main_from_before_the_times_is_not_taken_as_fresh(self):
+        self.commit(BROKEN)
+        self.run_ci(("build", "--workspace"), writer=True)
+        # The old run builds the tree before the change, later than the change was recorded.
+        self.assertEqual(self.run_ci(MAIN, writer=True, at="HEAD~1", old=True), [(0, {"base", "other", "user"})])
+        self.assertTrue(os.path.exists(os.path.join(self.disk, ".warm-times")))
+        self.assertEqual(self.run_ci(MAIN), [(101, {"base", "other", "user"})])
+        self.assertTrue(self.warm)
+        self.assertEqual(self.run_ci(MAIN, writer=True), [(101, {"base", "other", "user"})])
+        self.assertEqual([n for n in os.listdir(self.disk) if n.startswith(".warm")], [".warm-times"])
+
+    def test_damaged_times_are_replaced(self):
+        self.run_ci(MAIN, writer=True)
+        times = os.path.join(self.disk, ".warm-times")
+        for text in ("", "{", "[]", "{}", '{"files": {"a": ["x"]}, "dirs": {}}', '{"files": {"a": ["x", "y"]}, "dirs": {}}', '{"files": {}, "dirs": {".": null}}'):
+            with open(times, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertEqual(self.run_ci(MAIN), [(0, {"base", "other", "user"})], text)
+            self.assertTrue(self.warm)
+        self.assertEqual(self.run_ci(MAIN, writer=True), [(0, {"base", "other", "user"})])
         self.assertEqual(self.run_ci(MAIN), [(0, set())])
 
 

@@ -18,8 +18,9 @@ tree". A build that main's runs skip (another target directory, other features, 
 kept artefacts of an older tree that a later run took as fresh. For the same reason a main run that
 fails half-way needs no care: what it did not build is older than the files that changed.
 
-Only a writer (main) records times. With no .warm-times on the disk nothing is touched: the files
-keep their checkout times and the workspace crates are rebuilt, as without the disk.
+Only a writer (main) records times. With no .warm-times it can trust on the disk (see read_times)
+nothing is touched: the files keep their checkout times and the workspace crates are rebuilt, as
+without the disk.
 A writer whose disk is more than USAGE_LIMIT full empties it first (one cold build).
 
 `prepare` writes `warm=true` to $GITHUB_OUTPUT when the disk held a tree to compare against, and
@@ -105,11 +106,12 @@ def prepare(target, writer):
     t = time.time()
     seen = read_times(target)
     if seen is None:
-        legacy = any(os.path.exists(os.path.join(target, name)) for name in LEGACY)
-        print(f"warm-target: no {TIMES} in {target}: the workspace crates build from scratch")
+        # A disk with any of these files was saved by main, so its dependencies can still be used.
+        saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
+        print(f"warm-target: no {TIMES} to trust in {target}: the workspace crates build from scratch")
         if writer:
             write_times(target, {p: [e, t] for p, e in now.items()}, {})
-        output(legacy)
+        output(saved)
         return
     old, old_dirs = seen["files"], seen["dirs"]
     changed = [p for p, e in now.items() if p not in old or old[p][0] != e]
@@ -148,12 +150,21 @@ def prepare(target, writer):
 
 
 def read_times(target):
-    """What .warm-times holds, or None when it is not there."""
+    """What .warm-times holds, or None when it is missing, damaged or not the disk's last word.
+
+    write_times deletes the LEGACY files, so one beside .warm-times means that the script from before
+    it wrote last (a re-run of an old main run). That run built from its own tree and recorded no
+    times, so its artefacts are newer than files they do not have the content of."""
+    if any(os.path.exists(os.path.join(target, name)) for name in LEGACY):
+        return None
     try:
         with open(os.path.join(target, TIMES), encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
+            seen = json.load(f)
+        ok = all(isinstance(entry, str) and isinstance(at, (int, float)) for entry, at in seen["files"].values())
+        ok = ok and all(isinstance(at, (int, float)) for at in seen["dirs"].values())
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
+    return seen if ok else None
 
 
 def write_times(target, files, dirs):
