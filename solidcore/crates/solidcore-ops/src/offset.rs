@@ -698,6 +698,23 @@ fn replace_closed(
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
+/// Whether a face of `b` is a rolling ball's blend or the offset of one.
+fn has_a_round(b: &Brep) -> solidcore::Result<bool> {
+    for &f in b.face_list() {
+        let round = b.face(f)?.surface.as_ref().is_some_and(|s| {
+            let base = match s.kind() {
+                SurfaceKind::OffsetSurface(offset) => offset.base_surface().kind(),
+                kind => kind,
+            };
+            matches!(base, SurfaceKind::ProceduralBlend(_))
+        });
+        if round {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The faces of `body` with record indices `open` (through `order`, its record's [`Order`])
 /// opened, the rest offset by `thickness` (negative: inward) into a wall; none opened gives a
 /// closed hollow body. A solid gives a solid.
@@ -800,8 +817,13 @@ pub fn shell_with_walls(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok((made, walls)) => {
+            Ok((mut made, walls)) => {
                 thick = walls;
+                // a floor's or a lid's crossing of a round's wall is a fitted curve that ends on
+                // the wall's own side, and can turn there more sharply than the check allows
+                if has_a_round(&made)? {
+                    crate::boolean::cusps_healed(k, &mut made)?;
+                }
                 match contract {
                     Contract::Proved => replace_keeping(k, b, made, expect, kept),
                     Contract::Closed => replace_closed(k, b, made, expect),

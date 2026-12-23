@@ -34175,14 +34175,25 @@ fn a_tapered_block_shelled_open_at_its_round_corner_runs_its_walls_on() {
 fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
     all_fixes();
     let side = 60.0;
-    for (degrees, length, r0, r1, wall) in [
-        (40.0_f64, 8.0, 2.0, 5.0, 1.5),
-        (40.0, 8.0, 5.0, 2.0, 1.5),
-        (40.0, 8.0, 1.6, 5.0, 1.0),
-        (40.0, 20.0, 2.0, 4.0, 1.9),
-        (60.0, 8.0, 5.0, 2.0, 1.5),
-        (60.0, 20.0, 1.6, 5.0, 1.5),
-        (90.0, 8.0, 2.0, 4.0, 1.9),
+    let all = ["top", "bottom", "far side", "side beside"];
+    for (degrees, length, r0, r1, wall, opens) in [
+        (40.0_f64, 8.0, 2.0, 5.0, 1.5, &all[..]),
+        (40.0, 8.0, 5.0, 2.0, 1.5, &all[..]),
+        (40.0, 8.0, 1.6, 5.0, 1.0, &all[..]),
+        (40.0, 20.0, 2.0, 4.0, 1.9, &all[..]),
+        (60.0, 8.0, 5.0, 2.0, 1.5, &all[..]),
+        (60.0, 20.0, 1.6, 5.0, 1.5, &all[..]),
+        (90.0, 8.0, 2.0, 4.0, 1.9, &all[..]),
+        // cones leaning 31 degrees: the wall's cone ends just past the floor
+        (96.628, 8.0, 2.8224, 8.6779, 1.7911, &all[2..3]),
+        (
+            142.242_384_057_196_03,
+            12.0,
+            2.893_064_093_942_447_5,
+            10.121_099_066_595_436,
+            2.6577,
+            &all[3..],
+        ),
     ] {
         let angle = degrees.to_radians();
         let (sin, cos) = angle.sin_cos();
@@ -34200,7 +34211,7 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
         // the triangle `depth` deep from the sharp corner
         let triangle = |depth: f64| depth * depth * half.tan();
         let r = |z: f64| r0 + (r1 - r0) * z / length;
-        for open in ["top", "bottom", "far side", "side beside"] {
+        for &open in opens {
             let case =
                 format!("{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}, {open} open");
             let b = &extrude(&outline, up, length, 0.0, DraftCorner::default(), true).unwrap();
@@ -34221,7 +34232,9 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
                 "{case}"
             );
             let face = b.face_at(&order, at, 0.1).unwrap().unwrap();
-            solidcore_ops::shell(b, &order, &[face], -wall)
+            // as a design's body is, read back from its record
+            let (b, order) = &Body::from_record(&record, true).unwrap();
+            solidcore_ops::shell(b, order, &[face], -wall)
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
             let less = [r(low) - wall, r(high) - wall];
