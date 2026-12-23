@@ -2434,6 +2434,38 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             }
         }
     }
+    // An end is on the whole path when it is on one of the pieces lying on each other, though the
+    // others may be a little further from it than the tolerance: cut at it alone, that piece would
+    // share no edge with them, and the regions on both sides would be lost (#36009). Each cut added
+    // here and the end it stands for are one node.
+    let mut same_node: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut paths = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (i, &c) in carrier.iter().enumerate() {
+        paths.entry(c).or_default().push(i);
+    }
+    for path in paths.values().filter(|p| p.len() > 1) {
+        for &on in path {
+            let (Some((_, sh)), Some(b)) = (shapes.get(on), boxes.get(on)) else { continue };
+            let near: Vec<usize> = match grid.cells(b) {
+                Some(cs) => cs.iter().flat_map(|c| end_cells.get(c).map(Vec::as_slice).unwrap_or(&[])).copied().collect(),
+                None => all_ends.clone(),
+            };
+            for p in near.into_iter().filter_map(|k| ends.get(k).copied()).filter(|p| sh.param_on(*p, tol).is_some()) {
+                for &i in path.iter().filter(|&&i| i != on) {
+                    let Some((_, other)) = shapes.get(i) else { continue };
+                    // Both pieces are within the tolerance of their carrier.
+                    if other.param_on(p, tol).is_none()
+                        && end_param(other, p, tol).is_none()
+                        && let Some(t) = other.param_on(p, tol * 3.0)
+                        && let Some(cu) = cuts.get_mut(i)
+                    {
+                        cu.push((t, Cut::Firm));
+                        same_node.push((other.point(t), p));
+                    }
+                }
+            }
+        }
+    }
     if crossings {
         for i in 0..shapes.len() {
             for &j in partners.get(i).map(Vec::as_slice).unwrap_or(&[]) {
@@ -2587,6 +2619,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     for a in &anchors {
         node(*a, None);
     }
+    let same_node: Vec<(usize, usize)> = same_node.into_iter().map(|(p, q)| (node(p, None), node(q, None))).collect();
     let mut loops: Vec<IslandLoop> = Vec::new();
     // The whole circles that made loops of their own: centre, radius and whether the curve is
     // linked (a projected edge, an included curve).
@@ -2723,6 +2756,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             }
         }
     }
+    let mut short: Vec<usize> = (0..nodes.len()).collect();
+    for (u, v) in same_node {
+        union(&mut short, u, v);
+    }
+    for e in &mut edges {
+        e.u = find(&mut short, e.u);
+        e.v = find(&mut short, e.v);
+    }
     // A piece no longer than the end join tolerance that runs beside another piece between the
     // same two nodes is a point: its ends become one node. A split next to where a line touches
     // an arc leaves such pairs, and the hairline face they close hides the profile around them
@@ -2731,7 +2772,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     for e in &edges {
         *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
     }
-    let mut short: Vec<usize> = (0..nodes.len()).collect();
     let edge_count = edges.len();
     edges.retain(|e| {
         let length = match e.seg {

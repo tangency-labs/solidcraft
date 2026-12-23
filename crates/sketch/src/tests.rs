@@ -6505,6 +6505,15 @@ fn a_sliver_where_an_ellipse_crosses_a_side_does_not_take_the_regions_beside_it(
     let want = [corner, corner, corner, corner, ellipse];
     assert!(areas.len() == 5 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2), "{areas:?}, not {want:?}");
 
+    // The ellipse comes to within the tolerance (1e-5 mm) of the line, not of the side below it, or
+    // the other way round.
+    for (line, high) in [(4e-6, 1.4e-5), (4e-6, 1.2e-5), (-6e-6, 6e-6), (6e-6, -6e-6)] {
+        let top = [v(-20.0, 65.0 + line), v(20.0, 65.0 + line)];
+        let areas = areas_round_a_touching_ellipse(v(0.0, 0.0), v(0.0, 65.0 + high), 55.0, &[top]);
+        let near = areas.len() == 5 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2);
+        assert!(near, "line {line} and ellipse {high} above the side: {areas:?}, not {want:?}");
+    }
+
     // The same sliver in a rectangle beside this one, which was lost with it.
     let beside = [[v(-55.0, -25.0), v(-75.0, -25.0)], [v(-75.0, -25.0), v(-75.0, 25.0)], [v(-75.0, 25.0), v(-55.0, 25.0)]];
     for out in [2e-5, 1.8e-4, 1.2e-3, 2e-3] {
