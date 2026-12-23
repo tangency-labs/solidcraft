@@ -5639,11 +5639,12 @@ mod tests {
     fn walls_leaning_by_a_hair_are_one_only_where_both_reach() {
         use crate::surface::cone::Cone;
 
-        let wall = |centre: Vec3, axis: Vec3| {
+        // (the axis is X x `y`)
+        let wall = |centre: Vec3, y: Vec3| {
             Surface::from(Cone::new_cylinder_bounded(
                 centre,
-                axis,
                 Vec3::X,
+                y,
                 2.0,
                 0.0,
                 360.0,
@@ -5656,17 +5657,17 @@ mod tests {
         let part = |height: f64| {
             Extent3d::from_points(Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, height))
         };
-        let upright = wall(Vec3::ZERO, Vec3::Z);
-        let leaning = wall(Vec3::ZERO, Vec3::new(0.0, 1e-5, 1.0));
+        let upright = wall(Vec3::ZERO, Vec3::Y);
+        let leaning = wall(Vec3::ZERO, Vec3::new(0.0, 1.0, 1e-5));
         for (a, b) in [(&upright, &leaning), (&leaning, &upright)] {
             assert!(a.is_one_wall_inside(b, 2e-5, &part(1.0)));
             assert!(!a.is_one_wall_inside(b, 2e-5, &part(100.0)));
         }
         // the point (2, 0, z) is on both, and near it they part as the square of the distance
-        let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Z);
+        let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Y);
         let contact = Extent3d::from_points(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));
         assert!(!upright.is_one_wall_inside(&outside, 2e-5, &contact));
-        let beside = wall(Vec3::new(1e-4, 0.0, 0.0), Vec3::Z);
+        let beside = wall(Vec3::new(1e-4, 0.0, 0.0), Vec3::Y);
         assert!(!upright.is_one_wall_inside(&beside, 2e-5, &part(1.0)));
         assert!(!upright.is_one_wall_inside(&leaning, 2e-5, &Extent3d::new()));
     }
