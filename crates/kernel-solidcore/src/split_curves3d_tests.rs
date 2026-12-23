@@ -274,7 +274,7 @@ fn a_loop_on_the_front_of_a_cylinder_leaves_the_back_whole() {
     let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
     let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
     let through = curves3d_tool(&b, &[side], vec![loop_on_the_front(15.0, 96)], Some(Vec3::X)).unwrap();
-    let held = curves3d_on_faces(&b, &[side], through.clone()).unwrap();
+    let held = curves3d_on_faces(&b, &[side], &through).unwrap().unwrap();
     let SplitTool::Curves3d { wires } = &held else { panic!("a 3D curve tool") };
     let [lo, hi] = wires[0].span.unwrap();
     // The far side is nearest behind the loop's widest points, 2 sqrt(1600 − 225) away.
@@ -304,19 +304,30 @@ fn a_loop_on_the_front_of_a_cylinder_leaves_the_back_whole() {
 /// top, an open line along the front of a cylinder and a loop held off it are swept as before.
 #[test]
 fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
-    let span = |b: &Body, f: usize, w: Vec<PathSeg>| {
-        let tool = curves3d_on_faces(b, &[f], curves3d_tool(b, &[f], vec![w], Some(Vec3::X)).unwrap()).unwrap();
-        let SplitTool::Curves3d { wires } = tool else { panic!("a 3D curve tool") };
-        wires[0].span
-    };
+    let spanned =
+        |b: &Body, f: usize, w: Vec<PathSeg>| curves3d_on_faces(b, &[f], &curves3d_tool(b, &[f], vec![w], Some(Vec3::X)).unwrap()).unwrap().is_some();
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
     let end = b.face_within(Vec3::new(40.0, 15.0, 10.0), 1e-6).unwrap().unwrap();
     let circle = vec![PathSeg::Arc { a: Vec3::new(40.0, 20.0, 10.0), center: Vec3::new(40.0, 15.0, 10.0), axis: Vec3::X, angle: TAU }];
-    assert_eq!(span(&b, end, circle.clone()), None);
+    assert!(!spanned(&b, end, circle));
     let c = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
     let side = c.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
     let line = vec![PathSeg::Line { a: Vec3::new(40.0, 0.0, 10.0), b: Vec3::new(40.0, 0.0, 90.0) }];
-    assert_eq!(span(&c, side, line), None);
+    assert!(!spanned(&c, side, line));
     let off = vec![PathSeg::Arc { a: Vec3::new(45.0, 20.0, 50.0), center: Vec3::new(45.0, 0.0, 50.0), axis: Vec3::X, angle: TAU }];
-    assert_eq!(span(&c, side, off), None);
+    assert!(!spanned(&c, side, off));
+}
+
+/// The circle along the top of a ring (major radius 30, minor 10) goes round it and divides
+/// nothing by itself: cut only where it lies the ring's one face stays whole, so that tool is
+/// refused, and swept through the bottom too it parts the outside from the inside.
+#[test]
+fn a_loop_round_a_ring_divides_it_only_swept_through() {
+    let b = torus(Vec3::ZERO, 30.0, 10.0).unwrap();
+    assert_eq!(b.face_count(), 1);
+    let top = vec![PathSeg::Arc { a: Vec3::new(30.0, 0.0, 10.0), center: Vec3::new(0.0, 0.0, 10.0), axis: Vec3::Z, angle: TAU }];
+    let through = curves3d_tool(&b, &[0], vec![top], None).unwrap();
+    assert_eq!(split_faces(&b, &[0], &through).unwrap().face_count(), 2);
+    let on = curves3d_on_faces(&b, &[0], &through).unwrap().unwrap();
+    assert!(split_faces(&b, &[0], &on).is_err());
 }

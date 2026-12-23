@@ -1191,11 +1191,11 @@ pub fn curves3d_tool(_body: &Body, _faces: &[usize], _wires: Vec<Vec<PathSeg>>, 
 }
 
 /// `tool` with each closed 3D curve that lies on the faces `faces` of `body` cutting them along
-/// itself only, not where its sweep meets them again.
+/// itself only, not where its sweep meets them again; `None` where that changes no curve.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: SplitTool<'static>) -> Result<SplitTool<'static>> {
+pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
     refused("curves3d on faces")
 }
 

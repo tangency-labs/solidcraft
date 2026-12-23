@@ -36593,6 +36593,7 @@ fn eval_feature_kind(
                     crate::mat_inverse(&body_world(doc, &mb))
                         .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
                 };
+                let mut on_faces = None;
                 let split_tool = match (tool, sketch) {
                     (Some(t), _) => {
                         let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -36630,7 +36631,10 @@ fn eval_feature_kind(
                         let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
                         // With no direction given, a closed curve on the faces cuts along itself
                         // only; a given direction sweeps it through all of them.
-                        if unit.is_none() && !*swept_through { kernel::curves3d_on_faces(&mb.body, &picked, swept)? } else { swept }
+                        if unit.is_none() && !*swept_through {
+                            on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+                        }
+                        swept
                     }
                     (None, Some(sid)) => {
                         let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -36678,7 +36682,15 @@ fn eval_feature_kind(
                 };
                 // A picked face the tool misses is left whole, with a warning, as long as the tool
                 // crosses one of them (#15583).
-                let (nb, from, missed) = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+                // A curve that divides nothing where it lies (a loop round a ring) is swept through.
+                let near = on_faces.and_then(|t| kernel::split_faces_where_crossed(&mb.body, &picked, &t).ok().map(|r| (t, r)));
+                let (split_tool, (nb, from, missed)) = match near {
+                    Some(near) => near,
+                    None => {
+                        let split = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+                        (split_tool, split)
+                    }
+                };
                 if !missed.is_empty() {
                     let at: Vec<String> = picked
                         .iter()
