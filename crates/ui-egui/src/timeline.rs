@@ -1401,6 +1401,21 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     let counted =
         |key: &str, n: usize| solidcraft_ui_text::format(&format!("{key}_{}", if n == 1 { "one" } else { "other" }), &[("count", &n.to_string())]);
     let mut out = Vec::new();
+    // The unit is each file's own: in an assembly the sentence names the files, the first few.
+    let files_of = |kind: IssueKind| {
+        let files: Vec<&str> = report.issues.iter().filter(|i| i.kind == kind && !i.part.is_empty()).map(|i| i.part.as_str()).collect();
+        let more = if files.len() > 3 { ", …" } else { "" };
+        (!files.is_empty()).then(|| format!("{}{more}", files.iter().take(3).copied().collect::<Vec<_>>().join(", ")))
+    };
+    if report.issues.iter().any(|i| i.kind == IssueKind::UnitAssumed && i.part.is_empty()) {
+        out.push(tr!("import_report.unit_assumed").to_string());
+    }
+    if let Some(files) = files_of(IssueKind::UnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_parts", files = &files));
+    }
+    if let Some(files) = files_of(IssueKind::PositionUnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_positions", files = &files));
+    }
     if report.parts > 1 && report.solids < report.parts {
         out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
@@ -2524,6 +2539,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::import_summary(&repaired), "Small flaws were repaired in 1 part.");
+        // A unit the reader does not know: the sentence says so and how to put the size right.
+        let assumed = ImportReport { issues: vec![issue(IssueKind::UnitAssumed, None, 0, "…")], ..repaired };
+        assert_eq!(
+            super::import_summary(&assumed),
+            "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4."
+        );
+        // In an assembly: the part files by name, and the assembly file for its positions alone.
+        let about = |kind, file: &str| ImportIssue { part: file.into(), ..issue(kind, None, 0, "…") };
+        let mut named = ImportReport { issues: vec![about(IssueKind::UnitAssumed, "BRACKEU.prt")], ..assumed };
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in BRACKEU.prt: its sizes were taken as millimeters. If a part was drawn in inches, scale only that part by 25.4."
+        );
+        named.issues = ["a.prt", "b.prt", "c.prt", "d.prt"].map(|f| about(IssueKind::UnitAssumed, f)).to_vec();
+        assert!(super::import_summary(&named).contains("in a.prt, b.prt, c.prt, …: "), "{}", super::import_summary(&named));
+        named.issues = vec![about(IssueKind::PositionUnitAssumed, "TOP.asm")];
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in TOP.asm: the positions of the parts it places were taken as millimeters."
+        );
     }
 
     #[test]

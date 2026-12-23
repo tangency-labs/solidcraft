@@ -343,6 +343,144 @@ fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
     assert!(cut.nearest_face(along(2.1)).is_some_and(|(d, _)| d < 1e-6));
 }
 
+/// A sheet bent once: `legs` long either side of a round of radius 5 that turns `turn`, 20 high, with
+/// a point on the first leg.
+fn bent(legs: f64, turn: f64) -> (Body, Vec3) {
+    let round = Seg2::Arc { center: Vec2::new(legs, 5.0), radius: 5.0, start: -0.5 * PI, sweep: turn };
+    let from = Vec2::new(legs + 5.0 * turn.det_sin(), 5.0 - 5.0 * turn.det_cos());
+    let to = Vec2::new(from.x + legs * turn.det_cos(), from.y + legs * turn.det_sin());
+    let run = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(legs, 0.0) }, round, Seg2::Line { a: from, b: to }];
+    (extrude_sheet(&Plane::XY, &[run], 0.0, 20.0).unwrap(), Vec3::new(0.5 * legs, 0.0, 10.0))
+}
+
+/// A sheet of two 30 long legs and a round of radius 5 between them, inset 2, is the smaller
+/// rectangle bent the same way, (60 + 5 turn - 4) x 16, however far it bends: past 90 degrees the
+/// line cut along one leg's end faces the other leg too, and is no cut of that; at 180 the legs
+/// face each other.
+#[test]
+fn a_bent_sheet_insets_to_the_smaller_rectangle_however_far_it_bends() {
+    let mut wrong = Vec::new();
+    for degrees in [60.0f64, 85.0, 89.0, 91.0, 95.0, 120.0, 150.0, 180.0] {
+        let (body, keep) = bent(30.0, degrees.to_radians());
+        let want = (56.0 + 5.0 * degrees.to_radians()) * 16.0;
+        match inset_face(&body, 0, 2.0, &[keep], TOL).map(|c| (area(&c), c.face_count())) {
+            Ok((got, 3)) if (got - want).abs() < 1e-3 => {}
+            got => wrong.push(format!("{degrees}: {got:?} vs {want}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A notch nearer than the distance to an edge two faces share: the round about its corner goes on
+/// across that edge, which is not supported yet, so it is refused, never the notch left out. The
+/// 25 x 20 plate split at x = 20, a notch 4 deep (or 12) from x = 23 to 24, inset 4; the 40 x 20
+/// one with a notch 4 deep from 12 to 15, inset 6.
+#[test]
+fn a_notch_near_an_edge_two_faces_share_is_refused_where_its_round_crosses_it() {
+    for (width, from, to, deep, d) in [(25.0, 23.0, 24.0, 4.0, 4.0), (25.0, 23.0, 24.0, 12.0, 4.0), (40.0, 12.0, 15.0, 4.0, 6.0)] {
+        let corners = [(0.0, 0.0), (from, 0.0), (from, deep), (to, deep), (to, 0.0), (width, 0.0), (width, 20.0), (0.0, 20.0)];
+        let whole = sheet(&corners, vec![]);
+        let tool = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let split = split_faces(&whole, &[0], &SplitTool::Plane(tool)).unwrap();
+        assert_eq!(split.face_count(), 2);
+        let e = inset_face(&split, 0, d, &[Vec3::new(9.0, 13.0, 0.0)], TOL).map(|c| area(&c)).unwrap_err();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+    }
+}
+
+/// What lies at least `d` inside the polygon `loops` (its outline and holes) and joined to `keep`
+/// there, in area: squares of a fine grid, counted from `keep` outwards.
+fn grid_inset(loops: &[Vec<(f64, f64)>], d: f64, keep: (f64, f64), h: f64) -> f64 {
+    let sides: Vec<[(f64, f64); 2]> = loops.iter().flat_map(|l| (0..l.len()).map(|i| [l[i], l[(i + 1) % l.len()]])).collect();
+    let clear = |x: f64, y: f64| {
+        let crossings = sides.iter().filter(|[a, b]| (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1)).count();
+        crossings % 2 == 1
+            && sides.iter().all(|[a, b]| {
+                let (ux, uy) = (b.0 - a.0, b.1 - a.1);
+                let t = (((x - a.0) * ux + (y - a.1) * uy) / (ux * ux + uy * uy)).clamp(0.0, 1.0);
+                (x - a.0 - t * ux).det_hypot(y - a.1 - t * uy) >= d
+            })
+    };
+    let mut seen = std::collections::HashSet::from([(0i32, 0i32)]);
+    let mut next = vec![(0i32, 0i32)];
+    while let Some((i, j)) = next.pop() {
+        for at in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+            if clear(keep.0 + f64::from(at.0) * h, keep.1 + f64::from(at.1) * h) && seen.insert(at) {
+                next.push(at);
+            }
+        }
+    }
+    seen.len() as f64 * h * h
+}
+
+/// A notch whose side's offset lies off the face altogether: the arc round the notch's corner is
+/// cut in all the same. In a 25 x 20 plate a notch up from the bottom edge, x 23 to 24 and 4 deep,
+/// inset 4: the 17 x 12 rectangle less what lies within 4 of the notch's near corner (23, 4), up to
+/// x = 21 and down to y = 4: the integral of sqrt(16 - u^2) over u from 2 to 4, which is
+/// 8 (pi / 2 - pi / 6) - 2 sqrt 3 = 8 pi / 3 - 2 sqrt 3. With slanted sides, and a V whose one
+/// corner has neither side's offset on the face, against [`grid_inset`].
+#[test]
+fn a_notch_beside_an_edge_is_rounded_where_its_sides_offsets_lie_off_the_face() {
+    let plate = |notch: &[(f64, f64)]| -> Vec<(f64, f64)> {
+        [(0.0, 0.0)].iter().chain(notch).chain(&[(25.0, 0.0), (25.0, 20.0), (0.0, 20.0)]).copied().collect()
+    };
+    let keep = Vec3::new(8.0, 10.0, 0.0);
+    let cut = inset_face(&sheet(&plate(&[(23.0, 0.0), (23.0, 4.0), (24.0, 4.0), (24.0, 0.0)]), vec![]), 0, 4.0, &[keep], TOL).unwrap();
+    let want = 204.0 - (8.0 * PI / 3.0 - 2.0 * 3f64.sqrt());
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+
+    let mut wrong = Vec::new();
+    for (notch, d) in [
+        (vec![(20.0, 0.0), (22.0, 4.0), (24.0, 0.0)], 4.0),
+        (vec![(18.0, 0.0), (23.0, 6.0), (23.5, 0.0)], 4.0),
+        (vec![(22.0, 0.0), (20.5, 7.0), (24.0, 0.0)], 3.0),
+        (vec![(23.0, 0.0), (21.0, 5.0), (22.0, 9.0), (24.0, 0.0)], 4.0),
+        (vec![(10.0, 0.0), (12.0, 3.0), (13.0, 0.0)], 5.0),
+        (vec![(3.0, 0.0), (1.5, 6.0), (4.0, 0.0)], 5.0),
+    ] {
+        let outline = plate(&notch);
+        let want = grid_inset(std::slice::from_ref(&outline), d, (14.003, 13.007), 0.02);
+        match inset_face(&sheet(&outline, vec![]), 0, d, &[Vec3::new(14.0, 13.0, 0.0)], TOL).map(|c| area(&c)) {
+            Ok(got) if (got - want).abs() < 0.3 => {}
+            got => wrong.push(format!("{notch:?} at {d}: {got:?} vs {want}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A 40 x 20 plate with a notch `h` deep in its top edge, its floor from x = 8 to `right`, one side
+/// leaning back over it so that the side's whole offset lies off the plate; and its mirror image, so
+/// the corner is met from both ways round. Inset d: (40 - 2d)(20 - 2d) less the band under the
+/// floor, h deep, and under each floor corner what its circle of radius d dips below y = 20 - d:
+/// over u from 0 to m, sqrt(d^2 - u^2) - (d - h), with m = sqrt(d^2 - (d - h)^2), or 8 - d at the
+/// left where the plate's own side comes first. The lean lies in the band: a straight side gives
+/// the same.
+#[test]
+fn a_notch_with_a_leaning_side_is_rounded_at_both_its_corners() {
+    let dip = |d: f64, h: f64, m: f64| 0.5 * (m * (d * d - m * m).sqrt() + d * d * (m / d).det_asin()) - (d - h) * m;
+    let mut wrong = Vec::new();
+    for (right, h, top, d) in [
+        (22.0, 2.0, 19.0, 5.0),
+        (22.0, 2.0, 19.0, 4.0),
+        (22.0, 2.0, 19.0, 3.0),
+        (18.0, 2.0, 14.0, 5.0),
+        (18.0, 1.0, 16.0, 4.0),
+        (22.0, 2.0, 22.0, 5.0),
+    ] {
+        let m = f64::sqrt(d * d - (d - h) * (d - h));
+        let want = (40.0 - 2.0 * d) * (20.0 - 2.0 * d) - (right - 8.0) * h - dip(d, h, m) - dip(d, h, m.min(8.0 - d));
+        let outline = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (top, 20.0), (right, 20.0 - h), (8.0, 20.0 - h), (8.0, 20.0), (0.0, 20.0)];
+        let mirrored: Vec<(f64, f64)> = outline.iter().rev().map(|&(x, y)| (40.0 - x, y)).collect();
+        for (outline, keep) in [(outline.to_vec(), 15.0), (mirrored, 25.0)] {
+            match inset_face(&sheet(&outline, vec![]), 0, d, &[Vec3::new(keep, 9.0, 0.0)], TOL).map(|c| area(&c)) {
+                Ok(got) if (got - want).abs() < 1e-3 => {}
+                got => wrong.push(format!("{outline:?} at {d}: {got:?} vs {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Past half the width nothing is left that far from the edges: refused, not a band kept.
 /// A point picked within the distance of an edge is refused too. So are a sheet of several
 /// faces, a distance that is not positive and no point to keep.
@@ -426,7 +564,12 @@ fn a_point_near_the_limit_is_measured_along_a_curved_face() {
 
 /// The two checks that accept an inset, on the record of a 40 × 20 rectangle and its inset by 5.
 fn checked(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> [Result<()>; 2] {
-    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, None, &[]), crate::inset::reaches_no_edge(r, 50.0, cut, 5.0, &[])]
+    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, None, &[]), placed(r, cut)]
+}
+
+fn placed(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> Result<()> {
+    let plate = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    crate::inset::lies_the_distance_inside(r, &plate, cut, 5.0, TOL, &[])
 }
 
 /// An edge the kernel can't measure (here one whose interval is empty) fails both checks: it
@@ -447,7 +590,7 @@ fn an_edge_that_cannot_be_measured_fails_the_checks() {
 
     let mut no_middle = cut.record().clone();
     no_middle.edges[0].interval = [f64::NAN, f64::NAN];
-    let made = crate::inset::reaches_no_edge(body.record(), 50.0, &no_middle, 5.0, &[]);
+    let made = placed(body.record(), &no_middle);
     assert!(matches!(&made, Err(KernelError::Failed(m) | KernelError::Invalid(m)) if m.contains("could not measure")), "{made:?}");
 }
 

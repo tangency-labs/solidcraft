@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::{swept_volume, swept_volume_along};
+pub use swept_volume::{swept_parts, swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -522,6 +522,7 @@ pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
+pub use loft_centerline::loft_sheet_along_centerline;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -638,6 +639,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::angle_between_deg;
@@ -737,6 +739,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
@@ -895,6 +898,7 @@ pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
+pub use tolerance_heal::LoopHeal;
 pub use tolerance_heal::SeamHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_curve_cusps;
@@ -953,16 +957,17 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-/// carries; `None` where it names none.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
+/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
     use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
     let status = match error {
-        SmError::Status(s)
-        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        SmError::Status(s) => Some(*s),
+        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
+            Ops::BlendFailed { status, .. } => Some(*status),
+            ops => ops.generic_status(),
+        },
         _ => None,
     };
     let offset = match error {

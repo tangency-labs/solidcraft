@@ -192,6 +192,8 @@ fn a_corner_turns_in_only_where_the_loop_turns_right() {
         "{t:?}"
     );
     assert!((t.sweep - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    // a quarter turn on from `from` is `to`
+    assert!(near(t.toward, t.to), "{t:?}");
     assert!(reentrant_corner_turn(
         [20.0, 0.0, 0.0],
         [18.0, 2.0, 0.0],
