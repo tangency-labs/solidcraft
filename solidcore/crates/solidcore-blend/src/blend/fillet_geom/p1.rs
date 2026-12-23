@@ -1483,40 +1483,6 @@ impl Default for FilletBrep {
     }
 }
 
-/// Prints, for a fillet edge no fillet B-rep edge matches, its midpoint and ends and the three
-/// edges whose midpoints are nearest, each with its distances from them and its tolerance.
-#[cfg(debug_assertions)]
-fn trace_unmatched(
-    k: &Kernel,
-    middle: Point3,
-    ends: [Point3; 2],
-    fillet_brep: &Brep,
-    edges: &[EdgeId],
-) -> Result<()> {
-    let mut near = Vec::new();
-    for &pe in edges {
-        let edge = fillet_brep.edge(pe)?;
-        let Some(curve) = edge.curve.as_ref() else {
-            continue;
-        };
-        let apart = curve
-            .evaluate_point(k, edge.interval.evaluate(0.5))?
-            .distance(middle);
-        let a = curve.evaluate_point(k, edge.interval.min())?;
-        let b = curve.evaluate_point(k, edge.interval.max())?;
-        let from_ends = ends.map(|end| a.distance(end).min(b.distance(end)));
-        near.push((apart, from_ends, edge.tolerance, pe));
-    }
-    near.sort_by(|x, y| x.0.total_cmp(&y.0));
-    eprintln!("unmatched fillet edge: middle {middle:?}, ends {ends:?}");
-    for (apart, from_ends, tolerance, pe) in near.iter().take(3) {
-        eprintln!(
-            "  edge {pe:?}: middle {apart:e} off, ends {from_ends:?} off, tolerance {tolerance:e}"
-        );
-    }
-    Ok(())
-}
-
 impl FilletBrep {
     /// `SmFilletBrep()` (CO-PORTED from `blend.fillet_geom_p6`): an empty B-rep with
     /// editing enabled and `SmBrep()`'s infinite void region
@@ -2492,11 +2458,8 @@ impl FilletBrep {
         // more than the zone tolerance apart, the ones the face builder makes edges of their
         // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
         // an axis, still matches none and is refused as before.
-        let rail_ends = [
-            curve_3d.evaluate_point(k, ivl.min())?,
-            curve_3d.evaluate_point(k, ivl.max())?,
-        ];
-        let [from, to] = rail_ends;
+        let from = curve_3d.evaluate_point(k, ivl.min())?;
+        let to = curve_3d.evaluate_point(k, ivl.max())?;
         if from.distance(to) > fillet_brep.tolerance() {
             if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
                 for &v in fillet_brep.vertex_list() {
@@ -2539,10 +2502,6 @@ impl FilletBrep {
             record.fillet_brep_edge1 = Some(*only);
             return Ok(());
         }
-
-        // what was looked for and the nearest edges, for a failing test's captured output
-        #[cfg(debug_assertions)]
-        trace_unmatched(k, pnt, rail_ends, fillet_brep, edges)?;
 
         Err(SolidError::blend(
             OP_FIND_EDGE,
