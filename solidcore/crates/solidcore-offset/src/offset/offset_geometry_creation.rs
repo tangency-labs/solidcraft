@@ -3024,7 +3024,7 @@ fn continues_through_tangent_point(
 /// to the one other end that continues it ([`continues_through_tangent_point`]); an
 /// end with none, or more than one, is left. A piece the marching gave twice counts once
 /// (solidcraft#37584): where two ends that continue the same one are of pieces that are one
-/// curve ([`is_repeated_piece`]), the later is dropped. Left in, the two halves of an edge's
+/// curve ([`is_repeated_piece`]), one is dropped ([`worse_copy`]). Left in, the two halves of an edge's
 /// offset stayed apart, and what closed the gap could take the other branch: a wall too
 /// thick, with nothing said. The three curves of the two pieces are
 /// joined alike ([`BSplineCurve::create_by_joining`]: the first keeps its parameters,
@@ -3068,7 +3068,7 @@ fn join_through_tangent_points(
                 if continues_through_tangent_point(k, surfaces, a, b, tol, sine)? {
                     if let Some(first) = found {
                         if is_repeated_piece(k, ssi, &ends, first.piece, b.piece, tol)? {
-                            repeat = Some(first.piece.max(b.piece));
+                            repeat = Some(worse_copy(k, ssi, surfaces, first.piece, b.piece)?);
                             break 'ends;
                         }
                         continue 'ends;
@@ -3086,7 +3086,7 @@ fn join_through_tangent_points(
             {
                 if continues_through_tangent_point(k, surfaces, &b, c, tol, sine)? {
                     if is_repeated_piece(k, ssi, &ends, a.piece, c.piece, tol)? {
-                        repeat = Some(a.piece.max(c.piece));
+                        repeat = Some(worse_copy(k, ssi, surfaces, a.piece, c.piece)?);
                         break 'ends;
                     }
                     continue 'ends;
@@ -3221,6 +3221,51 @@ fn is_repeated_piece(
     };
     let (on_a, on_b) = (a.natural_interval(), b.natural_interval());
     Ok(curve_lies_on(k, a, &on_a, b, &on_b, tol)? && curve_lies_on(k, b, &on_b, a, &on_a, tol)?)
+}
+
+/// Not upstream (solidcraft#37584): which of the pieces `a` and `b`, one curve found twice
+/// ([`is_repeated_piece`]), to drop: the later, unless it alone passes the curves' own check. The
+/// marching can end one copy with a bend tighter than the check allows and the other without.
+///
+/// # Errors
+///
+/// A cancellation: a check that cannot run for another cause does not pass its copy.
+fn worse_copy(
+    k: &Kernel,
+    ssi: &SurfaceIntersection,
+    surfaces: [&Surface; 2],
+    a: usize,
+    b: usize,
+) -> Result<usize> {
+    let passes = |piece: usize| -> Result<bool> {
+        for (curve, surface) in [
+            (ssi.curves_3d.get(piece), None),
+            (
+                ssi.surface1_uv_curves.get(piece).and_then(Option::as_ref),
+                Some(surfaces[0]),
+            ),
+            (
+                ssi.surface2_uv_curves.get(piece).and_then(Option::as_ref),
+                Some(surfaces[1]),
+            ),
+        ] {
+            let Some(CurveKind::BSpline(curve)) = curve.map(Curve::kind) else {
+                continue;
+            };
+            match curve.assert_valid_on(k, None, true, ObjectKey(0), surface) {
+                Ok(true) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(false) | Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    let (earlier, later) = (a.min(b), a.max(b));
+    Ok(if !passes(earlier)? && passes(later)? {
+        earlier
+    } else {
+        later
+    })
 }
 
 /// Not upstream: drops the piece `piece` of an intersection, with all that is kept of it.
