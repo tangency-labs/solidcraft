@@ -5528,6 +5528,13 @@ mod tests {
         }
     }
 
+    /// The faces of `body` that `p` lies on, each with its outward normal there.
+    fn normals_at(body: &Body, p: Vec3) -> Vec<(usize, Vec3)> {
+        let faces = crate::blend::Faces::of(body).unwrap();
+        let at = solidcore_ops::query::Query::new(body.record()).faces_at(p, 1e-6);
+        at.into_iter().map(|(_, f)| (f, faces.normal_at(f, p, 1e-6).unwrap())).collect()
+    }
+
     /// A lofted sheet of several faces faces one way (#36364). One curve with two corners,
     /// (0, 0) to (10, 0) to (10, 10) to (20, 10), is skinned into three flat walls, of which only
     /// the middle one holds the curve's middle. Along the curve they face its direction crossed
@@ -5567,9 +5574,9 @@ mod tests {
             };
             // each face's wall (by its place in `walls`) and its normal there
             let faces = |body: &Body| -> Vec<(usize, Vec3)> {
-                let faces = crate::blend::Faces::of(body).unwrap();
                 let on = |f: usize| {
-                    walls.iter().enumerate().find_map(|(k, (p, _))| Some((k, faces.normal_at(f, *p + Vec3::Z * (0.5 * height), 1e-6)?))).unwrap()
+                    let at = |(p, _): &(Vec3, Vec3)| normals_at(body, *p + Vec3::Z * (0.5 * height)).into_iter().find(|(g, _)| *g == f);
+                    walls.iter().enumerate().find_map(|(k, w)| Some((k, at(w)?.1))).unwrap()
                 };
                 (0..body.face_count()).map(on).collect()
             };
@@ -5604,9 +5611,8 @@ mod tests {
         let sheet = loft_sheet(&[(Plane::XY, first), (tilted, second)]).unwrap();
         assert_eq!(sheet.face_count(), 2);
         assert_eq!(solidcore_ops::record_check::faces_facing_apart(sheet.record()), None);
-        let faces = crate::blend::Faces::of(&sheet).unwrap();
         // only the first wall lies in y = 0 there
-        let normals: Vec<Vec3> = (0..2).filter_map(|f| faces.normal_at(f, Vec3::new(5.0, 0.0, 2.5), 1e-6)).collect();
+        let normals: Vec<Vec3> = normals_at(&sheet, Vec3::new(5.0, 0.0, 2.5)).into_iter().map(|(_, n)| n).collect();
         assert!(matches!(normals[..], [n] if n.dist(Vec3::new(0.0, -1.0, 0.0)) < 1e-9), "{normals:?}");
     }
 
@@ -5630,8 +5636,7 @@ mod tests {
                 let sheet = loft_sheet(&[(plane, first), (tilted, second)]).unwrap();
                 assert_eq!(sheet.face_count(), 2);
                 assert_eq!(solidcore_ops::record_check::faces_facing_apart(sheet.record()), None);
-                let faces = crate::blend::Faces::of(&sheet).unwrap();
-                let normals: Vec<Vec3> = (0..2).filter_map(|f| faces.normal_at(f, world(12.5, 2.5, 2.5 * up), 1e-6)).collect();
+                let normals: Vec<Vec3> = normals_at(&sheet, world(12.5, 2.5, 2.5 * up)).into_iter().map(|(_, n)| n).collect();
                 let want = world(3.0, 1.0, -2.0 * up) * (1.0 / 14f64.sqrt());
                 assert!(matches!(normals[..], [n] if n.dist(want) < 1e-6), "{up}: {normals:?} against {want:?}");
             }
