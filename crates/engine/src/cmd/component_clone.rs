@@ -1262,6 +1262,13 @@ fn build_to(
         // So do the planes of the images that come along.
         let image_expressions =
             source.canvases.iter().filter(|c| components.contains_key(&c.component)).flat_map(|c| solidcraft_doc::plane_expressions(&c.plane));
+        // So do the planes of the mirrored placements that come along.
+        let mirror_expressions = source
+            .assembly
+            .mirrors
+            .iter()
+            .filter(|m| occurrences.contains_key(&m.occurrence) && occurrences.contains_key(&m.source))
+            .flat_map(|m| solidcraft_doc::plane_expressions(&m.plane));
         // So do the quantities and built part numbers of the components that come along.
         // A component copied into keeps its own, so the source root's are not read (Break Link).
         let copied_records = definitions.iter().filter(|old| into.is_none() || **old != component).filter_map(|old| definition_records.get(old));
@@ -1275,7 +1282,7 @@ fn build_to(
             &mut scratch,
             source,
             &feats,
-            rule_expressions.chain(image_expressions).chain(part_expressions).collect(),
+            rule_expressions.chain(image_expressions).chain(mirror_expressions).chain(part_expressions).collect(),
             &mut parameters,
         )?;
         for new in components.values() {
@@ -1718,6 +1725,52 @@ fn build_to(
         // keeps the offset as a number, as a linked design's carried links do (#34095).
         for link in scratch.doc_mut().assembly.links.iter_mut().skip(links_before) {
             link.offset_expr = None;
+        }
+    }
+    // A mirrored placement inside the copy goes on following: its source, its plane and the frame
+    // the plane is in are the copy's. The copy's own placement is a free one.
+    for mirror in source.assembly.mirrors.iter().take(solidcraft_doc::occurrence_mirror::MAX_MIRRORS) {
+        let Some(&occurrence) = occurrences.get(&mirror.occurrence).filter(|new| **new != root_occurrence) else { continue };
+        let copy = (|| -> Result<_> {
+            let placements = solidcraft_doc::ClonePlacements {
+                occurrences: &occurrences,
+                source_roots: &source_roots,
+                root_path: &clone_path,
+                doc: &scratch.doc,
+                same_document: !origin.other_design,
+            };
+            let outside = || bad(CMD, "the mirror is outside the copy");
+            let mut copy = mirror.clone();
+            copy.occurrence = occurrence;
+            copy.source = *occurrences.get(&mirror.source).ok_or_else(outside)?;
+            copy.frame = *components.get(&mirror.frame).ok_or_else(outside)?;
+            // Offsets typed in another design's units keep them.
+            if let Some((units, values)) = &other_units {
+                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
+                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
+                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "mirror plane")) };
+                copy.plane = plane;
+            }
+            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
+                .map_err(|e| bad(CMD, e.to_string()))?;
+            if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&mirror.plane)) {
+                anchor.component = *components.get(&original.component).ok_or_else(outside)?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+                anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
+            }
+            Ok(copy)
+        })();
+        match copy {
+            Ok(copy) => {
+                if scratch.doc.assembly.mirrors.len() >= solidcraft_doc::occurrence_mirror::MAX_MIRRORS {
+                    return Err(bad(CMD, "the design has too many mirrored occurrences"));
+                }
+                scratch.doc_mut().assembly.mirrors.push(copy);
+            }
+            Err(_) => {
+                let name = scratch.doc.occurrences.iter().find(|o| o.id == occurrence).map_or("", |o| o.name.as_str());
+                notices.push(format!("{name} no longer follows its mirror: the mirror plane or the mirrored part is outside the copy"));
+            }
         }
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
