@@ -33568,7 +33568,7 @@ fn a_half_pocket_s_floor_rounds_past_its_wall_onto_the_rim_round_wherever_the_se
         let pocket = PI / 2.0 * (squared(q, 1.0, f, f, 0.0, zt) + squared(a, -1.0, t, zc, zt, h));
         let w = r + 4.0;
         let want = 4.0 * w * w * 8.0 - pocket;
-        for seam in [0.0_f64, 60.0, 90.0] {
+        for seam in [0.0_f64, 40.0, 90.0] {
             let label = format!("R {r} h {h} t {t} f {f}, seam at {seam} degrees");
             let turn = seam.to_radians();
             let floor = 8.0 - h;

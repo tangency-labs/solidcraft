@@ -22,8 +22,7 @@ fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
 fn a_half_pocket_rounded_past_its_wall_opens_and_builds_again() {
     let want = 6111.801558076189 + 2.0 * 28.0 * 8.0;
     for version in ["0.69.0", "0.70.0"] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("src/tests/fixtures/fillet-half-pocket-past-its-wall-{version}.sc"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/fillet-half-pocket-past-its-wall-{version}.sc"));
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         holds(&mut s, "shown as saved", want, 12);
