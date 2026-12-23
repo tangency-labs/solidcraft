@@ -700,9 +700,32 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn face_sheet(&self, face: usize) -> Result<Body> {
-        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
-        // the face itself, by its index, for its sheet
-        crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+        let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        let raised = match self.body.ops_body() {
+            Some(form) => solidcore_ops::raised_rims_ordered(&form.0, &form.1, face, picked),
+            None => Ok(Vec::new()),
+        };
+        let raised = match raised {
+            Ok(raised) => raised,
+            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("blend")),
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
+                return Err(crate::body::ops_failure("taking the flat face's sheet", e));
+            }
+            // Deliberate: where the rims cannot be read, the face's own outline, as it is.
+            Err(_) => Vec::new(),
+        };
+        if raised.is_empty() {
+            // the face itself, by its index, for its sheet
+            return crate::surfaces::taken(self.body, &rec.rec, &[(face, false)]);
+        }
+        let mut whole = Brep::clone(&rec.rec);
+        if let Some(f) = whole.faces.get_mut(face) {
+            f.loops.retain(|l| match l {
+                solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.contains(&(u.edge as usize))),
+                solidcore_record::brep::Loop::Vertex { .. } => true,
+            });
+        }
+        crate::surfaces::taken(self.body, &whole, &[(face, false)])
     }
 
     fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {

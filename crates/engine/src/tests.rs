@@ -2316,6 +2316,7 @@ mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod short_pin_under_a_blend;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;

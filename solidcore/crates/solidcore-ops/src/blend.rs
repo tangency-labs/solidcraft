@@ -7801,6 +7801,33 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// The rims of what stands up on `body`'s face `face` (the kernel's
+/// [`solidcore::blend::carried_face::raised_rims`]), but not of a loop that holds the edge
+/// `picked`: edges by index, the face and edges indexed by `order`.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or the edges; the kernel's refusals; those of
+/// [`Body::copy_with_order`].
+pub fn raised_rims_ordered(
+    body: &Body,
+    order: &crate::Order,
+    face: usize,
+    picked: usize,
+) -> Result<Vec<usize>> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("raised_rims", &copy, |k, b| {
+        let (Some(&f), Some(&e)) = (mapped.faces.get(face), mapped.edges.get(picked)) else {
+            return Ok(Err(Error::Argument));
+        };
+        let rims = solidcore::blend::carried_face::raised_rims(k, b, f, e)?;
+        Ok(rims
+            .into_iter()
+            .map(|r| mapped.edges.iter().position(|&g| g == r))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
+}
+
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
 /// that face on (the kernel's [`solidcore::blend::carried_face::CarriedLoop`], its faces by
 /// index): the slab is `outline` in the frame (`origin`, `x`, `y`) extruded from `depth[0]` to

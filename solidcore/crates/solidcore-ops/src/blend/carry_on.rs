@@ -69,7 +69,8 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `face`.
+    /// The sheet of the asked body's face `face`, whole over the feet of the pins and bosses that
+    /// stand on it ([`super::raised_rims_ordered`]): a round that covers one fills the space above it.
     ///
     /// # Errors
     /// The application's.
@@ -204,7 +205,7 @@ fn blended_within<O: CarryOnOps>(
 /// built with that face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
 /// with the face carried on as a slab, and of the material that adds, what stands over the
-/// face's outline (its sheet thickened along its normal) and what stands past the edge's line (a
+/// face's outline (its sheet, whole under the pins that stand on it, thickened along its normal) and what stands past the edge's line (a
 /// box on the other face's side of it), joined to `body`. The prism and the box reach as far from
 /// the plane, and the box from the edge's line, as the added material's exact box is across, and
 /// a margin more (`size`, the body's size, sets it): that material touches the edge, so none of

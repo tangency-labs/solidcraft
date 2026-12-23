@@ -211,6 +211,7 @@ pub use blend::fillet_variable_with;
 pub use blend::fit_step;
 pub use blend::largest_that_fits;
 pub use blend::plane_face_survives;
+pub use blend::raised_rims_ordered;
 pub use blend::rolled_off_other_face;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;

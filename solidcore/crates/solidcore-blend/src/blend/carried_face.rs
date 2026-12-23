@@ -23,6 +23,7 @@ use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
+use crate::query::api_queries::face_get_boundary_loops;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -383,6 +384,35 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         });
     }
     Ok(out)
+}
+
+/// The rims of what stands up on `face`: the edges of its inner loops whose every edge is
+/// concave (a pin's or a boss's foot; a hole's rim is convex), but not of a loop that holds
+/// `picked`, the edge the round is of. The part has material over the face inside such a rim, so
+/// a round that covers a pin fills the space above it too: the material kept over the face's
+/// outline is kept over the pin's foot as well.
+///
+/// # Errors
+/// Those of [`face_get_boundary_loops`] and [`is_concave_edge`].
+pub fn raised_rims(k: &Kernel, b: &mut Brep, face: FaceId, picked: EdgeId) -> Result<Vec<EdgeId>> {
+    let loops = face_get_boundary_loops(b, face)?;
+    let mut edges = loops.edges.into_iter();
+    let mut raised = Vec::new();
+    // the first loop is the face's outer one
+    for (i, &count) in loops.edge_counts.iter().enumerate() {
+        let rim: Vec<EdgeId> = edges.by_ref().take(count).collect();
+        if i == 0 || rim.is_empty() || rim.contains(&picked) {
+            continue;
+        }
+        let mut concave = true;
+        for &e in &rim {
+            concave = concave && is_concave_edge(k, b, e)?;
+        }
+        if concave {
+            raised.extend(rim);
+        }
+    }
+    Ok(raised)
 }
 
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
