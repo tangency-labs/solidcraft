@@ -1099,6 +1099,7 @@ impl Document {
                             Some(serde_json::Value::Bool(b)) => Some(*b),
                             Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
                         },
+                        r.get("value").and_then(serde_json::Value::as_f64),
                     ))
                 })
                 .collect::<Result<_>>()?
@@ -1111,7 +1112,7 @@ impl Document {
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
             };
-            let (ui, ci, fi) = (col("unit"), col("comment"), col("favorite"));
+            let (ui, ci, fi, vi) = (col("unit"), col("comment"), col("favorite"), col("value"));
             records
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
@@ -1123,7 +1124,9 @@ impl Document {
                         Some(mark) => Some(favorite_mark(&mark)?),
                         None => None,
                     };
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite))
+                    // A spreadsheet may write the number back with a decimal comma.
+                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
+                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
                 })
                 .collect::<Result<_>>()?
         };
@@ -1153,10 +1156,10 @@ impl Document {
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
         for index in ordered_rows {
-            let (n, e, u, c, _) = &rows[index];
+            let (n, e, u, c, ..) = &rows[index];
             next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
         }
-        for (name, .., favorite) in &rows {
+        for (name, .., favorite, _) in &rows {
             if let Some(on) = favorite {
                 next.set_favorite(name.trim(), *on)?;
             }
@@ -1181,6 +1184,7 @@ impl Document {
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
         let names = rows.iter().map(|(name, ..)| name.clone()).collect();
         let (vals, errors) = next.param_values();
+        next.refuse_thousands_separators(&rows, &text_rows, &vals)?;
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
         }
@@ -1192,6 +1196,35 @@ impl Document {
         next.check_driven_timeline()?;
         *self = next;
         Ok(names)
+    }
+
+    /// Refuses imported rows whose number has a thousands separator (`2 500 mm`), which would be
+    /// read as a product, naming each. A table exported from a design that holds such a product
+    /// has the product in its `value` column too, so that row is taken as it was meant.
+    fn refuse_thousands_separators(&self, rows: &[ImportRow], text_rows: &[bool], vals: &BTreeMap<String, Value>) -> Result<()> {
+        /// Most rows named one by one.
+        const NAMED: usize = 5;
+        let is_product = |name: &str, given: Option<f64>| {
+            given.zip(self.param_display_value(vals, name)).is_some_and(|(given, read)| (given - read).abs() <= 1e-9 * read.abs())
+        };
+        let found: Vec<String> = rows
+            .iter()
+            .zip(text_rows)
+            .filter(|(_, is_text)| !**is_text)
+            .filter_map(|((name, expression, .., value), _)| {
+                let why = expr::thousands_separator(expression)?;
+                (!is_product(name, *value)).then(|| format!("`{name}`: {why}"))
+            })
+            .collect();
+        if found.is_empty() {
+            return Ok(());
+        }
+        let more = found.len().saturating_sub(NAMED);
+        let mut said = found.into_iter().take(NAMED).collect::<Vec<_>>().join("; ");
+        if more > 0 {
+            said += &format!("; and {more} more");
+        }
+        Err(DocError::Expr(said))
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
@@ -3026,8 +3059,9 @@ impl Document {
     }
 }
 
-/// One row of an imported parameter table: name, expression, unit, comment, favourite mark.
-type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>);
+/// One row of an imported parameter table: name, expression, unit, comment, favourite mark, and
+/// the number in the `value` column beside an expression.
+type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>, Option<f64>);
 
 /// The `favorite` cell export writes: `true` or `false`.
 fn favorite_mark(text: &str) -> Result<bool> {

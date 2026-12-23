@@ -2644,6 +2644,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
+    // A value the edit gives, not one the feature was saved with, which is read as it was built.
+    let saved = f.kind.inputs();
+    for (label, given, _) in nf.kind.inputs() {
+        if !saved.iter().any(|(_, e, _)| *e == given) {
+            super::features::typed(&given).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
+        }
+    }
     keeps_source(&f.kind, &nf.kind, cmd)?;
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;

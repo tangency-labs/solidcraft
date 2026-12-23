@@ -3063,6 +3063,64 @@ fn a_thousands_separator_is_refused_wherever_a_value_is_given() {
     assert!(told["error"].as_str().is_some_and(|e| e.contains("write the digits without a space")), "{told}");
 }
 
+/// A table with thousands separators was imported as products: `1 000 mm` as 0, `2 500 mm` as
+/// 1000 mm and `1,000.5 mm` as 0.5 mm. The import names each such row and changes nothing.
+#[test]
+fn an_imported_thousands_separator_is_refused_with_its_row_named() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "20 mm"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    for gap in [" ", "\u{a0}", "\u{2009}", "\u{202f}"] {
+        let csv = format!("name,unit,expression\nfine,mm,2500 mm\nq,mm,1{gap}000 mm\nr,mm,2{gap}500 mm\ns,mm,\"1,000.5 mm\"\n");
+        let rows = json!([{"name": "fine", "expression": "2500 mm"}, {"name": "q", "expression": format!("1{gap}000 mm")},
+            {"name": "r", "value": format!("2{gap}500 mm")}, {"name": "s", "expression": "1,000.5 mm"}]);
+        for text in [csv, rows.to_string()] {
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains("`q`: ") && why.contains("`r`: ") && why.contains("`s`: "), "{gap:?}: {why}");
+            assert!(why.contains("multiplies 2 by 500 (1000); for 2500 write the digits without a space"), "{gap:?}: {why}");
+            assert!(!why.contains("`fine`"), "{gap:?}: {why}");
+            assert_eq!(run(&mut s, "parameters.list", json!({})), before, "{gap:?}");
+        }
+    }
+    // A stale `value` doesn't vouch for the row, and a text stays text.
+    err(&mut s, "parameters.import", json!({"text": "name,unit,expression,value\nr,mm,2 500 mm,20\n"}));
+    run(&mut s, "parameters.import", json!({"text": "name,unit,expression\nnote,text,2 500 mm\n"}));
+}
+
+/// A design saved by 0.69.0 holds `2 500 mm` (1000 mm) and `1,000.5 mm` (0.5 mm). The table it
+/// exports, with those values beside them, still imports, there and into a new design.
+#[test]
+fn a_table_exported_with_such_a_product_still_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].clone();
+        assert!(text.as_str().is_some_and(|t| t.contains("1,000.5 mm")), "{text}");
+        run(&mut s, "parameters.import", json!({"text": text}));
+        assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{format}: {}", volume(&mut s));
+        let mut fresh = Session::default();
+        run(&mut fresh, "parameters.import", json!({"text": text}));
+        let thin = run(&mut fresh, "expr.evaluate", json!({"expression": "thin"}));
+        assert_eq!(thin["value"], json!(0.5), "{format}: {thin}");
+    }
+}
+
+/// `timeline.edit` took a new `2 500 mm` as 1000 mm. It refuses it, and still edits another value
+/// of a feature that was saved with one.
+#[test]
+fn an_edit_refuses_a_new_thousands_separator_and_keeps_a_saved_one() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let feature = s.doc.features.iter().find(|f| f.kind.inputs().iter().any(|(_, e, _)| e.contains("2 500"))).map(|f| f.name.clone()).unwrap();
+    let why = err(&mut s, "timeline.edit", json!({"feature": feature, "set": {"width": "3 500 mm"}}));
+    assert!(why.contains("write the digits without a space"), "{why}");
+    assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"height": "20 mm"}}));
+    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
 /// A group id is kept only up to the format's largest id. An explicit id near it left no room,
 /// and a later group was accepted, then dropped when the design was reopened.
 #[test]
