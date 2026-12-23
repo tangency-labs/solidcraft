@@ -14973,7 +14973,7 @@ fn a_small_variable_round_on_a_slot_rim_stays_on_the_edge_the_certified_run_buil
     let inset = 0.5 * (a + b) * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
     let removed = mean_square * (1.0 - PI / 4.0) * PI * (r - inset);
     let expected = (4.0 * x * r + PI * r * r) * h - removed;
-    assert!((expected - 11_179.50447).abs() < 1e-4, "{expected}");
+    assert!((expected - 11_179.504_47).abs() < 1e-4, "{expected}");
     for tangent_chain in [true, false] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
