@@ -1893,6 +1893,167 @@ impl FilletBrep {
         Ok(())
     }
 
+    /// A mixed corner of three chamfers can have its shared vertex beyond the rails
+    /// of the two convex chamfers. Intersect their natural continuations across the
+    /// rails, then trace each crease between the shared vertex and its rail crossing.
+    /// Keep the continued supports until the original rails have been trimmed.
+    pub(crate) fn calc_curved_chamfer_mitre(
+        &mut self,
+        k: &Kernel,
+        centre: VertexId,
+        corner: &crate::blend::fillet_corner::p3::FilletCorner,
+        context: &impl super::p5::FilletEdgeContext,
+        target: &Brep,
+    ) -> Result<()> {
+        use crate::blend::blend_corner::end_face_mitre::common_point;
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+
+        let no_meeting = || SolidError::blend(OP_INT2, BlendFailure::CornerCurvesDoNotMeet);
+        let (Some(sharp), [a, b, c, _]) = (corner.filleted_vertex(), corner.vertices.as_slice())
+        else {
+            return Err(no_meeting());
+        };
+        let near = target.vertex(sharp)?.point;
+        let mut reach = 0.0_f64;
+        let mut ids = Vec::new();
+        for end in [*a, *b, *c] {
+            if !self.fillet_vertex(end)?.is_processed() {
+                return Err(not_processed(OP_INT2, end));
+            }
+            reach = reach.max(self.vertex_point(end)?.distance(near));
+            for geom in self.vertex_fillet_geoms(end)? {
+                if !ids.contains(&geom) {
+                    ids.push(geom);
+                }
+            }
+        }
+        let [first, second, third] = ids.as_slice() else {
+            return Err(no_meeting());
+        };
+        // The continuations are local to the corner: beyond twice the rail
+        // crossings' reach, a common point can belong to another branch.
+        reach *= 2.0;
+        if !reach.is_finite() || reach <= corner.approx_tol_3d {
+            return Err(no_meeting());
+        }
+        let mut surfaces = Vec::new();
+        for &geom in [first, second, third] {
+            let Some(surface) = self.geom(geom)?.fillet_surface(None)? else {
+                // Leave the vertex unprocessed until the executive builds the chamfer faces.
+                return Ok(());
+            };
+            let grown = surface
+                .extended_sides_keeping_parameters(
+                    k,
+                    &[BoxSide::VMin, BoxSide::VMax],
+                    Continuity::Natural,
+                    reach,
+                )?
+                .surface;
+            surfaces.push((geom, grown));
+        }
+        let [(_, s1), (_, s2), (_, s3)] = surfaces.as_slice() else {
+            return Err(no_meeting());
+        };
+        let mitre =
+            common_point(k, s1, s2, s3, near, corner.approx_tol_3d)?.ok_or_else(no_meeting)?;
+        if mitre.point.distance(near) > reach {
+            return Err(no_meeting());
+        }
+        let mut creases = Vec::new();
+        for &edge in &corner.edges {
+            let (prim, mate) = self.prim_and_mate(edge, OP_INT2)?;
+            let (g1, fs1) =
+                self.eu_geom_solver_with(prim, context, OP_INT2, FilletSetUp::EdgeUseGeom)?;
+            let (g2, fs2) =
+                self.eu_geom_solver_with(mate, context, OP_INT2, FilletSetUp::EdgeUseGeom)?;
+            let surface = |id| {
+                surfaces
+                    .iter()
+                    .find(|(geom, _)| *geom == id)
+                    .map(|(_, surface)| surface)
+                    .ok_or_else(|| set_up(OP_INT2, FilletSetUp::EdgeUseGeom, None))
+            };
+            let other = edge::other_vertex(self.brep(), edge, Some(centre))?
+                .ok_or_else(|| set_up(OP_INT2, FilletSetUp::EdgeVertices, None))?;
+            let rail = self.vertex_point(other)?;
+            let (start, end) = if edge::vertex(self.brep(), edge)? == Some(centre) {
+                (mitre.point, rail)
+            } else {
+                (rail, mitre.point)
+            };
+            let mut direction = end - start;
+            let curves = super::p2::srf_srf_intersection(
+                k,
+                Some(start),
+                Some(end),
+                Some(&mut direction),
+                None,
+                surface(g1)?,
+                surface(g2)?,
+                smin(fs1.approx_tol_3d, fs2.approx_tol_3d),
+                smin(fs1.ang_tol_rad, fs2.ang_tol_rad),
+                super::p2::SrfSrfOptions::default(),
+            )?;
+            let (Some(curve), Some(uv1), Some(uv2)) =
+                (curves.curve_3d, curves.uv_curve1, curves.uv_curve2)
+            else {
+                return Err(no_meeting());
+            };
+            let (_, from, to) = curve_ends(k, &curve)?;
+            if from.distance(start) > corner.approx_tol_3d
+                || to.distance(end) > corner.approx_tol_3d
+            {
+                return Err(no_meeting());
+            }
+            creases.push((edge, (prim, g1, uv1), (mate, g2, uv2), curve));
+        }
+        for (geom, grown) in &mut surfaces {
+            let Some(original) = self.geom(*geom)?.fillet_surface(None)? else {
+                return Err(no_meeting());
+            };
+            // Natural extension proves the expanded net on the same support. Retain
+            // the analytic kind as well so a record reader can recertify a circle chord.
+            if let (
+                Some(crate::surface::procedural_blend::BlendRef::Exact { round, .. }),
+                Some(support),
+                SurfaceKind::BSpline(form),
+            ) = (
+                original.procedural_blend(),
+                crate::surface::implicit::AnalyticSupport::of(original),
+                grown.kind(),
+            ) {
+                let mut labelled = support.build(k, form.copy())?;
+                round.recertify(k, &labelled)?;
+                labelled.set_exact_round(Some(round.clone()));
+                *grown = labelled;
+            }
+        }
+        for (edge, (prim, g1, uv1), (mate, g2, uv2), curve) in creases {
+            let extent = curve.natural_interval();
+            self.set_edge_curves(edge, prim, mate, curve, &extent, Some(uv1), Some(uv2))?;
+            self.geom_mut(g1)?.add_side_fillet_edgeuse(prim);
+            self.geom_mut(g2)?.add_side_fillet_edgeuse(mate);
+            let crease = self.fillet_edge_mut(edge)?;
+            crease.set_fillet_edge_type(FilletEdgeType::Precomputed);
+            crease.set_status(FilStatus::Processed);
+        }
+        for (g, surface) in surfaces {
+            let slot = &mut self.geom_mut(g)?.curved_mitre_surface;
+            if slot
+                .as_deref()
+                .is_none_or(|(previous, _)| reach > *previous)
+            {
+                *slot = Some(Box::new((reach, surface)));
+            }
+        }
+        self.set_vertex_point(centre, mitre.point)?;
+        self.fillet_vertex_mut(centre)?
+            .set_status(FilStatus::Processed);
+        Ok(())
+    }
+
     /// `SmFilletVertex::CalcRailIntExtendedEdgeuse`: the vertex of a 3x2 mixed corner,
     /// at the end of the intersection of its cross section's fillet surface with the
     /// side face's extended surface that lies on the face the vertex is on. Every other
