@@ -418,8 +418,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Import keeps its original's closed-surface-model reading (#35269).
+            nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
@@ -476,7 +479,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
-        let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
+        let frame =
+            s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind, &s.model.state()));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
             f.profile_frame = frame;
         }

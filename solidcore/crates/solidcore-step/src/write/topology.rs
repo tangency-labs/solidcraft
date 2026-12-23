@@ -3,7 +3,9 @@
 //! BREP_WITH_VOIDS when voids lie inside it (each void's CLOSED_SHELL through an
 //! ORIENTED_CLOSED_SHELL); the open shells become one SHELL_BASED_SURFACE_MODEL. Faces are ADVANCED_FACEs on their
 //! exact surface, bounded by a FACE_OUTER_BOUND (the loop that runs counter-clockwise in (u, v))
-//! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. Each EDGE_CURVE runs on
+//! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. A whole sphere's seam is
+//! no edge of the solid: the loop out and back along it, where it is the face's only one, is
+//! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
@@ -39,6 +41,7 @@ use crate::geom::{
     Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind, SurfaceForm,
     cross, dot, norm, scale, sub,
 };
+use crate::kernel::CurveEval;
 use crate::p21::Param;
 use crate::read::R;
 
@@ -47,6 +50,9 @@ const AREA_SAMPLES: usize = 16;
 /// How far (relative to its scales) a revolution's placement may be from one that keeps it a
 /// revolution, or from a similarity.
 const SIMILAR: f64 = 1e-9;
+/// Spans of a sphere's seam its points are taken between, to tell a meridian from another curve
+/// between the poles.
+const MERIDIAN_SAMPLES: usize = 8;
 
 fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
@@ -374,17 +380,43 @@ pub fn as_form(face: &Face, tolerance: f64) -> bool {
             || singular_torus(&face.surface, tolerance))
 }
 
+/// How far apart a pcurve's two ends may be and still be one point, for its `closed_curve`. The
+/// model tolerance is a 3D distance, nothing in (u, v), so this comes from the control points
+/// alone, the smaller of:
+/// - [`PCURVE_ROUNDING`] of the largest coordinate: the rounding of points made at that size (a
+///   full circle's last point, computed by a sine of a full turn, misses its first by about 1e-15
+///   of it);
+/// - [`PCURVE_GAP`] of the longer side of the control points' box, the curve's own range: a curve
+///   short beside its distance from the origin is not closed by that distance.
+fn pcurve_tolerance(points: &[P3]) -> f64 {
+    let (mut size, mut range) = (0.0_f64, 0.0_f64);
+    for axis in 0..3 {
+        let (lo, hi) = points.iter().filter_map(|p| p.get(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+        size = size.max(lo.abs()).max(hi.abs());
+        range = range.max(hi - lo);
+    }
+    (PCURVE_ROUNDING * size).min(PCURVE_GAP * range)
+}
+
+/// See [`pcurve_tolerance`].
+const PCURVE_ROUNDING: f64 = 1e-12;
+/// See [`pcurve_tolerance`].
+const PCURVE_GAP: f64 = 1e-6;
+
 /// A record pcurve in the STEP surface's parameters: its control points through `map` (an affine
-/// map, exact on a B-spline and on a NURBS's de-homogenised control points).
+/// map, exact on a B-spline and on a NURBS's de-homogenised control points). Its `closed_curve` is
+/// decided at [`pcurve_tolerance`].
 pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
     let lift = |p: [f64; 2]| {
         let [u, v] = map.apply(p);
         [u, v, 0.0]
     };
     match c {
-        // A model tolerance is a 3D distance, nothing in (u, v): a pcurve's `closed_curve` is
-        // decided at none (tolerance 0: its ends one point, to their rounding).
-        Curve2::Spline { knots, points } => bspline_curve(knots, points.iter().map(|p| lift(*p)).collect(), None, 0.0),
+        Curve2::Spline { knots, points } => {
+            let points: Vec<P3> = points.iter().map(|p| lift(*p)).collect();
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, None, tolerance)
+        }
         Curve2::RationalSpline { knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());
             let mut weights = Vec::with_capacity(homogeneous.len());
@@ -396,7 +428,8 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
                 points.push(lift([h[0] / w, h[1] / w]));
                 weights.push(w);
             }
-            bspline_curve(knots, points, Some(weights), 0.0)
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, Some(weights), tolerance)
         }
     }
 }
@@ -408,11 +441,14 @@ pub struct Written {
     pub solids: Vec<u64>,
     /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
     /// The EDGE_CURVE of each record edge, in the record's edge order (0 for an edge no written
-    /// face uses).
+    /// face uses, or a whole sphere's seam, which is not written).
     pub edges: Vec<u64>,
     /// The VERTEX_POINT of each record vertex, in the record's vertex order (0 for a vertex no
     /// written edge ends at).
@@ -427,12 +463,14 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// and the open shells (sheets), in shell order. Wire and vertex shells, and material regions
-/// that meet across a shell, have no exchange form here and are refused.
+/// the open shells (sheets), and the closed shells whose bounded region is void rather than
+/// solid (closed surface bodies, #35269), each in shell order. Wire and vertex shells, and
+/// material regions that meet across a shell, have no exchange form here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
     pub sheets: Vec<u32>,
+    pub closed_sheets: Vec<u32>,
 }
 
 /// The record's [`Layout`].
@@ -445,12 +483,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
     }
     let mut out = Layout::default();
+    let mut void_used = vec![false; b.shells.len()];
     for region in b.regions.iter().skip(1).filter(|r| !r.void) {
         let (Some(&outer), inner) = (region.shells.first(), region.shells.get(1..).unwrap_or(&[])) else { continue };
         let mut voids = Vec::new();
         for &shell in inner {
             match outer_of.get(shell as usize).copied().flatten() {
-                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => voids.push(shell),
+                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => {
+                    if let Some(used) = void_used.get_mut(shell as usize) {
+                        *used = true;
+                    }
+                    voids.push(shell);
+                }
                 Some(_) => return Err(unsupported("material regions that meet across a shell")),
                 // An open shell inside the material: one of the sheets.
                 None => {}
@@ -460,8 +504,13 @@ pub fn layout(b: &Brep) -> R<Layout> {
     }
     for (si, shell) in b.shells.iter().enumerate() {
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
-            Shell::Faces { .. } => {}
+            Shell::Faces { .. } => match outer_of.get(si).copied().flatten() {
+                None => out.sheets.push(index(si)?),
+                Some(ri) if b.regions.get(ri).is_some_and(|r| r.void) && !void_used.get(si).copied().unwrap_or(false) => {
+                    out.closed_sheets.push(index(si)?);
+                }
+                Some(_) => {}
+            },
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
     }
@@ -531,15 +580,29 @@ pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
 /// As [`brep`], but keep the parameter surface of faces whose analytic label the target
 /// format cannot express. Do this after analytic recognition, before orienting any trims.
 pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
-    named_brep(g, b, name, use_form, &|_| String::new())
+    named_brep(g, b, name, use_form, &|_| String::new(), &|_| false)
 }
 
-/// Write the supplied name on each record face used by a STEP shell.
-pub(super) fn brep_with_face_names(g: &mut GeomWriter<'_>, b: &Brep, name: &str, face_name: &dyn Fn(usize) -> String) -> R<Written> {
-    named_brep(g, b, name, |_| false, face_name)
+/// Write the supplied name on each record face used by a STEP shell, and as an EDGE_CURVE each
+/// record edge `keep_edge` says something in the file refers to, a whole sphere's seam too.
+pub(super) fn brep_with_face_names(
+    g: &mut GeomWriter<'_>,
+    b: &Brep,
+    name: &str,
+    face_name: &dyn Fn(usize) -> String,
+    keep_edge: &dyn Fn(usize) -> bool,
+) -> R<Written> {
+    named_brep(g, b, name, |_| false, face_name, keep_edge)
 }
 
-fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool, face_name: &dyn Fn(usize) -> String) -> R<Written> {
+fn named_brep(
+    g: &mut GeomWriter<'_>,
+    b: &Brep,
+    name: &str,
+    use_form: fn(&BSurface) -> bool,
+    face_name: &dyn Fn(usize) -> String,
+    keep_edge: &dyn Fn(usize) -> bool,
+) -> R<Written> {
     let mut record = analytic_rounds(b)?;
     if record.faces.iter().any(|face| use_form(&face.surface)) {
         for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
@@ -550,6 +613,8 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
     let layout = layout(b)?;
     let mut w = BrepWriter {
         face_name,
+        keep_edge,
+        met: met_vertices(b),
         g,
         b,
         surfaces: vec![None; b.faces.len()],
@@ -573,12 +638,19 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
+    for &si in &layout.closed_sheets {
+        closed_sheets.push(r(w.shell(si, true)?));
+    }
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
@@ -611,8 +683,25 @@ fn index(i: usize) -> R<u32> {
     u32::try_from(i).map_err(|_| "too many items".to_string())
 }
 
+/// How many edges end at each vertex (an edge with both its ends there counts twice) and how many
+/// vertex loops are at it.
+fn met_vertices(b: &Brep) -> Vec<u32> {
+    let mut met = vec![0u32; b.vertices.len()];
+    let looped = b.faces.iter().flat_map(|f| &f.loops).filter_map(|l| if let Loop::Vertex { vertex } = l { Some(*vertex) } else { None });
+    for v in b.edges.iter().flat_map(|e| e.vertices).chain(looped) {
+        if let Some(n) = met.get_mut(v as usize) {
+            *n = n.saturating_add(1);
+        }
+    }
+    met
+}
+
 struct BrepWriter<'g, 'w, 'b> {
     face_name: &'b dyn Fn(usize) -> String,
+    /// Whether something in the file refers to a record edge, which is then always written.
+    keep_edge: &'b dyn Fn(usize) -> bool,
+    /// What meets at each record vertex ([`met_vertices`]).
+    met: Vec<u32>,
     g: &'g mut GeomWriter<'w>,
     b: &'b Brep,
     /// Each face's STEP surface and parameter map, once worked out.
@@ -740,6 +829,60 @@ impl BrepWriter<'_, '_, '_> {
         Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
+    /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,
+    /// are only the seam: one edge from pole to pole along a meridian and back. Such an edge is where the
+    /// sphere's angle starts, no edge of the solid: the face has the sphere on both sides of it,
+    /// and some readers find no face inside a boundary that encloses nothing. ISO 10303-42 has
+    /// the VERTEX_LOOP for it (5.5.14; a face may cover an entire sphere, 5.5.21, and its Euler
+    /// equation holds with one vertex and one loop as it does with the seam's two and an edge).
+    ///
+    /// The pole is the one along the placement's axis (latitude 90°), where other systems write
+    /// it. `None`, the seam then written as the edge it is, for a face with any other loop (a
+    /// hole's rim beside the seam: readers find that face), and unless the edge is this loop's alone,
+    /// nothing else meets its ends (a face's bounds share no vertex; an edge a split left there
+    /// is a real one), it is a meridian of the STEP sphere within its tolerance, and nothing in
+    /// the file refers to it ([`BrepWriter::keep_edge`]).
+    fn sphere_pole(&self, surface: &Surface, loops: &[Loop]) -> Option<u32> {
+        let (Surface::Sphere { position, radius }, [Loop::Edges { edges }]) = (surface, loops) else { return None };
+        let [first, second] = edges.as_slice() else { return None };
+        if first.edge != second.edge || first.forward == second.forward || (self.keep_edge)(first.edge as usize) {
+            return None;
+        }
+        let edge = self.b.edges.get(first.edge as usize)?;
+        let alone = |v: u32| self.met.get(v as usize) == Some(&1);
+        if edge.uses.len() != 2 || !edge.vertices.iter().all(|v| alone(*v)) {
+            return None;
+        }
+        let at = |v: u32| self.b.vertices.get(v as usize).map(|x| (x.point, x.tolerance.max(self.b.tolerance)));
+        let axis = unit(position.axis, "sphere").ok()?;
+        let near_pole = |v: u32, side: f64| at(v).is_some_and(|(p, tol)| norm(sub(sub(p, position.origin), scale(axis, side * radius))) <= tol);
+        let [a, b] = edge.vertices;
+        let pole = if near_pole(a, 1.0) && near_pole(b, -1.0) {
+            a
+        } else if near_pole(b, 1.0) && near_pole(a, -1.0) {
+            b
+        } else {
+            return None;
+        };
+        // A meridian: every point of it in one half plane from the axis.
+        let curve = CurveEval::new(&edge.curve).ok()?;
+        let [t0, t1] = solidcore_ops::label::edge_curve_interval(edge)?;
+        let from_axis = |k: usize| {
+            let p = curve.point(t0 + (t1 - t0) * k as f64 / MERIDIAN_SAMPLES as f64)?;
+            let d = sub([p.x, p.y, p.z], position.origin);
+            Some(sub(d, scale(axis, dot(d, axis))))
+        };
+        let out = unit(from_axis(MERIDIAN_SAMPLES / 2)?, "meridian").ok()?;
+        let tol = edge.tolerance.max(self.b.tolerance);
+        let along = |k| from_axis(k).is_some_and(|d| dot(d, out) >= -tol && norm(sub(d, scale(out, dot(d, out)))) <= tol);
+        (0..=MERIDIAN_SAMPLES).all(along).then_some(pole)
+    }
+
+    fn vertex_loop(&mut self, vertex: u32) -> R<u64> {
+        let v = self.vertex(vertex)?;
+        Ok(self.g.w.add_distinct("VERTEX_LOOP", &[s(), r(v)]))
+    }
+
     /// The face as a shell uses it, `side` true where its normal there is its surface's natural
     /// normal: its ADVANCED_FACE, or an ORIENTED_FACE of the other side of it.
     fn face(&mut self, f: u32, side: bool) -> R<u64> {
@@ -747,11 +890,18 @@ impl BrepWriter<'_, '_, '_> {
             return Ok(if written == side { id } else { self.g.w.add_distinct("ORIENTED_FACE", &[s(), Param::Derived, r(id), boolean(false)]) });
         }
         let face = face_of(self.b, f)?;
-        let (_, map) = self.surface(f)?;
+        let (step_surface, map) = self.surface(f)?;
         let geometry = self.surface_id(f)?;
         let outer = outer_loop(self.b, face);
         let mut bounds = Vec::with_capacity(face.loops.len());
         for (li, l) in face.loops.iter().enumerate() {
+            if let Some(pole) = self.sphere_pole(&step_surface, &face.loops) {
+                // No outer bound: that one shall separate the face's inside from its outside (ISO
+                // 10303-42, 5.5.18), which a point does not.
+                let lp = self.vertex_loop(pole)?;
+                bounds.push(r(self.g.w.add_distinct("FACE_BOUND", &[s(), r(lp), boolean(true)])));
+                continue;
+            }
             let lp = match l {
                 Loop::Edges { edges } => {
                     // Counter-clockwise about the side's normal: the record's order on the natural
@@ -765,10 +915,7 @@ impl BrepWriter<'_, '_, '_> {
                     }
                     self.g.w.add_distinct("EDGE_LOOP", &[s(), list(oriented)])
                 }
-                Loop::Vertex { vertex } => {
-                    let v = self.vertex(*vertex)?;
-                    self.g.w.add_distinct("VERTEX_LOOP", &[s(), r(v)])
-                }
+                Loop::Vertex { vertex } => self.vertex_loop(*vertex)?,
             };
             let kind = if outer == Some(li) { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
             bounds.push(r(self.g.w.add_distinct(kind, &[s(), r(lp), boolean(true)])));
