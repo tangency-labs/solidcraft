@@ -1341,7 +1341,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let certified = |v: &V, from: TsectId| -> Result<bool> {
         let base = v.intersector();
         let (a, b) = (base.point(from)?, base.point(next)?);
-        Ok(base.span_images_certified(k, a, b, b.curve_parameter - a.curve_parameter))
+        Ok(base.span_images_certified(k, a, b, super::p1::span_speed(a, b)))
     };
     let mut from = tsp;
     for _ in 0..MAX_APPROACH_POINTS {

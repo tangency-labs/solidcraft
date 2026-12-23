@@ -4842,7 +4842,12 @@ fn build<'a>(
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
-            if !(keep_first && nth == 0) {
+            // A flexible subassembly joined to nothing but its own parts stays where the design
+            // has it, so its joints move those parts as they do in the subassembly's own design:
+            // it is not afloat, whichever joint comes first (#36275). Its parts are the solver's
+            // copies: the subassembly's is the group's one occurrence the design has.
+            let on_its_own = group.len() > 1 && worlds.has(hold) && group.iter().filter(|occ| worlds.has(**occ)).count() == 1;
+            if !(on_its_own || keep_first && nth == 0) {
                 afloat.insert(hold);
             }
         }

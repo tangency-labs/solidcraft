@@ -2144,6 +2144,22 @@ fn a_tapered_round_beside_a_cavity_saved_by_0_69_0_stays_clear_of_it() {
     }
 }
 
+/// A design saved by the 0.69.0 release (#36654): a loft from a circle of 10 to a hexagon, joined to a
+/// plate, its whole foot rounded 1. The volume is held against the round's sections in solidcore-ops
+/// `a_circle_to_hexagon_loft_s_foot_is_rounded`. It opens and rebuilds as saved.
+#[test]
+fn a_round_of_a_lofted_foot_saved_by_0_69_0_rebuilds_as_saved() {
+    let saved = 48672.627963041676;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hexagon-foot-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "rebuilt as saved: {}", volume(&mut opened));
+}
+
 /// A design saved by the 0.69.0 release (#36573): a sphere of 50 joined with a 20 x 20 x 75 box from
 /// its centre, one upright edge leaving the sphere at its pole, the three edges there rounded 4. The
 /// same corner on the sphere's equator has the same volume (solidcore-ops

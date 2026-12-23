@@ -129,6 +129,36 @@ impl PlaneGeom for Plane {
     }
 }
 
+/// World points comparing a run across a sketch plane at a curve's tip and just in from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeRunProbes {
+    /// The end of the curve.
+    pub tip: Vec3,
+    /// A point a short way along the curve from the tip.
+    pub inset: Vec3,
+    /// The end of the run from the tip.
+    pub tip_end: Vec3,
+    /// The end of the same run from the inset point.
+    pub inset_end: Vec3,
+    /// The first step away from the tip along the run.
+    pub first_step: Vec3,
+}
+
+impl EdgeRunProbes {
+    /// The two parallel runs of length `reach` along the unit direction `across`,
+    /// and a first step of length `step` from the tip, all in `plane`.
+    #[must_use]
+    pub fn new(plane: &Plane, tip: Vec2, inset: Vec2, across: Vec2, reach: f64, step: f64) -> Self {
+        Self {
+            tip: plane.to_world(tip),
+            inset: plane.to_world(inset),
+            tip_end: plane.to_world(tip + across * reach),
+            inset_end: plane.to_world(inset + across * reach),
+            first_step: plane.to_world(tip + across * step),
+        }
+    }
+}
+
 /// A flat face's outline from its exact edges: its outward normal, the points of its outline
 /// (corners, middles of straight edges), and its round edges as circles (the centre and a point
 /// on the rim). A disc or a ring has no points, only circles.
@@ -948,6 +978,20 @@ mod gap_to_plane_tests {
 #[cfg(test)]
 mod dir_to_local_tests {
     use super::*;
+
+    #[test]
+    fn edge_run_probes_follow_the_plane_axes_and_origin() {
+        let plane = Plane {
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            ..Plane::YZ
+        };
+        let p = EdgeRunProbes::new(&plane, Vec2::ZERO, Vec2::X, Vec2::Y, 2.0, 0.25);
+        assert_eq!(p.tip, plane.origin);
+        assert_eq!(p.inset, Vec3::new(10.0, 21.0, 30.0));
+        assert_eq!(p.tip_end, Vec3::new(10.0, 20.0, 32.0));
+        assert_eq!(p.inset_end, Vec3::new(10.0, 21.0, 32.0));
+        assert_eq!(p.first_step, Vec3::new(10.0, 20.0, 30.25));
+    }
 
     /// A direction's sketch parts don't depend on where the plane is: on a level plane far from the
     /// origin they are its x and y; on a tilted plane they undo `dir_to_world`, match the

@@ -635,14 +635,15 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let (other_id, other) = joint_of(&s, top, second);
     assert_eq!((joint_of(&s, top, first).0, other.as_str()), (hinge_here.id, "hinge:2: Hinge"));
     assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50])), "made flexible, nothing moves");
-    // Joined to nothing grounded it can't be driven, and the reply names it, not the part in it.
-    let floating = run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
-    assert_eq!((floating["moved"].clone(), floating["unconnected"].clone()), (json!(false), json!("hinge:2")), "{floating}");
-    run(&mut s, "occurrence.ground", json!({"occurrence": second, "grounded": true}));
-    assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50])), "grounding must not replay the refused drive");
-    run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
+    // Joined to nothing but its own parts it is driven where it stands, as the first one is
+    // (#36275), and it is no floating chain. Grounding it changes nothing about where it is.
     let down = mm(&[[0, 0, 0, 40, 20, 5], [-2, -20, 5, 2, 10, 9]]);
+    let driven = run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
+    assert_eq!((driven["moved"].clone(), driven["unconnected"].clone()), (json!(true), Value::Null), "{driven}");
     assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&down, [0, 100, 50])), "the two stand in different poses");
+    assert_eq!(run(&mut s, "joint.list", json!({}))["floating"], json!([]));
+    run(&mut s, "occurrence.ground", json!({"occurrence": second, "grounded": true}));
+    assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&down, [0, 100, 50])), "grounding moves nothing");
     // What reads the design reads each where it stands: physical properties, and a STEP file.
     let centre = |s: &mut Session, occurrence: u64| -> Vec<i64> {
         let p = run(s, "occurrence.properties", json!({"occurrence": occurrence}));

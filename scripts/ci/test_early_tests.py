@@ -164,6 +164,29 @@ class EarlyTests(unittest.TestCase):
         self.assertEqual((code, log[:3], log[-1], reports), (
             0, ["paths early /t/solidcraft-cli::integration-1 /t/solidcraft-doc-2", self.EARLY, "built"], self.LATE, sorted(ALL)))
 
+    def test_a_library_and_a_program_of_one_name_are_told_apart(self):
+        # One package with both, as solidcraft-cli could have; each is built to a new path.
+        def data(*paths):
+            whole = listing(*ALL, "both", "both::bin/both")
+            for name, kind, path in zip(("both", "both::bin/both"), ("lib", "bin"), paths):
+                whole["rust-binaries"][name].update({"package-id": "both 1", "kind": kind, "binary-name": "both", "binary-path": path})
+            return whole
+        # The program itself, which is no test, comes last: it must not count as the program's tests.
+        new = [*BUILT, ("both 1", "bin", "both", True, "/t/bin-2"), ("both 1", "rlib", "both", True, "/t/lib-2"), ("both 1", "bin", "both", False, "/t/ci/both")]
+        code, log, reports = self.go(data("/t/lib-1", "/t/bin-1"), wait=True, built=new, real=data("/t/lib-2", "/t/bin-2"), paths=True)
+        self.assertEqual((code, log[0], log[-1], reports), (
+            0, "paths early /t/bin-2 /t/lib-2 /t/solidcraft-cli::integration-1 /t/solidcraft-doc-1", self.LATE, sorted([*ALL, "both", "both::bin/both"])))
+        for order in (new, [new[-1], *new[:-1]]):
+            for lost in ("/t/bin-2", "/t/lib-2"):
+                code, log, _ = self.go(data("/t/lib-1", "/t/bin-1"), built=[b for b in order if b[4] != lost], real=data("/t/lib-2", "/t/bin-2"))
+                self.assertEqual((code, log[0], "nothing started early: both 1 " in self.out), (0, "built", True), lost)
+
+    def test_two_binaries_of_one_name_start_nothing_early(self):
+        twins = listing(*ALL)
+        twins["rust-binaries"]["solidcraft-cli::integration"].update({"package-id": "solidcraft-doc 1", "binary-name": "solidcraft-doc"})
+        self.assertEqual(self.go(twins, real=twins), (0, ["built", self.WHOLE], sorted(ALL)))
+        self.assertIn("no list from an earlier build", self.out)
+
     def test_the_log_names_what_differs(self):
         self.go(listing(*ALL), wait=True, hang=True, real=listing(*ALL, meta="b"))
         self.assertIn("differs from the list at /rust-build-meta/note:", self.out)

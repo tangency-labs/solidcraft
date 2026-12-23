@@ -58,7 +58,9 @@ def saved_list(path=LIST):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        needed(data)  # with the next line, reads every field the early part uses
+        needed(data)  # with the next lines, reads every field the early part uses
+        if len({named(b) for b in data["rust-binaries"].values()}) < len(data["rust-binaries"]):
+            return None  # one message of cargo would count for two binaries
         for info in scripts(data).values():
             info["envs"].items()
         script_dirs(data).items()

@@ -745,6 +745,28 @@ pub fn no_window_message(error: &str, settings: Option<&Path>) -> String {
     )
 }
 
+/// This is the 32-bit Windows program. Direct3D 12 refuses every pipeline there on current Windows,
+/// also on the software renderer: wgpu lays out their settings wrongly in 32-bit programs
+/// (gfx-rs/wgpu#11520, #37249). Remove what depends on this when the wgpu we use has the fix.
+pub const PROGRAM_32_BIT: bool = cfg!(all(target_os = "windows", target_arch = "x86"));
+
+/// The message when the 32-bit SolidCraft can't open its window on 64-bit Windows, which can run
+/// the 64-bit download. `windows` is `PROCESSOR_ARCHITEW6432`, which Windows sets only for a 32-bit
+/// program on a 64-bit system, to that system's processor. `None` on a 32-bit PC.
+pub fn needs_64_bit_message(error: &str, program_32_bit: bool, windows: Option<&str>) -> Option<String> {
+    let installer = match windows.filter(|_| program_32_bit)?.trim().to_ascii_uppercase().as_str() {
+        "AMD64" => "solidcraft-windows-x64.msi",
+        "ARM64" => "solidcraft-windows-arm64.msi",
+        _ => return None,
+    };
+    Some(format!(
+        "This is the 32-bit SolidCraft, and it can't open its window on this PC.\n\n\
+         Your Windows is 64-bit, so install the 64-bit SolidCraft instead:\n\
+         https://github.com/tangency-labs/solidcraft/releases/latest/download/{installer}\n\n\
+         {error}"
+    ))
+}
+
 /// `solidcraft --open-url LINK`, as the system starts SolidCraft for a `solidcraft://` link
 /// (Windows' `--open-url "%1"`, the Linux handler entry's `--open-url %u`). `None`: no
 /// `--open-url`, an ordinary launch. `Some(link)`: the argument right after the first
@@ -1568,6 +1590,15 @@ mod tests {
     fn the_message_names_the_settings_folder_and_safe_mode() {
         let m = no_window_message("no adapter", Some(Path::new("/x/SolidCraft")));
         assert!(m.contains("no adapter") && m.contains("/x/SolidCraft") && m.contains("--safe-mode"));
+    }
+
+    #[test]
+    fn only_the_32_bit_app_on_64_bit_windows_is_told_to_install_the_64_bit_one() {
+        let x64 = needs_64_bit_message("why", true, Some("AMD64")).unwrap();
+        assert!(x64.contains("/solidcraft-windows-x64.msi") && x64.contains("why"), "{x64}");
+        assert!(needs_64_bit_message("why", true, Some("ARM64")).unwrap().contains("/solidcraft-windows-arm64.msi"));
+        assert_eq!(needs_64_bit_message("why", true, None), None, "a 32-bit PC can't run it");
+        assert_eq!(needs_64_bit_message("why", false, Some("AMD64")), None, "already the 64-bit app");
     }
 
     #[test]

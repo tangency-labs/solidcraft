@@ -57,6 +57,10 @@ const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is 
 const REACHES_CURVED_CUT: &str =
     "a profile reaches a curved cut on the wall that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)";
 const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
+/// Why a wrap is refused where the sketch plane is square to the axis and the profiles lie apart
+/// in the direction that then moves nothing along the wall (#37064).
+const ACROSS_AXIS: &str =
+    "this sketch plane is square to the cylinder's axis, so the profiles would all land at one height; draw them on a plane along the axis";
 /// Why an emboss is refused where the pick is as near two sides of the body under a profile.
 const AMBIGUOUS_SIDE: &str = "the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
 /// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
@@ -288,6 +292,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             // A sketch point's angle about the axis and height along it, as the wall lays it out.
             let (tx, ty) = (plane.x.dot(tangent0), plane.y.dot(tangent0));
             let laid = |p: Vec2| ((u0 + p.x * tx + p.y * ty) / r, z0 + p.x * kx + p.y * ky);
+            let centres: Vec<[f64; 2]> = regions.iter().map(|reg| reg.centroid()).map(|c| [c.x, c.y]).collect();
+            if cad_geom::cylinder::stacks_at_one_height([kx, ky], [tx, ty], &centres, tol) {
+                return Err(refuse(ACROSS_AXIS));
+            }
             let eps = 1e-9 * (1.0 + body.size());
             // On a face of the wall: within its angles and heights, where its edges give them.
             let on_wall = |(theta, height): (f64, f64)| {
@@ -315,6 +323,13 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let reach = if convex == (depth > 0.0) { 1.0 } else { r_in / r };
                 let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).det_asin(), h));
                 if !on_wall((theta, height)) || !corners.into_iter().all(|p| lands(laid(p))) {
+                    // Width remains a size problem even for a transverse plane. Only name
+                    // orientation when its constant height is known to miss the whole wall.
+                    let too_wide = corners.into_iter().any(|p| (laid(p).0 - theta).abs() > reach);
+                    let height_off_wall = heights.iter().all(|along| along.is_some_and(|(zl, zh)| !(zl - eps..=zh + eps).contains(&z0)));
+                    if !too_wide && height_off_wall && cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
+                        return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
+                    }
                     return Err(refuse(NOT_FITTING));
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();

@@ -154,6 +154,11 @@ Windows, llvmpipe or lavapipe on Linux), which is slow but works. From 0.10.2, i
 be opened at all, SolidCraft tries the software renderer once and otherwise shows a message
 saying what failed (earlier versions closed without a word).
 
+The 32-bit Windows app can't draw with Direct3D 12 on current Windows, so it starts on OpenGL
+instead. It runs the start-up test in safe mode and with the software renderer too. If OpenGL
+doesn't work either, a message says so and, on 64-bit Windows, links the 64-bit download, which
+is the one to install there.
+
 On Windows, if the graphics API cannot create the window's renderer, SolidCraft tries the
 remaining APIs in order: Vulkan → Direct3D 12 → OpenGL, then software rendering. The status
 message and **Preferences › Graphics** say which API failed and why. The saved graphics

@@ -6568,9 +6568,13 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
+                        // (not upstream) where the two edge uses meet, the end being trimmed;
+                        // upstream asks at the edge's other end, so whether a neighbour that
+                        // runs on from the edge counted as one crossing it hung on which of
+                        // the edge's uses is the base
                         let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                            .edgeuse_vertex(obccw)?
+                            .ok_or(dangling("edge use without vertex"))?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6632,9 +6636,10 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
+                        // (not upstream) as above, where the two edge uses meet
                         let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                            .edgeuse_vertex(other_base)?
+                            .ok_or(dangling("edge use without vertex"))?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;

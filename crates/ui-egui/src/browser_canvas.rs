@@ -932,14 +932,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     if m.trace && !applying && !closed && action != ui_kit::Action::Cancel && action != ui_kit::Action::Ok {
         update_trace(app, ctx, &mut m, &c);
     }
-    if let Some(p) = edit
-        && app.run("canvas.edit", p).is_ok()
-    {
-        // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
+    if let Some(p) = edit {
+        m.start.follow_undo(&app.session.undo);
+        if app.run("canvas.edit", p).is_ok() {
+            // One undo step for the whole edit.
+            m.start.fold(&mut app.session.undo);
         }
     }
     match follow {
@@ -1133,7 +1130,7 @@ pub(crate) fn cancel_drag(app: &mut SolveApp) -> bool {
     if drag_step_on_top(&app.session.undo, &drag) && app.run("edit.undo", json!({})).is_ok() {
         app.session.redo = drag.redo;
     }
-    panel.depth = app.session.undo.len();
+    panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
     app.tree.canvas_panel = Some(panel);
     // This Esc has cancelled something: the Edit Canvas card stays open (`panel`).
     app.esc_handled = true;
@@ -1158,7 +1155,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         }
         let owned = panel.dragging.take().is_some() || panel.edit_drag.take().is_some();
         if owned {
-            panel.depth = app.session.undo.len();
+            panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
         }
         app.tree.canvas_panel = Some(panel);
         return owned;
@@ -1252,7 +1249,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         // The drag's step is gone from the top (an Undo during the drag took it back): the drag
         // ends, so the rest of it never edits inside the step of the edit made before it.
         panel.edit_drag = None;
-        panel.depth = app.session.undo.len();
+        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
         app.tree.canvas_panel = Some(panel);
         return true;
     }
@@ -3160,6 +3157,38 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.visibility, shown_before, "esc {esc}: the next undo shows the body again");
             assert!((center(&h, id) - before).length() < 1e-9, "esc {esc}: and only that: the image stays");
+        }
+    }
+
+    /// #37132: a drag of the card's Opacity slider is one undo step, also once the undo history is
+    /// full and no longer grows.
+    #[test]
+    fn dragging_the_opacity_slider_is_one_undo_step_with_any_history() {
+        for full in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let id = canvas(&mut h);
+            if full {
+                h.fill_undo_history();
+            }
+            open_edit(&mut h, id);
+            let opacity = |h: &crate::scenario::Harness| h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().opacity;
+            let before = opacity(&h);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            let bounds = h.output.accesskit_update.as_ref().unwrap().nodes.iter();
+            let bounds = bounds.filter(|(_, n)| n.role() == egui::accesskit::Role::Slider).find_map(|(_, n)| n.bounds()).expect("the Opacity slider");
+            let at = |t: f64| egui::pos2((bounds.x0 + (bounds.x1 - bounds.x0) * t) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+            h.frame_with(vec![egui::Event::PointerMoved(at(0.8))]);
+            h.frame_with(vec![button(at(0.8), true)]);
+            for t in [0.7, 0.6, 0.5, 0.4] {
+                h.frame_with(vec![egui::Event::PointerMoved(at(t))]);
+            }
+            h.frame_with(vec![button(at(0.4), false)]);
+            h.frames(2);
+            assert!((opacity(&h) - 0.4).abs() < 0.1, "full {full}: the slider was dragged: {before} -> {}", opacity(&h));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(opacity(&h), before, "full {full}: one undo takes back the whole drag");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "full {full}: the step under the drag is the one made before it");
         }
     }
 

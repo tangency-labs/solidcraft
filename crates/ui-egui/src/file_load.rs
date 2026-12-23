@@ -3023,7 +3023,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
                     {
-                        panel.depth = app.session.undo.len();
+                        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     }
                     if request.kind == Kind::ChangeConfiguration {
                         if let Ok(result) = &r {

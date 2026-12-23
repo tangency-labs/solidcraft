@@ -4631,6 +4631,25 @@ mod tests {
             ),
             Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.0 })
         );
+        // At a narrow bump (#36318) the dialog says where it is and what helps, not a radius.
+        let bump = "The flat side at (2.840, 0.000, 5.000) has a narrow bump, which is in the way. Straighten the spline that side was drawn with there, \
+                    or leave that side out";
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                &format!("not supported yet: the fillet is larger than the faces beside its edges allow. {bump}"),
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::Plain(bump.to_string()))
+        );
+        // Beside it, a radius too large for the body says the size that fits, as on a plain side.
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                "not supported yet: the fillet is larger than the faces beside its edges allow, at the edge at (8.000, 0.000, 5.000): the round or chamfer \
+                 runs past its faces and keeps none of its edge; it builds at a radius of 3.99 mm",
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.99 })
+        );
         assert_eq!(
             crate::dialogs::fillet_plain_error(
                 "not supported yet: the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",

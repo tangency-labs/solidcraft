@@ -1455,6 +1455,12 @@ fn loop_crosses_itself(
     Ok(false)
 }
 
+/// (not upstream, solidcraft#32440) Whether edge `e` of face `f` bounds no other face: a lamina
+/// edge, or a seam of `f`, whose two uses both bound `f`.
+fn bounds_only(b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    Ok(edge::faces(b, e, None)?.iter().all(|&g| g == f))
+}
+
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
@@ -1797,11 +1803,22 @@ impl OffsetExecutive {
         // through a round under an open top makes one: the notch wall's offset runs on past
         // the round's offset into the step, so the round's offset loop crosses itself at its
         // step edge. An unmerged offset has no merge to resolve it and goes on to its refusal.
+        //
+        // (#32440) The seam of a closed wall is no such edge: both its uses bound this face.
+        // Where a blind hole breaks into a through hole, the blind floor's inset can lie below
+        // the cavity's floor. The notch in the through hole's inset then reaches below that
+        // inset's own foot and crosses it twice. The merge does not cut a loop against itself,
+        // so the pieces of the cavity's floor ended on the uncut foot and a part of the cavity
+        // stayed open. Only an inset's face of one loop with no inverted edge is rebuilt with
+        // its seam: other faces with a seam are still refused below, as rebuilding them can
+        // lose a part of the cavity.
         let inverted_edge = self.inverted_faces.contains(&f);
+        let with_seam = one_loop && !inverted_edge && self.inset() && self.merge_results();
         if one_loop && !inverted_edge {
             if self.merge_results() {
                 for &edgeuse in loop_edgeuses.iter().flatten() {
-                    if !eu::edge_is_lamina(b, edge_of(b, edgeuse)?)? {
+                    let e = edge_of(b, edgeuse)?;
+                    if !(eu::edge_is_lamina(b, e)? || with_seam && bounds_only(b, e, f)?) {
                         return Ok(());
                     }
                 }
@@ -1996,12 +2013,17 @@ impl OffsetExecutive {
         }
 
         // Until the merge every offset face is a sheet of its own: its edges bound it
-        // alone. (not in the fork) A seam does too, of a wall that closes round its axis:
-        // both its uses are this face's, and where no loop crosses it each is a stretch of
-        // its own, which the rebuilt face joins at one edge again.
+        // alone, as does the seam of a face rebuilt with it (above, #32440). (not in the
+        // fork) A seam does too, of a wall that closes round its axis: both its uses are this
+        // face's, and where no loop crosses it each is a stretch of its own, which the rebuilt
+        // face joins at one edge again.
         for (gg, &edgeuse) in edgeuses.iter().enumerate() {
             let e = edge_of(b, edgeuse)?;
             if eu::edge_is_lamina(b, e)? {
+                continue;
+            }
+            if with_seam && bounds_only(b, e, f)? {
+                self.rebuilt_with_seam = true;
                 continue;
             }
             let mut uses = 0_usize;

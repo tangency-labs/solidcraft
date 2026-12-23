@@ -1,0 +1,1 @@
+boolean: an emboss onto a cylinder from a plane square to its axis, which laid profiles apart in the sketch at one height, is refused (#37064)

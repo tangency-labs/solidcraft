@@ -59,6 +59,7 @@
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
 //! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
+//! | [`corner_spread`]            | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
 //! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
@@ -120,8 +121,8 @@ pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRe
 pub use solidcraft_math::{Rigid2, Rigid3};
 
 pub use slit::{
-    ApartCorner, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit,
-    wall_beyond_slit, wall_to_corner,
+    ApartCorner, corner_spread, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across,
+    stretch_through, tear_slit, wall_beyond_slit, wall_to_corner,
 };
 
 /// The most panels one development takes: a work limit, never a truncation.

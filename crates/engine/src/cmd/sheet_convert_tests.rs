@@ -2458,23 +2458,24 @@ fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_c
 /// opening the walls would both take its corner: the corner is cut as a closed ring's is (see
 /// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`), at the
 /// point where the lines cross, the square going with the slit. The slit's side crosses each line
-/// a = 0.5 / √2 + δ = 0.691872 from that point (δ = BA − 2 R = 0.338318, BA = (π/2)(R + K T)),
-/// c = 0.8 − a = 0.108128 before the wall's end: each wall runs on to it, its bend c longer, and
+/// a = 0.5 / √2 + δ = 0.773942 from that point (δ = ((R + T)^⅔ − R^⅔)^1.5 = 0.420389, how far the
+/// outside of a bend gets past the side it ends on; laid flat, BA − 2 R = 0.338318),
+/// c = 0.8 − a = 0.026058 before the wall's end: each wall runs on to it, its bend c longer, and
 /// is cut at 45° from there, carried on across its bend. A wall's end gives up (20 − c)² / 2 and
 /// takes on c² / 2 at its foot: 200 − 20 c. A corner gives up T (2 (200 − 20 c) + T²) =
-/// 317.052 mm³, as the note says, and the sheet is one shell. With walls apart at all four
+/// 319.678 mm³, as the note says, and the sheet is one shell. With walls apart at all four
 /// corners it is the ring's sheet: its bends as long, and as much metal. Laid flat, each bend's
 /// zone is BA long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ −
 /// K) of the bends' length less, and it folds back as it was. Before, Convert refused walls apart
 /// at a corner ("run into each other when laid flat").
 #[test]
 fn walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_diagonal() {
-    let c = 0.8 - (0.5 / 2f64.sqrt() + std::f64::consts::FRAC_PI_2 * (0.5 + 0.44 * 0.8) - 1.0);
+    let c = 0.8 - (0.5 / 2f64.sqrt() + (1.3_f64.det_powf(2.0 / 3.0) - 0.5_f64.det_powf(2.0 / 3.0)).det_powf(1.5));
     // The walls, the corners where two stand apart, what the note says they give up, and the
     // bends' lengths: each c longer at each corner it reaches.
     let cases: [(&[&str], usize, &str, Vec<f64>); 2] = [
-        (&["S", "W"], 1, "317.052 mm³ less", vec![80.0 + c, 100.0 + c]),
-        (&["S", "N", "W", "E"], 4, "1268.208 mm³ less", vec![80.0 + 2.0 * c, 80.0 + 2.0 * c, 100.0 + 2.0 * c, 100.0 + 2.0 * c]),
+        (&["S", "W"], 1, "319.678 mm³ less", vec![80.0 + c, 100.0 + c]),
+        (&["S", "N", "W", "E"], 4, "1278.713 mm³ less", vec![80.0 + 2.0 * c, 80.0 + 2.0 * c, 100.0 + 2.0 * c, 100.0 + 2.0 * c]),
     ];
     let mut four = f64::NAN;
     for (walls, corners, given, want) in cases {
@@ -2552,14 +2553,14 @@ fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_furth
 /// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed
 /// where they meet, read from the plate's top face (GI_0.8T: R 0.5, K 0.44, gap 0.5). Laid flat in
 /// the opening, the walls would both take the square at each corner: each corner is cut on its
-/// diagonal. The plate is slit along it, the rule's gap wide and 2 δ cos 45° wider, δ = BA − 2 R =
-/// 0.338318 how much further out a wall lies laid flat than unfolded about its sharp (BA = (π/2)
-/// (R + K T) = 1.338318); each bend ends where the slit's side crosses it, a = 0.5 / √2 + δ =
-/// 0.691872 from the corner, so the bends are 101.6 − 2 a = 100.216256 and 81.6 − 2 a = 80.216256
-/// long; and each wall's end is cut at 45° from there, carried on across its bend, giving up 8 T
-/// (20 a + 20² / 2) = 1368.560 mm³, as the note says. One shell. Laid flat, each bend's zone is BA
-/// long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ − K) of the
-/// bends' length less, 21.766866 mm³; it folds back as it was. Before, Convert refused the ring
+/// diagonal. The plate is slit along it, the rule's gap wide and 2 δ cos 45° wider, δ =
+/// ((R + T)^⅔ − R^⅔)^1.5 = 0.420389 how far the outside of a bend gets past the side it ends on
+/// (laid flat, BA − 2 R = 0.338318); each bend ends where the slit's side crosses it, a =
+/// 0.5 / √2 + δ = 0.773942 from the corner, so the bends are 101.6 − 2 a = 100.052116 and
+/// 81.6 − 2 a = 80.052116 long; and each wall's end is cut at 45° from there, carried on across its bend, giving
+/// up 8 T (20 a + 20² / 2) = 1379.065 mm³, as the note says. One shell. Laid flat, each bend's zone
+/// is BA long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ − K) of
+/// the bends' length less, 21.727263 mm³; it folds back as it was. Before, Convert refused the ring
 /// (its corners "would have to be cut on the diagonal"), and earlier still built it in 8 shells.
 #[test]
 fn a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal() {
@@ -2567,7 +2568,7 @@ fn a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagona
     let bends = collar_solid(&mut s, &["S", "N", "W", "E"], true);
     let r = run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
     let note = r["warning"].as_str().unwrap_or_default();
-    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("1368.560 mm³ less"), "{r}");
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("1379.065 mm³ less"), "{r}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let folded = volume(&mut s);
@@ -2577,11 +2578,11 @@ fn a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagona
     assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 0.5).abs() < 1e-9), "{made:?}");
     let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
     lengths.sort_by(f64::total_cmp);
-    let want = [80.216256277955, 80.216256277955, 100.216256277955, 100.216256277955];
+    let want = [80.052116194620, 80.052116194620, 100.052116194620, 100.052116194620];
     assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
     run(&mut s, "sheet.unfold", json!({}));
     let laid = volume(&mut s);
-    assert!((folded - laid - 21.766865507).abs() < 1e-6, "folded {folded}, flat {laid}");
+    assert!((folded - laid - 21.727262721).abs() < 1e-6, "folded {folded}, flat {laid}");
     run(&mut s, "sheet.refold", json!({}));
     assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }

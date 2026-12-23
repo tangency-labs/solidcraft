@@ -1076,6 +1076,14 @@ stays on its wall, a round wider than both its faces (no ball tangent to one fac
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
 at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
 
+A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
+cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short
+boss's top rim, a shallow counterbore's rim), is the straight edge's case in the rim's half plane:
+its section past the narrow side, kept at the far circle or rolled past it and trimmed by the
+floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
+face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
+`blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
@@ -1229,6 +1237,15 @@ given.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
   default.** Common practice offers setback corners as an option the user sets up. The corners
   the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  Among them is a round on the edge between two flat walls that leans on a flat face, smaller than
+  the two equal rounds it meets there, all of one convexity: the two go first, and the smaller round
+  runs on along their mitre to where their rails cross. That is the corner the rolling ball leaves,
+  where the Setback takes off more. It keeps the Setback where the equal rounds use up the wall
+  edge, where the selection also holds a corner built the other way round, its odd round first, and
+  where a swept turn is asked. A round along the mitre that does not build is refused (from about
+  three quarters of the equal rounds' radius on at some drafts, where the check for a round that
+  breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
+  than the ball does, without a word.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane

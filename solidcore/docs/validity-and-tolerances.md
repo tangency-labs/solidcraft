@@ -158,7 +158,10 @@ sum of 2e-5 keeps the sliver of its bottom face past the edge, its arc 2.0000000
 edge at the apex, and samples 1.7e-6 beside the apex read 1.99999997e-5 (#30012).
 
 A containment ray starts from a sampled face. A face with no interior sampling iso line supplies
-no ray. The containment test can still use the other faces to decide (Brep 12).
+no ray. The containment test can still use the other faces to decide (Brep 12). The first ray that
+decides speaks for the whole shell, which is right only when no other shell crosses it. Before the
+conversion of a mesh to a faceted solid builds the body, it proves on the mesh's facets that the
+outer shell a cavity lies in does not cross it (`mesh_reduce/nesting.rs`).
 
 A shell is closed (`Shell::is_closed`, `topology/shell.rs`) when a face use's mate lies in another
 shell: in the radial-edge structure the two sides of a closed shell's faces belong to the shells of

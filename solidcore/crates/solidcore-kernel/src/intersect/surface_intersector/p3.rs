@@ -2829,6 +2829,16 @@ impl SurfaceIntersector<'_> {
     /// lines of either surface across which a first derivative jumps, solves for the crossing
     /// point on the earliest such line and returns its UV positions and arriving evaluation
     /// sides.
+    ///
+    /// Where `prev_tsp` is on a line of one surface, a line of the other met within the tolerance
+    /// of it is passed over: two surfaces can have lines a rounding error apart (the offsets of
+    /// two walls of one loft, 3e-7 in the parameter), and a stop on the second right after the
+    /// first's leaves a span shorter than the tolerance, which no edge can be built on
+    /// (tangency-labs/solidcraft#36654). The next span is held to the tolerance as any other. Two
+    /// lines of one surface are each stopped on: the curve leaves the first as the strip between
+    /// them runs, not as the surface does past the second, and corners too near for a span are
+    /// joined afterwards ([`Self::collapse_pole_spans`]). So are two such lines of the other
+    /// surface right after `prev_tsp`, and a line near enough for that joining.
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -2846,6 +2856,11 @@ impl SurfaceIntersector<'_> {
             prev_tsp.uv_pos(SrfIndex::First),
             prev_tsp.uv_pos(SrfIndex::Second),
         ];
+        let prev_on_line = [0, 1].map(|i: usize| {
+            matches!((lines.get(i), prev_uvs.get(i)), (Some(l), Some(&uv)) if l.within_zero(uv) != [None; 2])
+        });
+        // corners this near are joined after the trace
+        let joined_gap = ZONE_TOL_3D / 10.0;
         let mut target_uvs = next_uvs;
         let mut solved_pos = None;
         // At most a few retries if curving onto one knot line reveals an earlier crossing on
@@ -2865,7 +2880,7 @@ impl SurfaceIntersector<'_> {
             }
             candidates.sort_by(|(fa, _, _), (fb, _, _)| fa.total_cmp(fb));
             let mut solved_this_round = None;
-            for (frac, srf, line) in candidates {
+            for &(frac, srf, line) in &candidates {
                 let (p_uv, t_uv) = match srf {
                     SrfIndex::First => (prev_uvs[0], target_uvs[0]),
                     SrfIndex::Second => (prev_uvs[1], target_uvs[1]),
@@ -2877,11 +2892,30 @@ impl SurfaceIntersector<'_> {
                 if let Some((on_uvs, on_pos)) =
                     self.solve_knot_line_crossing(k, prev_tsp, target_uvs, srf, line, frac)?
                 {
-                    let on_uv = match srf {
-                        SrfIndex::First => on_uvs[0],
-                        SrfIndex::Second => on_uvs[1],
+                    let (on_uv, same_corner) = match srf {
+                        SrfIndex::First => (on_uvs[0], prev_on_line[1] && !prev_on_line[0]),
+                        SrfIndex::Second => (on_uvs[1], prev_on_line[0] && !prev_on_line[1]),
                     };
-                    if line.jumps_at(k, self.surface(srf), on_uv)? {
+                    let gap = on_pos.distance(prev_tsp.crv_pos());
+                    let mut passed_over =
+                        same_corner && gap > joined_gap && gap <= self.this_approx_tol_3d;
+                    if passed_over {
+                        for &(other_frac, other_srf, other) in &candidates {
+                            if other_srf != srf || other == line {
+                                continue;
+                            }
+                            let next = self.solve_knot_line_crossing(
+                                k, prev_tsp, target_uvs, srf, other, other_frac,
+                            )?;
+                            if next.is_some_and(|(_, pos)| {
+                                pos.distance(prev_tsp.crv_pos()) <= self.this_approx_tol_3d
+                            }) {
+                                passed_over = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !passed_over && line.jumps_at(k, self.surface(srf), on_uv)? {
                         solved_this_round = Some((on_uvs, on_pos));
                         break;
                     }
@@ -3519,7 +3553,7 @@ impl SurfaceIntersector<'_> {
     ///    of the trace, or is at the start point without crossing a seam): a crossing
     ///    start point with a non-parallel tangent plane is removed; the trace is done
     ///    unless the start point is a crossing on a domain boundary the curve runs
-    ///    along;
+    ///    along (within the limit of the boundary test below);
     /// 3. the start of the trace (a closed curve, at least two spans on);
     /// 4. the end point (unless the span starts the curve at it, a seam).
     ///
@@ -3793,7 +3827,7 @@ fn check_snapped_span_domains(
     to: &TsectPnt,
     uv_tol: [f64; 2],
 ) -> Result<()> {
-    let step = to.curve_parameter - from.curve_parameter;
+    let step = super::p1::span_speed(from, to);
     for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
         let uv_span = HermiteCurve::from_2d(
             from.uv_pos(s),
@@ -3850,6 +3884,12 @@ fn periodic_uvs_near(
         }
     }
     uvs
+}
+
+/// The largest UV derivative across a boundary of a domain whose larger side is `size` with
+/// which a curve runs along that boundary rather than across it ([`test_point_with`]).
+fn along_boundary_limit(size: f64) -> f64 {
+    EFF_ZERO_SQRT * (1.0 + size) * 10.0
 }
 
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
@@ -3973,29 +4013,39 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             }
 
             // a crossing start point on a boundary the curve runs along is a
-            // through point
+            // through point (not upstream: along it as the boundary test below has it, where
+            // upstream asks for a derivative across it of zero. A curve that hugs a boundary
+            // meets it at several start points; a trace that ended on one the boundary test
+            // lets it pass left the rest of the curve untraced)
             let done = if start_tsp.point_type == IntersectionPointType::Crossing {
-                let along = |on: ExtentPointType, across: ExtentPointType, d: f64| {
+                let limits = [SrfIndex::First, SrfIndex::Second].map(|s| {
+                    along_boundary_limit(at(&v.intersector().uv_domains, s).max_dimension())
+                });
+                let along = |s: SrfIndex, on: ExtentPointType, across: ExtentPointType, d: f64| {
                     (on == ExtentPointType::Start || on == ExtentPointType::End)
                         && across == ExtentPointType::Inside
-                        && is_zero(d)
+                        && d.abs() <= *at(&limits, s)
                 };
                 let u0 = along(
+                    SrfIndex::First,
                     start_tsp.u_param_type(SrfIndex::First),
                     start_tsp.v_param_type(SrfIndex::First),
                     start_tsp.uv_deriv(SrfIndex::First).x,
                 );
                 let u1 = along(
+                    SrfIndex::Second,
                     start_tsp.u_param_type(SrfIndex::Second),
                     start_tsp.v_param_type(SrfIndex::Second),
                     start_tsp.uv_deriv(SrfIndex::Second).x,
                 );
                 let v0 = along(
+                    SrfIndex::First,
                     start_tsp.v_param_type(SrfIndex::First),
                     start_tsp.u_param_type(SrfIndex::First),
                     start_tsp.uv_deriv(SrfIndex::First).y,
                 );
                 let v1 = along(
+                    SrfIndex::Second,
                     start_tsp.v_param_type(SrfIndex::Second),
                     start_tsp.u_param_type(SrfIndex::Second),
                     start_tsp.uv_deriv(SrfIndex::Second).y,
@@ -4119,7 +4169,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let domain = at(&v.intersector().uv_domains, s);
         let size = domain.max_dimension();
         let tol = EFF_ZERO * (1.0 + size) * 100.0;
-        let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
+        let ang_tol = along_boundary_limit(size);
 
         // check NextTSP to see if its crossing a boundary
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
@@ -5155,6 +5205,43 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
+    }
+
+    /// A trace that runs along a boundary passes a start point there whose derivative across
+    /// the boundary is within the limit the boundary test uses, and ends at one that crosses.
+    /// (Ending at the first cut the curve of a G^2 round's band at its second start point.)
+    #[test]
+    fn a_start_point_on_a_boundary_the_trace_runs_along_is_passed() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        // (the planes' line y = 0.5 is the boundary v = 0.5 of the first one's domain)
+        let first = Extent2d::from_bounds(0.0, 0.5, 1.0, 1.0);
+        let second = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let done_at = |across: f64| {
+            let mut si = SurfaceIntersector::new(k, &a, &first, &b, &second, false).expect("si");
+            let start_of_trace = si.alloc_point(crossing(&si, 0.1, 0.0));
+            let p0 = si.alloc_point(crossing(&si, 0.2, 0.1));
+            let start = si.alloc_point(crossing(&si, 0.4, -1.0));
+            let next = si.alloc_point(crossing(&si, 0.6, 0.5));
+            si.start_point = Some(start_of_trace);
+            si.add_point_to_curve(p0).expect("curve");
+            si.add_start_point(k, start).expect("start");
+            si.point_mut(start)
+                .expect("start")
+                .uv_deriv_mut(SrfIndex::First)
+                .y = across;
+            let done = si.test_point(k, next).expect("test");
+            let at = si.point(next).expect("next").crv_pos().x;
+            assert!((at - 0.4).abs() < 1e-12, "snapped to the start point: {at}");
+            assert!(si.start_points().is_empty(), "the start point is used");
+            done
+        };
+        let limit = along_boundary_limit(1.0);
+        assert_eq!(done_at(0.0), Some(false));
+        assert_eq!(done_at(1e-9), Some(false));
+        assert_eq!(done_at(-0.9 * limit), Some(false));
+        assert_eq!(done_at(1.1 * limit), Some(true));
+        assert_eq!(done_at(-1.1 * limit), Some(true));
     }
 
     #[test]

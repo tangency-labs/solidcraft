@@ -2226,6 +2226,135 @@ fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
     assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
 }
 
+/// The issue's drafted box (tangency-labs/solidcraft#36776): 50 x 30 x 14, its walls leaning 25
+/// degrees about z = 18, R 8 on its top edges, moved by 0 or mirrored in the plane y = -60 as
+/// `copy` says, then its corner edges and the mitres above them rounded `r`. The volume the last
+/// round takes off, and the faces it leaves.
+fn leaning_corner_rounds(copy: &str, r: f64) -> (f64, u64) {
+    let mut s = Session::default();
+    leaning_box(&mut s, 25.0, 25.0);
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[25, -1.87, 14], [51.87, 15, 14], [25, 31.87, 14], [-1.87, 15, 14]]}));
+    let (mut body, mut flip) = ("P", false);
+    match copy {
+        "moved" => drop(run(&mut s, "solid.move", json!({"bodies": ["P"], "translate": [0, 0, 0]}))),
+        "mirrored" => {
+            run(&mut s, "solid.mirror", json!({"bodies": ["P"], "plane": {"origin": [0, -60, 0], "normal": [0, 1, 0]}}));
+            (body, flip) = ("P (2)", true);
+        }
+        _ => {}
+    }
+    let before = valid_volume(&mut s, body);
+    let y = |y: f64| if flip { -120.0 - y } else { y };
+    let edges: Vec<Value> = [(50.801335, 0.801335, 12.90924), (56.206334, 6.206334, 4.690473)]
+        .iter()
+        .flat_map(|&(x, out, z)| {
+            [json!([x, y(-out), z]), json!([x, y(30.0 + out), z]), json!([50.0 - x, y(-out), z]), json!([50.0 - x, y(30.0 + out), z])]
+        })
+        .collect();
+    run(&mut s, "solid.fillet", json!({"body": body, "radius": r, "edges": edges}));
+    let taken = before - valid_volume(&mut s, body);
+    (taken, run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["faces"].as_u64().unwrap())
+}
+
+/// The 50 x 30 x 14 box `P` with its x walls leaning `x` degrees and its y walls `y`, about
+/// z = 18.
+fn leaning_box(s: &mut Session, x: f64, y: f64) {
+    run(s, "solid.box", json!({"length": 50, "width": 30, "height": 14, "body_name": "P"}));
+    let neutral = json!({"origin": [0, 0, 18], "normal": [0, 0, 1]});
+    if x == y {
+        run(s, "solid.draft", json!({"faces": ["F1:+x", "F1:-y", "F1:-x", "F1:+y"], "angle": x.to_string(), "neutral": neutral, "body": "P"}));
+        return;
+    }
+    for (faces, angle) in [(["F1:+x", "F1:-x"], x), (["F1:-y", "F1:+y"], y)] {
+        if angle != 0.0 {
+            run(s, "solid.draft", json!({"faces": faces, "angle": angle.to_string(), "neutral": neutral, "body": "P"}));
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#36776: rounded r 1 or 3 after the top's R 8, the corner edges of the
+/// drafted box itself lost 101.0 and 166.5 mm³, those of a moved copy, which remembers no
+/// earlier round, 7.9 and 71.8. A ball rolling in the rounded box leaves 7.9264244 and
+/// 71.7698262 mm³ unreached there (integrated without the kernel in solidcore-ops'
+/// `a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre`), so the box, its
+/// copy and its mirror image all lose that.
+#[test]
+fn corner_rounds_after_a_drafted_boxs_top_rounds_take_off_the_same_moved_or_not() {
+    for (r, want) in [(1.0, 7.926_424_4), (3.0, 71.769_826_2)] {
+        for copy in ["original", "moved", "mirrored"] {
+            let (taken, faces) = leaning_corner_rounds(copy, r);
+            // two volumes near 33 402.5 mm³, each measured to 1e-10 of itself
+            assert!((taken - want).abs() < 1e-5, "{copy}, r {r}: {taken} mm³ off against {want}");
+            assert_eq!(faces, 18, "{copy}, r {r}");
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#36776: the top edges at R and the corner edges at a smaller r in one
+/// fillet with a radius per edge make the solid that two fillets make. Also where the walls lean
+/// by different angles, so that the top's rounds reach down a corner edge by different lengths
+/// and the smaller round first runs along where one of them cuts the other's wall. In one
+/// fillet those took off up to 24 mm³ more, and with one pair of walls leaning out were refused.
+#[test]
+fn corner_rounds_in_one_fillet_with_a_drafted_boxs_top_rounds_equal_two_fillets() {
+    let mut wrong = Vec::new();
+    for (x, y) in [(25.0, 25.0), (0.0, 5.0), (5.0, 0.0), (25.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (5.0, 5.01)] {
+        let out = |lean: f64, z: f64| (18.0 - z) * lean.to_radians().det_tan();
+        let top = [[25.0, -out(y, 14.0), 14.0], [50.0 + out(x, 14.0), 15.0, 14.0], [25.0, 30.0 + out(y, 14.0), 14.0], [-out(x, 14.0), 15.0, 14.0]];
+        let (dx, dy) = (out(x, 2.0), out(y, 2.0));
+        let corners = [[50.0 + dx, -dy, 2.0], [50.0 + dx, 30.0 + dy, 2.0], [-dx, -dy, 2.0], [-dx, 30.0 + dy, 2.0]];
+        for (big_r, r) in [(4.0, 1.0), (4.0, 3.0)] {
+            for n in [4, 1] {
+                let corners = &corners[..n];
+                let mut two = Session::default();
+                leaning_box(&mut two, x, y);
+                run(&mut two, "solid.fillet", json!({"body": "P", "radius": big_r, "edges": top}));
+                run(&mut two, "solid.move", json!({"bodies": ["P"], "translate": [0, 0, 0]}));
+                run(&mut two, "solid.fillet", json!({"body": "P", "radius": r, "edges": corners}));
+                let two = valid_volume(&mut two, "P");
+                let mut one = Session::default();
+                leaning_box(&mut one, x, y);
+                let edges: Vec<[f64; 3]> = top.iter().chain(corners).copied().collect();
+                let radii: Vec<f64> = [big_r; 4].into_iter().chain(corners.iter().map(|_| r)).collect();
+                let params = json!({"body": "P", "radius": big_r, "edges": edges, "edge_radii": radii, "fit": "exact", "corner": "rolling", "tangent_chain": false});
+                let at = format!("walls {x} and {y}, R {big_r}, r {r}, {n} corners");
+                match one.execute("solid.fillet", &params) {
+                    Ok(_) => {
+                        let one = valid_volume(&mut one, "P");
+                        let off = (one - two).abs();
+                        if off.is_nan() || off >= 1e-5 {
+                            wrong.push(format!("{at}: {one} mm³ in one fillet, {two} in two"));
+                        }
+                    }
+                    Err(e) => wrong.push(format!("{at}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `leaning-corner-rounds-0.69.0.sc` was saved by SolidCraft 0.69.0: the drafted box of
+/// tangency-labs/solidcraft#36776 with its R 8 top rounds and its corner edges rounded 3, which
+/// took off 166.47 mm³ and left 38 faces. Opened now, the corners are the rolling ball's
+/// (71.7698262 mm³ off, 18 faces): the rebuild says the body came out differently, keeps it as
+/// saved, and Undo shows the rebuilt one.
+#[test]
+fn corner_rounds_on_a_drafted_box_saved_by_0_69_0_say_they_came_out_differently() {
+    let rounded_top = 33_402.527_741_612_6;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("leaning-corner-rounds-0.69.0.sc")}));
+    let saved = total_volume(&mut opened);
+    assert!((rounded_top - saved - 166.471_328_25).abs() < 1e-5, "shown as saved: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("38 faces saved, 18 rebuilt"), "{said}");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let taken = rounded_top - valid_volume(&mut opened, "P");
+    assert!((taken - 71.769_826_2).abs() < 1e-5, "rebuilt: {taken}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// #36578: a curvature-continuous round at the feet of two bosses, r 8 and r 3 with their axes
 /// 6 apart, just under the size that reaches past the smaller one. The intersection of the round
 /// with the small boss runs almost along the plate at its end: a trace that turned a corner on a

@@ -3986,6 +3986,51 @@ pub(crate) fn test_manifold_tangent_rollover_at(
     test_param: f64,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    let (across, opposite_normals) = manifold_binormal_across(k, b, e, test_param)?;
+    // Test tangency. Note, we're comparing vectors that would be perpendicular when
+    // the Faces are tangent.
+    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
+    if across.abs() > dot_limit {
+        // (not upstream) a crease a round's seam split pass rolls over, its contacts lying
+        // past it ([`Kernel::rolled_creases`]): tangent where the faces turn no more than its
+        // measured turn
+        let rolled = k
+            .rolled_creases
+            .iter()
+            .any(|&(g, turn)| g == e && det::asin(across.abs().min(1.0)) <= turn);
+        return Ok((rolled, opposite_normals));
+    }
+    Ok((true, opposite_normals))
+}
+
+/// (not upstream) The angle (radians, 0 to a right angle) by which the faces at `e` turn at
+/// `test_param`, as [`test_manifold_tangent_rollover_at`] measures it: its sine is the second
+/// edge use's binormal across the first face use's normal, so the faces are tangent there
+/// within a tolerance exactly when this is no more than it. As that test, it does not read
+/// whether the face use normals oppose (which face uses an edge's two uses lie in, not the
+/// crease's turn).
+///
+/// # Errors
+/// As [`test_manifold_tangent_rollover`].
+pub(crate) fn manifold_turn_at(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    test_param: f64,
+) -> Result<f64> {
+    let (across, _) = manifold_binormal_across(k, b, e, test_param)?;
+    Ok(det::asin(across.abs().min(1.0)))
+}
+
+/// `sm_TestManifoldTangentRollover`'s measure at `test_param`: the second edge use's binormal
+/// dotted with the first face use's normal (each normal turned to its face use), and whether
+/// the two face use normals oppose.
+fn manifold_binormal_across(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    test_param: f64,
+) -> Result<(f64, bool)> {
     let edge_use = eu::primary_edgeuse(b, e)?.ok_or_else(|| invalid("edge without edge use"))?;
     // SE(EvaluateBinormal(dTestParam, FALSE, sPnt, sBinVec, NULL, &sFaceuseNormal))
     let (_pnt, _bin_vec, mut faceuse_normal) = binormal_status_ignored(k, b, edge_use, test_param)?;
@@ -4003,14 +4048,7 @@ pub(crate) fn test_manifold_tangent_rollover_at(
         faceuse_normal2 = -faceuse_normal2;
     }
     let opposite_normals = faceuse_normal.dot(faceuse_normal2) < 0.0;
-
-    // Test tangency. Note, we're comparing vectors that would be perpendicular when
-    // the Faces are tangent.
-    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
-    if bin_vec2.dot(faceuse_normal).abs() > dot_limit {
-        return Ok((false, opposite_normals));
-    }
-    Ok((true, opposite_normals))
+    Ok((bin_vec2.dot(faceuse_normal), opposite_normals))
 }
 
 /// `sm_TestSideEdgeConvexity(pSideEdge, bIsTangentialSideEdge)`: whether a radial

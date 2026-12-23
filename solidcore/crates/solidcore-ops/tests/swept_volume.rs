@@ -22,6 +22,7 @@ use solidcore_ops::swept_volume::{
 };
 use solidcore_ops::{
     affine, blend, make_box, make_cylinder, make_sphere, make_torus, Blend, Body, Corners, Error,
+    PointClass,
 };
 
 /// tan 59°, the drill's half angle (the kernel's own trigonometry is not ops').
@@ -2805,6 +2806,115 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
                 .is_valid(),
             "slid {by:?}"
         );
+    }
+}
+
+/// A cylinder of radius 3 and length 8 lying across the z axis, its near end `from` it, turned
+/// about it. The rims of its ends run along the turn at their top and bottom, where the walls
+/// they sweep fold; those walls lie on spheres about the origin. The volumes are the integral
+/// over the height and the radius of the angle the turned cylinder covers there.
+#[test]
+fn a_cylinder_lying_across_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for (from, turned, expected) in [
+        (10.0, 30.0, 590.995_923_6),
+        (10.0, 90.0, 1_313.562_233_9),
+        (10.0, 120.0, 1_674.845_389_1),
+        (30.0, 120.0, 3_683.618_993_2),
+        (10.0, 200.0, 2_638.267_136_2),
+    ] {
+        let tool = make_cylinder([0.0; 3], 3.0, 8.0).unwrap();
+        tool.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+            .unwrap();
+        tool.transform(&affine::translation([from, 0.0, 0.0]).unwrap())
+            .unwrap();
+        for up in [1.0, -1.0] {
+            let motion = Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, up],
+                angle: degrees(turned),
+            };
+            let made =
+                swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+            println!("{from} {turned} {up}: {made:?}, expected {expected}");
+            if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-6) {
+                wrong.push((from, turned, up));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The parts of the same cylinder's turn, apart ([`swept_parts`]): each a solid no larger than the
+/// sweep, and every point the cylinder passes through is in one of them.
+#[test]
+#[allow(clippy::disallowed_methods)] // where the points go, not ops computing it
+fn the_parts_of_a_cylinder_lying_across_the_axis_cover_its_turn() {
+    for (from, turned, whole) in [
+        (10.0, 30.0, 590.995_923_6),
+        (10.0, 90.0, 1_313.562_233_9),
+        (10.0, 120.0, 1_674.845_389_1),
+        (30.0, 120.0, 3_683.618_993_2),
+        (10.0, 200.0, 2_638.267_136_2),
+    ] {
+        for up in [1.0, -1.0] {
+            let tool = make_cylinder([0.0; 3], 3.0, 8.0).unwrap();
+            tool.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+                .unwrap();
+            tool.transform(&affine::translation([from, 0.0, 0.0]).unwrap())
+                .unwrap();
+            let motion = Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, up],
+                angle: degrees(turned),
+            };
+            let parts = swept_parts(&tool, &motion).unwrap();
+            for part in &parts {
+                part.check_solid().unwrap();
+                let v = part.volume(1e-9).unwrap();
+                assert!(
+                    v > 0.0 && v < whole,
+                    "{from} turned {turned} {up}: a part of {v}"
+                );
+            }
+            // points inside the cylinder, its ends and round it, on the way
+            let mut points = Vec::new();
+            for step in 0..=8 {
+                let at = up * degrees(turned) * f64::from(step) / 8.0;
+                let (s, c) = (det::sin(at), det::cos(at));
+                for x in [0.01, 2.3, 5.1, 7.99].map(|x| from + x) {
+                    for (y, z) in [
+                        (0.0, 0.0),
+                        (0.0, 2.99),
+                        (0.0, -2.99),
+                        (2.99, 0.0),
+                        (-2.99, 0.0),
+                        (2.1, 2.1),
+                        (-2.1, 2.1),
+                    ] {
+                        points.push([x * c - y * s, x * s + y * c, z]);
+                    }
+                }
+            }
+            let mut covered = vec![false; points.len()];
+            for part in &parts {
+                for (seen, class) in covered
+                    .iter_mut()
+                    .zip(part.classify_points(&points).unwrap())
+                {
+                    *seen |= class.unwrap() != PointClass::Outside;
+                }
+            }
+            let missed: Vec<_> = points
+                .iter()
+                .zip(&covered)
+                .filter(|(_, seen)| !**seen)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "{from} turned {turned} {up}: outside every part: {missed:?}"
+            );
+        }
     }
 }
 

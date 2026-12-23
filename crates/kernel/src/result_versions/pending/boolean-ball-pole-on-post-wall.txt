@@ -1,0 +1,1 @@
+boolean: a ball joined to a round post whose wall leaves the ball's seam at its pole, past one tolerance and within both, is one valid solid (#32499)

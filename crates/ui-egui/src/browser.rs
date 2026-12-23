@@ -512,9 +512,9 @@ pub struct TreeState {
     pub section_dialog: Vec<crate::dialogs::SectionDraft>,
     /// What waits for the Capture Position question: a command id, or [`SAVE`].
     pub capture_prompt: Option<String>,
-    /// The design, undo depth and visibility when the button last went down: a drag over the eyes
+    /// The design, undo history and visibility when the button last went down: a drag over the eyes
     /// merges the steps it made into one (`eye_drag_frame`).
-    eye_press: Option<(u64, Arc<Document>, usize, solidcraft_engine::Visibility)>,
+    eye_press: Option<(u64, Arc<Document>, crate::undo_merge::GestureStart, solidcraft_engine::Visibility)>,
     pub(crate) content: crate::semantic_content::Frame,
     cache: Option<cache::Cache>,
     /// The tree key of each item row the panel has seen, by its id: a Shift range comes back as ids.
@@ -1181,14 +1181,15 @@ pub fn toggle_folder(app: &mut SolveApp, key: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [key], "visible": app.session.folder_hidden(key) }));
 }
 
-/// A drag over the eyes is one undo step (#9680). When the button goes down the undo depth and the
+/// A drag over the eyes is one undo step (#9680). When the button goes down the undo history and the
 /// hidden items are noted; when it comes up, the steps the drag made are merged into the first of
 /// them. Runs every frame, whatever else is open, so a release is never missed.
 pub(crate) fn eye_drag_frame(app: &mut SolveApp, ctx: &egui::Context) {
     crate::semantic_content::ensure_session(app, ctx);
     let (pressed, down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
     if pressed && app.tree.eye_press.is_none() {
-        app.tree.eye_press = Some((app.session.uid, app.session.doc.clone(), app.session.undo.len(), without_origin(app.session.visibility.clone())));
+        let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+        app.tree.eye_press = Some((app.session.uid, app.session.doc.clone(), start, without_origin(app.session.visibility.clone())));
     }
     if down {
         return;
@@ -1205,15 +1206,13 @@ pub(crate) fn end_eye_drag(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// An eye drag ended (`dragged`): the steps it made since the button went down become one.
 pub(crate) fn merge_eye_drag(app: &mut SolveApp, dragged: bool) {
-    let Some((_, doc, depth, visibility)) = app.tree.eye_press.take().filter(|(session, ..)| dragged && *session == app.session.uid) else {
+    let Some((_, doc, start, visibility)) = app.tree.eye_press.take().filter(|(session, ..)| dragged && *session == app.session.uid) else {
         return;
     };
-    // shortcut: once the history is full (200 steps) its length stops growing, so the drag is left as
-    // separate steps, like the point-cloud and canvas drags; the visibility test keeps a trimmed front
-    // from being merged wrongly.
+    // The drag's first step goes back to the design and visibility at the press; another's is left alone.
     let undo = &mut app.session.undo;
-    if undo.len() > depth + 1 && undo.get(depth).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
-        undo.truncate(depth + 1);
+    if start.first_step(undo).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
+        start.fold(undo);
     }
 }
 
@@ -5106,8 +5105,8 @@ pub struct CanvasPanel {
     pub tolerance: f64,
     /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
-    /// Undo depth when the panel opened.
-    pub(crate) depth: usize,
+    /// Where the undo history was when the panel opened, or after its last drag on the image.
+    pub(crate) start: crate::undo_merge::GestureStart,
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub distance: f64,
@@ -5145,7 +5144,7 @@ impl CanvasPanel {
             points: Vec::new(),
             tolerance: 20.0,
             trace_state: Default::default(),
-            depth: app.session.undo.len(),
+            start: crate::undo_merge::GestureStart::of(&app.session.undo),
             a,
             b,
             distance: d,

@@ -32,7 +32,8 @@
 //! A, neither of which runs from E's side to the far side, so neither bounds a strip by
 //! itself (MEASURED on a G2 round's join at the boss's foot: C leaves N0, dips 4.9e-4 into
 //! the band and comes back to N0 within the tolerance after 3.3e-3, then runs 24 mm down
-//! the band to N). A run of consecutive intervals of C in A, each running inside A and each
+//! the band to N; that curve no longer comes back, #33340, and the unit test splits it
+//! there). A run of consecutive intervals of C in A, each running inside A and each
 //! meeting the next at one parameter of C where both ends are classified on one edge of A,
 //! is then decided as the one interval from the first's start to the last's end (at most
 //! [`MAX_RUN`] intervals; each interval alone is tried first, so a strip one interval bounds
@@ -303,6 +304,9 @@ pub(super) fn probe<O: ClassObject + SolutionObject + Ord>(
             p.active = Some(run);
         }
         let mut copy = intersections.to_vec();
+        if run.split {
+            split_beside_start(k, &mut copy)?;
+        }
         let got = drop_strip_crossings(k, brep, &mut copy, run.tol);
         if let Ok(mut p) = k.strip_probe.lock() {
             p.active = None;
@@ -311,6 +315,47 @@ pub(super) fn probe<O: ClassObject + SolutionObject + Ord>(
             }
         }
         got?;
+    }
+    Ok(())
+}
+
+/// Splits each curve of one interval that starts on an edge of a face it runs inside in two
+/// ([`crate::kernel::StripProbeRun::split`]), as a curve that comes back to that edge beside
+/// its start is classified.
+///
+/// # Errors
+///
+/// Those of the interval lists.
+#[cfg(test)]
+fn split_beside_start<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    intersections: &mut [FacePairIntersection<O>],
+) -> Result<()> {
+    for (_, _, coincident, fi, _) in intersections {
+        for (c1, c2) in fi.cc1.iter_mut().zip(&mut fi.cc2) {
+            if *coincident || c1.size() != 1 || c2.size() != 1 {
+                continue;
+            }
+            let sides = [*c1.at(0)?, *c2.at(0)?];
+            if !sides.iter().any(|i| {
+                i.start.point_class() == PointClassType::Edge
+                    && i.mid.point_class() == PointClassType::Face
+            }) {
+                continue;
+            }
+            for (c, whole) in [c1, c2].into_iter().zip(sides) {
+                let range = whole.interval;
+                let at = range.min() + 1e-6 * (range.max() - range.min());
+                c.set_size(k, 2)?;
+                let mut first = whole;
+                first.interval = Extent1d::from_min_max(range.min(), at);
+                first.end = whole.start;
+                let mut second = whole;
+                second.interval = Extent1d::from_min_max(at, range.max());
+                *c.at_mut(0)? = first;
+                *c.at_mut(1)? = second;
+            }
+        }
     }
     Ok(())
 }
@@ -2326,6 +2371,7 @@ mod tests {
             tol,
             extra,
             event_on_n,
+            split: false,
         };
         let runs = vec![
             run(5e-6, [0.0; 3], false),
@@ -2388,16 +2434,27 @@ mod tests {
     /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
     ///   and the curve's two intervals in A are dropped. With 1 added, none.
     /// - G2 6 with the boss at its constructed radius (tangency-labs/solidcraft#35485): the
-    ///   curve leaves A's edge N0 at the round's top, comes back to it within the tolerance
-    ///   after 3.3e-3 and runs to N at the foot. Neither of its two intervals in A bounds a
-    ///   strip alone (the first has no candidate, the second's piece of N0 holds the first's
-    ///   ends); as one run, joined on N0 inside the piece the event check reads, they are
-    ///   certified beside the contact edge and both dropped. With 1 added, none.
+    ///   curve runs from A's edge N0 at the round's top to N at the foot, one interval, and is
+    ///   dropped. With 1 added, none. (Two intervals until #33340. The trace's first span goes
+    ///   5.0e-4 down and 4.4e-3 along N0 with its end tangents straight down; drawn at the
+    ///   step's speed it turned back 1.1e-3 from its start and came to 1.0e-5 from N0 at
+    ///   3.3e-3, which split the curve there. Drawn at [`span_speed`] it goes down all the
+    ///   way. The union is the same either way: 14 faces, 36 edges, 24 vertices.)
+    ///
+    /// Each join is also decided with a curve of one interval split beside its start on an
+    /// edge ([`StripProbeRun::split`]), as a curve that comes back to N0 is. Only the last
+    /// one's is such a curve (the first's starts at a corner, the second's has two). Neither
+    /// interval bounds a strip alone (the first has no candidate, the second's piece of N0
+    /// holds the first's ends); as one run, joined on N0 inside the piece the event check
+    /// reads, both are dropped. With 1 added, none.
+    ///
+    /// [`span_speed`]: crate::intersect::surface_intersector
+    /// [`StripProbeRun::split`]: crate::kernel::StripProbeRun::split
     #[test]
     fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
         use crate::boolean::api_brep::boolean_union;
         use crate::kernel::{StripProbeRun, UpstreamFixes};
-        let joins: [(&[u8], &[u8], usize); 3] = [
+        let joins: [(&[u8], &[u8], usize, usize); 3] = [
             (
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -2407,6 +2464,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_6.smb"
                 )),
+                1,
                 1,
             ),
             (
@@ -2419,6 +2477,7 @@ mod tests {
                     "/tests/data/g2_band_join_kept_7_5.smb"
                 )),
                 2,
+                2,
             ),
             (
                 include_bytes!(concat!(
@@ -2429,25 +2488,32 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_6_built_radius.smb"
                 )),
+                1,
                 2,
             ),
         ];
-        for (body, kept, want) in joins {
+        for (body, kept, want, split) in joins {
             let mut k = Kernel {
                 fixes: UpstreamFixes::all(),
                 ..Kernel::default()
             };
             let body = read_fixture(&mut k, body);
             let kept = read_fixture(&mut k, kept);
-            let run = |extra: [f64; 3]| StripProbeRun {
+            let run = |extra: [f64; 3], split: bool| StripProbeRun {
                 tol: 5e-6,
                 extra,
                 event_on_n: false,
+                split,
             };
-            k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
+            k.strip_probe.lock().unwrap().runs = vec![
+                run([0.0; 3], false),
+                run([1.0, 0.0, 0.0], false),
+                run([0.0; 3], true),
+                run([1.0, 0.0, 0.0], true),
+            ];
             boolean_union(&mut k, body, kept).unwrap();
             let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
-            assert_eq!(dropped, [want, 0]);
+            assert_eq!(dropped, [want, 0, split, 0]);
         }
     }
 }

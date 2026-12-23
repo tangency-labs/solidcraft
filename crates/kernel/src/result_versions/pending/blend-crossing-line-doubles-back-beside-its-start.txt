@@ -1,0 +1,1 @@
+blend: where two surfaces nearly touch at the start of their crossing, the crossing line runs on from there, where it doubled back beside its start and a later step met it twice (#33340)

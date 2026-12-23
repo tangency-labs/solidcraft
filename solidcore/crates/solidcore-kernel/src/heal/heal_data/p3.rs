@@ -175,18 +175,9 @@ impl<O: LoopObject> HealData<O> {
         let faces = self.face_props_for_tgts(removed, true);
         let edges = self.edge_props_for_tgts(removed, true);
         let vertices = self.vertex_props_for_tgts(removed, true);
-        for id in faces {
-            self.remove_face_props_from_lists(id)?;
-            self.face_props.free(id);
-        }
-        for id in edges {
-            self.remove_edge_props_from_lists(id)?;
-            self.edge_props.free(id);
-        }
-        for id in vertices {
-            self.remove_vertex_props_from_lists(id)?;
-            self.vertex_props.free(id);
-        }
+        self.remove_and_free_face_props(&faces)?;
+        self.remove_and_free_edge_props(&edges)?;
+        self.remove_and_free_vertex_props(&vertices)?;
         if added.is_empty() {
             return Ok(());
         }
