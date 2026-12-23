@@ -335,11 +335,21 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.allocate_ui_with_layout(egui::vec2(right, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 setting::smooth_wheel_zoom(app, ui);
                 let touchpad = app.preferences.nav == TOUCHPAD_NAV;
-                ui.add_enabled_ui(!touchpad, |ui| {
-                    let response = ui_kit::checkbox(ui, tr!("ui.two_finger_scroll_pans"), &mut app.preferences.trackpad_pan)
-                        .backing_on_hover_text(if touchpad { tr!("nav.touchpad.scroll") } else { tr!("ui.trackpad_pan_tip") });
+                let gesture = app.preferences.nav == FREECAD_GESTURE_NAV;
+                let mut pans = if touchpad || gesture { false } else { app.preferences.trackpad_pan };
+                ui.add_enabled_ui(!touchpad && !gesture, |ui| {
+                    let response = ui_kit::checkbox(ui, tr!("ui.two_finger_scroll_pans"), &mut pans).backing_on_hover_text(if touchpad {
+                        tr!("nav.touchpad.scroll")
+                    } else if gesture {
+                        tr!("nav.freecad_gesture.scroll")
+                    } else {
+                        tr!("ui.trackpad_pan_tip")
+                    });
                     crate::scenario::publish_target("prefs:trackpad_pan", response.rect);
                 });
+                if !touchpad && !gesture {
+                    app.preferences.trackpad_pan = pans;
+                }
                 setting::orbit_reverse(app, ui);
                 if super::platform::shown(app, super::platform::Needs::TrackpadTwist) {
                     let twist = setting::trackpad_twist_turns(app, ui);

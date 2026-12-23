@@ -692,6 +692,31 @@ fn joint_text_references_refuse_name_and_id_collisions() {
     assert!(s.doc.assembly.joints.is_empty());
 }
 
+/// A joint that Delete Joint or Delete takes away takes the motion study keys on it and its hidden
+/// mark with it. Left behind, `motion.list` showed the key under the joint's number, its angles
+/// read as millimetres, and `motion.play` listed the joint among the values it set.
+#[test]
+fn deleting_a_joint_takes_its_study_keys_and_hidden_mark_with_it() {
+    for (delete, params) in [("joint.delete", json!({"joint": "Hinge"})), ("selection.delete", json!({"joints": ["Hinge"]}))] {
+        let mut s = hinged();
+        let hinge = joint(&s, "Hinge");
+        run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut s, "browser.visibility", json!({"joints": ["Hinge"], "visible": false}));
+        assert!(s.visibility.hidden_joints.contains(&hinge));
+        run(&mut s, delete, params);
+        let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+        assert_eq!(keys, json!([]), "{delete}: the study still keys the deleted joint");
+        assert!(!s.visibility.hidden_joints.contains(&hinge), "{delete}: the deleted joint is still marked hidden");
+        let played = run(&mut s, "motion.play", json!({"study": "Swing", "step": 5}));
+        assert_eq!(played["values"], json!([]), "{delete}: Play names the deleted joint: {played}");
+        // One undo brings the joint back with its key and its hidden mark.
+        run(&mut s, "edit.undo", json!({}));
+        let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+        assert_eq!(keys[0]["joint_name"], "Hinge", "{delete}: {keys}");
+        assert!(s.visibility.hidden_joints.contains(&hinge), "{delete}: undo keeps the hidden mark");
+    }
+}
+
 /// A hinge leaf (oracle 63's knuckle geometry): a 40 x 30 x 3 plate and an r4 knuckle along X
 /// at y = 33, z = 4.
 fn leaf(s: &mut Session, name: &str) {
@@ -8335,6 +8360,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8438,6 +8464,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let n = 100_000u64;
@@ -8830,6 +8857,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8892,6 +8920,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
