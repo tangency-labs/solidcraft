@@ -426,8 +426,8 @@ pub struct SheetScene {
     pub scene: Scene,
     /// Each view on the sheet, in id order.
     pub views: Vec<ViewState>,
-    /// The sheet's border, then each view on it, then each dimension, note, balloon and table drawn, in paint order:
-    /// each that is on paper ([`SheetObject::on_paper`]).
+    /// The sheet's border, then each view on it, then each dimension, note, balloon, table, fill and sketch drawn, in
+    /// paint order: each that is on paper ([`SheetObject::on_paper`]).
     pub objects: Vec<SheetObject>,
     /// Each dimension of a view on the sheet, by view and id.
     pub dimensions: Vec<DimensionState>,
@@ -479,7 +479,7 @@ pub struct SheetView {
     /// The views out of date, in id order: not drawn yet, or drawn from another model or with other
     /// settings than they have now. Their last lines stay in the scene until [`step`] draws them.
     pub stale: Vec<u64>,
-    /// The sheet's border, then each view and dimension drawn so far, where it was last drawn.
+    /// The sheet's border, then each view, dimension, fill and sketch drawn so far, where it was last drawn.
     pub objects: Arc<[SheetObject]>,
     /// Each dimension of a view on the sheet read so far, by view and id, as it last was.
     pub dimensions: Vec<DimensionState>,
@@ -553,7 +553,7 @@ pub struct Hit {
 /// The object of `objects`, in paint order, under `point_mm` on paper: of those whose box holds the
 /// point within `band_mm`, the smallest, then the topmost. A view's box is its boundary, so one that
 /// can't be drawn is still there; a dimension's is round its lines. The sheet's border is never hit,
-/// nor a sketch, which is only where its lines are ([`pick`]).
+/// nor a sketch or a fill, which are only where they are drawn ([`pick`]).
 /// A point or a band that isn't a finite number, or a band below 0, hits nothing. One pass over the
 /// objects, cheap enough for every hover.
 pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
@@ -561,7 +561,7 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
         return None;
     }
     let mut found: Option<(f64, Hit)> = None;
-    for object in objects.iter().filter(|o| !matches!(o.kind, ObjectKind::DrawingBorder | ObjectKind::Sketch)) {
+    for object in objects.iter().filter(|o| !matches!(o.kind, ObjectKind::DrawingBorder | ObjectKind::Sketch | ObjectKind::Fill)) {
         let b = object.boundary_mm.unwrap_or(object.bounds_mm);
         if !b.inflated(band_mm).contains(point_mm) {
             continue;
@@ -3288,14 +3288,16 @@ impl Assembly {
         states
     }
 
-    /// Adds physical fill paint before sketch strokes, through the same whole-sheet admission.
+    /// Adds physical fill paint before sketch strokes, through the same whole-sheet admission. Each
+    /// fill drawn is a sheet object round its paint, so [`hit`] finds it (a fill is the sheet's:
+    /// one on a view's sketch is refused).
     fn add_fills<F: Borrow<DrawnFill>>(&mut self, fills: impl Iterator<Item = (u64, F)>) {
         for (fill, drawn) in fills {
             let drawn = drawn.borrow();
             let mut status = drawn.status.clone();
             if let Some(group) = &drawn.group {
                 match self.admit(group, &[], DrawnFor::Sheet, || group.clone()) {
-                    Ok(_) => {}
+                    Ok(bounds_mm) => self.objects.extend(SheetObject::on_paper(fill, group.kind, bounds_mm, None).map(banded(DrawnFor::Sheet))),
                     Err(LeftOut::TooManyRecords) => {
                         status =
                             FillStatus::Failed(format!("fill {}: with its paint the sheet exceeds {MAX_RECORDS} paper records", ids::encode(fill)));
@@ -3310,7 +3312,8 @@ impl Assembly {
     /// Adds the sketches after dimensions/fills, using the same whole-sheet admission: a sheet's as
     /// they are, a view's through its view's frame and to its centre, as the view's dimensions go.
     /// A view's sketch whose view isn't in the scene is left out and says so. A view's sketch turns with
-    /// its view, by `turn` of the view's id in degrees ([sketch::through]).
+    /// its view, by `turn` of the view's id in degrees ([sketch::through]). Each sketch drawn is a sheet
+    /// object round its strokes where the sheet draws them, in its owner's band.
     fn add_sketches<K: Borrow<DrawnSketch>>(&mut self, sketches: impl Iterator<Item = (u64, K)>, turn: impl Fn(u64) -> f64) {
         for (sketch, drawn) in sketches {
             let drawn = drawn.borrow();
@@ -3318,18 +3321,19 @@ impl Assembly {
             let on_view = drawn.view.and_then(|view| Some((view, *self.placed.get(&view)?)));
             let place = on_view.and_then(|(view, (frame, centre))| sketch::placement(&frame, turn(view), centre).ok());
             if let Some(group) = &drawn.group {
+                let of = if drawn.view.is_some() { DrawnFor::View } else { DrawnFor::Sheet };
                 let admitted = match drawn.view {
-                    None => self.admit(group, &[], DrawnFor::Sheet, || group.clone()),
+                    None => self.admit(group, &[], of, || group.clone()),
                     Some(view) => match self.placed.get(&view).copied() {
                         Some((frame, centre)) => match sketch::through(group, &frame, turn(view)) {
-                            Ok(placed) => self.admit(group, &[], DrawnFor::View, || moved(&placed, centre)),
+                            Ok(placed) => self.admit(group, &[], of, || moved(&placed, centre)),
                             Err(why) => Err(LeftOut::Invalid(why)),
                         },
                         None => Err(LeftOut::Invalid(NOT_DRAWN.into())),
                     },
                 };
                 match admitted {
-                    Ok(_) => {}
+                    Ok(bounds_mm) => self.objects.extend(SheetObject::on_paper(sketch, group.kind, bounds_mm, None).map(banded(of))),
                     Err(LeftOut::TooManyRecords) => {
                         status = SketchStatus::Failed(format!(
                             "sketch {}: with its strokes the sheet exceeds a paper scene's {MAX_RECORDS} records",
