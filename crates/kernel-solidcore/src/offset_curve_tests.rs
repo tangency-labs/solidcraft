@@ -586,9 +586,10 @@ fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
 
 /// An offset cut where its geodesics leave a solid with many smooth edges is made in bounded work: the
 /// faces they join are read once, not for each of the hundred or so geodesics that look for where it
-/// is cut (22 s before). A box with its uprights rounded and its front top edge, so that 18 faces
-/// join smoothly round corners that are no plane and no cylinder; a spline on its front, 27.444 to the
-/// side of (19.88, 0, 21.13), of which only a short piece in the front's lower left corner is left. Counted in the kernel's own units of work, the same on every machine.
+/// is cut (22 s before). A box of 18 faces, its uprights rounded and its front top edge, most of them
+/// joined smoothly round corners that are no plane and no cylinder; a spline on its front, 27.444 to
+/// the side of (19.88, 0, 21.13), of which only a short piece in the front's lower left corner is
+/// left. Counted in the kernel's own units of work, the same on every machine.
 #[test]
 fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
     let [l, w, h] = [52.257, 32.684, 38.3];
