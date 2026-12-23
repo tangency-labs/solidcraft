@@ -28,7 +28,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use cad_values::Vec3;
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcraft_geom::Vec2Geom;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
@@ -134,8 +135,23 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
+    let mut names = derive_with(b, o, lineage, &operands, &[])?;
+    let sides = merged_sides(o, h, &operands);
+    if !sides.is_empty()
+        && let Some(guessed) = derive_with(b, o, lineage, &operands, &sides)
+    {
+        answer_to_guessed(&mut names, &guessed, &sides);
+    }
+    Some(names)
+}
+
+/// [`derive`], with the faces `guess` (by index) named from geometry although their origins
+/// are known.
+fn derive_with(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames], guess: &[usize]) -> Option<Names> {
+    let h = &lineage.history;
     let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let exactly = |(fi, face): (usize, &FaceProv)| if guess.contains(&fi) { None } else { from_origins(face, operands, fid) };
+    let mut named: Vec<Option<Named>> = h.faces.iter().enumerate().map(exactly).collect();
     if named.iter().any(Option::is_none) {
         let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
@@ -149,13 +165,14 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
                 continue;
             }
             let name = crate::naming::strip_piece(&name);
-            let taken = exact.contains(name) && h.faces.get(fi).is_some_and(|face| built_by_unnamed_tool(face, &operands));
+            let unnamed = guess.contains(&fi) || h.faces.get(fi).is_some_and(|face| built_by_unnamed_tool(face, operands));
+            let taken = exact.contains(name) && unnamed;
             let name = if taken { format!("F{fid}:face:{fi}") } else { name.to_string() };
             *slot = Some(Named { name, verified: false, ..Named::default() });
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
-    let named = pushed_faces(named, o, h, &operands);
+    let named = pushed_faces(named, o, h, operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
@@ -168,9 +185,55 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     })
 }
 
+/// The faces of `h` that are a side of the profile merged from lines a hair off straight (#35622):
+/// 0.70.0 and before knew no curve for such a side and named it from geometry. Only a side with
+/// several curves is measured against the sketch.
+fn merged_sides(o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<usize> {
+    use crate::FeatureKind::{Extrude, Revolve, Sweep};
+    let (Extrude { sketch, thin: None, .. } | Revolve { sketch, .. } | Sweep { sketch, .. }) = &o.feature.kind else { return Vec::new() };
+    let curves = OnceLock::new();
+    let merged = |face: &FaceProv| -> Option<bool> {
+        let [FaceOrigin::Face { operand, face }] = *face.origins.as_slice() else { return None };
+        let Operand::Made(roles) = operands.get(operand)?.operand else { return None };
+        let roles = roles.get(face).filter(|roles| roles.len() > 1)?;
+        let solved = o.before.sketch(sketch.0)?;
+        let mut ends = Vec::new();
+        for role in roles {
+            let id = role.strip_prefix("side:")?;
+            let curve = solved.sketch.curves.iter().find(|c| c.id == id)?;
+            let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { return None };
+            ends.extend([solved.sketch.point(a)?, solved.sketch.point(b)?]);
+        }
+        // The lines are as good as straight: the end farthest from any is one end of them all.
+        let farthest = |from: Vec2| ends.iter().copied().max_by(|p, q| p.dist(from).total_cmp(&q.dist(from)));
+        let a = farthest(*ends.first()?)?;
+        let chord = Seg2::Line { a, b: farthest(a)? };
+        Some(curves.get_or_init(|| crate::config::ExactSketchCurves::new(solved)).find_all_along_or_chord(&chord).1)
+    };
+    h.faces.iter().enumerate().filter(|(_, face)| merged(face) == Some(true)).map(|(fi, _)| fi).collect()
+}
+
+/// Let each of `sides` ([`merged_sides`]) also answer to its name in `guessed`, the one a design
+/// saved then refers to it by, unless another face has that name or answers to it.
+fn answer_to_guessed(names: &mut Names, guessed: &Names, sides: &[usize]) {
+    for &side in sides {
+        let Some(old) = guessed.faces.get(side) else { continue };
+        let answers = |(name, info): (&String, &FaceInfo)| {
+            name == old || info.synonyms.contains(old) || info.aliases.contains(old) || info.former.as_ref() == Some(old)
+        };
+        if names.faces.iter().zip(&names.info).any(answers) {
+            continue;
+        }
+        if let Some(info) = names.info.get_mut(side) {
+            info.synonyms.push(old.clone());
+        }
+    }
+}
+
 /// Exact history face names for `b` without meshing, sampling geometry, or forcing uncomputed
 /// ancestor names. Returns `None` when any operand's names or cached edge names are not ready,
-/// when any face falls back to geometric naming, or when tied pieces require kernel face centres.
+/// when any face falls back to geometric naming or answers to a name worked out that way
+/// ([`merged_sides`]), or when tied pieces require kernel face centres.
 pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
     if b.body.is_mesh() {
         return None;
@@ -180,6 +243,9 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
+    if !merged_sides(o, h, &operands).is_empty() {
+        return None;
+    }
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
     let named = pushed_faces(named, o, h, &operands);

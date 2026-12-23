@@ -527,6 +527,24 @@ impl ExactSketchCurves<'_> {
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
     /// name, the others aliases) rather than not at all. Empty when it lies on none.
     pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
+        self.find_all_along_or_chord(generated).0
+    }
+
+    /// [`find_all_along`](Self::find_all_along)'s curves, and whether they were found only as
+    /// lines merged into a chord that lies on none of them exactly (#35622): 0.70.0 and before
+    /// found no curve for such a segment and guessed its face's name.
+    pub(crate) fn find_all_along_or_chord(&self, generated: &Seg2) -> (Vec<String>, bool) {
+        let exact = self.find_all_within(generated, false);
+        if !exact.is_empty() {
+            // The chord's other lines name it too.
+            return (self.find_all_within(generated, true), false);
+        }
+        let merged = self.find_all_within(generated, true);
+        let chord = !merged.is_empty();
+        (merged, chord)
+    }
+
+    fn find_all_within(&self, generated: &Seg2, chords: bool) -> Vec<String> {
         if let Some(id) = self.find_along(generated) {
             return vec![id];
         }
@@ -540,7 +558,7 @@ impl ExactSketchCurves<'_> {
             let on_original = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
             // Or the drawn line passes `merged_into_chord` against the segment, with a turn of
             // 1e-6 (#35622).
-            let on_chord = cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+            let on_chord = chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
             if direction.len() <= 1e-12 || !(on_original || on_chord) {
                 return false;
             }
