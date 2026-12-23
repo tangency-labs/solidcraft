@@ -448,3 +448,61 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     let v = volume(&s, "Can");
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
+
+/// Two lofted sheets, one above the other, each 40 mm high and both on the parameter `z0`,
+/// stitched into one sheet `W`. Each is lofted through three splines, 0, 7 and 10 mm out along Y
+/// from the outer edge to the seam at `z0 + 40`.
+fn stitched_sheet(s: &mut Session) {
+    run(s, "parameters.add", json!({"name": "z0", "expression": "0 mm"}));
+    for (name, heights) in [("Low", [(0, 0), (20, 7), (40, 10)]), ("Up", [(40, 10), (60, 7), (80, 0)])] {
+        let mut sections = Vec::new();
+        for (z, y) in heights {
+            let sketch = format!("{name} {z}");
+            run(s, "sketch.create", json!({"plane": "XY", "offset": format!("z0+{z}"), "name": sketch}));
+            let r = run(s, "sketch.spline.fit_point", json!({"points": [[0, y], [50, y + 8], [100, y]]}));
+            run(s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": sketch, "curves": [r["curves"][0]]}));
+        }
+        run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+    }
+    run(s, "surface.stitch", json!({"bodies": ["Low", "Up"], "body_name": "W"}));
+}
+
+/// The control points of every face of `body`, face by face.
+fn nets(s: &Session, body: &str) -> Vec<Vec<[f64; 3]>> {
+    let world = s.world_state().unwrap();
+    let body = &world.body(body).unwrap().body;
+    (0..body.face_count()).map(|face| crate::kernel::nets::edit_net(body, face, usize::MAX).unwrap().points).collect()
+}
+
+/// A point 0.2 mm off the upper face of [`stitched_sheet`], whose middle section passes through
+/// (50, 15, 60): near enough to pick the face, too far to lie on it.
+const OFF_UPPER: [f64; 3] = [50.0, 15.2, 60.0];
+
+/// A feature on the upper face of a stitched sheet, picked a little off it, stays on that face when
+/// a parameter moves the sheet up by half a face, then by a whole one (#37147). Only the pick's
+/// point was kept, so Offset Surface took the lower face, which had moved to that point, and Edit
+/// Face edited it, or failed at half a face. The whole sheet moves rigidly, so everything made on
+/// it is what it was, `z0` higher.
+#[test]
+fn a_loose_pick_on_a_stitched_sheet_keeps_its_face_when_the_sheet_moves() {
+    let offset = json!({"faces": [OFF_UPPER], "body": "W", "distance": "5 mm", "body_name": "Made"});
+    let edit = json!({"face": OFF_UPPER, "body": "W", "moves": [{"at": [1, 1], "by": [0, 5, 0]}]});
+    for (command, params, made) in [("surface.offset", offset, "Made"), ("surface.edit_face", edit, "W")] {
+        let mut s = Session::default();
+        stitched_sheet(&mut s);
+        let r = run(&mut s, command, params);
+        assert_eq!(r["warning"], Value::Null, "{command}: the pick and the name are the same face, so there is nothing to check");
+        let start = nets(&s, made);
+        for z0 in [20.0, 40.0, 0.0] {
+            let r = run(&mut s, "parameters.change", json!({"name": "z0", "expression": format!("{z0} mm")}));
+            assert_eq!(r["errors"], json!([]), "{command}, z0 = {z0}: {r}");
+            let now = nets(&s, made);
+            assert_eq!(now.iter().map(Vec::len).collect::<Vec<_>>(), start.iter().map(Vec::len).collect::<Vec<_>>(), "{command}, z0 = {z0}");
+            for (p, q) in now.iter().flatten().zip(start.iter().flatten()) {
+                let want = moved([0.0, 0.0, z0], *q);
+                assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6), "{command}, z0 = {z0}: {p:?}, want {want:?}");
+            }
+        }
+    }
+}

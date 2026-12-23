@@ -29356,7 +29356,11 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 *p = q;
             }
             Some(hit) => {
-                if let Some(note) = hit.note(n) {
+                // A pick off its face still says which face it is while that is the face nearest it:
+                // the name and the pick agree, so there is nothing to check (#37147).
+                if let Some(note) = hit.note(n)
+                    && loose_pick_face(&f.kind, input, &f.kind.face_points(), *p) != Some((hit.body, hit.face))
+                {
                     notes.push(note);
                 }
                 if matches!(f.kind, FeatureKind::TransformFace { .. }) {
@@ -39304,6 +39308,33 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
     names.into_iter().next().unwrap_or_default()
 }
 
+/// The face (its body's index and its own) an Offset Surface or an Edit Face takes for a pick `p`,
+/// one of its `pts`, by where the pick is: the one nearest it, within
+/// [`crate::appearance::pick_tolerance`]. `None` for every other kind, for a pick as near two
+/// faces, and for picks made where a placed body is shown: those are not in the frame of `st`.
+fn loose_pick_face(kind: &FeatureKind, st: &ModelState, pts: &[Vec3], p: Vec3) -> Option<(usize, usize)> {
+    let body = match kind {
+        FeatureKind::SurfaceOffset { body, shown_pick: false, .. } => body.clone(),
+        FeatureKind::EditFace { body, .. } => Some(body.clone()),
+        _ => return None,
+    };
+    let i = body_at(st, &body, pts).ok()?;
+    let b = st.bodies.get(i).filter(|b| !b.body.is_mesh())?;
+    Some((i, crate::appearance::one_face_at(b, p).ok()?))
+}
+
+/// The name of the face [`loose_pick_face`] finds, for a pick that lies off every face by more than
+/// [`crate::naming::face_names_at`] allows. With no name saved, the feature would take the face
+/// nearest the same point after a change has moved the body, which can be the face beside it
+/// (#37147). `None` where the name does not find the face again.
+fn loose_pick_name(kind: &FeatureKind, st: &ModelState, pts: &[Vec3], p: Vec3) -> Option<String> {
+    let (i, face) = loose_pick_face(kind, st, pts, p)?;
+    let b = st.bodies.get(i)?;
+    let name = crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()?;
+    let hit = crate::name_lookup::locate_face_on_body(st, Some(&b.name), &name, p)?;
+    ((hit.body, hit.face) == (i, face)).then_some(name)
+}
+
 /// The names of the faces a feature's face points lie on (empty where none), found in
 /// [`face_point_state`]. A To / From point is named after the nearest face over every body, the
 /// one `object_height` resolves it to, not the first body with a face within tolerance: a part
@@ -39400,8 +39431,14 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                 if !name.is_empty() {
                     return name;
                 }
+                // A face of the body named, however loosely picked, before a face of another body.
+                let loose = || loose_pick_name(kind, st, &pts, *p);
+                if let Some(name) = named.as_ref().and_then(|_| loose()) {
+                    return name;
+                }
                 let name = slot_face_name(kind, slot, &own, *p);
-                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
+                let name = if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name };
+                if name.is_empty() && named.is_none() { loose().unwrap_or_default() } else { name }
             })
             .collect();
         // Offset Faces on every piece of a split face names the face itself, so the list follows
