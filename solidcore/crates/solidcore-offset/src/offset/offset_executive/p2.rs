@@ -5636,16 +5636,16 @@ pub struct SimpleShell {
 /// meet each other before they reach the opening (a block open at a round along its edge) build
 /// with the round in two pieces and are refused with it in one (solidcraft#33991).
 ///
-/// Where an edge of the wall still closes to nothing and walls were to end on an open face
-/// they run smoothly into, the shell is made once more with those walls ending square at the
-/// face's edges ([`OpenSplits::Square`]), kept only where it passes the full check, and
-/// reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
-/// wall too thick for the two walls beside it to reach the round (solidcraft#36737).
-///
 /// (not upstream, solidcraft#37129) An inward shell that cut two insets where they cross again
 /// further along their edge's line, and is refused or lost the hollow behind an open face
 /// ([`crate::offset::wall_room::opening_lost`]), is made again without those cuts, as it was made before them. One that lost
 /// that hollow either way is refused.
+///
+/// Where an edge of the wall still closes to nothing without those cuts and walls were to end on
+/// an open face they run smoothly into, the shell is made once more, last, with those walls ending
+/// square at the face's edges ([`OpenSplits::Square`]), kept only where it passes the full check,
+/// and reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
+/// wall too thick for the two walls beside it to reach the round (solidcraft#36737).
 ///
 /// # Errors
 ///
@@ -5679,9 +5679,9 @@ pub fn shell_brep_simple_reporting(
         Ok(_) => None,
         Err(e) => Some(e),
     };
+    let mut refused_uncut = None;
     if cut {
-        let again = shell_trying_splits(kernel, original, options, faces);
-        match again {
+        match shell_trying_splits(kernel, original, options, faces) {
             Ok(made)
                 if !crate::offset::wall_room::opening_lost(
                     kernel,
@@ -5693,14 +5693,56 @@ pub fn shell_brep_simple_reporting(
             {
                 return Ok(made)
             }
-            Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
-            _ => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) => {}
+            Err(e) => refused_uncut = Some(e),
         }
     }
-    Err(refused.unwrap_or_else(|| {
+    let last = if cut { &refused_uncut } else { &refused };
+    if matches!(
+        last.as_ref().and_then(|e| e.failure()).map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
+    ) {
+        if let Some(made) = shell_with_square_ends(kernel, original, options, faces)? {
+            return Ok(made);
+        }
+    }
+    Err(refused.or(refused_uncut).unwrap_or_else(|| {
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
         SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
     }))
+}
+
+/// [`shell_brep_simple_reporting`]'s last try: the walls that run smoothly into an open face end
+/// square at its edges. `None` where no wall does, or that shell is refused, fails the full check
+/// or lost the hollow behind an open face.
+fn shell_with_square_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<SimpleShell>> {
+    let wall = -options.offset.distance;
+    match super::open_splits::any_wall_ends_on_an_opening(kernel, original, faces, wall) {
+        Ok(true) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(None),
+    }
+    let mut made =
+        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+            Ok(made) => made,
+        };
+    let mut copy = made.shell.clone_standing_for_self()?;
+    let checked = crate::error::ignored(standing(kernel, &mut copy))?;
+    if !checked.is_some_and(|s| s.check.failures().next().is_none())
+        || crate::offset::wall_room::opening_lost(kernel, original, &made.shell, faces, wall)?
+    {
+        return Ok(None);
+    }
+    made.square_ends = true;
+    Ok(Some(made))
 }
 
 /// [`shell_brep_simple_reporting`]'s shell, with an inset's crossings taken as the kernel says.
@@ -5719,42 +5761,15 @@ fn shell_trying_splits(
     if options.offset.distance >= 0.0 {
         return Err(refused);
     }
-    let split = match super::open_splits::any(kernel, original, faces) {
+    match super::open_splits::any(kernel, original, faces) {
+        Ok(false) => return Err(refused),
         Err(e) if e.is_cancelled() => return Err(e),
         // where even finding them fails, it fails the join too
-        r => r.unwrap_or(true),
-    };
-    if split {
-        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
-            Err(e) if !e.is_cancelled() => {}
-            r => return r,
-        }
+        Ok(true) | Err(_) => {}
     }
-    if !matches!(
-        refused.failure().map(|f| &f.reason),
-        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
-    ) {
-        return Err(refused);
-    }
-    let wall = -options.offset.distance;
-    match super::open_splits::any_wall_ends_on_an_opening(kernel, original, faces, wall) {
-        Ok(true) => {}
-        Err(e) if e.is_cancelled() => return Err(e),
-        Ok(false) | Err(_) => return Err(refused),
-    }
-    match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square) {
-        Ok(mut made) => {
-            let mut copy = made.shell.clone_standing_for_self()?;
-            let checked = crate::error::ignored(standing(kernel, &mut copy))?;
-            if checked.is_some_and(|s| s.check.failures().next().is_none()) {
-                made.square_ends = true;
-                Ok(made)
-            } else {
-                Err(refused)
-            }
-        }
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Err(refused),
+    match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
+        Err(e) if !e.is_cancelled() => Err(refused),
+        r => r,
     }
 }
 
