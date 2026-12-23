@@ -571,12 +571,13 @@ fn an_open_arc_drafted_past_its_centre_is_not_the_whole_cone() {
 }
 
 /// #13766 (panic fuzz `body_queries:18284262140922664241`): a taper extrude of an ellipse far
-/// from the origin (centre x = 1e15, radii 0.95 and 6.73) to a height of 1e100 at 36 degrees.
-/// Its offset, `1e100 tan 36°`, is about 7e99, and a curve/curve solve that trims the offset
+/// from the origin (centre x = 1e15, radii 0.95 and 6.73) at 36 degrees, here to a height of
+/// 1e12: the fuzz case's own 1e100 is refused before its offset is trimmed. The offset,
+/// `1e12 tan 36°`, is about 7e11, and a curve/curve solve that trims the offset
 /// pieces runs past `MAX_SOLVE_BRANCHES`. Such a solve gave no answer, which is not the same
 /// as finding none: the trim skipped the pair and went on, and each later solve of these
 /// pieces ran for up to about a minute, so the case ran for minutes. The trim now ends with
-/// that solve's refusal, after its first solve (under a second in the `goldens` profile).
+/// that solve's refusal, after its first solve (about two seconds in the `goldens` profile).
 #[test]
 fn an_offset_trim_whose_solve_runs_past_the_branch_bound_is_refused() {
     within_budget(std::time::Duration::from_secs(120), || {
@@ -589,7 +590,7 @@ fn an_offset_trim_whose_solve_runs_past_the_branch_bound_is_refused() {
         let r = sweeps::create_taper_extrude_with_corner(
             &mut k,
             &[Some(&ellipse)],
-            1e100,
+            1e12,
             36.158_182_534_827_5,
             3,
             sweeps::OffsetCornerType::LinearExtension,
