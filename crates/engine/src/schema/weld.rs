@@ -1773,7 +1773,9 @@ pub struct WeldStatusEntry {
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
-    /// runs off its face, the faces meeting at `degrees`).
+    /// runs off its face, the faces meeting at `degrees`;
+    /// stack_differs: spot `spot` goes through `count` sheets, spot `first_spot`,
+    /// the first that joins a stack, through `first_count`, 2T or 3T, #24180 W49).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
     /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
@@ -1788,7 +1790,8 @@ pub struct WeldStatusNote {
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
     /// concavity_past_standard: `source`, the standard's rows; joints_lost: `why`, the first lost
-    /// joint's reason).
+    /// joint's reason; stack_differs: `sheets` and `first`, the parts of that spot's stack and of
+    /// spot `first_spot`'s, top sheet first).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
 }

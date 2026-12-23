@@ -632,6 +632,43 @@ fn face_regularity(
     })
 }
 
+/// Not upstream (solidcraft#36479): whether the inset by `wall` (> 0) of face `face` of the
+/// solid `original`, refused as [`OffsetFailure::NotCertified`], folds: the fold test of
+/// [`refuse_singular_or_folding_offset`] on the same offset, its search run to its whole budget
+/// ([`crate::offset::construction::sheets::certify_regular_in_full`]). `false` where it still
+/// names no fold.
+///
+/// # Errors
+///
+/// Those of [`inset_surface`] and of the search.
+pub(crate) fn inset_face_folds(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    wall: f64,
+) -> Result<bool> {
+    use crate::offset::construction::sheets::{certify_regular_in_full, Regularity};
+    let Some(surface) = inset_surface(kernel, original, face, wall)? else {
+        return Ok(false);
+    };
+    let crate::surface::surface::SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
+        return Ok(false);
+    };
+    let Some(base) = nurb.gw_nurb() else {
+        return Ok(false);
+    };
+    let domain = crate::topology::face::p2::uv_domain(original, face)?;
+    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    let distance = offset.offset_distance();
+    let region = TrimmedFace::of(kernel, original, face, uv_box)?;
+    let region = region.as_ref().map(|r| r as _);
+    let found = certify_regular_in_full(kernel, base, distance, Some(uv_box), region)?;
+    Ok(matches!(found, Regularity::Folds { .. }))
+}
+
 /// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
 type FaceFold = Option<(f64, Option<[f64; 3]>)>;
 
@@ -2973,6 +3010,15 @@ impl OffsetExecutive {
                 super::breakthrough::mark_void_side_orientations(self, original, notifications)?;
                 self.set_merge_results(true);
             }
+            // (not upstream) stitched, not merged, a local operation's faces keep their ids
+            let moved_skin = if self.operation() == OffsetOperation::LocalOperation
+                && !self.merge_results()
+                && brep_is_manifold_solid(original)?
+            {
+                super::breakthrough::skin_of_moved(self, original)?
+            } else {
+                BTreeMap::new()
+            };
 
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
             // (WR-341: this also runs for a solid input whatever `m_bCreateOffsetSolid`
@@ -3084,6 +3130,16 @@ impl OffsetExecutive {
                 // (not upstream, #18570) the cavities kept above are void again
                 if !material.is_empty() {
                     crate::topology::brep::p5::set_alternating_void_flags(&mut result)?;
+                }
+                // (not upstream) the outer skin did not close and was dropped, and the hollows
+                // of the body or its other pieces were kept as the body: refused as the same skin
+                // alone is
+                if super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                    let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                    return Err(SolidError::offset(
+                        OP_EXTENDED,
+                        OffsetFailure::Unsound { what },
+                    ));
                 }
             }
             let _ = self.take_offset_brep();
