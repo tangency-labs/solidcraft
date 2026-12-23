@@ -1263,6 +1263,22 @@ fn grouped_thread_dialog_preserves_coincident_body_identities_and_missing_slots(
     assert!(apply_commands(&app, &d).is_err());
 }
 
+/// End can be chosen with or without an offset, and stays End when both ends become free.
+#[test]
+fn thread_end_chamfer_is_available_with_and_without_offset() {
+    let mut h = shaft();
+    choose(&mut h, "Chamfer", "End");
+    assert_eq!(params(&h)["tip"], "end");
+    assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
+    choose(&mut h, "Chamfer", "None");
+    type_in(&mut h, "Offset", "2 mm");
+    choose(&mut h, "Chamfer", "End");
+    let p = params(&h);
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("end"), &json!("2 mm")));
+    type_in(&mut h, "Offset", "0 mm");
+    assert_eq!(params(&h)["tip"], "end");
+}
+
 /// A stud is chamfered at both ends: the Chamfer row's Both sends the command's `tip: both`, and
 /// its Start goes back to the start alone (#20629). Both is a choice of the row, not a check box.
 #[test]
@@ -1307,8 +1323,8 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
 }
 
 /// Review of #23145: with an offset the start lies inside the face, which no chamfer reaches, so
-/// the Chamfer row offers no Start, and its Both is the command's `tip: both`, the far end, as the
-/// refusal of `tip: start` advises. The stud it makes builds, the far end its free one. An offset
+/// the Chamfer row offers no Start. Both still sends `tip: both`, which chamfers the free
+/// far end on this stud. An offset
 /// of 0 is none: the start-end pick stays away and Start chamfers the start again.
 #[test]
 fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
@@ -1322,7 +1338,7 @@ fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
     type_in(&mut h, "Offset", "2 mm");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "an offset starts at an end");
     click(&mut h, &["dialog:Chamfer"]);
-    for (choice, offered) in [("None", true), ("Start", false), ("Both", true)] {
+    for (choice, offered) in [("None", true), ("Start", false), ("End", true), ("Both", true)] {
         assert_eq!(scenario::handle_at(&format!("dialog:Chamfer:{choice}")).is_some(), offered, "{choice} with an offset");
     }
     click(&mut h, &["dialog:Chamfer:Both"]);
@@ -1490,6 +1506,29 @@ fn the_thread_dialog_offers_a_bsw_size_and_its_classes() {
     // The class goes with a size of another series that has no class of that name.
     choose_listed(&mut h, "thread.series", "thread.series.unc");
     assert!(params(&h).get("class").is_none());
+}
+
+/// A class chosen for a size is not sent when the size goes back to automatic: the command takes a
+/// class only with its designation. The Class row then shows none, and choosing one keeps the size
+/// (#35314).
+#[test]
+fn a_class_is_not_sent_once_the_size_is_automatic_again() {
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.unc");
+    click(&mut h, &["dialog:Automatic size"]);
+    choose_listed(&mut h, "Size", "1/4-20 UNC");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    assert_eq!(params(&h)["class"], "2A");
+    click(&mut h, &["dialog:Automatic size"]);
+    let p = params(&h);
+    assert!(p.get("designation").is_none() && p.get("class").is_none(), "{p}");
+    assert!(options(&h).class.is_none(), "the Class row shows none with the size automatic");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    let p = params(&h);
+    assert_eq!(p["class"], "2A", "{p}");
+    assert!(p["designation"].is_string(), "choosing a class keeps the size: {p}");
 }
 
 /// The Hole dialog offers the Pg series for a tapped hole and its sizes: Pg 9 (DIN 40430, 15.2 mm,

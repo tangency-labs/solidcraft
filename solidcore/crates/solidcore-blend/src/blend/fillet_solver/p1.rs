@@ -742,6 +742,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
+    /// where its chain's edges between planes have another. Where that face is flat under the
+    /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
+    /// chamfer meets it at a slight angle, and a shell extends a plane across the gap there.
+    pub chamfer_keeps_own_offset: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -762,6 +767,8 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Smooth seams, by rail, when a pair of contact stations reversed order.
+    pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -945,12 +952,14 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_keeps_own_offset: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
