@@ -472,6 +472,31 @@ fn a_three_quarter_in_long_radius_elbow_has_the_1_in_dimension() {
     }
 }
 
+/// The STEP path a design keeps for a valve is refused when it leads to a server the user has not
+/// allowed, before anything asks the file system for it, and the design stays as it was.
+#[test]
+fn a_valve_path_a_design_names_reaches_no_server() {
+    let mut s = Session::default();
+    run(&mut s, "pipe_route.create", json!({"name": "N", "nps": 2, "points": [[0, 0, 0], [1000, 0, 0]]}));
+    let path = r"\\some-server\share\valve.step";
+    let spec = json!({"name": "N", "nps": 2.0, "segments": [{"a": [0, 0, 0], "b": [300, 0, 0]},
+        {"a": [300, 0, 0], "b": [400, 0, 0]}, {"a": [400, 0, 0], "b": [1000, 0, 0]}],
+        "fittings": [{"kind": "valve", "lib": "v", "a": [300, 0, 0], "b": [400, 0, 0], "up": [0, 0, 1]}],
+        "valves": {"v": {"step": path, "port_a": [0, 0, 0], "port_b": [100, 0, 0], "up": [0, 0, 1]}}});
+    let route = s.doc_mut().components.iter_mut().find(|c| c.name == "N").unwrap();
+    route.metadata.set(solidcraft_doc::metadata::Owner::Component, super::KEY, json!({"spec": spec, "bodies": {}})).unwrap();
+    let (before, calls) = (s.doc.to_json(), solidcraft_io::vfs::file_calls());
+    for (id, p) in [
+        ("pipe_route.edit", json!({"route": "N", "schedule": "80"})),
+        ("pipe_route.move_point", json!({"route": "N", "at": [1000, 0, 0], "delta": [100, 0, 0]})),
+    ] {
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(r"network location \\some-server"), "{id}: {e}");
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "{id} asked the file system");
+        assert_eq!(s.doc.to_json(), before, "{id} changed the design");
+    }
+}
+
 #[test]
 fn create_and_edit_take_points_in_every_form_a_move_does() {
     let mut s = Session::default();

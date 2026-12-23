@@ -386,9 +386,13 @@ fn build(s: &mut Session, cmd: &str, spec: &Spec) -> Result<Value> {
     }))
 }
 
-/// Delete the route's sub-assembly and build `spec` in its place.
-fn rebuild(s: &mut Session, cmd: &str, comp: u64, spec: &Spec) -> Result<Value> {
+/// Delete the route's sub-assembly and build `spec` in its place. A valve's STEP path `kept` from
+/// the design is the design's word, not the user's: it is judged as such before anything reads it.
+fn rebuild(s: &mut Session, cmd: &str, comp: u64, kept: &Spec, spec: &Spec) -> Result<Value> {
     rp::plan(spec).map_err(|e| bad(cmd, e))?;
+    for valve in spec.valves.values().filter(|v| kept.valves.values().any(|k| k.step == v.step)) {
+        solidcraft_io::vfs::check_design_path(&valve.step, s.path.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
     nested(s, "component.delete", json!({"component": comp}))?;
     build(s, cmd, spec)
 }
@@ -434,7 +438,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = p.get("frame").filter(|v| !v.is_null()) {
         next = next.transformed(&frame(cmd, f)?);
     }
-    rebuild(s, cmd, comp, &next)
+    rebuild(s, cmd, comp, &spec, &next)
 }
 
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -455,7 +459,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => bool_(p, "carry").ok_or_else(|| bad(cmd, "`carry` must be true or false"))?,
     };
     let (next, moved) = rp::move_point(&spec, at, delta, carry).map_err(|e| bad(cmd, e))?;
-    let mut out = rebuild(s, cmd, comp, &next)?;
+    let mut out = rebuild(s, cmd, comp, &spec, &next)?;
     if let Some(o) = out.as_object_mut() {
         o.insert("moved_points".into(), json!(moved));
     }
