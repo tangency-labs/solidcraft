@@ -10,15 +10,14 @@
 //! `ViewportCommand::StartDrag` (`solidcraft_ui_egui::titlebar::drag_area`), tabs and buttons
 //! keep their drags.
 //!
-//! Adding a method to another crate's Objective-C class has no safe API, and neither has reading a
-//! view's superview, hence the `unsafe_code`
+//! Adding a method to another crate's Objective-C class has no safe API, hence the `unsafe_code`
 //! allowance on this module (see `open_documents.rs`).
 #![allow(unsafe_code)]
 
 use objc2::ffi::class_replaceMethod;
 use objc2::runtime::{AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::{NSApplication, NSView, NSWindowButton, NSWindowStyleMask};
+use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
 use objc2_foundation::NSPoint;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -60,8 +59,6 @@ pub fn center_traffic_lights(zoom: f32) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let bar = solidcraft_ui_egui::app_bar::HEIGHT;
     let height = f64::from(bar * zoom);
-    // SAFETY: on the main thread, and the caller retains the view while its superview is read.
-    let parent = |view: &NSView| unsafe { view.superview() };
     for window in NSApplication::sharedApplication(mtm).windows().iter() {
         let style = window.styleMask();
         // In full screen the buttons live in a window of their own.
@@ -76,9 +73,11 @@ pub fn center_traffic_lights(zoom: f32) {
         else {
             continue;
         };
-        let Some(title_bar) = parent(&close) else { continue };
-        let Some(strip) = parent(&title_bar) else { continue };
-        let Some(frame) = parent(&strip) else { continue };
+        // The buttons share the title bar's view. That one sits in a strip, and the strip next to the
+        // content view in the window's frame view.
+        let Some(title_bar) = close.ancestorSharedWithView(&minimize) else { continue };
+        let Some(frame) = window.contentView().and_then(|content| title_bar.ancestorSharedWithView(&content)) else { continue };
+        let Some(strip) = frame.subviews().iter().find(|view| title_bar.isDescendantOf(view)) else { continue };
 
         // AppKit's title bar, as tall as the application bar: a button outside it gets no clicks.
         let mut place = strip.frame();
