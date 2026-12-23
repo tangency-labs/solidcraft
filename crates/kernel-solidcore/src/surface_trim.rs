@@ -3786,17 +3786,22 @@ mod tests {
         100.0 * (g(0.1) + g(0.05))
     }
 
+    /// [`corner_line_within`] what a sheet carries where it is swept from a B-spline: 2e-5, twice
+    /// the kernel's working tolerance of 1e-5.
+    fn corner_line(ta: &Body, tb: &Body) -> [Vec3; 2] {
+        corner_line_within(ta, tb, 2e-5)
+    }
+
     /// The one edge `ta` and `tb` share once sewn, by its two ends, the lower first. It is one
     /// edge, not split into slivers; it lies on both sheets all along, to a millionth; and no
-    /// tolerance was opened for it. A sheet carries 2e-5 from the start where it is swept from a
-    /// B-spline, twice the kernel's working tolerance of 1e-5: the trim leaves the two at no more,
-    /// and the sewing leaves the edge and the body at no more than theirs. So a later trim or
-    /// extension has a clean edge to go to.
-    fn corner_line(ta: &Body, tb: &Body) -> [Vec3; 2] {
+    /// tolerance was opened for it: the trim leaves the two at no more than the sheets `carried`
+    /// from the start, and the sewing leaves the edge and the body at no more than theirs. So a
+    /// later trim or extension has a clean edge to go to.
+    fn corner_line_within(ta: &Body, tb: &Body, carried: f64) -> [Vec3; 2] {
         let sewn = stitch(&[ta, tb], 0.0).unwrap();
         assert_eq!(sewn.face_count(), ta.face_count() + tb.face_count());
         let theirs = ta.tolerance().max(tb.tolerance());
-        assert!(theirs <= 2e-5, "the trim opened {theirs}");
+        assert!(theirs <= carried, "the trim opened {carried} to {theirs}");
         assert!(sewn.tolerance() <= theirs, "{} over {theirs}", sewn.tolerance());
         let record = sewn.record();
         let seams = crate::sewn_seams(&sewn).unwrap();
@@ -4234,7 +4239,8 @@ mod tests {
     /// each other, the flat one z = 0 over x −100…0 a B-spline surface too. They meet along the
     /// straight line x = e − 1; a longer one runs round the circle of radius 2 about x = e − 6, in the
     /// flat sheet (e = 2) or its extension (e = 12), which lost 4π there. It keeps
-    /// 10 (100 + e − 1), in either order, and nothing is told as left free.
+    /// 10 (100 + e − 1), in either order, and nothing is told as left free. A sheet made from its
+    /// net carries a millionth of its size, 1e-6 √(100² + 10²) for the flat one, and no more after.
     #[test]
     fn a_sheet_that_comes_back_through_the_other_leaves_no_hole_in_it() {
         let a = bilinear([[-100.0, -5.0, 0.0], [0.0, -5.0, 0.0], [-100.0, 5.0, 0.0], [0.0, 5.0, 0.0]]);
@@ -4250,7 +4256,7 @@ mod tests {
             for (ta, tb) in [(ta, tb), (ua, ub)] {
                 assert!(rel(area(&ta), 10.0 * (99.0 + e)) < 1e-6, "e = {e}: {}", area(&ta));
                 assert_eq!((ta.edge_count(), tb.edge_count()), (4, 4), "e = {e}");
-                let line = corner_line(&ta, &tb);
+                let line = corner_line_within(&ta, &tb, a.tolerance().max(b.tolerance()));
                 assert!(line.iter().all(|p| (p.x - (e - 1.0)).abs() < 1e-6 && p.z.abs() < 1e-6 && (p.y.abs() - 5.0).abs() < 1e-6), "{line:?}");
             }
         }
@@ -4272,7 +4278,7 @@ mod tests {
             assert!(free.is_empty(), "e = {e}: {free:?}");
             assert!(rel(area(&ta), 10.0 * (99.0 + e)) < 1e-6, "e = {e}: {}", area(&ta));
             assert_eq!((ta.edge_count(), tb.edge_count()), (4, 4), "e = {e}");
-            let line = corner_line(&ta, &tb);
+            let line = corner_line_within(&ta, &tb, a.tolerance().max(b.tolerance()));
             assert!(line.iter().all(|p| (p.x - (e - 1.0)).abs() < 1e-6 && p.z.abs() < 1e-6 && (p.y.abs() - 5.0).abs() < 1e-6), "{line:?}");
         }
     }
