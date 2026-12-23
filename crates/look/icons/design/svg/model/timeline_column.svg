@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Timeline Column</title>
+  <path d="M26.5 4L37.5 4L37.5 15L26.5 15ZM26.5 19L37.5 19L37.5 30L26.5 30ZM26.5 49L37.5 49L37.5 60L26.5 60Z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M26.5 34L37.5 34L37.5 45L26.5 45Z" fill="#328bd3" stroke="#328bd3" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

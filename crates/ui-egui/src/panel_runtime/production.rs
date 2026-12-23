@@ -114,7 +114,7 @@ impl Product {
         }
     }
 
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::Browser => "browser",
             Self::History => "history",
@@ -1404,7 +1404,7 @@ pub(crate) fn tall_min_height() -> f32 {
 }
 
 /// The height the 2D icon raises the bottom History to.
-fn tall_standard_height() -> f32 {
+pub(super) fn tall_standard_height() -> f32 {
     crate::timeline_2d::canvas::DOCK_TOTAL_HEIGHT + chrome_2d()
 }
 
@@ -1996,6 +1996,8 @@ pub(crate) fn register_content_focus(ctx: &egui::Context, response: &egui::Respo
 
 pub(crate) struct ProductionFrame<'a> {
     pub app: &'a mut crate::SolveApp,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) history_window: Option<&'a mut history_window::HistoryWindow>,
     pub(super) state: ProductionState,
 }
 
@@ -2013,6 +2015,13 @@ impl ProductionFrame<'_> {
 }
 
 impl FramePanelContent for ProductionFrame<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_header_end(&mut self, ui: &mut egui::Ui, outer: Size, min: Size) {
+        if let Some(window) = &mut self.history_window {
+            window.header(ui, outer, min);
+        }
+    }
+
     fn header_action_context_menu(&mut self, instance: &InstanceId, at: egui::Pos2) {
         if instance.0 == Product::History.id() {
             crate::context_menu::open_for(self.app, at, crate::context_menu::Target::HistoryControls);

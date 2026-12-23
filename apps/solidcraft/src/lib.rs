@@ -535,7 +535,8 @@ impl eframe::App for App {
             self.setup.ui(ui);
             return;
         }
-        if let Some(window) = frame.winit_window() {
+        // Our runner keeps the main window on the app and passes an empty eframe frame.
+        if let Some(window) = self.native_window.as_ref().or_else(|| frame.winit_window()) {
             let monitors = || {
                 let primary = window.primary_monitor();
                 window

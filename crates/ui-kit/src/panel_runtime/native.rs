@@ -32,12 +32,14 @@ struct Registration {
     ready: bool,
 }
 
-struct Placement {
+#[derive(Clone)]
+pub struct Placement {
     size: egui::Vec2,
     decoration: egui::Vec2,
     monitor: Option<MonitorPlacement>,
 }
 
+#[derive(Clone)]
 struct MonitorPlacement {
     name: Option<String>,
     origin: egui::Pos2,
@@ -139,40 +141,35 @@ impl DesktopNativeAdapter {
         }
         let saved = state.placement.get(instance);
         let size = saved.map_or_else(|| egui::vec2(preferred.width, preferred.height), |saved| saved.size).clamp(min, max);
-        let remembered = saved.and_then(|saved| saved.monitor.as_ref());
-        let monitor = remembered.and_then(|saved| {
-            state
-                .monitors
-                .iter()
-                .filter(|m| match &saved.name {
-                    Some(name) => m.name.as_ref() == Some(name),
-                    None => m.bounds.min == saved.origin,
-                })
-                .min_by(|a, b| a.bounds.min.distance_sq(saved.origin).total_cmp(&b.bounds.min.distance_sq(saved.origin)))
-        });
-        let offset = monitor.and(remembered).map(|saved| saved.offset);
-        let parent = (remembered.is_none())
-            .then(|| {
-                ctx.input(|input| {
-                    let viewport = input.viewport();
-                    viewport.outer_rect.zip(viewport.native_pixels_per_point)
-                })
-            })
-            .flatten();
-        let monitor = monitor
-            .or_else(|| {
-                let (parent, scale) = parent?;
-                let center = (parent.center().to_vec2() * (ctx.zoom_factor() * scale)).to_pos2();
-                state.monitors.iter().find(|m| m.bounds.contains(center))
-            })
-            .or_else(|| state.monitors.iter().find(|m| m.primary))
-            .or_else(|| state.monitors.first());
-        let decoration = state.decoration(instance);
-        let Some((size, position)) = monitor.and_then(|monitor| fit(monitor, ctx.zoom_factor() * monitor.scale, size, min, decoration, offset))
-        else {
-            return Some(builder.with_inner_size(size));
-        };
-        Some(builder.with_inner_size(size).with_position(position))
+        let (size, position) = state.fit_window(ctx, instance, saved, size, min);
+        let builder = builder.with_inner_size(size);
+        Some(if let Some(position) = position { builder.with_position(position) } else { builder })
+    }
+
+    /// Keep a normal placement for a different view of the same panel.
+    pub fn placement(&self, instance: &InstanceId) -> Option<Placement> {
+        self.0.borrow().placement.get(instance).cloned()
+    }
+
+    /// Restore a view with the same monitor and bounds checks as a newly opened window.
+    pub fn resize(&self, ctx: &egui::Context, instance: &InstanceId, saved: Option<&Placement>, default: egui::Vec2, bounds: (Size, Size)) {
+        if !default.is_finite() || bounds.0.validate().is_err() || bounds.1.validate().is_err() || !bounds.0.within(bounds.0, bounds.1) {
+            return;
+        }
+        let min = egui::vec2(bounds.0.width, bounds.0.height);
+        let max = egui::vec2(bounds.1.width, bounds.1.height);
+        let size = saved.map_or(default, |p| p.size).clamp(min, max);
+        let (size, position) = self.0.borrow().fit_window(ctx, instance, saved, size, min);
+        if ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if ctx.input(|i| i.viewport().maximized == Some(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        if let Some(position) = position {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
     }
 
     /// Ask the integration to create the OS window first. Immediate viewports
@@ -337,6 +334,47 @@ impl DesktopNativeAdapter {
 }
 
 impl DesktopState {
+    fn fit_window(
+        &self,
+        ctx: &egui::Context,
+        instance: &InstanceId,
+        saved: Option<&Placement>,
+        size: egui::Vec2,
+        min: egui::Vec2,
+    ) -> (egui::Vec2, Option<egui::Pos2>) {
+        let remembered = saved.and_then(|saved| saved.monitor.as_ref());
+        let monitor = remembered.and_then(|saved| {
+            self.monitors
+                .iter()
+                .filter(|m| match &saved.name {
+                    Some(name) => m.name.as_ref() == Some(name),
+                    None => m.bounds.min == saved.origin,
+                })
+                .min_by(|a, b| a.bounds.min.distance_sq(saved.origin).total_cmp(&b.bounds.min.distance_sq(saved.origin)))
+        });
+        let offset = monitor.and(remembered).map(|saved| saved.offset);
+        let parent = (remembered.is_none())
+            .then(|| {
+                ctx.input(|input| {
+                    let viewport = input.viewport();
+                    viewport.outer_rect.zip(viewport.native_pixels_per_point)
+                })
+            })
+            .flatten();
+        let monitor = monitor
+            .or_else(|| {
+                let (parent, scale) = parent?;
+                let center = (parent.center().to_vec2() * (ctx.zoom_factor() * scale)).to_pos2();
+                self.monitors.iter().find(|m| m.bounds.contains(center))
+            })
+            .or_else(|| self.monitors.iter().find(|m| m.primary))
+            .or_else(|| self.monitors.first());
+        let decoration = self.decoration(instance);
+        monitor
+            .and_then(|monitor| fit(monitor, ctx.zoom_factor() * monitor.scale, size, min, decoration, offset))
+            .map_or((size, None), |(size, position)| (size, Some(position)))
+    }
+
     /// The OS frame around a panel's content: as last seen for it, else a typical one.
     fn decoration(&self, instance: &InstanceId) -> egui::Vec2 {
         self.placement.get(instance).map_or(DEFAULT_DECORATION, |saved| saved.decoration)

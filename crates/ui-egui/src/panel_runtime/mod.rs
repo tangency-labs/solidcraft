@@ -2,6 +2,8 @@
 //! Model/commands, controller state, presentation and layout have separate owners.
 mod app;
 mod fixtures;
+#[cfg(not(target_arch = "wasm32"))]
+mod history_window;
 mod plugin;
 mod preferences;
 mod production;
