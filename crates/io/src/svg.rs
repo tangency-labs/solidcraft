@@ -711,6 +711,37 @@ fn own_visibility(a: &[(String, String)]) -> Option<bool> {
     }
 }
 
+/// The font size of a drawing that gives none, in user units: `medium` in the browsers.
+const DEFAULT_FONT_SIZE: f64 = 16.0;
+
+/// An element's font size in user units (SVG 1.1, 10.10), `parent` being the size it inherits: a
+/// `font-size` declaration in `style` wins over the attribute, as for [`own_visibility`]. A
+/// percentage and an `em` are of the parent's size. One that can't be read leaves the parent's.
+fn font_size(a: &[(String, String)], px_mm: f64, parent: f64) -> f64 {
+    let read = |v: &str| {
+        let v = v.trim();
+        let share = v.strip_suffix('%').map(|n| (n, 0.01)).or_else(|| v.strip_suffix("em").filter(|n| !n.ends_with('r')).map(|n| (n, 1.0)));
+        let size = match share {
+            Some((n, of)) => n.trim().parse::<f64>().ok().map(|n| n * of * parent),
+            None => user_units(v, px_mm),
+        };
+        size.filter(|s| s.is_finite() && *s >= 0.0)
+    };
+    let styled = attr(a, "style").and_then(|s| {
+        let mut winner: Option<(bool, f64)> = None;
+        for (_, v) in s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("font-size")) {
+            let (value, important) = v.trim().strip_suffix("!important").map_or((v, false), |v| (v, true));
+            if let Some(size) = read(value)
+                && winner.is_none_or(|(held, _)| important || !held)
+            {
+                winner = Some((important, size));
+            }
+        }
+        winner.map(|(_, size)| size)
+    });
+    styled.or_else(|| attr(a, "font-size").and_then(read)).unwrap_or(parent)
+}
+
 /// Whether an element's contents are only drawn through a reference (#11039): the contents of
 /// `defs`, `clipPath`, `mask`, `symbol`, `marker` and `pattern` are not drawn where they stand.
 fn defined_only(name: &str) -> bool {
@@ -984,6 +1015,8 @@ impl SvgReader<'_> {
         let mut stack: Vec<Tf> = Vec::new();
         // The `visibility` in force inside each open element, in step with `stack`.
         let mut shown: Vec<bool> = Vec::new();
+        // The font size of each open element, for what it holds.
+        let mut sizes: Vec<f64> = Vec::new();
         let mut root: Option<Tf> = None;
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
@@ -1011,6 +1044,7 @@ impl SvgReader<'_> {
                 Event::End(_) => {
                     stack.pop();
                     shown.pop();
+                    sizes.pop();
                     if after_text.is_some_and(|d| stack.len() <= d) {
                         after_text = None;
                     }
@@ -1091,6 +1125,7 @@ impl SvgReader<'_> {
             // `visibility` is inherited, and a descendant may show again what its parent hides
             // (SVG 1.1, 11.5): a hidden element draws nothing itself but its contents are read.
             let visible = own_visibility(&a).unwrap_or_else(|| shown.last().copied().unwrap_or(!target.is_some_and(|r| r.hidden)));
+            let size = font_size(&a, self.px_mm, sizes.last().copied().unwrap_or(DEFAULT_FONT_SIZE));
             first = false;
             if depth > 0 {
                 // A reference multiplies the work: the same element can be drawn many times over.
@@ -1126,6 +1161,7 @@ impl SvgReader<'_> {
                     skip_from = skip_from.or(Some(stack.len()));
                     stack.push(parent);
                     shown.push(visible);
+                    sizes.push(size);
                     if stack.len() > MAX_DEPTH {
                         return Err(IoError::Invalid("SVG nested too deeply".into()));
                     }
@@ -1209,7 +1245,6 @@ impl SvgReader<'_> {
                     }
                 }
                 "text" => {
-                    let size = attr(&a, "font-size").and_then(|v| user_units(v, self.px_mm)).unwrap_or(16.0);
                     // The first of these names that is not blank.
                     let field = ["data-field", "editable", "EditableText"]
                         .iter()
@@ -1267,6 +1302,7 @@ impl SvgReader<'_> {
                 }
                 stack.push(tf);
                 shown.push(visible);
+                sizes.push(size);
                 if stack.len() > MAX_DEPTH {
                     return Err(IoError::Invalid("SVG nested too deeply".into()));
                 }
@@ -2215,6 +2251,28 @@ mod tests {
                 other => panic!("{transform}: expected one text, got {other:?}"),
             };
             assert!((height - 0.7).abs() < 1e-9, "{transform}: {height}");
+        }
+    }
+
+    /// SVG 1.1, 10.10: a text's size comes from its own `style` (as Inkscape writes it), else its
+    /// `font-size` attribute, else the element it is in. A user unit is a millimetre here, and a
+    /// letter is 0.7 of the font size high.
+    #[test]
+    fn a_text_takes_its_font_size_from_its_style_or_the_element_it_is_in() {
+        for (body, size) in [
+            (r#"<text x="1" y="5" style="font-size:3.175px;line-height:1.25">A</text>"#, 3.175),
+            (r#"<text x="1" y="5" font-size="9" style="fill:#000; Font-Size : 2 ">A</text>"#, 2.0),
+            (r#"<text x="1" y="5" style="font-size:2;font-size:3;font-size:nonsense">A</text>"#, 3.0),
+            (r#"<text x="1" y="5" style="font-size:2 !important;font-size:3">A</text>"#, 2.0),
+            (r#"<g font-size="4"><g><text x="1" y="5">A</text></g></g>"#, 4.0),
+            (r#"<g style="font-size:4px"><text x="1" y="5" font-size="150%">A</text></g>"#, 6.0),
+            (r#"<g font-size="4"><text x="1" y="5" style="font-size:0.5em">A</text></g>"#, 2.0),
+            (r#"<g font-size="4"><text x="1" y="5" font-size="5">A</text></g>"#, 5.0),
+            (r#"<g font-size="4"><line x1="0" y1="0" x2="0" y2="0"/></g><text x="1" y="5">A</text>"#, 16.0),
+        ] {
+            let g = read_svg(&format!(r#"<svg width="100mm" height="100mm" viewBox="0 0 100 100">{body}</svg>"#)).unwrap();
+            let heights: Vec<f64> = g.iter().filter_map(|g| if let Geom2::Text { height, .. } = g { Some(*height) } else { None }).collect();
+            assert!(matches!(heights[..], [h] if (h - 0.7 * size).abs() < 1e-9), "{body}: {heights:?}");
         }
     }
 
