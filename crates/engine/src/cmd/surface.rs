@@ -522,7 +522,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let symmetric = bool_(p, "symmetric").unwrap_or(false) || str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let symmetric = super::features::revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,

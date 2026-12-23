@@ -710,6 +710,7 @@ fn clear_conversation(
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.reset_scroll();
     chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;

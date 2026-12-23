@@ -1287,26 +1287,86 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
-    let moves = moves.checked().map_err(refused)?;
+    let rigid = moves.rigid().map_err(refused)?;
     let (record, _) = body.to_record()?;
     if let Some((centre, radius)) = ball_of(&record) {
-        let tolerance = kernel::moves::tolerance(&moves, centre, radius);
-        let (path, _error) = kernel::moves::path(&moves, centre, tolerance).map_err(refused)?;
+        let tolerance = kernel::moves::tolerance(&rigid, centre, radius);
+        let (path, _error) =
+            kernel::moves::path(rigid.moves(), centre, tolerance).map_err(refused)?;
         return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
     }
+    // a prism moved in the plane of its section: that section's swept region, extruded
+    swept_prism(body, &record, &rigid, unsupported_moved)
+}
+
+/// The swept volume of `body` carried rigidly by a frame along the plane curve `path` from its
+/// start to its end: the frame's origin on the curve, its x axis the curve's tangent, its z axis
+/// `up` (square to the curve's plane), its y axis `up × x`, and `body` drawn where the frame
+/// starts. So the body turns about `up` as the curve turns, as a key or cutter is carried along
+/// a spline (brep-bench's tools carried along a spline).
+///
+/// A prism whose ends are square to `up` (two parallel flat ends, flat sides along their
+/// normal) sweeps its section's region, extruded between its ends, as under
+/// [`swept_volume_moved`]: the region's loops built from its corners' paths and its edges'
+/// envelopes, fitted to a ten-millionth of the motion's size. A very thin, shallow slit in that
+/// region may be closed up without a refusal or any other sign, as there.
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
+///   such a prism, a curve that is not
+///   a line or NURBS, does not lie in a plane square to `up` or whose tangent vanishes, loops
+///   that do not close;
+/// - those of [`Body::to_record`] and [`crate::prism::extrude_planar_regions`].
+pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Body> {
+    let (degree, knots, points) = match path {
+        crate::sweep::Curve::Line { start, end } => (
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                [start[0], start[1], start[2], 1.0],
+                [end[0], end[1], end[2], 1.0],
+            ],
+        ),
+        crate::sweep::Curve::Nurbs {
+            degree,
+            points,
+            knots,
+        } => (*degree, knots.clone(), points.clone()),
+        crate::sweep::Curve::Arc { .. } => return Err(unsupported_framed()),
+    };
+    let framed = kernel::moves::Framed::new(degree, &knots, &points, up).map_err(refused)?;
+    let (record, _) = body.to_record()?;
+    swept_prism(body, &record, &framed, unsupported_framed)
+}
+
+fn unsupported_framed() -> Error {
+    Error::Unsupported(
+        "swept volume carried along a curve: only a prism whose ends are square to the frame's z axis, carried along a line or NURBS in a plane square to it, is swept yet",
+    )
+}
+
+/// The swept volume of the prism `body`, its record `record`, moved in the plane of its section by `moves`: the
+/// section's swept region, its loops the kernel's ([`kernel::planar::region_loops_of`]),
+/// extruded between the prism's ends. `unsupported` for a solid that is no such prism; a body that
+/// is not one closed solid is refused as that.
+fn swept_prism(
+    body: &Body,
+    record: &Record,
+    moves: &dyn kernel::moves::Rigid,
+    unsupported: fn() -> Error,
+) -> Result<Body> {
     // the prism is read from its planes and one end's corners: with a wall missing they are the
     // same, and it would be swept as if it were filled
-    if !(one_material(&record) && body.is_manifold_solid()?) {
+    if !(one_material(record) && body.is_manifold_solid()?) {
         return Err(Error::Unsupported(NOT_ONE_SOLID));
     }
-    // a prism moved in the plane of its section: that section's swept region, extruded
     let mut faces = Vec::with_capacity(record.faces.len());
     for face in &record.faces {
         let Some(Loop::Edges { edges }) = face.loops.first() else {
-            return Err(unsupported_moved());
+            return Err(unsupported());
         };
         if face.loops.len() != 1 {
-            return Err(unsupported_moved());
+            return Err(unsupported());
         }
         let mut corners = Vec::with_capacity(edges.len());
         for oe in edges {
@@ -1323,8 +1383,8 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         }
         faces.push((surface_of(&face.surface)?, corners));
     }
-    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, &moves) else {
-        return Err(unsupported_moved());
+    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, moves) else {
+        return Err(unsupported());
     };
     // measured at the section's corners, not the plane's origin (the face's surface origin,
     // which may lie far from the body and loosen it); the corner that reaches or moves furthest,
@@ -1332,11 +1392,11 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     let tolerance = polygon
         .iter()
         .map(|&c| {
-            kernel::moves::tolerance(&moves, plane.lift(c), kernel::planar::reach(&polygon, c))
+            kernel::moves::tolerance(moves, plane.lift(c), kernel::planar::reach(&polygon, c))
         })
         .fold(0.0, f64::max);
     let (loops, _error) =
-        kernel::planar::region_loops_until(&moves, plane, &polygon, tolerance, &|| {
+        kernel::planar::region_loops_of(moves, plane, &polygon, tolerance, &|| {
             crate::cancel::is_cancelled()
         })
         .map_err(refused)?;
