@@ -1,0 +1,1 @@
+blend: a face that crosses a spline wall at two breaks almost on top of each other meets it in a curve that turns one corner there, instead of being refused (#37162)
