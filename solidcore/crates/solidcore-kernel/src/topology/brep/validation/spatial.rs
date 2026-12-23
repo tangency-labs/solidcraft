@@ -153,9 +153,9 @@ impl SpatialIndex {
                 half += (hi - lo) * 0.5 * n.abs();
                 size = size.max(lo.abs()).max(hi.abs()).max(o.abs());
             }
-            // (NaN, of a difference that overflows, keeps the box)
+            // (a difference that overflows, to infinity or NaN, keeps the box)
             let off = centre.abs() - half;
-            off.is_nan() || off <= tol + 1e-12 * size
+            !off.is_finite() || off <= tol + 1e-12 * size
         })
     }
     pub(crate) fn near_point(&self, p: Point3, tol: f64) -> Vec<usize> {
@@ -252,6 +252,11 @@ mod numeric_tests {
             index.near_plane(Point3::ZERO, Point3::X, f64::NAN).len(),
             400
         );
+        // The distance of this box from the plane overflows to infinity.
+        let far = Extent3d::from_point(Point3::new(f64::MAX, 0.0, 0.0));
+        let index = SpatialIndex::new([Some(far)]);
+        let origin = Point3::new(-f64::MAX, 0.0, 0.0);
+        assert_eq!(index.near_plane(origin, Point3::X, 0.0), [0]);
     }
     #[test]
     fn spatial_pruning_never_removes_a_native_closer_than_match() {
