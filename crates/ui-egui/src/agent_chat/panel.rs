@@ -2915,7 +2915,7 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 for picture in pictures {
                     // Still being decoded: a spinner now, a taller thumbnail once it is in.
                     let texture = picture.decode.texture.get()?;
-                    texture.as_ref().map(egui::TextureHandle::size).hash(&mut h);
+                    texture.as_ref().map(egui::TextureHandle::resolution).hash(&mut h);
                 }
                 context.groups.len().hash(&mut h);
                 context.items.len().hash(&mut h);
