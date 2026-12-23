@@ -25197,10 +25197,9 @@ fn plane_square_to_helix(plane: &Plane, curves: &[PathCurve], start: Vec3, path:
     if cad_geom::helix::along_axis(arr(drawn), arr(tangent), 1e-12) || plane.height(at).abs() > 1e-6 {
         return Ok(*plane);
     }
-    let local = plane.to_local(at);
-    let turned = cad_geom::helix::turned_with_tangent([arr(plane.x), arr(plane.y)], arr(drawn), arr(tangent), arr(axis))
-        .map(|[x, y]| (vec(x), vec(y)))
-        .and_then(|(x, y)| Plane::new(at - x * local.x - y * local.y, x, y));
+    let square = [arr(plane.origin), arr(plane.x), arr(plane.y)];
+    let turned = cad_geom::helix::turned_with_tangent(square, arr(at), arr(drawn), arr(tangent), arr(axis))
+        .and_then(|[origin, x, y]| Plane::new(vec(origin), vec(x), vec(y)));
     Ok(turned.unwrap_or(*plane))
 }
 

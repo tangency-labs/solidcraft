@@ -1013,7 +1013,7 @@ fn a_sweep_along_a_helix_keeping_its_turn_to_the_axis_is_the_screw_sweep() {
 #[test]
 fn a_profile_on_a_plane_square_to_an_equation_curve_is_swept_square_to_its_helix() {
     let rise = 8.0 / (2.0 * PI);
-    let slant = 30f64.hypot(rise);
+    let slant = 30f64.det_hypot(rise);
     let want = PI * 4.0 * 1.5 * 2.0 * PI * slant;
     let square =
         json!({"origin": [30, 0, 0], "normal": [0, -30.0 / slant, -rise / slant], "x_dir": [1, 0, 0], "y_dir": [0, -rise / slant, 30.0 / slant]});
