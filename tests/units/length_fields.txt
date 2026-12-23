@@ -1392,6 +1392,7 @@ solid.hole .far.cs_diameter LengthExpr
 solid.hole .head_clearance LengthExpr
 solid.hole .head_gap LengthExpr
 solid.hole .position<HolePosition>[] LengthExpr
+solid.hole .thread_clearance LengthExpr
 solid.hole .thread_depth LengthExpr
 solid.hole .to Point3
 solid.hole .to.plane<Plane>.origin PointExpr3

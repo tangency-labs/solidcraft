@@ -172,6 +172,11 @@ pub struct HoleParams {
     /// square.
     #[serde(default)]
     pub ease_out: Option<ThreadRunoutParam>,
+    /// Needs `modeled`: the thread's whole profile moves this far into the material, radially, and
+    /// the hole is drilled that much wider, so a printed bolt fits (`clearance` is a bolt size
+    /// here). Less than the thread's depth; not on a taper pipe thread. Default 0.
+    #[serde(default)]
+    pub thread_clearance: Option<LengthExpr>,
     /// The bodies to drill, as `participants` (which wins when both are given); `["*"]` every
     /// body. Default: for holes at the points of a sketch on a body's face, that body; else the
     /// bodies at `position` (the shown ones while some are hidden).
