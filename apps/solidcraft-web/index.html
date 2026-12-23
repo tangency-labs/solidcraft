@@ -45,16 +45,18 @@
     // A script of this page that doesn't arrive (a dropped connection, or an old copy of the
     // page just after an update) gives no error that `fail` below sees, and the loading screen would
     // stand still. Reload once in this tab, which also asks for a newer page; then say so.
+    // Only for the app's own script, which is written into the page and so has no `src`: another
+    // one, such as a browser extension's, says nothing about the app.
     (() => {
       const key = "solidcraft.reloaded-for-files";
       let reloading = false;
       addEventListener("error", (e) => {
-        if (reloading || window.wasmBindings || !(e.target instanceof HTMLScriptElement)) return;
+        if (reloading || window.wasmBindings || !(e.target instanceof HTMLScriptElement) || e.target.src) return;
         try {
           if (!sessionStorage.getItem(key)) {
             sessionStorage.setItem(key, "1");
             reloading = true;
-            setTimeout(() => location.reload(), 1000);
+            setTimeout(() => { if (!window.wasmBindings) location.reload(); }, 1000);
             return;
           }
         } catch {}
