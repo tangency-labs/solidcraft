@@ -931,6 +931,95 @@ fn an_edit_made_before_the_rebuild_ends_stays_in_the_model_and_the_file() {
     crate::wait_for_kept_designs();
 }
 
+/// The Remove step an open added for a Combine's tool, while the Combine did not build (here:
+/// suppressed), has nothing to do once the Combine builds again and uses the tool up: no error,
+/// also in the design saved and opened again (#38071). With another body in its list that is
+/// there, it takes that one away. The same step made by the user is an error, and so is the
+/// open's own once the user changed its bodies. A is a 10 mm cube, and the tool B covers its half
+/// from x = 5: 1000 mm3 before the cut and 500 after it.
+#[test]
+fn a_remove_the_open_added_does_nothing_once_its_body_is_used_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let cube = |s: &mut Session, name: &str, x: f64| {
+        s.execute("solid.box", &json!({"body_name": name, "length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}))
+            .unwrap();
+    };
+    let only_a = |s: &Session, volume: f64| {
+        let now = volumes(s);
+        assert!(now.len() == 1 && now[0].0 == "A" && (now[0].1 - volume).abs() < 1e-6, "{now:?}");
+    };
+    for by_open in [true, false] {
+        let path = dir.path().join(format!("combine-{by_open}.sc"));
+        let mut s = Session::default();
+        cube(&mut s, "A", 0.0);
+        cube(&mut s, "B", 5.0);
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let combine = s.doc.features.last().unwrap().id;
+        s.doc_mut().feature_mut(combine).unwrap().suppressed = true;
+        let bodies = vec![solidcraft_doc::BodyName("B".into())];
+        let remove = if by_open {
+            s.doc_mut().add_remove_for_open(bodies, "Remove B").unwrap()
+        } else {
+            s.doc_mut().add_feature(solidcraft_doc::FeatureKind::Remove { bodies, body_features: Vec::new() }, Some("Remove B")).unwrap()
+        };
+        s.refresh();
+        assert!(s.model.result(remove).unwrap().error.is_none());
+        only_a(&s, 1000.0);
+
+        s.doc_mut().feature_mut(combine).unwrap().suppressed = false;
+        s.refresh();
+        only_a(&s, 500.0);
+        let error = s.model.result(remove).unwrap().error.clone();
+        assert_eq!(error.is_none(), by_open, "{error:?}");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": path})).unwrap();
+        only_a(&again, 500.0);
+        assert_eq!(again.model.result(remove).unwrap().error.is_none(), by_open);
+        if !by_open {
+            continue;
+        }
+
+        // D is there beside the used-up B: D goes.
+        s.doc_mut().marker = s.doc.feature_index(remove);
+        s.refresh();
+        cube(&mut s, "D", 80.0);
+        s.doc_mut().marker = None;
+        if let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
+            bodies.push(solidcraft_doc::BodyName("D".into()));
+        }
+        s.refresh();
+        assert!(s.model.result(remove).unwrap().error.is_none());
+        only_a(&s, 500.0);
+
+        // The user's own list from here on.
+        s.execute("timeline.edit", &json!({"feature": "Remove B", "set": {"bodies": ["D"]}})).unwrap();
+        assert!(!s.doc.feature(remove).unwrap().added_by_open);
+        only_a(&s, 500.0);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The Remove step the open adds for a rebuilt body carries the mark, and one that lists a piece
+/// this version does not split off still takes the rebuilt body away: only the saved one is shown.
+#[test]
+fn the_remove_of_a_kept_body_takes_what_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    assert!(s.doc.feature(remove).unwrap().added_by_open);
+    if let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
+        bodies.push(solidcraft_doc::BodyName("Body1 (2)".into()));
+    }
+    s.refresh();
+    assert!(s.model.result(remove).unwrap().error.is_none());
+    assert!(volumes(&s).len() == 1 && (volume(&s, "Body1") - 15087.726).abs() < 1e-2, "{:?}", volumes(&s));
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {

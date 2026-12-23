@@ -638,8 +638,9 @@ pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after:
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and
 /// fails in `doc` (evaluated as `model`) because bodies it takes away are no longer built before
-/// it: one whose bodies are all gone is deleted (named in `removed`), one with some left keeps
-/// only those. `added` is the Remove feature this removal put in, never folded. Whether anything
+/// it, or that opening the design added and that has lost some of those bodies without failing:
+/// one whose bodies are all gone is deleted (named in `removed`), one with some left keeps only
+/// those. `added` is the Remove feature this removal put in, never folded. Whether anything
 /// changed, so `doc` is evaluated again.
 fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Option<u64>, removed: &mut Vec<u64>) -> Result<bool> {
     let mut deleted = Vec::new();
@@ -647,7 +648,11 @@ fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Opti
     for (i, f) in doc.features.iter().enumerate() {
         let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
         let worked = s.model.result(f.id).is_some_and(|r| r.error.is_none());
-        let fails = model.result(f.id).is_some_and(|r| r.error.is_some());
+        let lost = || {
+            let (was, now) = (s.model.state_before(f.id), model.state_before(f.id));
+            bodies.iter().any(|b| was.body(&b.0).is_some() && now.body(&b.0).is_none())
+        };
+        let fails = model.result(f.id).is_some_and(|r| r.error.is_some()) || f.added_by_open && lost();
         if Some(f.id) == added || !worked || !fails {
             continue;
         }

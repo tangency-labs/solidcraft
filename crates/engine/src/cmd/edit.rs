@@ -2101,7 +2101,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
+const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "added_by_open"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -2645,6 +2645,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
+    // Its bodies are the user's choice from now on: one that is gone is an error. An edit can't
+    // give the mark to a step the user made.
+    nf.added_by_open = f.added_by_open && nf.kind == f.kind;
     keeps_source(&f.kind, &nf.kind, cmd)?;
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
@@ -6462,6 +6465,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        // Its bodies are the user's choice from now on: one that is gone is an error.
+        slot.added_by_open &= slot.kind == kind;
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {

@@ -1497,6 +1497,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_faces,
         link_threads,
         profile_frame,
+        added_by_open,
         kind,
     } = a;
     *id == b.id
@@ -1517,6 +1518,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order

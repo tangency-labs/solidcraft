@@ -7281,6 +7281,13 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
+    /// This Remove was added by opening the design, to take away what this version's rebuild left
+    /// beside a body kept as it was saved ([`Document::add_remove_for_open`]). A version that
+    /// builds the steps before it otherwise may not leave those bodies, so it takes away the ones
+    /// that are there and does nothing about the rest (#38071). `false` on a Remove the user made
+    /// or has edited since, and on those saved before this mark: a body missing there is an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_by_open: bool,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -10411,9 +10418,21 @@ impl Document {
             requested_kept_names: Vec::new(),
             split_names: Vec::new(),
             profile_frame: None,
+            added_by_open: false,
             kind,
         };
         self.place_feature(f);
+        Ok(id)
+    }
+
+    /// Add the Remove feature `name` for `bodies`, which opening the design adds and the user did
+    /// not ask for: a body of them that is gone when it builds is no error
+    /// ([`Feature::added_by_open`]).
+    pub fn add_remove_for_open(&mut self, bodies: Vec<BodyName>, name: &str) -> Result<u64> {
+        let id = self.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new() }, Some(name))?;
+        if let Some(f) = self.feature_mut(id) {
+            f.added_by_open = true;
+        }
         Ok(id)
     }
 

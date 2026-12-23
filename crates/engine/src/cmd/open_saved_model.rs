@@ -1046,7 +1046,7 @@ fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &
     let mut added = Vec::new();
     if !removed.is_empty() {
         let name = free(&next, format!("Remove {}", body.name));
-        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
+        added.push(next.add_remove_for_open(removed.to_vec(), &name)?);
     }
     let base_name = free(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(
