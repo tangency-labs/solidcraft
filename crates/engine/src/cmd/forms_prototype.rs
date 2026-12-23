@@ -6407,6 +6407,21 @@ mod tests {
     }
 
     #[test]
+    fn insert_point_on_a_symmetric_form_says_where_symmetry_is_turned_off() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let points = json!({"points":[{"edge":[0,1],"fraction":0.5},{"edge":[2,3],"fraction":0.5}]});
+        let refusal = s.execute("form.prototype.insert_points", &points).unwrap_err().to_string();
+        assert!(refusal.contains("Symmetry and pivot") && refusal.contains("axis null"), "{refusal}");
+        assert!(!refusal.contains("2..32"), "the number of points is fine: {refusal}");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        s.execute("form.prototype.insert_points", &points).unwrap();
+    }
+
+    #[test]
     fn hierarchical_loop_target_budget_and_insert_point_public_record_limit_are_atomic() {
         use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy};
         use solidcraft_kernel::api::Vec3;
@@ -6428,7 +6443,8 @@ mod tests {
         assert!(refusal.to_string().contains("256 unique"), "{refusal}");
         let too_many = vec![json!({"edge":[0,1],"fraction":0.5}); 33];
         let refusal = s.execute("form.prototype.insert_points", &json!({"points":too_many})).unwrap_err();
-        assert!(refusal.to_string().contains("2..32"), "{refusal}");
+        assert!(refusal.to_string().contains("2..32 edge positions, not 33"), "{refusal}");
+        assert!(!refusal.to_string().contains("symmetry"), "{refusal}");
         assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
         assert_eq!(crate::recovery::capture_bytes(&s).unwrap(), recovery);
     }
