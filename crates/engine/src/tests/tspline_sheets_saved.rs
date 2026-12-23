@@ -132,3 +132,33 @@ fn a_tspline_lid_0_69_0_and_0_70_0_sewed_over_a_small_gap_still_closes_the_solid
         assert_eq!((b["kernel"]["faces"].as_u64(), b["kernel"]["shells"].as_u64()), (Some(11), Some(1)), "{when}: {b}");
     });
 }
+
+/// `tspline-sheet-short-of-its-neighbour-<release>.sc`: two later steps that hold only while a
+/// sheet reaches a neighbour less than its old tolerance (5.8e-4) away.
+/// - `Skin`: 500 x 300, its middle control point pulled up 40, trimmed (`Trim1`) by the upright
+///   sheet `Knife`, 299.9999 long and so 0.00005 short of it at each end, then thickened by 3
+///   (`Thicken1`, body `Shell`).
+/// - `Pad`: 500 x 300, flat, 0.0001 above the 500 x 300 x 100 box `Block` and thickened by 5 onto it
+///   (`Join1`): one body, 500 x 300 x (100 + 5) by hand, with 15 mm3 more where the gap closes.
+#[test]
+fn later_steps_0_69_0_and_0_70_0_built_across_a_small_gap_beside_a_tspline_sheet_still_build() {
+    opens_saves_and_rebuilds("tspline-sheet-short-of-its-neighbour", 3, |s, when| {
+        let m = run(s, "inspect.measure", json!({}));
+        let body = |name: &str| {
+            let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}: no {name}: {m}"));
+            let count = |what: &str| b["kernel"][what].as_u64().unwrap();
+            (b["volume_mm3"].as_f64().unwrap_or(0.0), count("faces"), count("shells"))
+        };
+        let (volume, faces, shells) = body("Shell");
+        // As both releases saved it; its offset face may move by the sheet's tolerance.
+        assert!(
+            (volume - 316680.0316886676).abs() < 105535.87 * 2e-5 && (faces, shells) == (6, 1),
+            "{when}: {volume}, {faces} faces, {shells} shells"
+        );
+        let (volume, _, shells) = body("Block");
+        assert!(
+            (volume - 500.0 * 300.0 * 105.0).abs() < 16.0 && shells == 1,
+            "{when}: {volume}, {shells} shells: the pad is one body with the block"
+        );
+    });
+}
