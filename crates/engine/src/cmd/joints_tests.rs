@@ -5299,6 +5299,24 @@ fn a_joint_to_a_plane_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
     assert!(near(place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(25.0, 5.0, 20.32)), "{:?}", place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)));
 }
 
+/// In an inch design a joint's own offset written as `1 - w` (`w` at 0.2 in) reads the bare 1 in
+/// inches, as a feature's distance and a plane's offset do (#31221): the part sits 0.8 in
+/// (20.32 mm) off the plane, not at 1 mm less 5.08 mm.
+#[test]
+fn a_joint_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let part_a = occ(&s, "PartA");
+    let r = run(&mut s, "joint.create", json!({"type": "planar", "a": {"plane": "XY"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}, "offset": "1 - w"}));
+    assert_eq!(r["conflicts"], json!([]));
+    let at = place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0));
+    assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
+}
+
 #[test]
 fn joint_with_construction_plane_and_axis() {
     let mut s = Session::default();
