@@ -887,6 +887,12 @@ impl<'a> Panel<'a> {
         ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
     }
 
+    /// How far up from the bottom of a feature card's scrolling body its fade reaches while more
+    /// rows follow below (at most half the body). A row shown in full sits above it.
+    pub fn body_fade() -> f32 {
+        Tokens::get().space_24
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -1174,7 +1180,7 @@ impl<'a> Panel<'a> {
                     // field cut by the header or the footer reads as "scroll for more" rather than as a
                     // clipped dialog.
                     let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
-                    let band = t.space_24.min(view.height() / 2.0);
+                    let band = Self::body_fade().min(view.height() / 2.0);
                     let edges = [
                         (offset > 0.5 && !self.pinned_top, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
                         (

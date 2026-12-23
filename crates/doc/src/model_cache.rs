@@ -1165,10 +1165,12 @@ impl SavedModel {
     #[must_use]
     pub fn up_to_first_changed(&self, doc: &Document) -> Option<SavedModel> {
         let features = self.records.get("features")?.as_array()?;
+        // The values the features are read with, as [`Model::adopt`] reads them.
+        let (vals, _) = evaluation_values(doc);
         let first = features
             .iter()
             .enumerate()
-            .position(|(i, r)| saved_results(r, doc.features.get(i).and_then(|f| required_family(&f.kind))).is_none())
+            .position(|(i, r)| saved_results(r, doc.features.get(i).and_then(|f| required_family(&f.kind, &vals))).is_none())
             .unwrap_or(features.len());
         if first == 0 {
             return None;
@@ -2246,7 +2248,7 @@ impl Model {
             // A state saved before its feature's kind named its family (`required_family`) is not
             // known to be this build's result: never taken as this build's own. Another build's
             // model, taken only to show at once, keeps it.
-            if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind)) {
+            if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind, &vals)) {
                 return Err(bad("saved model: results saved before their family was numbered need reevaluation"));
             }
             let mut state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
@@ -2287,7 +2289,7 @@ impl Model {
                 skipped,
                 stale: false,
                 fingerprint: prev,
-                results: saved_results(r, required_family(&f.kind)),
+                results: saved_results(r, required_family(&f.kind, &vals)),
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
@@ -2623,7 +2625,10 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 /// so a sheet saved before is not made again. Every other kind that reached a solidcore operation
 /// outside [`kernel::which`] does so through a facade now (`kernel::unrouted`, the surface
 /// operations and sheets) and has its line above.
-pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versions::Family> {
+///
+/// `vals` are the parameter values the feature is evaluated with: a Frame Trim needs offset only
+/// when [`crate::frame::trim_offsets`] says it offsets, which reads its gap's value.
+pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>) -> Option<kernel::result_versions::Family> {
     use kernel::result_versions::Family;
     match kind {
         FeatureKind::Sketch { .. } => Some(Family::Sketch),
@@ -2662,6 +2667,17 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
+        // A Frame Trim that copes with a gap above 0 to a body or a face's surface moves it by
+        // the gap (`kernel::offset_surface`, marked only since #33587): a save from before names
+        // no offset, so it is made again once rather than keep a cope an offset change moved.
+        // Every other trim (no gap, a gap of 0, or only members, planes, points and lines to
+        // trim to) offsets nothing and needs no offset number: its saves stand. The same test
+        // decides whether the evaluation offsets (`eval_frame_trim::trim`), and the evaluation
+        // adds what this returns to the tag, so what this build saves is taken as it is. A gap
+        // that does not evaluate fails the trim, whose saved failure needs no family.
+        FeatureKind::FrameTrim { to, gap: Some(gap), .. } => {
+            val(vals, gap, Kind::Length).is_ok_and(|gap| crate::frame::trim_offsets(to, gap)).then_some(Family::Offset)
+        }
         // Meshes read and remade, and parts repaired: bodies built from records.
         FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,
@@ -2817,6 +2833,7 @@ mod tests {
             height: 8.0,
             angle: 0.0,
             font: None,
+            color: None,
             style: Default::default(),
             exprs: Default::default(),
         };

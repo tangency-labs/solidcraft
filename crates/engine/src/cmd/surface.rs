@@ -700,6 +700,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rail_fit,
         faced,
         rails_leaning: false,
+        measured_spacing: true,
         stays_surface,
         connectors,
         leave,
@@ -7686,6 +7687,39 @@ mod tests {
             assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
             assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
         }
+    }
+
+    /// #35351's script, the hook extended 10 mm in Tangent mode, saved by the 0.68.0 release CLI
+    /// (`solidcraft-cli run --save`). 0.68.0 had no self-crossing check, and its Tangent was
+    /// still the mirrored run-off (the flat one, #31971, came after it): it built the extension
+    /// curled back up the way the span came, over the hook's top (y = 7.68, at t = 0.8) and never
+    /// below its start (y = 0), with no warning. The offset family's result version went up since
+    /// (the flat run-off, then the check reading its crossing), so it opens shown as saved, then
+    /// rebuilds once beside the window, where the flat run-off, down to y = −4 through the face,
+    /// is refused with the reason. `H` without its
+    /// extension is not the body saved, so that body is kept as saved and said (a base feature
+    /// after it, as for any result another build made). Undo shows the rebuild: the extension
+    /// refused, `H` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_saved_by_0_68_0_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-tangent-10-0.68.0.sc");
+        let saved = bbox(&s, "H");
+        assert!(saved.min.y > -1e-6 && saved.max.y > 7.68 + 1.0, "shown as saved, curled up over the top: {saved:?}");
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.68.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("H came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("H Saved Model").is_some(), "{said}");
+        let kept = bbox(&s, "H");
+        let corners = |b: &solidcraft_geom::Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+        assert!(corners(&kept).iter().zip(corners(&saved)).all(|(a, b)| (a - b).abs() < 1e-6), "kept as saved: {kept:?} vs {saved:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
     }
 
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
