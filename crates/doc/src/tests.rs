@@ -9677,6 +9677,135 @@ fn chamfer_edge_flips_evaluates_propagates_patterns_and_round_trips() {
     bad_pat_model.evaluate(&bad_pat_doc);
     assert!(bad_pat_model.result(boss_chamfer).and_then(|r| r.error.as_ref()).is_some());
     assert!(bad_pat_model.result(pattern_id).and_then(|r| r.error.as_ref()).is_some(), "pattern replay must reject mismatched authored edge_flips");
+
+    // 7. Pattern copies of an equal-distance chamfer that still carries `edge_flips` keep its
+    // `overflow: KeepEdges` option in both per-instance and shared-body replay: a 4 mm chamfer on
+    // a 3 mm high step keeps the far edge (cut area 4*3/2 = 6 mm², volume 6720 mm³) rather than
+    // rolling past it (cut area 4*4/2 = 8 mm², volume 6660 mm³).
+    let mut step_doc = Document::new("chamfer edge flips keep_edges step pattern");
+    let step_base = step_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box",
+                "corner": ["0", "0", "0"],
+                "length": "30",
+                "width": "20",
+                "height": "10",
+                "operation": "new_body"
+            }))
+            .unwrap(),
+            Some("Base"),
+        )
+        .unwrap();
+    let step_riser = step_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box",
+                "corner": ["0", "0", "10"],
+                "length": "30",
+                "width": "10",
+                "height": "3",
+                "operation": "join"
+            }))
+            .unwrap(),
+            Some("Step"),
+        )
+        .unwrap();
+    let step_chamfer = step_doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: vec![Position(Vec3::new(15.0, 10.0, 13.0))],
+                distance: Expr::new("4"),
+                distance2: None,
+                angle: None,
+                flip: false,
+                edge_flips: vec![true],
+                body: None,
+                tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::KeepEdges,
+            },
+            Some("StepChamfer"),
+        )
+        .unwrap();
+    step_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [step_base, step_riser, step_chamfer],
+                "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "50"}
+            }))
+            .unwrap(),
+            Some("StepPattern"),
+        )
+        .unwrap();
+    let mut step_model = Model::new();
+    step_model.evaluate(&step_doc);
+    assert!(step_model.results.iter().all(|r| r.error.is_none()), "step pattern: {:?}", step_model.results);
+    assert_eq!(step_model.state().bodies.len(), 2);
+    let orig_vol = measure(&step_model.state().bodies[0].body).unwrap().volume;
+    let copy_vol = measure(&step_model.state().bodies[1].body).unwrap().volume;
+    assert!((orig_vol - 6720.0).abs() < 1e-3, "source step volume: {orig_vol}");
+    assert!((copy_vol - 6720.0).abs() < 1e-3, "copied step volume must keep edges: {copy_vol}");
+
+    // Same step patterned on one shared plate exercises `fillet_copies_together`.
+    let mut shared_step_doc = Document::new("chamfer edge flips keep_edges shared plate");
+    add_in(
+        &mut shared_step_doc,
+        0,
+        "Plate",
+        serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "30", "width": "50", "height": "10", "operation": "new_body"}),
+    );
+    let shared_riser = shared_step_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box",
+                "corner": ["0", "0", "10"],
+                "length": "30",
+                "width": "10",
+                "height": "3",
+                "operation": "join"
+            }))
+            .unwrap(),
+            Some("Step"),
+        )
+        .unwrap();
+    let shared_chamfer = shared_step_doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: vec![Position(Vec3::new(15.0, 10.0, 13.0))],
+                distance: Expr::new("4"),
+                distance2: None,
+                angle: None,
+                flip: false,
+                edge_flips: vec![true],
+                body: None,
+                tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::KeepEdges,
+            },
+            Some("StepChamfer"),
+        )
+        .unwrap();
+    shared_step_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [shared_riser, shared_chamfer],
+                "pattern": {"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "25"}
+            }))
+            .unwrap(),
+            Some("SharedStepPattern"),
+        )
+        .unwrap();
+    let mut shared_step_model = Model::new();
+    shared_step_model.evaluate(&shared_step_doc);
+    assert!(shared_step_model.results.iter().all(|r| r.error.is_none()), "shared step pattern: {:?}", shared_step_model.results);
+    assert!(shared_step_model.result(shared_chamfer).and_then(|r| r.warning.as_ref()).is_none(), "source step must keep edges without fallback");
+    let shared_vol = measure(&shared_step_model.state().bodies[0].body).unwrap().volume;
+    assert!((shared_vol - 16440.0).abs() < 1e-3, "shared plate volume must keep edges on both steps: {shared_vol}");
 }
 
 /// `BodyCreators` (#28135): resolving the material of many bodies (painting a model for export,

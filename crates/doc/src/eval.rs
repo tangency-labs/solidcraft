@@ -32095,9 +32095,7 @@ fn replay_planned(
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
                     // A copy of a chamfer with per-edge flips pairs each copied edge with its flip.
-                    (FeatureKind::Chamfer { distance2, angle, flip, edge_flips, .. }, _)
-                        if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() =>
-                    {
+                    (FeatureKind::Chamfer { flip, edge_flips, .. }, _) if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() => {
                         let flips_opt = match st.blend_flips.get(&src.id) {
                             Some(evaluated) => Some(evaluated.clone()),
                             None if edge_flips.len() == edges.len() => Some(edge_flips.clone()),
@@ -32108,7 +32106,8 @@ fn replay_planned(
                                 let flips: Vec<bool> = (0..found.len()).map(|i| all_flips.get(i).copied().unwrap_or(*flip)).collect();
                                 fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                                     let all: Vec<bool> = flips.iter().copied().cycle().take(pts.len()).collect();
-                                    Ok(Some(mb.traced().then(chamfer_with(vals, &mb.body, pts, r, distance2, angle, *flip, Some(&all))?)))
+                                    let (nb, from, _, _) = blend_raw(vals, src, mb, pts, r, Some(&all), &mut None)?;
+                                    Ok(Some(from.then(nb)))
                                 })
                                 .map_err(|e| copied_edge_missing(e, src, f))?
                             }
@@ -32205,9 +32204,7 @@ fn replay_planned(
                                 .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // A copy of a chamfer with per-edge flips pairs each copied edge with its flip.
-                        (FeatureKind::Chamfer { distance2, angle, flip, edge_flips, .. }, _)
-                            if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() =>
-                        {
+                        (FeatureKind::Chamfer { flip, edge_flips, .. }, _) if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() => {
                             let all = match st.blend_flips.get(&src.id) {
                                 Some(evaluated) => evaluated.as_slice(),
                                 None => {
@@ -32224,9 +32221,9 @@ fn replay_planned(
                                 }
                             };
                             let used_flips: Vec<bool> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(*flip)).collect();
-                            let nb = chamfer_with(vals, &mb.body, &moved, r, distance2, angle, *flip, Some(&used_flips))
+                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, Some(&used_flips), &mut None)
                                 .map_err(|e| copied_edge_missing(e, src, f))?;
-                            mb.traced().then(nb)
+                            from.then(nb)
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
