@@ -20,7 +20,7 @@ use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn,
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
     TURN_OVER_ANGLE,
 };
 use crate::measure::PointClass;
@@ -175,6 +175,7 @@ pub(super) fn round_past_opening(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -353,6 +354,7 @@ pub(super) fn round_past_opening(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -381,10 +383,20 @@ pub(super) fn round_past_opening(
     // (T-7369) where the opening's rim touches the chain, its wall and the round both run
     // tangent to the round's other face at the touch, and the curve they meet in turns sharply
     // there: the edge is split at that turn, exactly ([`crate::heal::heal_curve_cusps`], which
-    // keeps the body where it passes the check or nothing is better)
-    let (_, cut_order) = out.to_record()?;
-    if let (Some(healed), _) = crate::heal::heal_curve_cusps(&out, &cut_order)? {
-        out = healed.body;
+    // keeps the body where it passes the check or nothing is better). The heal only ever helps:
+    // where it fails, the unhealed body goes on to the same finish check as before it was added
+    // (a stop still stops)
+    let note = crate::session::note();
+    let healed = out
+        .to_record()
+        .and_then(|(_, cut_order)| crate::heal::heal_curve_cusps(&out, &cut_order));
+    match healed {
+        Ok((Some(healed), _)) => out = healed.body,
+        Ok((None, _)) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(_) => crate::session::note_back(note),
     }
     let made = with_body("round_past_opening", &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
