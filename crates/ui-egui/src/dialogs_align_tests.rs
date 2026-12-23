@@ -93,6 +93,87 @@ fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
 }
 
 #[test]
+fn cumulative_snap_uses_browser_frames_and_flips_only_compatible_matches() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.cylinder", json!({"radius":8,"height":6,"base":[0,0,-6],"body_name":"Hub"})).unwrap();
+    let part = h.app.run("component.create", json!({"name":"Pin","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.cylinder", json!({"radius":4,"height":10,"body_name":"Shaft","operation":"new_body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("joint.origin", json!({"name":"Index","occurrence":part,"frame":{"origin":[0,0,0],"z":[1,0,0],"x":[0,1,0]}})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[40,0,20]})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    let row = format!("row:occurrence:{part}");
+    let matrix = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["matrix"].clone();
+    // The W axis of the component meets the hub axis. The pin can still slide and turn.
+    click(&mut h, &row);
+    pick_face(&mut h, 2, Vec3::new(0., -8., -3.));
+    align_click(&mut h, "Axis:U");
+    assert!((matrix(&h)[8].as_f64().unwrap() - 1.).abs() < 1e-7);
+    align_click(&mut h, "Axis:W");
+    align_click(&mut h, "action:keep_match");
+    let axis = matrix(&h);
+    assert!((axis[3].as_f64().unwrap() + 40.).abs() < 1e-7);
+    // The joint origin's UV plane is longitudinal. It fixes roll but leaves the slide.
+    click(&mut h, "row:Index");
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "YZ".into(), feature: None });
+    align_click(&mut h, "action:keep_match");
+    let indexed = matrix(&h);
+    align_click(&mut h, "action:flip_kept");
+    assert_ne!(matrix(&h)[10], indexed[10]);
+    assert_eq!(matrix(&h)[0], indexed[0]);
+    align_click(&mut h, "action:flip_kept");
+    assert_eq!(matrix(&h), indexed);
+    // Seat the pin. The axis now cannot flip without breaking the seat.
+    click(&mut h, &row);
+    pick_face(&mut h, 2, Vec3::new(6., 0., 0.));
+    align_click(&mut h, "Flip");
+    align_click(&mut h, "action:keep_match");
+    let seated = matrix(&h);
+    assert!((seated[11].as_f64().unwrap() + 20.).abs() < 1e-7);
+    if crate::scenario::handle_at("dialog:action:flip_kept").is_some() {
+        align_click(&mut h, "action:flip_kept");
+        assert_eq!(matrix(&h), seated);
+    }
+    align_click(&mut h, "action:flip_kept_2");
+    assert_ne!(matrix(&h)[0], seated[0]);
+    assert_eq!(matrix(&h)[11], seated[11]);
+    align_click(&mut h, "action:undo_match");
+    assert_ne!(matrix(&h)[0], indexed[0]);
+    align_click(&mut h, "action:undo_match");
+    assert_eq!(matrix(&h), axis);
+}
+
+#[test]
+fn cumulative_snap_requires_a_fixed_frame_and_uses_its_placed_origin() {
+    use crate::test_support::{click, component_box};
+    let (mut h, comp, first) = component_box();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("joint.origin", json!({"name":"Tip","occurrence":first,"frame":{"origin":[3,1,4],"z":[0,0,1],"x":[1,0,0]}})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    click(&mut h, &format!("row:occurrence:{first}"));
+    click(&mut h, "row:Tip");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("fixed target"));
+    let body = h.app.session.occurrence_bodies(&[first], true).unwrap()[0].clone();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 1;
+    d.pick(&h.app.session, Sel::Vertex { body, point: Vec3::ZERO });
+    d.active = 2;
+    click(&mut h, &format!("row:occurrence:{copy}"));
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(command[0].1["path"], json!([first]));
+    assert_eq!(command[0].1["matrix"][3], json!(40.));
+}
+
+#[test]
 fn cumulative_snap_requires_a_stationary_construction_target() {
     let mut h = Harness::new();
     let comp = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();

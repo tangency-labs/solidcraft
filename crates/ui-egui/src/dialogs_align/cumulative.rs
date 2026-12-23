@@ -29,6 +29,65 @@ pub(crate) struct Draft {
     moving: Option<Moving>,
     revision: u64,
     flip: bool,
+    frame_axis: usize,
+}
+
+pub(crate) fn picking_frame(d: &Dialog) -> bool {
+    d.align_matches.is_some() && matches!(d.kind, Kind::Align { components: true, .. }) && matches!(d.active, 1 | 2)
+}
+
+fn is_frame(sel: &Sel) -> bool {
+    matches!(sel, Sel::Occurrence { .. } | Sel::JointOrigin { .. })
+}
+
+fn frame_path(app: &SolveApp, sel: &Sel) -> Option<Vec<u64>> {
+    let s = &app.session;
+    match sel {
+        Sel::Occurrence { path } => Some(path.clone()),
+        Sel::JointOrigin { name } => {
+            let named = s.doc.assembly.origins.iter().find(|o| o.name == *name)?;
+            crate::dialogs_assembly::origin_placement(s, &named.origin)
+        }
+        _ => None,
+    }
+}
+
+// A frame contributes only the constraint picked on its other side. The
+// remaining axes are free for subsequent matches. Two frames meet at the origin.
+fn frame_reference(app: &SolveApp, sel: &Sel, other: Option<Reference>, axis: usize) -> Option<Reference> {
+    let s = &app.session;
+    let world = match sel {
+        Sel::Occurrence { path } => s.occurrence_placement(path).ok()?.world,
+        Sel::JointOrigin { name } => {
+            let named = s.doc.assembly.origins.iter().find(|o| o.name == *name)?;
+            s.placed_document().origin_world(&s.model.state(), &named.origin).ok()?
+        }
+        _ => return None,
+    };
+    let xyz = |[x, y, z, _]: [f64; 4]| [x, y, z];
+    let origin = xyz(world[3]);
+    let normal = xyz(world[*[2, 0, 1].get(axis)?]);
+    Some(match other {
+        Some(Reference::Line(..)) => Reference::Line(origin, normal),
+        Some(Reference::Plane(..)) => Reference::Plane(origin, normal),
+        _ => Reference::Point(origin),
+    })
+}
+
+fn pair(app: &SolveApp, d: &Dialog, a: &Sel, b: &Sel, axis: usize) -> Option<(Reference, Reference)> {
+    if !is_frame(a) && !is_frame(b) {
+        return reference(app, d, a).zip(reference(app, d, b));
+    }
+    if !matches!(d.kind, Kind::Align { components: true, .. }) {
+        return None;
+    }
+    if is_frame(a) {
+        let to = if is_frame(b) { frame_reference(app, b, None, axis)? } else { reference(app, d, b)? };
+        Some((frame_reference(app, a, Some(to), axis)?, to))
+    } else {
+        let from = reference(app, d, a)?;
+        Some((from, frame_reference(app, b, Some(from), axis)?))
+    }
 }
 
 fn body(sel: &Sel) -> Option<&str> {
@@ -41,7 +100,11 @@ fn body(sel: &Sel) -> Option<&str> {
 fn moving(app: &SolveApp, d: &Dialog, from: &Sel) -> Result<Moving, String> {
     let s = &app.session;
     if matches!(d.kind, Kind::Align { components: true, .. }) {
-        let paths = dialogs::align_components(app, d)?;
+        let paths = if sels(d, 0).is_empty() && is_frame(from) {
+            vec![frame_path(app, from).filter(|p| !p.is_empty()).ok_or(tr!("align.free_part"))?]
+        } else {
+            dialogs::align_components(app, d)?
+        };
         let Some((first, rest)) = paths.split_first() else { return Err(tr!("align.free_part").to_owned()) };
         for path in &paths {
             // Moving a parent and its child would carry the child twice. A shared
@@ -78,6 +141,7 @@ impl Moving {
         let session = &app.session;
         let carries = |at: &[u64]| self.paths.iter().any(|path| at.starts_with(path));
         let feature = match sel {
+            Sel::Occurrence { .. } | Sel::JointOrigin { .. } => return Some(carries(&frame_path(app, sel)?)),
             Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
                 if feature.is_none()
                     && !self.paths.is_empty()
@@ -171,10 +235,11 @@ impl Draft {
             Some(m) => m.clone(),
             None => moving(app, d, a)?,
         };
-        if objects.contains(app, a) == Some(false) || objects.contains(app, b) == Some(true) {
+        // A missing frame path cannot establish which side owns the pick.
+        if !objects.contains(app, a).unwrap_or(!is_frame(a)) || objects.contains(app, b).unwrap_or(is_frame(b)) {
             return Err(tr!("align.wrong_side").to_owned());
         }
-        let Some((from, mut to)) = reference(app, d, a).zip(reference(app, d, b)) else {
+        let Some((from, mut to)) = pair(app, d, a, b, self.frame_axis) else {
             return Err(tr!("align.pick_pair").to_owned());
         };
         if std::mem::discriminant(&from) != std::mem::discriminant(&to) {
@@ -205,15 +270,23 @@ impl Draft {
         Ok((objects, Match { pair: (from, to), pose }))
     }
 
-    fn reversed_last(&self) -> Option<Match> {
-        let (m, previous) = self.kept.split_last()?;
+    // Rebuild every affected prefix so Undo restores the inverted direction.
+    // Refuse the entire change if even one later match would break.
+    fn reversed(&self, index: usize) -> Option<Vec<Match>> {
+        let mut kept = self.kept.clone();
+        let m = kept.get_mut(index)?;
         if matches!(m.pair.0, Reference::Point(_)) {
             return None;
         }
-        let pair = (m.pair.0, m.pair.1.reversed());
-        let mut pairs: Vec<_> = previous.iter().map(|m| m.pair).collect();
-        pairs.push(pair);
-        Some(Match { pair, pose: fit(&pairs, TOLERANCE_MM)? })
+        m.pair.1 = m.pair.1.reversed();
+        let mut pairs = Vec::new();
+        for (i, m) in kept.iter_mut().enumerate() {
+            pairs.push(m.pair);
+            if i >= index {
+                m.pose = fit(&pairs, TOLERANCE_MM)?;
+            }
+        }
+        Some(kept)
     }
 
     fn placement(&self, app: &SolveApp, d: &Dialog, preview: bool) -> Result<(Moving, Mat), String> {
@@ -291,6 +364,7 @@ fn change(d: &mut Dialog, revision: u64, next: Option<(Moving, Match)>, clear: b
         }
     }
     draft.flip = false;
+    draft.frame_axis = 0;
     reset_picks(d);
 }
 
@@ -328,20 +402,40 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     let has_to = d.inputs.get(2).is_some_and(|i| !i.items.is_empty());
     let full = has_from && has_to;
     if full && !stale {
-        let oriented = sels(d, 1).first().and_then(|s| reference(app, d, s)).is_some_and(|r| !matches!(r, Reference::Point(_)));
+        let picks = sels(d, 1).first().zip(sels(d, 2).first());
+        let kind = picks.and_then(|(a, b)| pair(app, d, a, b, draft.frame_axis)).map(|(r, _)| r);
+        let frame = picks.is_some_and(|(a, b)| is_frame(a) || is_frame(b));
+        let oriented = matches!(kind, Some(Reference::Line(..) | Reference::Plane(..)));
         if let Some(draft) = d.align_matches.as_deref_mut() {
+            if frame
+                && oriented
+                && let Some(r) = kind
+            {
+                let choices = if matches!(r, Reference::Plane(..)) { ["UV", "VW", "WU"] } else { ["W", "U", "V"] };
+                render(host, [Field::segments("frame_axis", label(r), &mut draft.frame_axis, &choices, &[])]);
+            }
             draft.flip &= oriented;
             render(host, [Field::toggle("flip", "Flip", &mut draft.flip).enabled(oriented)]);
         }
     } else if kept && !has_from && !has_to && !stale {
-        let reversed = draft.reversed_last();
-        let mut flip = false;
-        render(host, [Field::action("flip_kept", tr!("align.reverse"), reversed.is_some(), &mut flip)]);
-        if flip
-            && let Some(m) = reversed
-            && let Some(last) = d.align_matches.as_deref_mut().and_then(|s| s.kept.last_mut())
+        let mut replacement = None;
+        for (i, m) in draft.kept.iter().enumerate() {
+            if matches!(m.pair.0, Reference::Point(_)) {
+                continue;
+            }
+            let reversed = draft.reversed(i);
+            let mut flip = false;
+            let id = if i == 0 { "flip_kept".to_owned() } else { format!("flip_kept_{}", i + 1) };
+            let title = tr!("align.reverse", number = &(i + 1).to_string());
+            render(host, [Field::action(&id, &title, reversed.is_some(), &mut flip)]);
+            if flip {
+                replacement = reversed;
+            }
+        }
+        if let Some(kept) = replacement
+            && let Some(draft) = d.align_matches.as_deref_mut()
         {
-            *last = m;
+            draft.kept = kept;
         }
     }
     let Some(draft) = d.align_matches.as_deref() else { return false };
@@ -364,7 +458,8 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         };
         render(host, [Field::hint("motions", &text)]);
     } else if !full {
-        render(host, [Field::hint("pair_hint", tr!("align.pick_pair"))]);
+        let hint = if matches!(d.kind, Kind::Align { components: true, .. }) { tr!("align.frame_hint") } else { tr!("align.pick_pair") };
+        render(host, [Field::hint("pair_hint", hint)]);
     }
     let (mut add, mut undo, mut clear) = (false, false, false);
     if !kept || next.is_some() {
