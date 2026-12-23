@@ -2178,6 +2178,14 @@ const PICKED_ID: u64 = ids::USER_1 - 1;
 /// The attribute id of [`InputEdge`]: ops' own, below `ids::USER_1` (`-1..=-7` are used).
 const INPUT_EDGE_ID: u64 = ids::USER_1 - 8;
 
+/// The attribute id of [`Picked`] inside one blend session's two passes ([`overflow_first`],
+/// [`roll_over`]), apart from [`PICKED_ID`]. Such a session may be one turn of a blend built in
+/// turns ([`in_turns`]), whose picks still carry the turns' tags, numbered over every turn's
+/// picks. Under one id the session would read those tags in place of its own (the first
+/// attribute of an id is the one found) and leave picks sharp, and would take off tags the
+/// later turns find their edges by.
+const PASS_PICKED_ID: u64 = ids::USER_1 - 11;
+
 /// An edge of the Roll-over's input that was not asked, put on before its first pass and
 /// handed on through every split and copy ([`roll_over`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -2195,17 +2203,27 @@ impl AttributeHandlers for Picked {}
 
 /// The attribute [`Picked`] on `e`, with its handle.
 fn picked_on(b: &Brep, e: EdgeId) -> Option<(AttributeHandle, usize)> {
+    picked_under(b, e, PICKED_ID)
+}
+
+/// The attribute [`Picked`] under the id `tag` on `e`, with its handle.
+fn picked_under(b: &Brep, e: EdgeId, tag: u64) -> Option<(AttributeHandle, usize)> {
     let (h, a) = b
         .entity_attributes(EntityRef::Edge(e))
         .into_iter()
-        .find(|(_, a)| a.attribute_id() == PICKED_ID)?;
+        .find(|(_, a)| a.attribute_id() == tag)?;
     a.application_value::<Picked>().map(|p| (h, p.0))
 }
 
 /// `b` with [`Picked`] off its edges.
 fn untagged(b: &mut Brep) -> solidcore::Result<()> {
+    untagged_under(b, PICKED_ID)
+}
+
+/// `b` with [`Picked`] under the id `tag` off its edges.
+fn untagged_under(b: &mut Brep, tag: u64) -> solidcore::Result<()> {
     for e in b.edge_list().to_vec() {
-        if let Some((h, _)) = picked_on(b, e) {
+        if let Some((h, _)) = picked_under(b, e, tag) {
             b.remove_attribute(EntityRef::Edge(e), h)?;
         }
     }
@@ -2615,7 +2633,7 @@ fn overflow_first(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         // A non-overflowing edge coupled to another edge (e.g., a TightCorner bridge arc whose
         // radius only builds together with its flanking straight rounds) cannot go first on its
@@ -2726,7 +2744,7 @@ fn overflow_first(
         if let Err(e) = one {
             return Ok(Err(e));
         }
-        untagged(&mut fresh)?;
+        untagged_under(&mut fresh, PASS_PICKED_ID)?;
         return Ok(Ok(fresh));
     }
     let lead_pass = together(
@@ -2746,7 +2764,7 @@ fn overflow_first(
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i) {
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i) {
                 rest_edges.push(e);
                 rest_sizes.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
@@ -2776,7 +2794,7 @@ fn overflow_first(
             return Ok(Err(e));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
@@ -3007,7 +3025,7 @@ fn roll_over(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         let companion = companions.contains(&e);
         if companion || roll_overs.iter().any(|r| r.concave == e) {
@@ -3108,7 +3126,7 @@ fn roll_over(
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
             // corner covers. This applies only to B2 itself. Its companions
             // can include convex edges at the far end of the chain.
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i)
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i)
                 && (companion || is_concave_edge(k, &mut fresh, e)?)
             {
                 remnants.push(e);
@@ -3197,7 +3215,7 @@ fn roll_over(
             return Ok(Err(e));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
