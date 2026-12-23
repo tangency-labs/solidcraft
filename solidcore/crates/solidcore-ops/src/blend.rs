@@ -5253,7 +5253,12 @@ fn crossing_in_turns(
             whole: kind == Blend::Chamfer,
             alone: false,
         };
-        let Some((out, made, _)) = in_turns(body, turned, &sequence)? else {
+        let built = match in_turns(body, turned, &sequence) {
+            // the other order is only a comparison: out of work, the one already built stands
+            Err(Error::OutOfFuel { .. }) if held.is_some() => break,
+            built => built?,
+        };
+        let Some((out, made, _)) = built else {
             continue;
         };
         if let Some((first, _)) = &held {
