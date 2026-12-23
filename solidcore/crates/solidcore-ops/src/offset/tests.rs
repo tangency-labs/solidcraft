@@ -7515,6 +7515,43 @@ fn a_cylinders_side_split_along_its_rulings_moves_out_as_one() {
     moved_to(&b, &all, 4.0, PI * 2916.0 * 100.0, [5, 9, 6]);
 }
 
+/// The 60 x 80 x 1 box on the disc of radius 50, 1 thick: its corners are on the rim.
+fn box_on_a_disc() -> Body {
+    let disc = make_cylinder([0.0; 3], 50.0, 1.0).unwrap();
+    let boss = make_box([-30.0, -40.0, 1.0], [60.0, 80.0, 1.0]).unwrap();
+    crate::boolean::boolean(disc, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// For a refused move's message: face `side` of `b` moved in 4 under [`Contract::Closed`],
+/// which makes no proof, then the full check's lines, the body's tolerance, and the point and
+/// tolerance of each vertex above the disc's bottom.
+fn moved_without_proof(b: &Body, side: usize) -> String {
+    if let Err(e) = offset_faces_with(b, &order(b), &[side], -4.0, Contract::Closed) {
+        return format!("refused under Closed too: {e:?}");
+    }
+    let report = b
+        .check(crate::CheckLevel::All)
+        .map_or_else(|e| format!("{e:?}"), |r| r.text);
+    let brep = b.lock();
+    let vertices: Vec<String> = brep
+        .vertex_list()
+        .iter()
+        .filter_map(|&v| Some((v, brep.vertex(v).ok()?)))
+        .filter(|(_, d)| d.point.z > 0.5)
+        .map(|(v, d)| {
+            let p = d.point;
+            format!("{v:?} ({}, {}, {}) {:e}", p.x, p.y, p.z, d.tolerance)
+        })
+        .collect();
+    format!(
+        "{report}\nbody tolerance {:e}\n{}",
+        brep.tolerance(),
+        vertices.join("\n")
+    )
+}
+
 /// A box's side moved in from corners that lie on the rim of the disc it stands on (#23150):
 /// the pieces of the disc's top beside that side and past each of its corners become one face,
 /// whose history names all three. The box is 60 by 80, so its corners are 50 from the axis, on
@@ -7524,11 +7561,7 @@ fn a_top_joined_where_a_side_leaves_the_rim_is_merged_from_its_pieces() {
     use crate::history::{recorded, Change, FaceOrigin, Made};
 
     all_fixes();
-    let disc = make_cylinder([0.0; 3], 50.0, 1.0).unwrap();
-    let boss = make_box([-30.0, -40.0, 1.0], [60.0, 80.0, 1.0]).unwrap();
-    let b = crate::boolean::boolean(disc, boss, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
+    let b = box_on_a_disc();
     let o = order(&b);
     let side = face(&b, &o, |bx| {
         (bx.min().x - 30.0).abs() < 1e-6 && (bx.max().x - 30.0).abs() < 1e-6
@@ -7543,7 +7576,7 @@ fn a_top_joined_where_a_side_leaves_the_rim_is_merged_from_its_pieces() {
     let history = recorded(&b, &o, Made::Local { moved: &[side] }, || {
         offset_faces(&b, &o, &[side], -4.0)
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("{e:?}\n{}", moved_without_proof(&box_on_a_disc(), side)));
     let merged: Vec<_> = history
         .faces
         .iter()
