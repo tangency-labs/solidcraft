@@ -4121,10 +4121,14 @@ fn blend_routes(
             return Ok(made);
         }
     }
-    // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
+    // (not upstream) an equal chamfer or single inside round ending on a narrow flat face
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
-    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+    let single_round = kind == Blend::Round
+        && edges.len() == 1
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns);
+    if (kind == Blend::Chamfer || single_round) && in_turn == InTurn::No && setbacks.is_empty() {
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
@@ -4147,6 +4151,9 @@ fn blend_routes(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
+            // The single round is decided by the seam crossing. Once selected,
+            // its build or contract failure is the answer.
+            Err(e) if single_round => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
@@ -8127,7 +8134,8 @@ pub fn rolled_off_other_face(
 /// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
 /// it to change since the copy ([`Body::take_from_unchanged`]). The returned native face indices
 /// include each blend's band and the planar end faces of stopped runs.
-/// `None`, `body` untouched, where there is no plan or a step gives nothing.
+/// `None` where no plan was established. A selected plan that produces no body
+/// gives [`Error::Empty`]. Both leave `body` untouched.
 ///
 /// # Errors
 /// The kernel's errors from the queries, the prisms, the booleans and the classification;
@@ -8151,44 +8159,75 @@ fn blend_running_out(
         Blend::Round => RunOutKind::Round,
         _ => return Ok(None),
     };
-    // one copy, and how often `body` had been opened to change when it was taken: the plan and
-    // the build read only the copy, the picks through `order` mapped onto the copy's own edges
-    // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
+    let probe = || {
+        // one copy, and how often `body` had been opened to change when it was taken: the plan and
+        // the build read only the copy, the picks through `order` mapped onto the copy's own edges
+        // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
+        let (snapshot, copied_order, seen) = if let Some(o) = order {
+            let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped), seen)
+        } else {
+            let (copy, seen) = body.copy_counted()?;
+            (copy, None, seen)
+        };
+        let plans = with_body("blend_running_out", &snapshot, |k, b| {
+            let edge_order = copied_order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let mut picked = Vec::with_capacity(edges.len());
+            for &i in edges {
+                match edge_order.get(i) {
+                    Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                    _ => return Ok(None),
+                }
+            }
+            let planned = match which {
+                RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
+                RunOutPlan::PastSwallowedEdges => {
+                    plan_past_swallowed_edges(k, b, &picked, kind, each)?
+                }
+                RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+                RunOutPlan::PastNarrowSide { keep_edges } => {
+                    plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
+                }
+            };
+            Ok(planned)
+        })?;
+        Ok(plans.map(|plans| (snapshot, seen, plans)))
     };
-    let planned = with_body("blend_running_out", &snapshot, |k, b| {
-        let edge_order = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
-        for &i in edges {
-            match edge_order.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
-                _ => return Ok(Ok(None)),
-            }
-        }
-        let planned = match which {
-            RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
-            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
-            RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
-            RunOutPlan::PastNarrowSide { keep_edges } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
-            }
-        };
-        let Some(plans) = planned else {
-            return Ok(Ok(None));
-        };
-        let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((plans, expect))))
+    run_out_if_planned(probe(), |(snapshot, seen, plans)| {
+        build_run_out(body, &snapshot, seen, plans, contract, judge)
+    })
+}
+
+/// An inconclusive geometry query leaves the decision to the session. After
+/// selection a failed cut, fill or contract check is a build failure, even
+/// when a boolean completed successfully with no pieces.
+fn run_out_if_planned<P>(
+    planned: Result<Option<P>>,
+    build: impl FnOnce(P) -> Result<Option<Vec<usize>>>,
+) -> Result<Option<Vec<usize>>> {
+    match planned {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+        Ok(Some(plan)) => build(plan)?.ok_or(Error::Empty).map(Some),
+    }
+}
+
+/// Build only on the counted snapshot and commit it after all checks pass.
+fn build_run_out(
+    body: &Body,
+    snapshot: &Body,
+    seen: u64,
+    plans: Vec<solidcore::blend::run_out::RunOut>,
+    contract: Contract,
+    judge: Option<FinishJudge>,
+) -> Result<Option<Vec<usize>>> {
+    let expect = with_body("blend_running_out", snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, contract)?.judged_by(judge),
+        ))
     })??;
-    let Some((plans, expect)) = planned else {
-        return Ok(None);
-    };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
@@ -8196,7 +8235,7 @@ fn blend_running_out(
     runs.reverse();
     while let Some(run) = runs.pop() {
         let p = &run;
-        let out: &Body = built.as_ref().unwrap_or(&snapshot);
+        let out: &Body = built.as_ref().unwrap_or(snapshot);
         // A connected piece may have carried the same section across two picks.
         // Skip the second boolean only where the first built its blend face.
         if p.shared {
@@ -8213,7 +8252,7 @@ fn blend_running_out(
         // Mitred cuts use the original material. A previous fill can
         // change the backing face of a split straight edge as well.
         let source = if p.cut_together || (p.concave && (p.has_stops() || p.shared)) {
-            &snapshot
+            snapshot
         } else {
             out
         };
@@ -8228,7 +8267,7 @@ fn blend_running_out(
         };
         let mut pieces = blend_pieces(&within, p)?;
         let limits = if p.has_stops() {
-            read_body("blend_running_out", &snapshot, |k, b| {
+            read_body("blend_running_out", snapshot, |k, b| {
                 p.limits(k, b).map(Some)
             })?
         } else {

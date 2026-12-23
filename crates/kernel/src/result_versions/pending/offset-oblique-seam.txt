@@ -1,0 +1,1 @@
+offset: numbered with the blend change beside it; Offset Face never reaches the new code, so its own results stay as they are

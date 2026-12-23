@@ -1362,12 +1362,15 @@ fn plan_ending(
         let Some(p) = one(w, kind, d, size, tolerance) else {
             return Ok(None);
         };
-        if !fits(k, b, w, p.reach, tolerance, narrow_only)? {
+        let crosses = narrow_only
+            && match kind {
+                RunOutKind::Chamfer => narrow_end(k, b, w, p.reach, tolerance)?,
+                RunOutKind::Round => round_crosses_seam(k, b, w, p.reach, tolerance)?,
+            };
+        if !fits(k, b, w, p.reach, tolerance, crosses)? {
             return Ok(None);
         }
-        if narrow_only && narrow_end(k, b, w, p.reach, tolerance)? {
-            narrow = true;
-        }
+        narrow |= crosses;
         plans.push(p);
     }
     if narrow_only && !narrow {
@@ -2030,39 +2033,21 @@ fn fits(
     tolerance: f64,
     narrow_counts: bool,
 ) -> Result<bool> {
-    Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
+    Ok((narrow_counts || ends_curved(k, b, w, tolerance)?)
         && band_on_its_faces(k, b, w, reach, tolerance, &[])?)
 }
 
-/// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
-/// or with `narrow_counts` is a flat face narrower than the band of `reach` that turns into a
-/// curved one ([`narrow_end_into_curve`]).
-fn ends_curved(
-    k: &Kernel,
-    b: &mut Brep,
-    w: &StraightWedge,
-    reach: f64,
-    tolerance: f64,
-    narrow_counts: bool,
-) -> Result<bool> {
-    let mut curved_end = false;
-    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+/// A face at one of the edge's ends, other than its two supports, is curved.
+/// The caller has already checked narrow planar ends for the requested blend kind.
+fn ends_curved(k: &Kernel, b: &mut Brep, w: &StraightWedge, tolerance: f64) -> Result<bool> {
+    for v in w.vertices {
         for f in vertex::faces(b, v)? {
-            if w.faces.contains(&f) {
-                continue;
-            }
-            match plane_normal(k, b, f, tolerance)? {
-                None => curved_end = true,
-                Some(n) => {
-                    if narrow_counts && narrow_end_into_curve(k, b, w, f, at, n, reach, tolerance)?
-                    {
-                        curved_end = true;
-                    }
-                }
+            if !w.faces.contains(&f) && plane_normal(k, b, f, tolerance)?.is_none() {
+                return Ok(true);
             }
         }
     }
-    Ok(curved_end)
+    Ok(false)
 }
 
 /// [`fits`]' second test: no other edge goes on from `w` tangentially at its ends, and each of
@@ -2241,6 +2226,102 @@ fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
         todo.push((r, depth + 1));
     }
     Some(true)
+}
+
+/// A side of the inside corner runs across a flat end wall and on around
+/// a tangent bend. The rail is parallel to the picked edge, so its setback
+/// is the projection onto `into`, even when the wall cuts the edge obliquely.
+/// Past the seam a single planar cap would leave the rib and side disconnected.
+/// Require the continuation on the same support, at the actual end of this
+/// side, so an unrelated curved neighbour of the wall cannot trigger a fill.
+fn round_crosses_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    if !w.concave {
+        return Ok(false);
+    }
+    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+        for side in vertex::edges(b, v, None)? {
+            if side == w.edge || edge::is_closed(b, side)? {
+                continue;
+            }
+            let faces = edge::faces(b, side, None)?;
+            let Some((_, into)) = w
+                .faces
+                .into_iter()
+                .zip(w.into)
+                .find(|(f, _)| faces.contains(f))
+            else {
+                continue;
+            };
+            let far = if edge::start_vertex(b, side)? == Some(v) {
+                edge::end_vertex(b, side)?
+            } else {
+                edge::start_vertex(b, side)?
+            };
+            let Some(far) = far else { continue };
+            let width = (vertex::point(b, far)? - at).dot(into);
+            if width <= tolerance || width + tolerance >= reach {
+                continue;
+            }
+            let Some(&wall) = faces.iter().find(|f| !w.faces.contains(f)) else {
+                continue;
+            };
+            let Some(normal) = plane_normal(k, b, wall, tolerance)? else {
+                continue;
+            };
+            // A square end can keep its cap on the plane, even when it
+            // touches another round. Only an oblique side leaves that plane
+            // when the rail crosses the straight seam of the end wall.
+            if normal.dot(into).abs() <= IN_PLANE {
+                continue;
+            }
+            // At a three-edge vertex the remaining face meets both the
+            // wall (along the seam) and the support (along the next side).
+            let incident = vertex::edges(b, far, None)?;
+            if incident.len() != 3 {
+                continue;
+            }
+            for seam in incident {
+                if seam == side {
+                    continue;
+                }
+                let pair = edge::faces(b, seam, None)?;
+                if !pair.contains(&wall) {
+                    continue;
+                }
+                let Some(&bend) = pair.iter().find(|&&f| f != wall) else {
+                    continue;
+                };
+                let Some(curve) = edge::curve(b, seam)? else {
+                    continue;
+                };
+                if crate::blend::fillet_executive::session::straight_seam(
+                    k,
+                    curve,
+                    &edge::interval(b, seam)?,
+                    tolerance,
+                )?
+                .is_some()
+                    && plane_normal(k, b, bend, tolerance)?.is_none()
+                    && crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
+                        k,
+                        b,
+                        seam,
+                        det::acos(TANGENT),
+                    )?
+                    .0
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a
