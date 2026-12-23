@@ -2215,3 +2215,35 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
         assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
     }
 }
+
+/// #36371: the torus-like top of a quarter turn (an arc of radius 25 through (40, 20), (25, 25) and
+/// (10, 20), closed by three lines and turned 90 degrees about Z), moved by itself, was refused at
+/// every distance, while the full turn built. By Pappus the volume is 25 pi / 2 times the area
+/// under the moved arc from 10 to 40. Out 1 it is the circle of radius 26, 15 sqrt(26² - 15²) +
+/// 26² asin(15 / 26). In 1 it is the circle of radius 24 as far as its ends, 14.4 either side of
+/// the middle and 19.2 up, and on along its tangent, 3/4 down for 1 out, for the last 0.6:
+/// 14.4 · 19.2 + 24² asin(0.6) + 2 · 0.6 (19.2 - 0.225). The moved face is held to 1e-5 mm over
+/// about 1,250 mm².
+#[test]
+fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
+    let out = 15.0 * 451.0_f64.sqrt() + 676.0 * (15.0_f64 / 26.0).det_asin();
+    let inward = 14.4 * 19.2 + 576.0 * 0.6_f64.det_asin() + 1.2 * (19.2 - 0.225);
+    for (d, area) in [(1, out), (-1, inward)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "90 deg"}));
+        let top = [27.522139848351216, 23.31402341013513, -22.41573637096966];
+        run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [top], "distance": d}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{d}");
+        let body = &state.body("Body1").unwrap().body;
+        assert_eq!(body.face_count(), 6, "{d}");
+        let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 12.5 * PI * area);
+        assert!((v - want).abs() < 0.02, "{d}: {v} vs {want}");
+    }
+}

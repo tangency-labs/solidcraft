@@ -20957,3 +20957,100 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
         );
     }
 }
+
+/// The profile of #36371 in the xz plane, turned `angle` about z: straight from (10, 20) down to
+/// (10, 0), out to (40, 0) and up to (40, 20), closed by `top` back to (10, 20).
+fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        line([10.0, 20.0], [10.0, 0.0]),
+        line([10.0, 0.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 20.0]),
+        top,
+    ];
+    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap()
+}
+
+/// #36371: the doubly curved top of a revolve moved by itself. On a part turn it was refused at
+/// every distance ("how far its neighbours extend to meet it has no certified bound"), while the
+/// full turn built. The end planes hold the axis, so every body here is its share of the full
+/// turn.
+///
+/// The arc top is the circle of radius 25 about (25, 0), the profile's middle: by Pappus the
+/// volume is `25 angle` times the area under the moved top from 10 to 40 (what is odd about
+/// 25 cancels). Moved `d` it is the circle of radius `r = 25 + d`. Out, that circle reaches past
+/// both walls: the area is `15 sqrt(r^2 - 15^2) + r^2 asin(15 / r)`. In, its ends are the arc's
+/// own, moved along their normals (0.6, 0.8), and past them it runs on straight along its
+/// tangent, 3/4 down for 1 out, as every extension of an offset does: with `a = 0.6 r` and
+/// `b = 15 - a`, `a 0.8 r + r^2 asin(0.6)` and twice `b (0.8 r - 3/8 b)`.
+///
+/// The moved face is held to 1e-5 mm, over an area under `50 angle 33`, so the volume to
+/// within `0.02 angle`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_part_turns_curved_top_moves_as_its_share_of_the_full_turn() {
+    use crate::sweep::Curve;
+    all_fixes();
+    let arc = || Curve::Arc {
+        center: [25.0, 0.0, 0.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 25.0,
+        start: 0.8_f64.asin(),
+        end: PI - 0.8_f64.asin(),
+    };
+    let spline = || Curve::Nurbs {
+        degree: 3,
+        points: [
+            [40.0, 20.0],
+            [33.0, 25.0],
+            [25.0, 20.0],
+            [17.0, 26.0],
+            [10.0, 20.0],
+        ]
+        .map(|[x, z]| [x, 0.0, z, 1.0])
+        .to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    };
+    let moved = |top: Curve, degrees: f64, d: f64| {
+        let b = revolved_under(top, degrees.to_radians());
+        let o = order(&b);
+        let picked = face(&b, &o, |x| x.min.z > 15.0);
+        if let Err(e) = offset_faces(&b, &o, &[picked], d) {
+            panic!("{degrees} degrees by {d}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees by {d}");
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        assert_eq!(failures, 0, "{degrees} degrees by {d}");
+        let faces = if degrees < 360.0 { 6 } else { 4 };
+        assert_eq!(b.counts().unwrap()[0], faces, "{degrees} degrees by {d}");
+        volume(&b)
+    };
+    for d in [1.0_f64, -1.0, 0.01] {
+        let r = 25.0 + d;
+        let area = if d > 0.0 {
+            15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).asin()
+        } else {
+            let (a, b) = (0.6 * r, 15.0 - 0.6 * r);
+            a * 0.8 * r + r * r * 0.6_f64.asin() + 2.0 * b * (0.8 * r - 0.375 * b)
+        };
+        let full = moved(spline(), 360.0, d) / 360.0_f64.to_radians();
+        for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0, 360.0] {
+            let angle = degrees.to_radians();
+            for (top, curve, want) in [
+                ("arc", arc(), 25.0 * area * angle),
+                ("spline", spline(), full * angle),
+            ] {
+                let got = moved(curve, degrees, d);
+                assert!(
+                    (got - want).abs() < 0.02 * angle,
+                    "{top}, {degrees} degrees by {d}: {got} against {want}"
+                );
+            }
+        }
+    }
+}
