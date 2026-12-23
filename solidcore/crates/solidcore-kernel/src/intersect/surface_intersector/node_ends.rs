@@ -58,7 +58,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::curve_enclosure::{curve_derivs_over, NurbsCurve};
 use crate::offset::construction::sheets::PoleSide;
 use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
-use crate::surface::surface::exact_pieces::{exact_nurbs_surface, exact_nurbs_surface_data};
+use crate::surface::surface::exact_pieces::exact_nurbs_surface;
 use crate::surface::surface::p2::{SurfaceKind, TsectCurveType};
 use crate::surface::surface::Surface;
 
@@ -108,12 +108,46 @@ struct CollapsedPole {
     point: [f64; 3],
 }
 
+/// Exact canonical IEEE-754 representation `(-1)^sign * odd * 2^exp` of a finite nonzero `f64`,
+/// with `odd` odd and `< 2^53`.
+fn decode_nonzero_f64(x: f64) -> (bool, u128, i32) {
+    let bits = x.to_bits();
+    let sign = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1_u64 << 52) - 1);
+    let (mantissa, exp) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        ((1_u64 << 52) | frac, exp_bits - 1023 - 52)
+    };
+    let tz = mantissa.trailing_zeros();
+    (sign, u128::from(mantissa >> tz), exp + (tz as i32))
+}
+
+/// Whether `a / b == c / d` in exact real arithmetic for finite `a, c` and positive finite `b, d`,
+/// without floating-point rounding, underflow, or overflow.
+fn exact_ratio_equal(a: f64, b: f64, c: f64, d: f64) -> bool {
+    if a == 0.0 && c == 0.0 {
+        return true;
+    }
+    if a == 0.0 || c == 0.0 {
+        return false;
+    }
+    let (sa, ma, ea) = decode_nonzero_f64(a);
+    let (_, mb, eb) = decode_nonzero_f64(b);
+    let (sc, mc, ec) = decode_nonzero_f64(c);
+    let (_, md, ed) = decode_nonzero_f64(d);
+    // Product of two odd integers < 2^53 is odd and < 2^106 < 2^128, so (sign, odd, exp) is unique.
+    sa == sc && (ma * md) == (mc * mb) && (ea + ed) == (ec + eb)
+}
+
 /// Detects a single exact collapsed boundary side of `net` whose clamped boundary control
-/// points satisfy `p == w * pole` in exact real arithmetic (so the boundary tangent vanishes
-/// identically and the FTC pole-division identity holds everywhere on the domain). Non-exact
-/// short boundaries (such as the `#28777` surface whose actual normal `+Z` opposes its
-/// derivative limit `-Z`) return `None`, so they can only be enclosed via their actual
-/// proved-nonzero cross product `B_u x B_v`.
+/// points satisfy `p_i / w_i == p_ref / w_ref` in exact real arithmetic (so the boundary
+/// tangent vanishes identically and the FTC pole-division identity holds everywhere on the
+/// domain). Non-exact short boundaries (such as the `#28777` surface whose actual normal `+Z`
+/// opposes its derivative limit `-Z`, or rational boundaries whose residual would underflow
+/// in `f64`) return `None`, so they can only be enclosed via their actual proved-nonzero
+/// cross product `B_u x B_v`.
 fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
     if net.nu < 2 || net.nv < 2 || net.p < 1 || net.q < 1 {
         return None;
@@ -149,10 +183,11 @@ fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
             return None;
         }
         for &(p, w) in &coords {
-            for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
-                if (-cc).mul_add(w, pc) != 0.0 {
-                    return None;
-                }
+            if !(exact_ratio_equal(p.x, w, p_ref.x, w_ref)
+                && exact_ratio_equal(p.y, w, p_ref.y, w_ref)
+                && exact_ratio_equal(p.z, w, p_ref.z, w_ref))
+            {
+                return None;
             }
         }
         Some([pole.x, pole.y, pole.z])
@@ -447,7 +482,7 @@ fn offset_span_gap_bound(
     let Some(base_bs) = exact_nurbs_surface(k, base)? else {
         return Ok(None);
     };
-    let Some(base_net) = soft(exact_nurbs_surface_data(&base_bs))? else {
+    let Some(base_net) = soft(Nurbs::of(&base_bs))? else {
         return Ok(None);
     };
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
@@ -460,7 +495,7 @@ fn offset_span_gap_bound(
         let Some(ebs) = exact_nurbs_surface(k, es)? else {
             return Ok(None);
         };
-        let Some(enet) = soft(exact_nurbs_surface_data(&ebs))? else {
+        let Some(enet) = soft(Nurbs::of(&ebs))? else {
             return Ok(None);
         };
         let edom = es.natural_uv_domain_with_nurb(k)?;
@@ -1395,7 +1430,7 @@ mod tests {
             &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         )
         .unwrap();
-        let net = exact_nurbs_surface_data(&base_bs).unwrap();
+        let net = Nurbs::of(&base_bs).unwrap();
         assert!(
             detect_net_pole(&net).is_none(),
             "non-exact short boundary must not be classified as an exact collapsed pole"
@@ -1506,6 +1541,63 @@ mod tests {
             .unwrap()
             .is_none(),
             "wrong -Z curve away from v = 0 must be rejected"
+        );
+    }
+
+    /// Issue #36079 review: a non-collapsed rational boundary whose `(-cc).mul_add(w, pc)`
+    /// underflows to `-0.0` (e.g. `cc = 2^-60`, `w = 2^-1022`, `pc = 0`) must still be
+    /// rejected by `detect_net_pole`, while exact rational collapses (even with tiny weights)
+    /// are recognised.
+    #[test]
+    fn rational_pole_check_never_underflows_on_tiny_weights() {
+        use crate::math::det;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+
+        let cc = det::powi(2.0_f64, -60);
+        let w_tiny = det::powi(2.0_f64, -1022);
+        // Confirm the naive fma check would have underflowed to 0.0, whereas exact_ratio_equal
+        // detects the non-zero exact residual.
+        assert_eq!((-cc).mul_add(w_tiny, 0.0), 0.0);
+        assert!(!exact_ratio_equal(0.0, w_tiny, cc, 1.0));
+        assert!(!exact_ratio_equal(
+            det::powi(2.0_f64, -1000),
+            w_tiny,
+            det::powi(2.0_f64, -999),
+            w_tiny,
+        ));
+        assert!(exact_ratio_equal(0.75, 0.75, 3.0, 3.0));
+        assert!(exact_ratio_equal(w_tiny, w_tiny, 1.0, 1.0));
+
+        // Build a rational bilinear patch whose v = 1 boundary has (cc, 0, 1, w=1) at u=0 and
+        // (0, 0, w_tiny, w=w_tiny) at u=1: Euclidean points are (2^-60, 0, 1) and (0, 0, 1),
+        // so v = 1 is NOT collapsed.
+        let rows = vec![
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(cc, 0.0, 1.0, 1.0),
+            ],
+            vec![
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+                CPoint::new(0.0, 0.0, w_tiny, w_tiny),
+            ],
+        ];
+        let bs = BSplineSurface::from_data(
+            1,
+            1,
+            1,
+            1,
+            3,
+            3,
+            &rows,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let net = Nurbs::of(&bs).unwrap();
+        assert!(
+            detect_net_pole(&net).is_none(),
+            "non-collapsed rational boundary with tiny weight must not be classified as a pole"
         );
     }
 }
