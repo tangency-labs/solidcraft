@@ -2558,7 +2558,9 @@ mod tests {
             };
             for (k, at) in [(0, u0), (1, v0)] {
                 if moved == 0 && points.iter().all(|p| p.get(k) == Some(&at)) {
-                    points.iter_mut().for_each(|p| p[k] += by);
+                    for p in points.iter_mut() {
+                        p[k] += by;
+                    }
                     moved += 1;
                 }
             }
