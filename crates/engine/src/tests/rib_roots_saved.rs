@@ -1,12 +1,12 @@
-//! A rib's two roots on a block, rounded, in designs saved by 0.69.0 (#32426). The block is 20 x 20
+//! A rib's two roots on a block, rounded, in designs saved by 0.69.0 and 0.70.0 (#32426). The block is 20 x 20
 //! x 10 with its top at z = 0, the rib a triangle 5 tall on it, 12 out from the block's side x = 0.
 
 use super::*;
 
 /// Opens the design as saved, checks it again as the app does, and rebuilds it from its rounds on:
-/// one body of `volume` and 11 faces each time, with nothing said.
+/// one body of `volume` and `faces` each time, with nothing said.
 #[track_caller]
-fn stays(file: &str, rounds: &str, volume: f64) {
+fn stays(file: &str, rounds: &str, volume: f64, faces: u64) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
@@ -14,7 +14,7 @@ fn stays(file: &str, rounds: &str, volume: f64) {
         let m = run(s, "inspect.measure", json!({}));
         assert_eq!(m["body_count"], 1, "{file} {when}: {m}");
         let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap());
-        assert!(rel(v, volume) < 1e-8 && f == 11, "{file} {when}: {v}, {f} faces");
+        assert!(rel(v, volume) < 1e-8 && f == faces, "{file} {when}: {v}, {f} faces");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file} {when}: {:?}", s.model.results);
     };
     holds(&mut s, "when opened");
@@ -33,7 +33,7 @@ fn stays(file: &str, rounds: &str, volume: f64) {
 /// cut off by the block's side, are 4546.543659 mm³, and the offset adds the top's 400 - 108 mm².
 #[test]
 fn an_offset_beside_a_round_ending_on_the_corner_keeps_the_shape_0_69_0_saved() {
-    stays("rib-roots-offset-face-0.69.0.sc", "F1", 4546.543659 + 0.3 * (400.0 - 0.5 * 18.0 * 12.0));
+    stays("rib-roots-offset-face-0.69.0.sc", "F1", 4546.543659 + 0.3 * (400.0 - 0.5 * 18.0 * 12.0), 11);
 }
 
 /// The rib starts 0.2 mm in from the block's corners. 0.69.0 refused 1.4 mm there, and with Reduce
@@ -41,5 +41,15 @@ fn an_offset_beside_a_round_ending_on_the_corner_keeps_the_shape_0_69_0_saved() 
 /// with: 4588 mm³ of block and rib, and rounds of 0.142 mm along both roots.
 #[test]
 fn a_round_reduced_by_0_69_0_keeps_its_size() {
-    stays("rib-roots-reduced-0.69.0.sc", "F", 4588.135324448);
+    stays("rib-roots-reduced-0.69.0.sc", "F", 4588.135324448, 11);
+}
+
+/// The rib runs from (0, 1) by (8, 10) to (0, 19), and only its root from (8, 10) to (0, 19) is
+/// rounded, by 1 mm; then the solid is shelled to 0.5 mm, open at the bottom. SMLib refuses that
+/// round as asked, and the application builds it by carrying the block's top on. A Shell takes the
+/// round built so, and refuses the one trimmed by the block's side: so that trim is tried only
+/// where every other way is refused.
+#[test]
+fn a_shell_after_one_rounded_root_keeps_the_shape_0_70_0_saved() {
+    stays("rib-one-root-shell-0.70.0.sc", "F", 665.525487571, 19);
 }
