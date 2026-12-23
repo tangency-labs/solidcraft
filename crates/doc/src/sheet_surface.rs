@@ -275,7 +275,18 @@ pub(crate) fn compose_regions(
 const CLEAR: f64 = 1e-6;
 
 /// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-const ON_LINE: f64 = 1e-7;
+/// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
+/// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
+/// `1e-7` mm while the piece still runs along the bend (#35449).
+const ON_LINE: f64 = 2e-5;
+
+/// The grid (mm) the pieces are laid on (see [`on_grid`]): a corner this near a line is on it.
+const ON_GRID: f64 = 1e-9;
+
+/// Shortest edge (mm) along a zone's tangent line that still counts as running along it.
+/// Kept separate from [`ON_LINE`] at the pre-#35449 `1e-7` mm threshold so short exact contacts
+/// between `1e-7` and `2e-5` mm are still sorted as running along the line.
+const MIN_ALONG_EDGE: f64 = 1e-7;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
 /// zones less what their panels leave out under them, all less what the development cuts from the
@@ -355,7 +366,13 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // A cut clear inside one piece is a hole of it as it is, its curves kept; the rest are cut
     // from every piece they reach. A cut that came clear of the pieces but meets what the others
     // cut from them is cut the same way, after them.
-    let cuts: Vec<Region2> = dev.cuts.iter().map(on_grid).collect();
+    // A cut's corner a hair off a bend's line goes onto it first: the planar booleans would draw
+    // each piece's corner there part of the way to it, the panel's and the zone's to two places,
+    // and the folded pieces would not meet (#37952).
+    let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
+    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
+    let cuts: Vec<Region2> =
+        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -626,7 +643,7 @@ pub(crate) fn along(region: &Region2, [a, b]: [Vec2; 2]) -> bool {
     let l = a.dist(b);
     let Some(u) = (b - a).normalized() else { return false };
     let on = |p: Vec2| (p - a).cross(u).abs() <= ON_LINE && (-ON_LINE..=l + ON_LINE).contains(&(p - a).dot(u));
-    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > ON_LINE && on(s.start()) && on(s.end()))
+    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > MIN_ALONG_EDGE && on(s.start()) && on(s.end()))
 }
 
 /// A development's pieces (see [`pieces`]) joined into its flat.

@@ -286,8 +286,8 @@ fn points_mut(geom: &mut [Entity3]) -> impl Iterator<Item = &mut Vec3> {
     })
 }
 
-/// The XY box of every point, as `(min, max)`; `None` when there are none.
-pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
+/// The box of every point, as `(min, max)`, each `[x, y, z]`; `None` when there are none.
+pub fn bounds_3d(geom: &[Entity3]) -> Option<([f64; 3], [f64; 3])> {
     // An arc counts by its extent, not by the three points that define it.
     let mut pts: Vec<Vec3> = Vec::new();
     for e in geom {
@@ -297,12 +297,12 @@ pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
             Geom3::Arc([a, m, b]) => pts.extend(cad_geom::placement3::arc_extremes(*a, *m, *b)),
         }
     }
-    cad_geom::placement3::xy_bounds(&pts)
+    cad_geom::placement3::bounds(&pts)
 }
 
 /// Place the drawing: move `pivot` to the origin, turn by `angle` (radians, about Z), scale by `k`,
 /// then move by `offset` in X and Y.
-pub fn place_entities(geom: &mut [Entity3], pivot: [f64; 2], k: f64, angle: f64, offset: [f64; 2]) {
+pub fn place_entities(geom: &mut [Entity3], pivot: [f64; 3], k: f64, angle: f64, offset: [f64; 3]) {
     cad_geom::placement3::place_points(points_mut(geom), pivot, k, angle, offset);
 }
 
@@ -439,7 +439,7 @@ mod tests {
         // A 270 degree arc of radius 10 is 20 wide and 20 tall, not the width of its three points.
         let arc = "0\nARC\n10\n0\n20\n0\n40\n10\n50\n0\n51\n270\n";
         let read = read_dxf_3d(&dxf(arc)).unwrap();
-        let (lo, hi) = xy_bounds_3d(&read).unwrap();
+        let (lo, hi) = bounds_3d(&read).unwrap();
         assert!((hi[0] - lo[0] - 20.0).abs() < 1e-9 && (hi[1] - lo[1] - 20.0).abs() < 1e-9, "{lo:?} {hi:?}");
     }
 
