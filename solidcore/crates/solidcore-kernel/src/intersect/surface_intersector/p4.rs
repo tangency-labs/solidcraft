@@ -2601,6 +2601,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     }
     v.intersector_mut().extension_closes_at = None;
     if traced {
+        close_to_boundary_end_point(v, k)?;
         // trace backwards from the first point too
         if opts.extend_before_start
             && !v.intersector().curve_is_closed
@@ -2693,6 +2694,97 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         join_from_singular_point(v, k, last, opts, &mut res)?;
     }
     Ok(res)
+}
+
+/// Not upstream (#36057): when a bounded trace stops just short of an explicit boundary
+/// `end_point` without snapping (for example because `end_direction` aligned the end
+/// point's tangent along the arriving trace so `is_point_on_tsect_curve`'s inward-tangent
+/// check rejected it, and shrinking steps approaching a near-tangent boundary left the
+/// final span's UV box smaller than the remaining gap), close the trace onto `end_point`
+/// with one final span when that span lies ahead of the trace's end, within the
+/// angle-scaled intersection tolerance, and passes `test_span_accuracy`.
+fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+) -> Result<()> {
+    let Some(ep) = v.intersector().end_point else {
+        return Ok(());
+    };
+    if v.intersector().curve_is_closed || v.intersector().curve_points.len() < 2 {
+        return Ok(());
+    }
+    let ep_tsp = v.intersector().point(ep)?.clone();
+    if ep_tsp.curve_parameter >= 0.0 {
+        return Ok(());
+    }
+    if !(ep_tsp.is_on_domain_side(SrfIndex::First) || ep_tsp.is_on_domain_side(SrfIndex::Second)) {
+        return Ok(());
+    }
+    let Some(&last_id) = v.intersector().curve_points.last() else {
+        return Ok(());
+    };
+    let last_tsp = v.intersector().point(last_id)?.clone();
+    let delta = ep_tsp.crv_pos() - last_tsp.crv_pos();
+    let gap = delta.length();
+    if !gap.is_finite() || gap <= EFF_ZERO {
+        return Ok(());
+    }
+    if delta.dot(last_tsp.crv_deriv()) <= 0.0 {
+        return Ok(());
+    }
+    // Same angle-scaled tolerance band as `is_point_on_tsect_curve`.
+    let mut tol = v.intersector().this_approx_tol_3d;
+    let ang = last_tsp
+        .tangent_plane_angle_rad
+        .max(ep_tsp.tangent_plane_angle_rad);
+    if ang > 0.0 {
+        let tan = crate::math::det::tan(ang / 2.0).max(0.001);
+        tol /= tan;
+    }
+    if gap > tol {
+        return Ok(());
+    }
+
+    let ep_uvs = [
+        ep_tsp.uv_pos(SrfIndex::First),
+        ep_tsp.uv_pos(SrfIndex::Second),
+    ];
+    let mut closing = TsectPnt::new();
+    closing.user_doubles = ep_tsp.user_doubles;
+    closing.user_pointer.clone_from(&ep_tsp.user_pointer);
+    match v.compute_point_values(k, ep_uvs, &mut closing, Some(&last_tsp), None) {
+        Ok(()) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(()),
+    }
+    if !closing.deviation.is_finite() || closing.deviation > v.intersector().this_approx_tol_3d {
+        return Ok(());
+    }
+    let step = last_tsp.crv_pos().distance(closing.crv_pos());
+    if !step.is_finite() || step <= EFF_ZERO {
+        return Ok(());
+    }
+    let next_param = last_tsp.curve_parameter + step;
+    closing.curve_parameter = next_param;
+
+    let closing_id = v.intersector_mut().alloc_point(closing);
+    let span_ok = match v.test_span_accuracy(k, last_id, closing_id, None) {
+        Ok(acc) => {
+            if let Some(dev) = acc.deviation_found {
+                let pt = v.intersector_mut().point_mut(closing_id)?;
+                pt.deviation = pt.deviation.max(dev);
+            }
+            acc.found_good_point
+        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    if !span_ok {
+        return Ok(());
+    }
+    v.intersector_mut().add_point_to_curve(closing_id)?;
+    v.intersector_mut().point_mut(ep)?.curve_parameter = next_param;
+    Ok(())
 }
 
 /// The singular-point retry of `DoPointIntersection`: the curve from the end of
@@ -3920,5 +4012,64 @@ mod tests {
                 b.crv_deriv()
             );
         }
+    }
+
+    /// Issue #36057: when a bounded trace stops just short of an explicit boundary
+    /// `end_point`, `close_to_boundary_end_point` appends a certified closing span onto it,
+    /// while refusing points behind the trace's end or past the tolerance band.
+    #[test]
+    fn close_to_boundary_end_point_appends_certified_span_only_ahead_on_boundary() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let make_pt = |si: &SurfaceIntersector<'_>, x: f64, param: f64| -> TsectPnt {
+            let mut p = TsectPnt::new();
+            let uv = Point2::new(x, 0.5);
+            si.compute_point_values(k, [uv, uv], &mut p, None, None)
+                .unwrap();
+            *p.crv_deriv_mut() = Vec3::new(1.0, 0.0, 0.0);
+            *p.uv_deriv_mut(SrfIndex::First) = Point2::new(1.0, 0.0);
+            *p.uv_deriv_mut(SrfIndex::Second) = Point2::new(1.0, 0.0);
+            p.curve_parameter = param;
+            p
+        };
+
+        // Ahead on boundary within tolerance: appends the closing span onto x = 1.0.
+        let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let tol = si.this_approx_tol_3d;
+        let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
+        let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
+        let ep = si.alloc_point(make_pt(&si, 1.0, -1.0));
+        si.add_point_to_curve(p0).unwrap();
+        si.add_point_to_curve(p1).unwrap();
+        si.end_point = Some(ep);
+        close_to_boundary_end_point(&mut si, k).unwrap();
+        assert_eq!(si.curve_points().len(), 3);
+        let last = si.point(*si.curve_points().last().unwrap()).unwrap();
+        assert!((last.crv_pos().x - 1.0).abs() < 1e-12);
+        assert!(si.point(ep).unwrap().curve_parameter >= 0.0);
+
+        // Behind the trace's end: must not append.
+        let mut si_behind = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let bp0 = si_behind.alloc_point(make_pt(&si_behind, 0.5, 0.0));
+        let bp1 = si_behind.alloc_point(make_pt(&si_behind, 0.0 + 0.5 * tol, 0.5));
+        let bep = si_behind.alloc_point(make_pt(&si_behind, 0.0, -1.0));
+        si_behind.add_point_to_curve(bp0).unwrap();
+        si_behind.add_point_to_curve(bp1).unwrap();
+        si_behind.end_point = Some(bep);
+        close_to_boundary_end_point(&mut si_behind, k).unwrap();
+        assert_eq!(si_behind.curve_points().len(), 2);
+        assert!(si_behind.point(bep).unwrap().curve_parameter < 0.0);
+
+        // Beyond tolerance band: must not append.
+        let mut si_far = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let fp0 = si_far.alloc_point(make_pt(&si_far, 0.5, 0.0));
+        let fp1 = si_far.alloc_point(make_pt(&si_far, 0.9, 0.4));
+        let fep = si_far.alloc_point(make_pt(&si_far, 1.0, -1.0));
+        si_far.add_point_to_curve(fp0).unwrap();
+        si_far.add_point_to_curve(fp1).unwrap();
+        si_far.end_point = Some(fep);
+        close_to_boundary_end_point(&mut si_far, k).unwrap();
+        assert_eq!(si_far.curve_points().len(), 2);
+        assert!(si_far.point(fep).unwrap().curve_parameter < 0.0);
     }
 }

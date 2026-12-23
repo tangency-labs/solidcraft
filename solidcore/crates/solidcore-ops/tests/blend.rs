@@ -35046,3 +35046,117 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         );
     }
 }
+
+/// Issue #36057: rounding the top edge of a bottom chamfer on an outward-drafted tray
+/// whose upright corners are rounded must close every fillet-on-fillet seam cleanly onto
+/// its near-tangent boundary end vertex across all five reported combinations and
+/// neighbouring draft angle.
+#[test]
+fn issue_36057_round_on_chamfer_top_edge_of_drafted_tray() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let profile = [
+        Curve::Line {
+            start: [-50.0, -35.0, 0.0],
+            end: [50.0, -35.0, 0.0],
+        },
+        Curve::Line {
+            start: [50.0, -35.0, 0.0],
+            end: [50.0, 35.0, 0.0],
+        },
+        Curve::Line {
+            start: [50.0, 35.0, 0.0],
+            end: [-50.0, 35.0, 0.0],
+        },
+        Curve::Line {
+            start: [-50.0, 35.0, 0.0],
+            end: [-50.0, -35.0, 0.0],
+        },
+    ];
+    for (draft_deg, upright_r, chamfer_d, round_r, expected_vol) in [
+        (2.0_f64, 5.0_f64, 2.0_f64, 0.2_f64, Some(69_727.277_86_f64)),
+        (2.0, 5.0, 2.0, 0.3, Some(69_726.945_72)),
+        (2.0, 6.0, 2.0, 0.3, Some(69_636.347_16)),
+        (2.0, 6.0, 2.5, 0.2, Some(69_274.187_77)),
+        (2.0, 6.0, 2.5, 0.3, Some(69_273.857_33)),
+        (1.5, 5.0, 2.0, 0.3, None),
+    ] {
+        let draft = draft_deg.to_radians();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            -draft,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let dz_half = 5.0 * draft.tan();
+        let uprights = [
+            [50.0 + dz_half, 35.0 + dz_half, 5.0],
+            [50.0 + dz_half, -(35.0 + dz_half), 5.0],
+            [-(50.0 + dz_half), 35.0 + dz_half, 5.0],
+            [-(50.0 + dz_half), -(35.0 + dz_half), 5.0],
+        ]
+        .map(|p| nearest_edge(&b, p));
+        blend(
+            &b,
+            Blend::Round,
+            &uprights,
+            &[upright_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let bottom_seed = nearest_edge(&b, [0.0, -35.0, 0.0]);
+        let bottom_chain = tangent_chain(&b, None, &[bottom_seed], &[], 5.0_f64.to_radians())
+            .unwrap()
+            .members;
+        assert_eq!(bottom_chain.len(), 8);
+        blend(
+            &b,
+            Blend::Chamfer,
+            &bottom_chain,
+            &[chamfer_d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let top_y = -(35.0 + chamfer_d * draft.sin());
+        let top_z = chamfer_d * draft.cos();
+        let top_seed = nearest_edge(&b, [0.0, top_y, top_z]);
+        let top_chain = tangent_chain(&b, None, &[top_seed], &[], 5.0_f64.to_radians())
+            .unwrap()
+            .members;
+        assert_eq!(top_chain.len(), 8);
+        blend(
+            &b,
+            Blend::Round,
+            &top_chain,
+            &[round_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| {
+            panic!("draft={draft_deg} R={upright_r} C={chamfer_d} r={round_r} failed: {e:?}")
+        });
+        let chk = b.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "draft={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: {}",
+            chk.text
+        );
+        assert_eq!(
+            b.counts().unwrap(),
+            [26, 56, 32],
+            "draft={draft_deg} R={upright_r} C={chamfer_d} r={round_r}"
+        );
+        if let Some(ref_vol) = expected_vol {
+            let vol = volume(&b);
+            assert!(
+                (vol - ref_vol).abs() < 0.01,
+                "draft={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: vol={vol:.5} vs {ref_vol:.5}"
+            );
+        }
+    }
+}
