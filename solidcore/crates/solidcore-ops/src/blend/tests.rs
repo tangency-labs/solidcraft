@@ -1219,9 +1219,15 @@ fn a_cancelled_band_search_stops_before_reading_a_plain_face() {
     token.cancel();
     crate::cancel::within(&token, || {
         for picks in [None, Some(&order)] {
-            let got = band_features::round_over(&plate, &selected, picks, &[0], &[1.], |_, _| {
-                panic!("a plain face has no islands")
-            });
+            let got = band_features::round_over(
+                &plate,
+                &selected,
+                picks,
+                Blend::Round,
+                &[0],
+                &[1.],
+                |_, _| panic!("a plain face has no islands"),
+            );
             assert_eq!(got, Err(Error::Cancelled));
         }
     });
@@ -1382,9 +1388,15 @@ fn a_poisoned_selection_refuses_both_copy_orders() {
             copy_for_picks(&plate, &selected, picks),
             Err(Error::ChangedMeanwhile)
         ));
-        let got = band_features::round_over(&plate, &selected, picks, &[0], &[1.], |_, _| {
-            panic!("a poisoned selection cannot be used")
-        });
+        let got = band_features::round_over(
+            &plate,
+            &selected,
+            picks,
+            Blend::Round,
+            &[0],
+            &[1.],
+            |_, _| panic!("a poisoned selection cannot be used"),
+        );
         assert_eq!(got, Err(Error::ChangedMeanwhile));
     }
 }

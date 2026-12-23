@@ -544,6 +544,48 @@ fn note_tool_places_text_on_the_active_sheet() {
 }
 
 #[test]
+fn drawing_canvas_places_and_moves_views_and_notes_outside_the_sheet() {
+    let (mut h, _) = plate_sheet();
+    // Leave room on both sides of A3 with the tool panel open.
+    set_navigation_zoom(&mut h.app, 0.2);
+    h.frames(3);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.base"));
+    h.frames(4);
+    let before: Vec<_> = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).collect();
+    h.step(&json!({"click": on_screen(-75.0, 155.0)})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.views.len(), before.len() + 1);
+    let view = drawing.views.iter().find(|v| !before.contains(&v.id)).unwrap().id;
+    assert!(drawing.view_centre(view).unwrap().x < -70.0);
+    crate::drawing_workspace::close_panel(&mut h.app);
+    settle(&mut h);
+    // Pick outside the paper, drag across its border, then back out.
+    for x in [60.0, -75.0] {
+        let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view).unwrap();
+        h.step(&json!({"drag": [on_screen(centre.x, centre.y), on_screen(x, centre.y)], "steps": 6})).unwrap();
+        settle(&mut h);
+        assert!((h.app.session.drawing("drawing.inspect").unwrap().view_centre(view).unwrap().x - x).abs() < 2.0);
+    }
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.note"));
+    h.frames(4);
+    let field = crate::scenario::rect_of("drawing:note:text").unwrap().center();
+    h.step(&json!({"click": [field.x, field.y]})).unwrap();
+    h.step(&json!({"text": "SPARE"})).unwrap();
+    h.step(&json!({"click": on_screen(455.0, 120.0)})).unwrap();
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes[0].id;
+    crate::drawing_workspace::close_panel(&mut h.app);
+    drag_placed(&mut h, note, ObjectKind::Note, Vec2::new(-80.0, 0.0));
+    assert!(Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().notes[0].at).x < 420.0);
+    drag_placed(&mut h, note, ObjectKind::Note, Vec2::new(80.0, 0.0));
+    h.app.run("drawing.note.edit", json!({"note":solidcraft_engine::doc::ids::encode(note),"set":{"content":"CHECK"}})).unwrap();
+    let read = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    let drawing = &read.drawings[0];
+    assert!(drawing.view_centre(view).unwrap().x < -70.0);
+    assert!(Vec2::from(drawing.notes.by_id(note).unwrap().at).x > 450.0);
+    assert_eq!(drawing.notes[0].content.0, [solidcraft_engine::geom::cell::Part::Text("CHECK".into())]);
+}
+
+#[test]
 fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explicit_clear() {
     use solidcraft_engine::geom::cell::HAlign;
     let (mut h, _) = plate_sheet();
@@ -1777,6 +1819,27 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
     settle(&mut h);
     assert_eq!(page(&mut h)["waiting_views"], json!([]), "none waits once they are drawn");
     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
+}
+
+#[test]
+fn dimension_tool_places_text_below_the_paper() {
+    let (mut h, front) = plate_sheet();
+    set_navigation_zoom(&mut h.app, 0.2);
+    h.frames(3);
+    let first = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    click_paper(&mut h, 140.0, 175.0);
+    click_paper(&mut h, 140.0, -30.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.dimensions.len(), 2);
+    let placed = drawing.dimensions.iter().find(|dim| dim.id != first).unwrap();
+    assert_eq!(solidcraft_engine::doc::ids::encode(placed.view), front);
+    let placed = placed.id;
+    let (text, _) = text_of(&mut h, placed);
+    assert!(text.y < 0.0, "dimension text at {text:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
 }
 
 #[test]
@@ -5786,6 +5849,87 @@ fn pan_moves_the_sheet_and_leaves_the_design_camera() {
 }
 
 #[test]
+fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
+    use crate::prefs::{NavButton, nav_mode};
+    use crate::viewport::NavMode;
+    let (mut h, front) = plate_sheet();
+    let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.preferences.nav = "solidworks".into();
+    h.app.preferences.nav_button_map.clear();
+    assert_eq!(nav_mode(&h.app, NavButton::Middle, egui::Modifiers::NONE), Some(NavMode::Orbit));
+    for (button, binding, shift, expect) in [
+        ("middle", None, false, "pan"),
+        ("middle", Some("pan"), false, "pan"),
+        ("middle", Some("none"), false, "none"),
+        ("middle", Some("shift+pan"), false, "none"),
+        ("middle", Some("shift+pan"), true, "pan"),
+        ("left", Some("pan"), false, "pan"),
+        ("left", Some("zoom"), false, "zoom"),
+        ("middle", Some("zoom"), false, "zoom"),
+    ] {
+        h.app.preferences.nav_button_map.clear();
+        if let Some(binding) = binding {
+            h.app.preferences.nav_button_map.insert(button.to_owned(), binding.to_owned());
+        }
+        h.call("ui.view", json!({"view": "fit"}));
+        h.frames(4);
+        let from = view_edge(&mut h, &front);
+        let before = crate::scenario::rect_of("sheet:paper").unwrap();
+        let drag = json!({"x0":from.x,"y0":from.y,"x1":from.x+80.0,"y1":from.y+40.0,"button":button,"shift":shift,"steps":8});
+        assert_eq!(h.call("ui.drag", drag)["ok"], true);
+        h.frames(2);
+        let after = crate::scenario::rect_of("sheet:paper").unwrap();
+        if expect == "zoom" {
+            assert!((after.width() - before.width()).abs() > 1.0, "custom zoom");
+        } else {
+            let moved = after.min - before.min;
+            let target = if expect == "pan" { vec2(80.0, 40.0) } else { egui::Vec2::ZERO };
+            assert!((moved - target).length() < 2.0, "{button} {binding:?} shift={shift}: {moved:?}");
+            assert!((after.width() - before.width()).abs() < 1e-3);
+        }
+        assert_eq!(h.app.cam, cam);
+        assert_eq!(h.app.session.doc.to_json(), doc);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn fit_sheet_stops_the_last_wheel_gesture_and_accepts_the_next_one() {
+    let (mut h, _) = plate_sheet();
+    h.app.preferences.smooth_wheel_zoom = true;
+    let paper = || crate::scenario::rect_of("sheet:paper").unwrap();
+    let fitted = paper();
+    // Zoom away from the centre so residual scroll would shift the origin as well as the scale.
+    let at = fitted.center() + vec2(40.0, 30.0);
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    let wheel = |h: &mut Harness, lines: f32| {
+        h.frame_with(vec![egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        }]);
+    };
+    for _ in 0..4 {
+        wheel(&mut h, 3.0);
+    }
+    assert!((paper().width() - fitted.width()).abs() > 1.0);
+    h.app.run("view.fit", json!({})).unwrap();
+    for _ in 0..3 {
+        h.frame();
+        assert_eq!(paper(), fitted, "the pointer is still over the sheet");
+    }
+    wheel(&mut h, -2.0);
+    assert!((paper().width() - fitted.width()).abs() > 1.0, "fresh input during the tail");
+    h.app.run("view.home", json!({})).unwrap();
+    h.frames(60);
+    assert_eq!(paper(), fitted);
+    assert!(h.app.preferences.smooth_wheel_zoom);
+    assert!(!h.app.viewport.wheel_zoom_raw_until_idle);
+}
+
+#[test]
 fn navigation_tools_do_not_drag_drawing_views() {
     let (mut h, front) = plate_sheet();
     let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
@@ -5997,7 +6141,7 @@ fn navigation_stops_a_live_drawing_drag() {
 /// still take ordinary drags, in one undo step, without moving either camera.
 #[test]
 fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
-    for kind in ["view", "dimension", "note", "group"] {
+    for (kind, binding) in [("view", None), ("dimension", None), ("note", None), ("group", None), ("view", Some("pan")), ("note", Some("zoom"))] {
         let (mut h, from) = if kind == "view" {
             let (mut h, front) = plate_sheet();
             let from = view_edge(&mut h, &front);
@@ -6019,6 +6163,9 @@ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
         assert!(crate::drawing_workspace::active(&h.app));
         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Orbit), "Orbit stayed latched after entering Drawing");
         assert_eq!(h.app.session.selection, selected, "the drawing's selection, including its group, was restored");
+        if let Some(binding) = binding {
+            h.app.preferences.nav_button_map.insert("left".into(), binding.into());
+        }
         let from = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(point);
         let (doc, undo, cam, sheet_cam) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.cam, h.app.drawing_workspace.page.cam);
         assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 32.0, "y1": from.y + 24.0, "steps": 8}))["ok"], true);
@@ -6595,6 +6742,471 @@ fn a_sheet_moved_part_of_a_pixel_is_painted_where_it_now_is() {
     assert_eq!(made_nudged, kept_meshes(), "50 whole pixels further, the kept meshes move, not new ones");
     assert!(near(&vertices(&shown), &vertices(&moved), 50.0), "moved 50 pixels right");
     assert!(near(&stroked(&further), &vertices(&moved), 0.0), "where stroking it there paints");
+}
+
+/// The still sheet drawn once into a texture by the window's GPU and shown as one mesh (#32723).
+#[cfg(not(target_arch = "wasm32"))]
+mod still_sheet_on_the_gpu {
+    use super::*;
+    use crate::gpu::mesh_picture::test_window::Window;
+
+    /// A sheet whose ink is wider than the test's 400 × 300 point screen at 4 points a millimetre:
+    /// a 300 mm frame, a dashed line, an arc and a filled box in view 1, a small frame in view 2.
+    fn wide_sheet() -> Marks {
+        let ring =
+            |x: f64, width: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + width, 0.0), Vec2::new(x + width, 20.0), Vec2::new(x, 20.0)]);
+        let stroke = |ring: Loop2| Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+        let dashed = Item::Stroke {
+            path: vec![Seg2::Line { a: Vec2::new(0.0, 30.0), b: Vec2::new(300.0, 30.0) }],
+            closed: false,
+            width_mm: 0.35,
+            pattern: Some(Dashes { lengths_mm: vec![5.0, 2.0], phase_mm: 0.0 }),
+        };
+        let arc = Item::Stroke {
+            path: vec![Seg2::Arc { center: Vec2::new(60.0, 10.0), radius: 8.0, start: 0.0, sweep: std::f64::consts::PI }],
+            closed: false,
+            width_mm: 0.25,
+            pattern: None,
+        };
+        let fill = Item::Fill { region: Region2 { outer: ring(100.0, 15.0), holes: vec![] } };
+        let scene = Scene {
+            size_mm: Vec2::new(300.0, 40.0),
+            groups: vec![
+                Group { object: 1, kind: ObjectKind::View, items: vec![stroke(ring(0.0, 300.0)), dashed, arc, fill] },
+                Group { object: 2, kind: ObjectKind::View, items: vec![stroke(ring(20.0, 30.0))] },
+            ],
+            fonts: Vec::new(),
+            clips: Vec::new(),
+        };
+        let marks = Marks::of(&scene, 7, 0.01);
+        assert!(marks.error.is_none(), "{:?}", marks.error);
+        marks
+    }
+
+    const SCREEN: egui::Vec2 = egui::vec2(400.0, 300.0);
+
+    fn visible() -> Aabb2 {
+        Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) }
+    }
+
+    /// 4 points a millimetre, the paper's origin at (20, 230): its ink reaches x 1220.
+    fn at() -> OnScreen {
+        OnScreen { centre: egui::Pos2::new(20.0, 230.0), target: Vec2::ZERO, scale: 4.0 }
+    }
+
+    /// `at` moved `points` whole points left on screen.
+    fn panned(at: &OnScreen, points: f64) -> OnScreen {
+        OnScreen { target: Vec2::new(at.target.x + points / at.scale, at.target.y), ..*at }
+    }
+
+    /// One frame of `paint` on a `screen` at one pixel a point, painted by `window` as a runner paints
+    /// it (callbacks prepared first): its shapes and its pixels.
+    fn frame(
+        ctx: &egui::Context,
+        window: &Window,
+        screen: egui::Vec2,
+        mut paint: impl FnMut(&egui::Painter),
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<u8>) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
+        // The frame's textures go to the window, as a runner hands them over: a CPU picture is one.
+        let mut out = ctx.run_ui(input, |ui| paint(ui.painter()));
+        window.textures(&out.textures_delta);
+        out.textures_delta.clear();
+        let jobs = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        let pixels = window.paint(&jobs, [screen.x as u32, screen.y as u32], out.pixels_per_point, true);
+        (out.shapes, pixels)
+    }
+
+    /// The texture of each mesh in `shapes`.
+    fn mesh_textures(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::TextureId> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.texture_id) } else { None }).collect()
+    }
+
+    /// Whether `shapes` show the still ink as one GPU picture and none of its runs' meshes.
+    fn one_gpu_picture(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        let textures = mesh_textures(shapes);
+        textures.len() == 1 && matches!(textures[0], egui::TextureId::User(_))
+    }
+
+    fn largest_difference(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    /// The still sheet drawn on the GPU looks as its kept meshes do, within one 8-bit step: all of it
+    /// on screen (as at fit), and zoomed in with most of it off screen.
+    #[test]
+    fn a_still_sheet_drawn_on_the_gpu_looks_as_its_meshes_do() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let pictures = PictureTextures::default();
+        for at in [OnScreen { scale: 1.2, ..at() }, OnScreen { scale: 10.0, ..at() }] {
+            let marks = wide_sheet();
+            let ctx = egui::Context::default();
+            let (_, meshes) =
+                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], None));
+            let (shapes, gpu) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            assert!(one_gpu_picture(&shapes), "at {} points a millimetre the ink is one picture: {:?}", at.scale, mesh_textures(&shapes));
+            assert!(meshes.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the ink shows");
+            let difference = largest_difference(&meshes, &gpu);
+            assert!(difference <= 1, "at {} points a millimetre: {difference}", at.scale);
+        }
+    }
+
+    /// Held still or panned within its margin, the sheet asks the GPU for its picture once (on the
+    /// first frame): each frame after that sends the picture's one mesh and none of the runs'.
+    #[test]
+    fn a_pan_within_the_picture_draws_nothing_again() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let mut at = at();
+        for n in 0..90 {
+            if n < 60 {
+                at = panned(&at, 1.0);
+            }
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            assert!(one_gpu_picture(&shapes), "frame {n}: {:?}", mesh_textures(&shapes));
+        }
+        assert_eq!(maker.asks(), 1, "drawn once over 60 panned and 30 held frames");
+    }
+
+    /// A pan that shows ink past the picture's margin draws it again, once.
+    #[test]
+    fn a_pan_past_the_picture_draws_it_again_once() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))).0
+        };
+        paint(&at());
+        // The margin is a quarter of the screen each way: 100 points across.
+        let past = panned(&at(), 150.0);
+        let shapes = paint(&past);
+        assert!(one_gpu_picture(&shapes));
+        assert_eq!(maker.asks(), 2, "drawn again for the pan past it");
+        for points in 1..=10 {
+            paint(&panned(&past, f64::from(points)));
+        }
+        assert_eq!(maker.asks(), 2, "and not for the small pans after it");
+    }
+
+    /// A pan by parts of a pixel draws the GPU picture again only once the sheet rests, and then once,
+    /// at the sheet's place within a pixel (#32725): not at each step, as a phase change alone did.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_draws_the_picture_again_once_at_rest() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))).0
+        };
+        let mut at = at();
+        paint(&at);
+        for step in 0..30 {
+            at = panned(&at, 0.37);
+            assert!(one_gpu_picture(&paint(&at)), "step {step}");
+        }
+        assert_eq!(maker.asks(), 1, "30 pan steps of 0.37 pixels draw nothing again");
+        // Each frame is a sixtieth of a second on the context's clock: 30 frames rest half a second.
+        for _ in 0..30 {
+            paint(&at);
+        }
+        assert_eq!(maker.asks(), 2, "the rest draws it once");
+        let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+        assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "at the sheet's place within a pixel");
+    }
+
+    /// Where the GPU takes no picture, a pan by parts of a pixel makes the sheet's meshes again at each
+    /// place within a pixel, as before #32725: a place is kept until a rest only while a picture shows it.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_without_a_picture_makes_the_meshes_at_each_phase() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_pictures();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let mut at = at();
+        for step in 0..10 {
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            let textures = mesh_textures(&shapes);
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "step {step}: the meshes: {textures:?}");
+            let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+            assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "step {step}: made at the sheet's place within a pixel");
+            at = panned(&at, 0.37);
+        }
+        assert_eq!(maker.asks(), 0);
+    }
+
+    /// A draw the device refuses once its texture exists falls back: the next frame paints the sheet's
+    /// meshes, not the texture as wgpu left it, and the picture isn't asked for again.
+    #[test]
+    fn a_refused_draw_paints_the_meshes_from_the_next_frame_and_asks_no_more() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_draws();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = || {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            })
+            .0
+        };
+        assert!(one_gpu_picture(&paint()), "the first frame asks for the picture");
+        assert_eq!((maker.textures_made(), maker.asks()), (1, 1), "its texture was made");
+        for n in 0..5 {
+            let textures = mesh_textures(&paint());
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "frame {n}: the meshes: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 1, "not asked again");
+    }
+
+    /// The sheet's marks but those of `except` painted as meshes, from marks that kept nothing: what the
+    /// GPU's picture must look like.
+    fn as_meshes(ctx: &egui::Context, window: &Window, at: &OnScreen, except: &[u64]) -> Vec<u8> {
+        let (marks, pictures) = (wide_sheet(), PictureTextures::default());
+        frame(ctx, window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, except, None)).1
+    }
+
+    /// How many pictures the ink set aside holds, and whether the ink shown holds one.
+    fn pictures_kept(marks: &Marks) -> (usize, bool) {
+        let aside = marks.ink_before.lock().unwrap().iter().filter(|ink| ink.picture.is_some()).count();
+        (aside, marks.ink.lock().unwrap().as_ref().is_some_and(|ink| ink.picture.is_some()))
+    }
+
+    /// What a drag lays out where it goes is out of the sheet's GPU picture from the first frame that
+    /// leaves it out, and back in it on the first frame after the drag: the picture made without it is
+    /// not shown again. Each is drawn once however long it shows, and the ink set aside holds none.
+    #[test]
+    fn a_dragged_object_leaves_the_gpu_picture_and_comes_back_after_the_drag() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let (whole, without) = (as_meshes(&ctx, &window, &at(), &[]), as_meshes(&ctx, &window, &at(), &[2]));
+        assert!(largest_difference(&whole, &without) > 100, "the dragged object shows on the sheet");
+        let steps: [(&str, &[u64], &[u8]); 4] =
+            [("still", &[], &whole), ("dragged", &[2], &without), ("after the drag", &[], &whole), ("dragged again", &[2], &without)];
+        for (n, (step, except, want)) in steps.into_iter().enumerate() {
+            for held in 0..5 {
+                let (shapes, pixels) = frame(&ctx, &window, SCREEN, |painter| {
+                    marks.paint_with(painter, &at(), visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+                });
+                assert!(one_gpu_picture(&shapes), "{step}, frame {held}: {:?}", mesh_textures(&shapes));
+                let difference = largest_difference(want, &pixels);
+                assert!(difference <= 1, "{step}, frame {held}: {difference}");
+                assert_eq!(pictures_kept(&marks), (0, true), "{step}, frame {held}: only the ink shown holds a picture");
+            }
+            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once, on its first frame");
+        }
+    }
+
+    /// An object picked up before a pan by parts of a pixel has rested leaves the picture at once: the
+    /// ink kept through the pan still has it. The pan rule then holds for the sheet without it too.
+    #[test]
+    fn an_object_dragged_before_a_pan_rests_leaves_the_gpu_picture_at_once() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen, except: &[u64]| {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+            })
+        };
+        paint(&at(), &[]);
+        let mut at = panned(&at(), 0.37);
+        paint(&at, &[]);
+        assert_eq!(maker.asks(), 1, "the pan keeps the picture");
+        let (shapes, pixels) = paint(&at, &[2]);
+        assert!(one_gpu_picture(&shapes), "{:?}", mesh_textures(&shapes));
+        let difference = largest_difference(&as_meshes(&ctx, &window, &at, &[2]), &pixels);
+        assert!(difference <= 1, "drawn without it, at the sheet's place within a pixel: {difference}");
+        for _ in 0..5 {
+            at = panned(&at, 0.37);
+            paint(&at, &[2]);
+        }
+        assert_eq!(maker.asks(), 2, "the pan keeps the picture without it as well");
+    }
+
+    /// The device refusing the draw a drag's pickup asks for: from the next frame the sheet's meshes
+    /// show, without the dragged object, and with it again after the drag. Nothing is asked again.
+    #[test]
+    fn a_draw_refused_during_a_drag_paints_the_meshes_without_the_dragged_object() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |except: &[u64]| {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+            })
+        };
+        assert!(one_gpu_picture(&paint(&[]).0), "the still sheet's picture");
+        maker.refuse_draws();
+        assert!(one_gpu_picture(&paint(&[2]).0), "the pickup's frame asks for the picture without it");
+        let steps: [(&str, &[u64]); 2] = [("dragged", &[2]), ("after the drag", &[])];
+        for (step, except) in steps {
+            let want = as_meshes(&ctx, &window, &at(), except);
+            for held in 0..3 {
+                let (shapes, pixels) = paint(except);
+                let textures = mesh_textures(&shapes);
+                assert!(
+                    !textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()),
+                    "{step}, frame {held}: the meshes: {textures:?}"
+                );
+                let difference = largest_difference(&want, &pixels);
+                assert!(difference <= 1, "{step}, frame {held}: {difference}");
+            }
+        }
+        assert_eq!(maker.asks(), 2, "the refused picture is not asked for again");
+    }
+
+    /// In the app, a dimension dragged on a sheet the GPU draws is out of the sheet's picture for the
+    /// whole drag, and in the picture made after the release.
+    #[test]
+    fn a_dimension_drag_leaves_it_out_of_the_apps_gpu_picture() {
+        let Some(window) = Window::new() else { return };
+        let (mut h, id, from) = plate_dimension_selected();
+        h.app.mesh_pictures = window.pictures();
+        settle(&mut h);
+        let shown = |h: &Harness| {
+            let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+            let kept = marks.ink.lock().unwrap();
+            let ink = kept.as_ref().expect("the sheet's ink is kept");
+            let gpu = ink.picture.as_ref().is_some_and(|picture| matches!(picture.texture, PictureTexture::Gpu(_)));
+            (gpu, ink.key.except.clone())
+        };
+        assert_eq!(shown(&h), (true, vec![]), "the still sheet is the GPU's picture");
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 20);
+        assert_eq!(shown(&h), (true, vec![id]), "dragged, it is out of the picture");
+        release(&mut h, from + by);
+        settle(&mut h);
+        assert_eq!(shown(&h), (true, vec![]), "let go, it is in the picture again");
+    }
+
+    /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
+    #[test]
+    fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let zoomed = OnScreen { scale: 5.0, ..at() };
+        let red = [Color32::RED; 5];
+        let steps: [(&str, OnScreen, [Color32; 5], f32, egui::Vec2); 5] = [
+            ("first", at(), [Color32::BLACK; 5], 1.0, SCREEN),
+            ("zoom", zoomed, [Color32::BLACK; 5], 1.0, SCREEN),
+            ("colour", zoomed, red, 1.0, SCREEN),
+            ("resize", zoomed, red, 1.0, egui::vec2(800.0, 300.0)),
+            ("pixels a point", zoomed, red, 2.0, egui::vec2(800.0, 300.0)),
+        ];
+        for (n, (step, at, colours, ppp, screen)) in steps.into_iter().enumerate() {
+            for _ in 0..2 {
+                frame(&ctx, &window, screen, |painter| marks.paint_with(painter, &at, visible(), colours, ppp, &pictures, &[], Some(&maker)));
+            }
+            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once more, on its first frame only");
+        }
+    }
+
+    /// A sheet with a shaded view's picture is painted mark by mark, as before: no GPU picture.
+    #[test]
+    fn a_sheet_with_pictures_keeps_its_meshes_path() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let rect = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(30.0, 30.0) };
+        let marks = Marks::of(&picture_scene(7, rect, 1.0, None), 1, 0.01);
+        let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
+        frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker)));
+        assert_eq!(maker.asks(), 0);
+    }
+
+    /// When the device is lost the sheet paints its kept meshes; the maker for the new device draws the
+    /// picture again on it, never showing the old device's texture.
+    #[test]
+    fn a_lost_device_falls_back_then_draws_on_the_new_one() {
+        let (Some(old), Some(new)) = (Window::new(), Window::new()) else { return };
+        let (old_maker, new_maker) = (old.pictures().unwrap(), new.pictures().unwrap());
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |window: &Window, gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+            frame(&ctx, window, SCREEN, |painter| marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], gpu)).0
+        };
+        assert!(one_gpu_picture(&paint(&old, Some(&old_maker))));
+        let between = mesh_textures(&paint(&new, None));
+        assert!(!between.is_empty() && between.iter().all(|id| *id == egui::TextureId::default()), "the kept meshes: {between:?}");
+        let shapes = paint(&new, Some(&new_maker));
+        assert!(one_gpu_picture(&shapes));
+        assert_eq!((old_maker.asks(), new_maker.asks()), (1, 1), "drawn again on the new device");
+        let id = mesh_textures(&shapes)[0];
+        assert!(new.renderer.read().texture(&id).is_some(), "the picture's texture is the new device's");
+    }
+
+    /// While a view is dragged, each frame sends the dragged view's picture and the still sheet's one
+    /// mesh, and nothing of the still runs: the still sheet adds no tessellation to a moving frame.
+    #[test]
+    fn a_dragged_section_view_tessellates_only_its_own_shapes() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        for step in 0..20 {
+            let dragged = panned(&at(), -f64::from(step));
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker));
+                marks.paint_dragged(painter, &dragged, visible(), 1.0, &pictures, &[], &[2], &[], Color32::RED);
+            });
+            let textures = mesh_textures(&shapes);
+            let still = textures.iter().filter(|id| matches!(id, egui::TextureId::User(_))).count();
+            let drag = textures.iter().filter(|id| matches!(id, egui::TextureId::Managed(id) if *id != 0)).count();
+            assert_eq!((still, drag, textures.len()), (1, 1, 2), "step {step}: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 1, "the still sheet is drawn once");
+    }
+
+    /// A dragged object's picture drawn on the GPU looks as the CPU's picture of it does, within one
+    /// 8-bit step, held and moved: one maker draws the still sheet and the drag (#32723).
+    #[test]
+    fn a_drag_picture_from_the_gpu_equals_the_cpu_picture() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let pictures = PictureTextures::default();
+        for step in [0.0, 7.0] {
+            let dragged = panned(&at(), -step);
+            let paint = |gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+                let marks = wide_sheet();
+                let ctx = egui::Context::default();
+                frame(&ctx, &window, SCREEN, |painter| {
+                    marks.paint_dragged_group(painter, &dragged, visible(), 1.0, &pictures, &[], &[1, 2], &[], Color32::RED, 0, gpu);
+                })
+            };
+            let (_, cpu) = paint(None);
+            let (shapes, gpu) = paint(Some(&maker));
+            assert!(one_gpu_picture(&shapes), "moved {step}: the drag is one GPU picture: {:?}", mesh_textures(&shapes));
+            assert!(cpu.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the drag shows");
+            let difference = largest_difference(&cpu, &gpu);
+            assert!(difference <= 1, "moved {step}: {difference}");
+        }
+    }
+
+    /// With no GPU maker a drag's picture is still one picture, drawn on the CPU and uploaded as
+    /// egui's own texture, and the maker is never asked.
+    #[test]
+    fn a_drag_picture_without_a_gpu_is_drawn_by_the_cpu() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        for step in 0..5 {
+            let dragged = panned(&at(), -f64::from(step));
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_dragged_group(painter, &dragged, visible(), 1.0, &pictures, &[], &[2], &[], Color32::RED, 0, None);
+            });
+            let textures = mesh_textures(&shapes);
+            assert!(matches!(textures.as_slice(), [egui::TextureId::Managed(id)] if *id != 0), "step {step}: one CPU picture: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 0);
+    }
 }
 
 /// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
@@ -7697,7 +8309,7 @@ fn a_pictures_own_clip_reaches_its_mark() {
         let marks = Marks::of(&scene, 1, 0.01);
         let all: Vec<&Mark> = marks.iter().collect();
         let [Mark::Picture { clip, within, .. }] = all.as_slice() else { panic!("one picture: {all:?}") };
-        assert_eq!((*clip, *within), (Some(own), own.bounds()), "{object:?}");
+        assert_eq!((*clip, *within), (Some(own), Some(own.bounds())), "{object:?}");
     }
 }
 
@@ -7851,6 +8463,33 @@ fn a_moved_views_picture_follows_it_without_a_new_upload() {
     assert_eq!(meshes.len(), 1, "drawn at its new place");
     // 10 points a millimetre: 500 to 600 points.
     assert!((meshes[0].1.min.x - 500.0).abs() < 1e-3 && (meshes[0].1.max.x - 600.0).abs() < 1e-3, "{:?}", meshes[0].1);
+}
+
+#[test]
+fn model_shading_crosses_the_paper_edge_but_respects_detail_windows() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    let first = hand_picture(7, 10, 10, true, None);
+    let clip = Clip::Rect { min: Vec2::new(-18.0, 1.0), max: Vec2::new(-13.0, 8.0) };
+    for (kind, x0, window, left, right) in [
+        (ObjectKind::View, -20.0, None, -20.0, -10.0),
+        (ObjectKind::View, -5.0, None, -5.0, 5.0),
+        (ObjectKind::View, 95.0, None, 95.0, 105.0),
+        (ObjectKind::View, -20.0, Some(clip), -18.0, -13.0),
+        (ObjectKind::SheetImage, -5.0, None, 0.0, 5.0),
+    ] {
+        let moved = SheetPicture { grid: PixelGrid { x0, ..first.grid }, ..first.clone() };
+        pictures.sync(&ctx, &[moved], 2048);
+        let rect = Aabb2 { min: Vec2::new(x0, 0.0), max: Vec2::new(x0 + 10.0, 10.0) };
+        let mut scene = picture_scene(7, rect, 1.0, window);
+        scene.groups[0].kind = kind;
+        let marks = Marks::of(&scene, 1, 0.01);
+        let meshes = textured(&painted(&ctx, &marks, &pictures));
+        assert_eq!(meshes.len(), 1, "{kind:?} at {x0}: {:?}", marks.error);
+        let b = meshes[0].1;
+        assert!((b.min.x - 10.0 * left).abs() < 1e-3 && (b.max.x - 10.0 * right).abs() < 1e-3, "{kind:?} at {x0}: {b:?}");
+    }
+    assert_eq!(pictures.uploads, 1);
 }
 
 /// The page paints in the scene's order: a fill before a picture lies under it, one after it on it.
@@ -9839,4 +10478,170 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
     let marks = Marks::of(&scene, 1, 0.01);
     assert!(marks.error.is_none());
     assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
+}
+
+/// A flanged bush in a component, Part (#33758): a shaft Ø30 x 40 on a flange Ø60 x 8, a Ø12 bore
+/// through both, and four Ø9 bolt holes on a Ø45 circle at 45°. On an A3 sheet at 1:1: section A-A
+/// through its axis, centred at (280, 145), so paper x is 280 + x and y is 125 + z; and section B-B
+/// across the shaft at z = 20, looking down at the flange, centred at (280, 60). The harness and
+/// the part's occurrence.
+fn sectioned_bush_sheet() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    let mut cylinder = |radius: f64, height: f64, base: [f64; 3], operation: &str| {
+        let mut p = json!({"radius": radius, "height": height, "base": base, "axis": "Z", "operation": operation});
+        if operation == "new" {
+            p["body_name"] = json!("Bush");
+        } else {
+            p["targets"] = json!(["Bush"]);
+        }
+        h.app.run("solid.cylinder", p).unwrap();
+    };
+    cylinder(15.0, 40.0, [0.0, 0.0, 0.0], "new");
+    cylinder(30.0, 8.0, [0.0, 0.0, 0.0], "join");
+    cylinder(6.0, 42.0, [0.0, 0.0, -1.0], "cut");
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        cylinder(4.5, 10.0, [x * on_circle, y * on_circle, -1.0], "cut");
+    }
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    let top = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [100, 230]})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 80]})).unwrap();
+    let full = |parent: &Value, points: Value, arrows: &str, at: [f64; 2]| json!({"parent": parent["view"], "line": {"kind": "full", "points": points, "arrows": arrows}, "place": {"at": at}});
+    h.app.run("drawing.view.section", full(&top, json!([[-40, 0], [40, 0]]), "left", [280.0, 145.0])).unwrap();
+    h.app.run("drawing.view.section", full(&front, json!([[-40, 20], [40, 20]]), "right", [280.0, 60.0])).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    (h, part)
+}
+
+/// The edge of the bush the circle of radius `radius` about `centre` is, as a drawing record names it.
+fn bush_round_edge(h: &Harness, part: u64, centre: [f64; 3], radius: f64) -> solidcraft_engine::doc::drawing::dimension::ModelEdge {
+    use cad_geom::vec_geom::Vec3Geom;
+    use solidcraft_engine::doc::drawing::dimension::EdgePick;
+    let centre = cad_values::Vec3::from(centre);
+    let state = h.app.session.model.state();
+    let mesh = state.body("Bush").unwrap().mesh();
+    let index = mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - radius).abs() < 1e-6)).unwrap();
+    h.app.session.doc.edge_reference(&h.app.session.model, &EdgePick::Index { body: "Bush".into(), index }, &[part]).unwrap()
+}
+
+/// On a section, the Dimension tool picks the lines drawn under the pointer (#33758): the bore's
+/// two walls are its Ø12, and the flange's top and bottom, seen edge-on, are 8 apart. Walls on one
+/// axis measure across: the shaft's wall is 9 thick beside the bore, the flange steps 15 out from
+/// the shaft, and from the flange's wall across the axis to the shaft's it is 45. Before, the cut
+/// half's own numbers named other edges of the part: the second wall was refused, and a Ø9.00 landed
+/// on a bolt hole the section doesn't show; walls on one axis were refused.
+#[test]
+fn dimension_tool_picks_a_sections_walls_where_they_are_drawn() {
+    let (mut h, _) = sectioned_bush_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    for (picks, place, text) in [
+        ([(274.0, 155.0), (286.0, 155.0)], (280.0, 175.0), "Ø12.00"),
+        ([(302.0, 133.0), (302.0, 125.0)], (320.0, 129.0), "8.00"),
+        ([(286.0, 155.0), (295.0, 155.0)], (290.0, 175.0), "9.00"),
+        ([(295.0, 155.0), (310.0, 129.0)], (302.0, 180.0), "15.00"),
+        ([(250.0, 129.0), (295.0, 155.0)], (272.0, 190.0), "45.00"),
+    ] {
+        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        for (x, y) in picks {
+            click_paper(&mut h, x, y);
+        }
+        assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 2, "both lines for {text} are picked: {:?}", status(&h));
+        click_paper(&mut h, place.0, place.1);
+        assert_eq!(added_dimension(&mut h, &before)["text"], text);
+    }
+}
+
+/// A shelf's section measures the lines picked (#33758, @dudedagger42's stand-in): a shelf beside a
+/// side panel, cut level through the shelf and seen from above at 1:5. The shelf's end line alone is
+/// its 300 long edge, and from it to the side panel's inner face is 22. Before, the end line's
+/// number named another edge of the shelf, so its length was refused as reading 0, and a pair of
+/// lines measured from an edge nobody picked.
+#[test]
+fn dimension_tool_measures_a_shelfs_section_lines_as_picked() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let shelf = |name: &str, length: f64, height: f64, corner: [f64; 3]| json!({"length": length, "width": 300.0, "height": height, "corner": corner, "body_name": name});
+    h.app.run("solid.box", shelf("Side", 18.0, 500.0, [0.0, 0.0, 0.0])).unwrap();
+    h.app.run("solid.box", shelf("Shelf", 378.0, 18.0, [40.0, 0.0, 250.0])).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:5", "position_mm": [120, 150]})).unwrap();
+    let line = json!({"kind": "full", "points": [[-50, 259], [500, 259]], "arrows": "right"});
+    h.app.run("drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [250.0, 150.0]}})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The view is centred on the parts (x 0 to 418, so 209) at 1:5; both lines run the view's height.
+    let at_x = |x: f64| (250.0 + (x - 209.0) / 5.0) as f32;
+    for (picks, place, text) in
+        [(vec![at_x(40.0)], (at_x(40.0) + 8.0, 150.0), "300.00"), (vec![at_x(40.0), at_x(18.0)], (at_x(29.0), 190.0), "22.00")]
+    {
+        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        for x in &picks {
+            click_paper(&mut h, *x, 150.0);
+        }
+        assert_eq!(
+            crate::drawing_workspace::dimension::picked_shapes(&h.app).len(),
+            picks.len(),
+            "the lines for {text} are picked: {:?}",
+            status(&h)
+        );
+        click_paper(&mut h, place.0, place.1);
+        assert_eq!(added_dimension(&mut h, &before)["text"], text, "{:?}", status(&h));
+    }
+}
+
+/// On a section across the shaft, a bolt hole seen beyond the cut is dimensioned as that hole
+/// (#33758, @dudedagger42's third note): its rim reads Ø9.00, not a size from another edge.
+#[test]
+fn dimension_tool_reads_a_hole_seen_beyond_a_sections_cut() {
+    let (mut h, _) = sectioned_bush_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    click_paper(&mut h, (280.0 + on_circle + 4.5) as f32, (60.0 + on_circle) as f32);
+    assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 1, "the rim is picked: {:?}", status(&h));
+    click_paper(&mut h, (280.0 + on_circle + 14.0) as f32, (60.0 + on_circle + 10.0) as f32);
+    assert_eq!(added_dimension(&mut h, &before)["text"], "Ø9.00", "{:?}", status(&h));
+}
+
+/// On a section across the shaft, Center Mark marks the bolt hole clicked, beyond the cut (#33758):
+/// the mark names that hole's rim on the part, not the cut half's edge of the same number.
+#[test]
+fn center_mark_tool_marks_a_hole_seen_beyond_a_sections_cut() {
+    let (mut h, part) = sectioned_bush_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    click_paper(&mut h, (280.0 + on_circle + 4.5) as f32, (60.0 + on_circle) as f32);
+    let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.clone();
+    assert_eq!(marks.len(), 1, "one mark: {:?}", status(&h));
+    let holes = [1.0, -1.0].map(|y| bush_round_edge(&h, part, [on_circle, y * on_circle, 8.0], 4.5));
+    assert!(holes.contains(&marks[0].edge), "it marks the hole's rim: {:?}", marks[0].edge);
+}
+
+/// On a section through the axis, the Balloon tool passes over a bore wall (the bore's outline, not
+/// an edge) and points at the flange's rim where its top is drawn edge-on (#33758): the balloon names
+/// that rim on the part.
+#[test]
+fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
+    let (mut h, part) = sectioned_bush_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
+    h.frames(4);
+    click_paper(&mut h, 274.0, 155.0);
+    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "a bore wall is an outline: nothing to point at");
+    click_paper(&mut h, 302.0, 133.0);
+    assert!(crate::drawing_workspace::balloon::has_pick(&h.app), "the flange's top is picked");
+    click_paper(&mut h, 330.0, 150.0);
+    let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
+    assert_eq!(balloons.len(), 1, "{:?}", status(&h));
+    assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
 }

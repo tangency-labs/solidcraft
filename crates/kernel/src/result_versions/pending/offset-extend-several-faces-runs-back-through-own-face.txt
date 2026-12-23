@@ -1,0 +1,1 @@
+offset: a Surface Extend by a distance on a sheet of several faces whose extension of one face runs back through that face (a face that hooks back across its own run-off) is refused, or built with a note that it was not checked, rather than built as a sheet through itself with nothing said (#35119)

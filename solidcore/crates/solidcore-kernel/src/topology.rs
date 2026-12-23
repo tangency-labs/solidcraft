@@ -957,6 +957,12 @@ impl Brep {
 pub struct WriteStamps([Stamp; 33]);
 
 impl Brep {
+    /// (not upstream) Identity and write counter of the face arena (zero `Arc` clones).
+    #[must_use]
+    pub(crate) fn faces_write_stamp(&self) -> (&Origin, u64) {
+        (self.faces.origin(), self.faces.writes())
+    }
+
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
     /// equal only when nothing wrote to the B-rep between them: no `*_mut` accessor, no
     /// record added or removed, no setter, no copy put in its place. A mutable access
