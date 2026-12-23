@@ -8327,7 +8327,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let in_view = |at: Vec3| -> Option<bool> {
             let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
             let (o, d) = proj.ray(on_screen);
-            let depth = (at - o).dot(d);
+            let depth = o.dist(at);
+            // Nearer than where the ray starts: nothing is in front of it.
+            if (o + d * depth).dist(at) > depth {
+                return Some(true);
+            }
             let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
             if let Some((t, _)) = cap
                 && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
@@ -8346,7 +8350,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 }
                 let (m, place) = placed(b);
                 let index = app.viewport.pick_index.of(&m);
-                if postpone_triangle_scan(feedback, m.triangles.len(), index.is_some()) {
+                if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
                     return None;
                 }
                 if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
