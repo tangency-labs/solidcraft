@@ -78,6 +78,7 @@ pub(crate) struct Draft {
     pub corner: crate::DraftCorner,
 }
 
+pub(crate) use imp::first_sound;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
     loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
@@ -2950,6 +2951,69 @@ mod imp {
     /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
     /// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
     fn loft_through(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        curves: &[Vec<Curve>],
+        degree: u32,
+        (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
+        connected: bool,
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
+        let build = |homogeneous| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous);
+        if homogeneous_spacing || !curves_spacing_matters(curves) {
+            return build(homogeneous_spacing);
+        }
+        // The check does not see a solid that is inside out. Of every loft that is asked by a
+        // ray first, which costs little; one taken instead always has its volume measured.
+        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), |b| Ok(passes_its_check(b)? && b.has_positive_volume()))
+    }
+
+    /// Whether how a loft's sections are spaced ([`crate::LoftShape::homogeneous_spacing`]) can
+    /// change it: at least three of them, and a curve with weights.
+    fn curves_spacing_matters(sections: &[Vec<Curve>]) -> bool {
+        sections.len() > 2
+            && sections.iter().flatten().any(|c| match c {
+                Curve::Line { .. } => false,
+                Curve::Nurbs { points, .. } => points.iter().any(|q| (q[3] - 1.0).abs() > 1e-12),
+                _ => true,
+            })
+    }
+
+    /// The loft `build` makes with its sections spaced by points on them, or, where that fails or
+    /// is not `sound`, by their homogeneous control points as before #33625, if that one is
+    /// `surely` sound. Neither spacing is right for every loft: between sections of very different
+    /// curves or distances one can fold a wall, or give the skin a weight that is not positive,
+    /// where the other does not. With neither sound, what the first gave, or its error. A stop is
+    /// no answer, and ends both.
+    pub(crate) fn first_sound<T>(
+        build: impl Fn(bool) -> Result<T>,
+        sound: impl Fn(&T) -> Result<bool>,
+        surely: impl Fn(&T) -> Result<bool>,
+    ) -> Result<T> {
+        let said = |answer: Result<bool>| match answer {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            answer => Ok(answer.unwrap_or(false)),
+        };
+        let made = match build(false) {
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Ok(made) if said(sound(&made))? => return Ok(made),
+            made => made,
+        };
+        match build(true) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Ok(other) if said(surely(&other))? => Ok(other),
+            _ => made,
+        }
+    }
+
+    /// Whether the kernel's check passes `body`. It is kept with the body
+    /// ([`crate::validation::failing_check`]), so the feature's end doesn't run it again.
+    fn passes_its_check(body: &Body) -> Result<bool> {
+        Ok(!matches!(crate::validation::failing_check(body)?, solidcraft_kernel_api::Checked::Failed(_)))
+    }
+
+    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says.
+    fn loft_through_spaced(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         curves: &[Vec<Curve>],
