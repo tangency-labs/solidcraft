@@ -81,16 +81,7 @@ fn an_arc_side_moved_too_far_says_why() {
 /// 3 ends on the wall x = 20, 60 mm² more.
 #[test]
 fn a_side_at_an_inside_corner_of_a_sheet_with_a_curved_side_extends() {
-    let half = (20.0_f64 / 42.5).det_asin();
-    let arc = Seg2::Arc { center: Vec2::new(20.0, 37.5), radius: 42.5, start: -FRAC_PI_2 - half, sweep: 2.0 * half };
-    let s = sheet(vec![
-        arc,
-        line([40.0, 0.0], [40.0, 10.0]),
-        line([40.0, 10.0], [20.0, 10.0]),
-        line([20.0, 10.0], [20.0, 25.0]),
-        line([20.0, 25.0], [0.0, 25.0]),
-        line([0.0, 25.0], [0.0, 0.0]),
-    ]);
+    let s = ell(0.0);
     let out = extended(&s, &[Vec3::new(30.0, 10.0, 0.0)], ExtendLimit::Distance(3.0)).unwrap();
     assert_area(&out, measure(&s).unwrap().area + 60.0);
     assert_eq!((out.face_count(), out.edge_count()), (1, 6));
@@ -123,4 +114,44 @@ fn a_side_between_rounded_corners_extends() {
     // x 3…22 by y −2…20 with its corner rounded at 5, and x 0…3 by y 0…20 with its at 3
     assert_area(&out, 19.0 * 22.0 - 25.0 * cut + 60.0 - 9.0 * cut);
     assert_eq!((out.face_count(), out.edge_count()), (1, 7));
+}
+
+/// The L of [`a_side_at_an_inside_corner_of_a_sheet_with_a_curved_side_extends`], `x` along.
+fn ell(x: f64) -> Body {
+    let half = (20.0_f64 / 42.5).det_asin();
+    let arc = Seg2::Arc { center: Vec2::new(x + 20.0, 37.5), radius: 42.5, start: -FRAC_PI_2 - half, sweep: 2.0 * half };
+    let at = [[40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [0.0, 25.0], [0.0, 0.0]].map(|[a, b]| [a + x, b]);
+    sheet(std::iter::once(arc).chain(at.windows(2).map(|w| line(w[0], w[1]))).collect())
+}
+
+/// The L's step moved up 3 cuts the wall beside it back to 13…25, and then the wall, picked at
+/// y = 11 where the step now ends nearer than it runs, moves out 3 too: 20 by 3 and 12 by 3 more.
+/// Moved up 15 the step takes the whole wall away: the wall picked after it is refused, not the
+/// step's own new edge moved again.
+#[test]
+fn a_side_cut_back_by_one_extended_before_it_is_still_the_one_picked() {
+    let (step, wall) = (Vec3::new(30.0, 10.0, 0.0), Vec3::new(20.0, 11.0, 0.0));
+    let s = ell(0.0);
+    let out = extended(&s, &[step, wall], ExtendLimit::Distance(3.0)).unwrap();
+    assert_area(&out, measure(&s).unwrap().area + 60.0 + 36.0);
+    assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+    let gone = extended(&s, &[step, Vec3::new(20.0, 24.0, 0.0)], ExtendLimit::Distance(15.0)).unwrap_err().to_string();
+    assert!(gone.contains("is gone"), "{gone}");
+}
+
+/// Two L's apart in one body, the step of one moved up 15 to the top of the wall beside it, which
+/// is then gone: 300 mm² more, with one edge fewer in the extended face and the other as it was.
+#[test]
+fn a_side_that_takes_its_neighbour_away_extends_beside_a_face_apart() {
+    let (a, b) = (ell(0.0), ell(100.0));
+    let pieces = [&a, &b]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.record().clone(), vec![crate::record::from_face(i, 0, crate::history::Change::Modified)]))
+        .collect();
+    let two = crate::surfaces::sheet_of(pieces, false, &[&a, &b]).unwrap();
+    assert_eq!((two.face_count(), two.edge_count()), (2, 12));
+    let out = extended(&two, &[Vec3::new(30.0, 10.0, 0.0)], ExtendLimit::Distance(15.0)).unwrap();
+    assert_area(&out, 2.0 * measure(&a).unwrap().area + 300.0);
+    assert_eq!((out.face_count(), out.edge_count()), (2, 11));
 }

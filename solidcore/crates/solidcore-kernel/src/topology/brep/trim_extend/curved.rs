@@ -703,8 +703,9 @@ fn within<'a>(
     Ok(sides_crossed(k, s, &whole, curves, tol)?.is_empty())
 }
 
-/// Whether a new curve of the grown outer loop crosses another of its curves anywhere but at an
-/// end the two share (the loop's own corners), the two uses of one edge (a seam) apart. `outer`:
+/// Whether a new curve of the grown outer loop crosses another of its curves, meeting it within the
+/// tolerance ([`ends::held`]), anywhere but at an end the two share (the loop's own corners), the
+/// two uses of one edge (a seam) apart. `outer`:
 /// the loop's curves, each with whether it is new, its neighbours carried ([`Trim::carried`]).
 /// (Where a corner is [`settled`] a moved edge can run on tangent into the edge it now meets,
 /// where the intersector also finds points beside the corner: [`ends::crosses`] takes those.)
@@ -734,7 +735,7 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
                 .filter(|p| ec.iter().any(|q| near(**p, *q)))
                 .copied()
                 .collect();
-            let found = match intersect_curves(k, &a.curve, &c.curve, true) {
+            let found = match intersect_curves(k, &a.curve, &c.curve, false) {
                 Ok(found) => found,
                 Err(e)
                     if matches!(
@@ -746,9 +747,13 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
                 }
                 Err(e) => return Err(e),
             };
-            let points = found.points.unwrap_or_default();
-            if points.iter().any(|p| !shared.iter().any(|q| near(*p, *q))) {
-                return Ok(true);
+            for (&on_a, &on_c) in found.params1.iter().zip(&found.params2) {
+                // where they do meet: the intersector takes two a thousandth apart for meeting
+                let met = (a.curve.evaluate_point(k, on_a)?, on_c, on_a);
+                let met = ends::held(k, &a.curve, &c.curve, met, tol)?;
+                if met.is_some_and(|(p, _, _)| !shared.iter().any(|q| near(p, *q))) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -1015,7 +1020,7 @@ impl Carry {
         }
     }
 
-    /// `line` past its corner, `reach` long or to its end; `None` where it ends at the corner.
+    /// `line` past its corner, about `reach` long (its chords added up) or to its end; `None` where it ends at the corner.
     fn along(k: &Kernel, line: &Line, reach: f64, tol: f64) -> Result<Option<Self>> {
         let span = line.whole.natural_interval();
         let grows = line.grows();
@@ -1118,52 +1123,8 @@ impl Ends {
 /// and where they come that near lie some way apart along them.
 const NEAR_MISS: f64 = 1e-2;
 
-/// Steps that settle where two curves meet ([`held`]).
-const HOLD_STEPS: u32 = 16;
-
-/// The meeting `met` of `line` and `target` the intersector found (the point, its parameter on
-/// `target` and on `line`), within the tolerance of both: the intersector takes two curves a
-/// thousandth apart for meeting (one that passes just beyond the other's end), so one not within
-/// it is settled on both curves, and `None` where they do not come that near.
-fn held(
-    k: &Kernel,
-    line: &Curve,
-    target: &Curve,
-    met: (Point3, f64, f64),
-    tol: f64,
-) -> Result<Option<(Point3, f64, f64)>> {
-    let (p, mut t, mut along) = met;
-    if (target.evaluate_point(k, t)? - p).length() <= tol {
-        return Ok(Some(met));
-    }
-    let (on_target, on_line) = (target.natural_interval(), line.natural_interval());
-    for _ in 0..HOLD_STEPS {
-        let a = line.evaluate(k, along, 1, along >= on_line.max(), true)?;
-        let b = target.evaluate(k, t, 1, t >= on_target.max(), true)?;
-        let (Some(&p), Some(&u), Some(&q), Some(&v)) = (a.first(), a.get(1), b.first(), b.get(1))
-        else {
-            return Ok(None);
-        };
-        // the least squares step to where the two tangents come nearest
-        let gap = q - p;
-        let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
-        let den = uu * vv - uv * uv;
-        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-        if !(den > 0.0) {
-            return Ok(None);
-        }
-        let on_u = (gap.dot(u) * vv - gap.dot(v) * uv) / den;
-        let on_v = (gap.dot(u) * uv - gap.dot(v) * uu) / den;
-        along = on_line.clamp_value(along + on_u);
-        t = on_target.clamp_value(t + on_v);
-    }
-    let p = line.evaluate_point(k, along)?;
-    let near = (target.evaluate_point(k, t)? - p).length() <= tol;
-    Ok(near.then_some((p, t, along)))
-}
-
 /// Where `carry` first meets `target` past the tolerance from its corner `from`, held to both
-/// curves ([`held`]), and where the intersector alone has them meet first, which can be beside
+/// curves ([`ends::held`]), and where the intersector alone has them meet first, which can be beside
 /// `target`'s end: each the point, its parameter on `target` and on `carry`.
 #[allow(clippy::type_complexity)]
 fn meeting(
@@ -1182,7 +1143,7 @@ fn meeting(
     let [on_both, near] = &mut first;
     for met in crossings(k, &carry.curve, target, from, tol)? {
         sooner(near, met);
-        if let Some(met) = held(k, &carry.curve, target, met, tol)? {
+        if let Some(met) = ends::held(k, &carry.curve, target, met, tol)? {
             if (met.0 - from).length() > tol {
                 sooner(on_both, met);
             }

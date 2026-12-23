@@ -451,3 +451,26 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
         }
     }
 }
+
+/// A curve of the outline that stops half a thousandth short of the moved edge, which the
+/// intersector takes for meeting it, does not cross it; one that runs through it does.
+#[test]
+fn a_near_miss_of_the_outline_is_no_crossing() {
+    let k = Kernel::default();
+    let line = |a: [f64; 2], z: [f64; 2]| {
+        let at = |p: [f64; 2]| Point3::new(p[0], p[1], 0.0);
+        let curve = crate::primitive::api_curves::create_line_segment(at(a), at(z)).expect("line");
+        NewCurve {
+            from: None,
+            curve: Curve::from(curve),
+            orientation: OrientType::Same,
+        }
+    };
+    for (stop, crossed) in [(1.0, false), (5e-4, false), (-1.0, true)] {
+        let outer = [
+            (line([0.0, 0.0], [10.0, 0.0]), true),
+            (line([5.0, 3.0], [5.0, stop]), false),
+        ];
+        assert_eq!(crosses_itself(&k, &outer, 1e-6), Ok(crossed), "{stop}");
+    }
+}

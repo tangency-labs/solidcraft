@@ -545,3 +545,37 @@ fn a_side_that_would_cross_the_outline_is_refused() {
         ExtendRefusal::CrossesOutline
     );
 }
+
+/// Two curves of an outline that do not adjoin: one that stops half a thousandth short of the
+/// other, which the intersector takes for meeting it, crosses it no more than one that stops well
+/// short; one that runs through it does.
+#[test]
+fn a_near_miss_of_two_sides_is_no_crossing() {
+    let k = Kernel::default();
+    let crossed = |stop: f64| {
+        let ends = [
+            [[0.0, 0.0], [10.0, 0.0]],
+            [[10.0, 0.0], [10.0, 10.0]],
+            [[5.0, 10.0], [5.0, stop]],
+            [[-5.0, 20.0], [0.0, 20.0]],
+            [[0.0, 10.0], [0.0, 0.0]],
+        ];
+        let curves: Vec<(NewCurve, bool)> = ends
+            .iter()
+            .enumerate()
+            .map(|(i, [a, z])| {
+                let curve = create_line_segment(at(*a), at(*z)).expect("line");
+                let curve = NewCurve {
+                    from: None,
+                    curve: Curve::from(curve),
+                    orientation: OrientType::Same,
+                };
+                (curve, i == 0)
+            })
+            .collect();
+        crosses(&k, &curves, 1e-6).expect("intersected")
+    };
+    assert!(!crossed(1.0));
+    assert!(!crossed(5e-4));
+    assert!(crossed(-1.0));
+}

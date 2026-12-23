@@ -110,7 +110,8 @@ impl Brep {
     /// (what [`Brep::extend_sheet`] asks), or at the middle of the side it runs along, for a
     /// caller that grows a sheet's faces one by one and sews them. Such a caller names the sides of
     /// the face that keep their corners beside the edge, each by a point on it (`kept`): the
-    /// corners another face of its sheet has too. With solidcore-ops' note on
+    /// corners another face of its sheet has too. A face that grows its surface past a side of its
+    /// box, not its trim, lengthens its sides whole and reads none of them. With solidcore-ops' note on
     /// the extension, where it has one ([`ExtendNote::MiddleOnly`]: asked all along, the
     /// distance is met at the side's middle only).
     pub fn extend_sheet_measured(

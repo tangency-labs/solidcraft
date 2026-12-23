@@ -118,6 +118,8 @@ const FIRST_ROOM: f64 = 1.25;
 const FIRST_REACH: f64 = 0.1;
 /// Samples along an edge that find the edge nearest a pick.
 const PICK_SAMPLES: usize = 32;
+/// Halvings that find where an edge cut back ends now ([`still_there`]).
+const PICK_HALVINGS: usize = 20;
 
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
@@ -516,7 +518,8 @@ fn continued(
     // Each grown face may add edges of its own (beside a side that keeps its corner, the piece
     // it is carried on by); every edge the body had stays one edge, each side two faces shared
     // shared again.
-    let mut added = 0usize;
+    // A neighbour the moved edge ran along to its other end is one fewer.
+    let mut edges_now = body.edge_count();
     let mut grew = Vec::new();
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
@@ -535,7 +538,7 @@ fn continued(
                 })?,
                 None => one_face(&alone, &points, &corners, distance, mode, Measure::AtMiddle)?,
             };
-            added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
+            edges_now = (edges_now + longer.edge_count()).saturating_sub(alone.edge_count());
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
             // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
             // sewing below moves no face, so `longer` is the face as the result keeps it. Where
@@ -565,7 +568,7 @@ fn continued(
         let out = crate::surfaces::sheet_of(joined, false, &[body])?;
         // Each side running on free past a corner adds the one edge past that corner, besides
         // those a grown face adds of its own.
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
+        if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now + free.len()) {
             return Err(parted().into());
         }
         return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
@@ -584,7 +587,7 @@ fn continued(
             }
             crate::surfaces::sheet_of(joined, false, &[body])?
         };
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
+        if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now) {
             return Err(parted().into());
         }
         return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
@@ -1610,7 +1613,8 @@ fn one_face(body: &Body, at: &[Vec3], kept: &[Vec3], distance: f64, mode: Extend
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     let mut notes = Vec::new();
     let kept: Vec<[f64; 3]> = kept.iter().map(|p| [p.x, p.y, p.z]).collect();
-    for p in at {
+    for (i, p) in at.iter().enumerate() {
+        let p = &if i == 0 { *p } else { still_there(body, &sheet, at.get(..i).unwrap_or_default(), *p)? };
         let (next, note) = sheet.extend_sheet_measured([p.x, p.y, p.z], &kept, reach, distance, how, measure).map_err(|e| match e {
             // too far for the surface: the kernel's reason and the longest that works, kept
             // whole for a search for a length, worded where it is said ([`Refusal::error`])
@@ -1634,6 +1638,74 @@ fn one_face(body: &Body, at: &[Vec3], kept: &[Vec3], distance: f64, mode: Extend
         _ => None,
     };
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), notes))
+}
+
+/// Where to pick, on `now`, the edge of one-face `body` that `p` picks: `now` is `body` with the
+/// edges picked ahead of it (at `ahead`) extended, which can cut an edge back at an inside corner.
+/// `p` itself where the edge still runs there, or is one of those itself (picked twice); else the
+/// middle of what is left of it, as the edge nearest `p` can be the one that cut it back by now.
+/// Refused where nothing is left.
+fn still_there(body: &Body, now: &solidcraft_smlib::Brep, ahead: &[Vec3], p: Vec3) -> Result<Vec3> {
+    let record = crate::native::brep_record(body)?;
+    // What cannot be picked or read here is left to the extension to say.
+    let (Ok(ahead), Ok(picked)) = (picked_edges(&record, body.size(), ahead), picked_edges(&record, body.size(), &[p])) else { return Ok(p) };
+    let Some(edge) = picked.first().filter(|e| !ahead.contains(e)).and_then(|(e, _)| record.edges.get(*e)) else { return Ok(p) };
+    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return Ok(p) };
+    let (now, _) = body_from_smlib_ordered(now)?;
+    let outline: Vec<usize> = (0..now.edge_count()).collect();
+    let slack = body.size() * 1e-5 + 1e-6;
+    let [t0, t1] = edge.interval;
+    let point = |f: f64| curve.point(t0 + (t1 - t0) * f);
+    let on = |f: f64| -> Result<bool> {
+        let Some(q) = point(f) else { return Ok(false) };
+        Ok(crate::distance::point_closest(q, &now, crate::distance::Members::Edges(&outline))?.is_none_or(|d| d.distance <= slack))
+    };
+    let samples: Vec<f64> = (0..=PICK_SAMPLES).map(|i| i as f64 / PICK_SAMPLES as f64).collect();
+    let off = |f: &f64| point(*f).map_or(f64::INFINITY, |q| q.dist(p));
+    let Some(nearest) = samples.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))) else { return Ok(p) };
+    if on(nearest)? {
+        return Ok(p);
+    }
+    // Where the edge ends now, between a part that is `gone` and one that is `left`.
+    let end = |mut gone: f64, mut left: f64| -> Result<f64> {
+        for _ in 0..PICK_HALVINGS {
+            let middle = 0.5 * (gone + left);
+            if on(middle)? { left = middle } else { gone = middle }
+        }
+        Ok(left)
+    };
+    let mut longest: Option<(f64, f64)> = None;
+    let mut from = None;
+    let mut before = None;
+    for f in samples {
+        match (on(f)?, from, before) {
+            (true, None, Some(gone)) => from = Some(end(gone, f)?),
+            (true, None, None) => from = Some(f),
+            (false, Some(start), Some(left)) => {
+                let stop = end(f, left)?;
+                if longest.is_none_or(|(a, z)| stop - start > z - a) {
+                    longest = Some((start, stop));
+                }
+                from = None;
+            }
+            _ => {}
+        }
+        before = Some(f);
+    }
+    if let Some(start) = from
+        && longest.is_none_or(|(a, z)| 1.0 - start > z - a)
+    {
+        longest = Some((start, 1.0));
+    }
+    // Where another edge crosses it, or shares only its end, is no part of it.
+    longest
+        .filter(|(a, z)| point(*a).zip(point(*z)).is_some_and(|(a, z)| a.dist(z) > 4.0 * slack))
+        .and_then(|(a, z)| point(0.5 * (a + z)))
+        .ok_or_else(|| {
+            KernelError::Invalid(format!(
+                "the edge at {p} is gone once the edges picked before it are extended: they run along it to its other end (leave it out, or extend it first)"
+            ))
+        })
 }
 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
