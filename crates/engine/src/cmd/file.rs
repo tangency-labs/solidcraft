@@ -206,7 +206,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "every linked design, and every design those link, comes in as a component with its own history, as component.break_link brings it, the links are cut, and the rebuild cache is left out (opening the file rebuilds it); imported bodies stay. ",
             "The open design, its file and its linked files are not changed. A link whose history can't come in (its file is missing, unreadable or not allowed) keeps the bodies it last read and is named in not_included; ",
             "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
-            "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
+            "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them); ",
+            "design_notes?: bool (default true; false: the design's saved notes, which hold the requests typed to the Assistant, are left out and named in left_out; a package without history never holds them) ",
             "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
         )),
     CommandSpec::new("file.save_all", "Save All", crate::checked!("file.save_all", save_all)).any_part()
@@ -4877,7 +4878,11 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let unlinked = super::component_link::unlinked(s)?;
     // Without history: the bodies only, each exact B-rep or a mesh (#23179).
     let (mut package, breps, meshes, left_out) = if keep_history {
-        (unlinked.session, Vec::new(), Vec::new(), Vec::new())
+        let (mut package, mut left_out) = (unlinked.session, Vec::new());
+        if !bool_(p, "design_notes").unwrap_or(true) {
+            super::package_flatten::without_design_notes(package.doc_mut(), &mut left_out);
+        }
+        (package, Vec::new(), Vec::new(), left_out)
     } else {
         use super::package_flatten::{BodyKind, FlattenOptions, flattened};
         let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();

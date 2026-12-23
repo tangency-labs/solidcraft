@@ -214,6 +214,14 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
     Ok(Flattened { session: out, breps, meshes, left_out })
 }
 
+/// Take the design's saved notes out of `doc`, a copy to send, named in `left_out` when it has any:
+/// they hold what the person asked the Assistant, in their own words. The copy records none either.
+pub(super) fn without_design_notes(doc: &mut Document, left_out: &mut Vec<String>) {
+    if !std::mem::take(&mut doc.design_notes).entries.is_empty() {
+        left_out.push("the design's saved notes".into());
+    }
+}
+
 /// `doc` without its history: no features, sketches, parameters, configurations, links,
 /// standard-part recipes, drawings or timeline folders. What else it held that only the history
 /// meant is named in `left_out`. `bodies`: the bodies the copy keeps.
@@ -265,10 +273,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         flat.welds.clear();
         flat.weld_sequence.clear();
     }
-    if !doc.design_notes.entries.is_empty() {
-        left_out.push("the Assistant's saved notes: they are about the history".into());
-    }
-    flat.design_notes = Default::default();
+    without_design_notes(&mut flat, left_out);
     if !doc.plugin_data.is_empty() {
         let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();
         left_out.push(format!("plugin data ({})", plugins.into_iter().collect::<Vec<_>>().join(", ")));

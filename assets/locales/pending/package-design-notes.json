@@ -1,0 +1,34 @@
+{
+  "en": {
+    "package.design_notes": "Include saved notes",
+    "package.design_notes_help": "The notes hold what you asked the Assistant, in your own words, and what it changed."
+  },
+  "ar": {
+    "package.design_notes": "تضمين الملاحظات المحفوظة",
+    "package.design_notes_help": "تحتوي الملاحظات على ما طلبته من المساعد بكلماتك وعلى ما غيّره."
+  },
+  "de": {
+    "package.design_notes": "Gespeicherte Notizen einschließen",
+    "package.design_notes_help": "Die Notizen enthalten Ihre Anfragen an den Assistenten im Wortlaut und seine Änderungen."
+  },
+  "he": {
+    "package.design_notes": "לכלול את ההערות השמורות",
+    "package.design_notes_help": "ההערות מכילות את מה שביקשת מהעוזר, במילים שלך, ואת מה שהוא שינה."
+  },
+  "ja": {
+    "package.design_notes": "保存したメモを含める",
+    "package.design_notes_help": "メモには、アシスタントへの依頼の原文と、その変更内容が含まれます。"
+  },
+  "ko": {
+    "package.design_notes": "저장된 메모 포함",
+    "package.design_notes_help": "메모에는 어시스턴트에게 요청한 내용이 입력한 그대로, 그리고 변경된 내용이 들어 있습니다."
+  },
+  "vi": {
+    "package.design_notes": "Bao gồm ghi chú đã lưu",
+    "package.design_notes_help": "Ghi chú chứa nguyên văn những gì bạn đã yêu cầu Trợ lý và những gì nó đã thay đổi."
+  },
+  "zh": {
+    "package.design_notes": "包含已保存的笔记",
+    "package.design_notes_help": "笔记包含您向助手提出的请求原文及其所做的更改。"
+  }
+}

@@ -608,7 +608,8 @@ load servers you configured for them:
   has some, with their number), and save the design. It undoes as one step. The version before a
   save stays beside the design as its `.bak` file, which holds the notes until you save again. A
   component saved to its own part file, and a package without history, take no notes along; a
-  package with history takes the design's own.
+  package with history takes the design's own, unless you untick **Include saved notes** in the
+  Package window (`file.package` with `design_notes: false`).
 
 ## Custom instructions
 
