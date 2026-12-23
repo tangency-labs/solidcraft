@@ -5575,6 +5575,33 @@ fn a_pipe_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() {
     check(&mut older, 1.0);
 }
 
+/// #35212: a pipe stays on the edge it was picked on where another edge has moved onto the saved
+/// point. A 1000 x 1 x 10 block stands at y = dy, and a 0.4 mm pipe is picked on its bottom back
+/// edge, y = 1 and z = 0 at dy = 0. At dy = 1 the bottom front edge runs through the saved point,
+/// and the back edge is at y = 2: 1 mm off, well within the reach of a pick on a body this long.
+/// The pipe is the cylinder of radius 0.2 about the line y = 2, z = 0: its box is x 0 to 1000,
+/// y 1.8 to 2.2, z -0.2 to 0.2, and its volume pi * 0.2^2 * 1000.
+#[test]
+fn a_pipe_keeps_its_edge_when_another_edge_moves_onto_the_saved_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 1000, "width": 1, "height": 10, "corner": [0, "dy", 0], "body_name": "Strip"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Strip", "path_edges": [[500, 1, 0]], "diameter": 0.4, "body_name": "Tube"}));
+    for (dy, y) in [("0 mm", 1.0), ("1 mm", 2.0)] {
+        run(&mut s, "parameters.change", json!({"name": "dy", "expression": dy}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Tube"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, PI * 0.04 * 1000.0) < 1e-4, "dy = {dy}: {v} vs {}", PI * 40.0);
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in
+            [(at("min", 0), 0.0), (at("max", 0), 1000.0), (at("min", 1), y - 0.2), (at("max", 1), y + 0.2), (at("min", 2), -0.2), (at("max", 2), 0.2)]
+        {
+            assert!((got - want).abs() < 1e-6, "dy = {dy}: {bb}");
+        }
+    }
+}
+
 /// #35212: a sweep along a body's edge follows it as a pipe does. The 40 x 20 x 10 block stands at
 /// y = dy and the circle of radius 2 on YZ is centred at y = dy, on the block's bottom front edge
 /// (picked at dy = 0). At dy = 30 the sweep is pi * 2^2 * 40 about the line y = 30, z = 0: its box
