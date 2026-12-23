@@ -1643,8 +1643,12 @@ impl FilletSession<'_> {
         // where a spline face is flat) holds its size with one offset, as an edge between planes
         // does. Where the chain's edges between planes ask for another offset, taking theirs
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
-        // station by station, as between two edges between planes that differ.
-        if !conic && !super::open_chains_one_offset() {
+        // station by station, as between two edges between planes that differ. Two distances are
+        // held or refused, never built with one offset for the chain: at a strongly slanted end
+        // that took the straight edge several times too deep, or not at all (#37207). An angle or
+        // a chord has no station solve, and may still be built so, as before.
+        if !conic {
+            let one_offset = super::open_chains_one_offset();
             let steady = steady_beside_planes(
                 k,
                 target,
@@ -1654,10 +1658,13 @@ impl FilletSession<'_> {
                 [&between_planes, &knife],
                 &wedges,
             )?;
-            if !steady.is_empty() {
-                super::note_open_chain_stationwise();
-            }
             for index in steady {
+                if !matches!(value(OP_ALONG, sizes, index)?, ChamferSize::Distances(_)) {
+                    if one_offset {
+                        continue;
+                    }
+                    super::note_open_chain_stationwise();
+                }
                 if let Some(slot) = between_planes.get_mut(index) {
                     *slot = true;
                 }
