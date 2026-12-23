@@ -42,3 +42,33 @@ fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Block", 31.0 * 29.0 * 10.0 + 2.0 * 9.0 * PI, 11)]);
 }
+
+/// solidcore#3747: `block-past-two-rounds-join-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a
+/// 100 x 80 x 20 slab with a curvature-continuous round of 5 along one side of its top (Side round)
+/// and a round over its end (End round), and a block standing on the top (Block), from x = 1 to 50,
+/// y = -20 to 38, and z = 20 to 50. The end's round was then changed from 0.5 to 3, so that the
+/// block reached past where both rounds leave the top, which 0.69.0 refused to join, and it saved
+/// the slab alone.
+///
+/// The block only stands on the slab: joined, the slab gains the block's `49 * 58 * 30 = 85260`
+/// mm³, and to its 10 faces the block's top, its four sides and the part of its bottom that hangs
+/// past the flat top, 16. The design opens as saved, the note says it came out differently, and
+/// Undo shows it joined.
+#[test]
+fn a_join_past_two_rounds_refused_by_0_69_0_builds_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/block-past-two-rounds-join-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let slab = volume(&mut s);
+    holds(&mut s, "shown as saved", &[("Slab", slab, 10)]);
+    assert!(refusal(&s, "Block").is_some(), "0.69.0 refused it");
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(refusal(&s, "Block"), None, "it builds now");
+    assert!(said.contains("came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("Slab", slab, 10)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let joined = volume(&mut s);
+    assert!((joined - slab - 85260.0).abs() < 1e-2, "{joined} against {slab} and the block's 85260");
+    holds(&mut s, "rebuilt", &[("Slab", joined, 16)]);
+}
