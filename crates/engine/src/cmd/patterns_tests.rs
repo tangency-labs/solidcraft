@@ -13337,14 +13337,16 @@ fn chamfer_pattern_copies_saved_by_0_65_0_on_the_nearest_edges_say_they_came_out
 }
 
 /// An 80 x 50 x 10 plate with two 20 x 16 pockets 4 mm deep, 40 mm apart along X, their upright
-/// corners rounded with the radii `corners`.
+/// corners rounded with the radii `corners` (0: left square).
 fn plate_with_two_pockets(corners: [f64; 2]) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner":[-20,-25,0],"length":80,"width":50,"height":10,"body_name":"P"}));
     for (x, r) in [0.0, 40.0].into_iter().zip(corners) {
         run(&mut s, "solid.box", json!({"corner":[x-10.0,-8,6],"length":20,"width":16,"height":5,"operation":"cut","targets":["P"]}));
         let edges = [[x - 10.0, -8.0, 8.0], [x - 10.0, 8.0, 8.0], [x + 10.0, -8.0, 8.0], [x + 10.0, 8.0, 8.0]];
-        run(&mut s, "solid.fillet", json!({"edges":edges,"radius":r,"body":"P","tangent_chain":false}));
+        if r > 0.0 {
+            run(&mut s, "solid.fillet", json!({"edges":edges,"radius":r,"body":"P","tangent_chain":false}));
+        }
     }
     s
 }
@@ -13431,6 +13433,50 @@ fn a_blend_copied_onto_other_corners_leaves_a_hole_beside_them_sharp() {
     let removed: f64 = [1.5, 6.0].map(|r| (72.0 - 8.0 * r + 2.0 * PI * r) * 0.02 + PI * 0.008 / 3.0).iter().sum();
     let got = volume(&mut s);
     assert!((got - (plate - removed)).abs() < 1e-6, "{got}, expected {}", plate - removed);
+}
+
+/// The second pocket's corners are slanted: the copy goes along them too, as the same blend picked on
+/// all eight of its edges does. Where one corner opens into a square recess, which no single edge
+/// closes, the copy is skipped and named: its rim is not left half sharp.
+#[test]
+fn a_blend_copied_onto_slanted_corners_goes_along_them_or_is_skipped() {
+    let plate = |slant: f64, recess: bool| {
+        let mut s = plate_with_two_pockets([2.0, 0.0]);
+        let edges = [[30, -8, 8], [30, 8, 8], [50, -8, 8], [50, 8, 8]];
+        run(&mut s, "solid.chamfer", json!({"edges":edges,"distance":slant,"body":"P","tangent_chain":false}));
+        if recess {
+            run(&mut s, "solid.box", json!({"corner":[45,5,6],"length":8,"width":6,"height":5,"operation":"cut","targets":["P"]}));
+        }
+        s
+    };
+    for (blend, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+        for slant in [1.5, 4.0] {
+            let h = 0.5 * slant;
+            let mut picks = vec![[-10.0, 0.0, 10.0], [30.0, 0.0, 10.0], [50.0, 0.0, 10.0], [40.0, -8.0, 10.0], [40.0, 8.0, 10.0]];
+            picks.extend([[30.0 + h, -8.0 + h, 10.0], [30.0 + h, 8.0 - h, 10.0], [50.0 - h, -8.0 + h, 10.0], [50.0 - h, 8.0 - h, 10.0]]);
+            let mut direct = plate(slant, false);
+            run(&mut direct, blend, json!({"edges":picks,size:0.5,"tangent_chain":true}));
+            let direct = volume(&mut direct);
+            for (copy, params) in [
+                ("solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40})),
+                ("solid.mirror", json!({"features":["Rim"],"plane":{"origin":[20,0,0],"normal":[1,0,0]}})),
+            ] {
+                let mut s = plate(slant, false);
+                run(&mut s, blend, json!({"edges":[[-10,0,10]],size:0.5,"tangent_chain":true,"name":"Rim"}));
+                let result = run(&mut s, copy, params);
+                assert!(result["warning"].is_null(), "{slant} {blend} {copy}: {result}");
+                let got = volume(&mut s);
+                assert!((got - direct).abs() < 1e-6, "{slant} {blend} {copy}: {got}, picked there directly {direct}");
+            }
+        }
+        let mut s = plate(2.0, true);
+        run(&mut s, blend, json!({"edges":[[-10,0,10]],size:0.5,"tangent_chain":true,"name":"Rim"}));
+        let before = volume(&mut s);
+        let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40}));
+        let warning = result["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("Rim copy 2 skipped: copied edges do not match"), "{blend}: {result}");
+        assert!((volume(&mut s) - before).abs() < 1e-8, "{blend}: only the original is blended");
+    }
 }
 
 /// One chamfer round a pocket and round a hole beside it, copied to a pocket with other corners.
