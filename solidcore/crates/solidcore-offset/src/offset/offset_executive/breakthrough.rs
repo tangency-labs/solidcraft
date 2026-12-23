@@ -164,6 +164,60 @@ fn detect_breakthrough(
     Ok(false)
 }
 
+/// Whether any face of `moved` crosses the interior of a face of `b` it shares no edge with:
+/// the test of [`moved_breaks_through_non_neighbour`] on one body whose faces were moved in
+/// place. A pair whose intersection cannot be computed counts as not crossing.
+///
+/// # Errors
+/// Propagates cancellation, unported dependencies, and topology read errors.
+pub(in crate::offset) fn faces_break_through(
+    kernel: &Kernel,
+    b: &mut Brep,
+    moved: &[FaceId],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let all = bp1::faces(b, None)?;
+    for &m in moved {
+        kernel.check_cancelled(OP_DETECT)?;
+        let Some(s1) = b.face(m)?.surface.clone() else {
+            continue;
+        };
+        let Some(bm) = ignored(face_bounding_box(kernel, b, m, false))? else {
+            continue;
+        };
+        let mut beside = BTreeSet::from([m]);
+        for e in face_edges(b, m)? {
+            for u in edge::edgeuses(b, e, None, None)? {
+                beside.extend(eu::face(b, u)?);
+            }
+        }
+        for &u in &all {
+            kernel.check_cancelled(OP_DETECT)?;
+            if beside.contains(&u) {
+                continue;
+            }
+            let Some(s2) = b.face(u)?.surface.clone() else {
+                continue;
+            };
+            if !surfaces_can_cross_transversally(&s1, &s2, tol)
+                || !surface_can_meet_box(&s2, &bm, tol)
+            {
+                continue;
+            }
+            let Some(bu) = ignored(face_bounding_box(kernel, b, u, false))? else {
+                continue;
+            };
+            if boxes_overlap(&bm, &bu, tol)
+                && surface_can_meet_box(&s1, &bu, tol)
+                && faces_cross_transversally_inside(kernel, b, m, &s1, &bm, u, &s2, &bu, tol)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn valid_box(a: &Extent3d) -> Option<(Point3, Point3)> {
     let (lo, hi) = (a.min(), a.max());
     let ok = lo.x.is_finite()

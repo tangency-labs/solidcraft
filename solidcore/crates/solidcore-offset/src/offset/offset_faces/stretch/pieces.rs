@@ -549,5 +549,15 @@ pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<boo
         b.edge_mut(e)?.curve = Some(curve);
         edge::set_interval(b, e, &Extent1d::from_min_max(0.0, 1.0))?;
     }
-    retrim_and_check(k, b, &pieces.retrim)
+    if !retrim_and_check(k, b, &pieces.retrim)? {
+        return Ok(false);
+    }
+    // (solidcraft#34093) the faces that moved or grew, tested as a rigid stretch's are
+    let mut reaching: Vec<FaceId> = pieces.faces.iter().map(|&(f, _)| f).collect();
+    for &(f, _) in &pieces.grow {
+        if !reaching.contains(&f) {
+            reaching.push(f);
+        }
+    }
+    Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
 }

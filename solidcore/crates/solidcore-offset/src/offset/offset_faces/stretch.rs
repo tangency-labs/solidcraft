@@ -408,7 +408,16 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
         edge::set_interval(b, e, &Extent1d::from_min_max(0.0, 1.0))?;
     }
     let faces: Vec<FaceId> = stretch.cap.iter().chain(&stretch.ring).copied().collect();
-    retrim_and_check(k, b, &faces)
+    if !retrim_and_check(k, b, &faces)? {
+        return Ok(false);
+    }
+    let reaching: Vec<FaceId> = stretch
+        .cap
+        .iter()
+        .chain(&stretch.growing)
+        .copied()
+        .collect();
+    Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
 }
 
 /// The trims of the faces `faces` made again from their edges, and the body checked a

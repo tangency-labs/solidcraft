@@ -5589,6 +5589,130 @@ fn transform_face_translates_a_bore_without_resizing_it() {
     assert!(rel(volume(&b), ABC - 40.0 * PI) <= 1e-9);
 }
 
+/// `b` with a hole r `r` drilled along y through `(x, z)`, from y = -10 to y = 50.
+fn drilled_along_y(b: Body, x: f64, z: f64, r: f64) -> Body {
+    let drill = make_cylinder([0.0; 3], r, 60.0).unwrap();
+    // z onto y, y onto -z: the axis along +y, from (x, -10, z)
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [x, -10.0, z, 1.0],
+        ])
+        .unwrap();
+    crate::boolean::boolean(b, drill, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The 40 x 30 x 20 box at the origin, the edges through `rounded` rounded `r`.
+fn box_rounded(rounded: &[[f64; 3]], r: f64) -> Body {
+    let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+    let edges: Vec<usize> = rounded.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// solidcraft#33987 (bherbruck's review): the side x = 40 of the 40 x 30 x 20 box, its vertical
+/// edges rounded 6 and a hole r 2 drilled along y through (20, 12), moved in 12. The side's
+/// rounds end at x = 22, where they meet the hole's rim (x 18 to 22) on the front and the
+/// back: no stretch, and the move builds as on main. The body is the box 28 long:
+/// 28·30·20 − 4·(1 − π/4)·36·20 − π·4·30 = 15804.955592, eleven faces.
+#[test]
+fn a_side_whose_rounds_reach_a_hole_moves_as_main_moves_it() {
+    all_fixes();
+    let corners = [
+        [0.0, 0.0, 10.0],
+        [40.0, 0.0, 10.0],
+        [0.0, 30.0, 10.0],
+        [40.0, 30.0, 10.0],
+    ];
+    let b = drilled_along_y(box_rounded(&corners, 6.0), 20.0, 12.0, 2.0);
+    let o = order(&b);
+    let side = through(&b, &o, [40.0, 15.0, 3.0]);
+    offset_faces(&b, &o, &[side], -12.0).unwrap();
+    let want = 28.0 * 30.0 * 20.0 - 4.0 * (1.0 - PI / 4.0) * 36.0 * 20.0 - PI * 4.0 * 30.0;
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    assert_eq!(b.counts().unwrap()[0], 11);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+}
+
+/// solidcraft#34093 (bherbruck's review): a design saved before the rounds followed keeps its
+/// part. The top of the 40 x 30 x 20 box, its front top edge rounded 3, translated by
+/// Transform Face moves alone where that builds, as it did before (main and 0.69.0): the
+/// front strip y < 3 keeps its round and the rest of the top moves. Moved -6: 40·30·14 plus
+/// that strip's section above z = 14, the 3 x 3 square and the round's quarter disc,
+/// 40·(9 + 2.25π) = 17442.743; moved +5: 40·30·25 less the strip's 3 x 5 under the new top and
+/// the round's corner, 40·(15 + 9 − 2.25π) = 29322.743; eight faces each. With a 10 x 5 x 5 slot
+/// in the front wall (x 15 to 25, z 9 to 14), moved -6: 250 less, thirteen faces.
+#[test]
+fn a_translated_top_moves_alone_where_that_builds_as_before_its_rounds_followed() {
+    all_fixes();
+    let strip = 9.0 + 2.25 * PI;
+    for (dz, slot, want, faces) in [
+        (-6.0, false, 40.0 * 30.0 * 14.0 + 40.0 * strip, 8),
+        (
+            5.0,
+            false,
+            40.0 * 30.0 * 25.0 - 40.0 * (15.0 + 9.0 - 2.25 * PI),
+            8,
+        ),
+        (-6.0, true, 40.0 * 30.0 * 14.0 + 40.0 * strip - 250.0, 13),
+    ] {
+        let mut b = box_rounded(&[[20.0, 0.0, 20.0]], 3.0);
+        if slot {
+            let cut = make_box([15.0, -1.0, 9.0], [10.0, 6.0, 5.0]).unwrap();
+            b = crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let top = through(&b, &o, [20.0, 20.0, 20.0]);
+        assert!(
+            transform_face(&b, &o, top, [0.0, 0.0, dz], [0.0; 3], [0.0, 0.0, 1.0], 0.0).unwrap()
+        );
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{dz} {slot}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{dz} {slot}");
+        b.check_solid().unwrap();
+    }
+}
+
+/// solidcraft#34093 (bherbruck's review), turned: the 60 x 50 x 20 box with a 14 x 10 pocket,
+/// its floor at z = 5 and two of the floor's edges rounded 1.5. Turned 40° about the y axis
+/// through (24, 25, 5), the floor's end at x = 31 drops 7·tan 40° = 5.87, past the bottom
+/// (5 below): refused, and the body stays as it was. The same holds for the floor moved down
+/// 5.5 with a turn of 1e-12 rad, a translation in all but name.
+#[test]
+fn a_pocket_floor_turned_or_moved_through_the_bottom_is_refused() {
+    all_fixes();
+    for (translate, axis, angle) in [
+        ([0.0; 3], [0.0, 1.0, 0.0], 40.0 * PI / 180.0),
+        ([0.0, 0.0, -5.5], [1.0, 0.0, 0.0], 1e-12),
+    ] {
+        let block = make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap();
+        let pocket = make_box([17.0, 20.0, 5.0], [14.0, 10.0, 30.0]).unwrap();
+        let b = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = [
+            edge_at(&b, [24.0, 20.0, 5.0]),
+            edge_at(&b, [31.0, 25.0, 5.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[1.5], &[], Corners::Filled).unwrap();
+        let v0 = volume(&b);
+        let o = order(&b);
+        let floor = through(&b, &o, [24.0, 25.0, 5.0]);
+        let r = transform_face(&b, &o, floor, translate, [24.0, 25.0, 5.0], axis, angle);
+        let got = volume(&b);
+        assert!(!matches!(r, Ok(true)), "{angle}: built {got}, {v0} before");
+        assert!(rel(got, v0) < 1e-12, "{angle}: {got} vs {v0}");
+    }
+}
+
 /// #32075 (cads-last-stand `edit.move_face`): a 60 x 40 x 25 block with a through bore r 5
 /// about (30, 20), its wall moved along -x until it breaks `g` through the side x = 0: its axis
 /// to x = d, d = 5 - g. The wall and the side meet along the two lines x = 0, y = 20 +- h,
