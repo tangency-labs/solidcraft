@@ -497,19 +497,24 @@ fn a_box() -> Body {
 }
 
 /// `again` with a blend of a box whose first try is refused with `refusal` and whose second
-/// builds: built where nothing else happens between the two; where another call changes the box
-/// between them, [`Error::ChangedMeanwhile`], the box as that call left it.
+/// builds, or finds nothing to change and is refused alike: built, or refused, where nothing else
+/// happens between the two; where another call changes the box between them,
+/// [`Error::ChangedMeanwhile`], the box as that call left it.
 fn keeps_nothing_on_a_changed_body(
     refusal: &Error,
     again: impl Fn(&Body, &dyn Fn() -> Result<()>) -> Result<()>,
 ) {
-    for changed in [false, true] {
+    for (changed, finds) in [(false, true), (true, true), (false, false), (true, false)] {
         let body = a_box();
         let before = body.edits_now();
         let tries = std::cell::Cell::new(0);
         let blend = || {
             tries.set(tries.get() + 1);
             let first = tries.get() == 1;
+            // a picked edge gone: nothing is opened to change
+            if !first && !finds {
+                return Err(refusal.clone());
+            }
             let made = with_body("a try", &body, |_, _| {
                 Ok(if first { Err(refusal.clone()) } else { Ok(()) })
             });
@@ -527,12 +532,15 @@ fn keeps_nothing_on_a_changed_body(
         };
         let made = again(&body, &blend);
         assert_eq!(tries.get(), 2, "{refusal:?}");
-        // one kept edit either way: the second try's, or the other call's
-        assert_eq!(body.edits_now(), before.wrapping_add(1), "{refusal:?}");
+        // at most one kept edit: the second try's, or the other call's
+        let kept = u64::from(changed || finds);
+        assert_eq!(body.edits_now(), before.wrapping_add(kept), "{refusal:?}");
         let expected = if changed {
             Err(Error::ChangedMeanwhile)
-        } else {
+        } else if finds {
             Ok(())
+        } else {
+            Err(refusal.clone())
         };
         assert_eq!(made, expected, "{refusal:?}");
         assert_eq!(body.lock().face_list().len(), 6);

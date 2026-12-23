@@ -399,7 +399,15 @@ fn body_key(body: &Body) -> usize {
 /// answers [`Error::ChangedMeanwhile`]. Where an expectation of `body` already stands on this
 /// thread (a retry within a retry), it is the older one and stays the one asked: a count read
 /// since then may be of the changed body.
-pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
+///
+/// A refusal of `f` on a body changed since is [`Error::ChangedMeanwhile`] too: a later try that
+/// finds nothing to change (a picked edge gone) opens nothing, and the first try's refusal was of
+/// a body that is no longer there. A cancel or a spent budget stays as it is.
+pub(crate) fn expecting_unchanged<T>(
+    body: &Body,
+    edits: u64,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     struct Restore(Option<(usize, u64)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -412,12 +420,21 @@ pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -
         return f();
     }
     let _restore = Restore(EXPECT_UNCHANGED.with(|c| c.replace(Some((body_key(body), edits)))));
-    f()
+    match f() {
+        // a change `f` kept itself answered the expectation ([`expected_change_kept`])
+        Err(e)
+            if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+                && changed_since_expected(body, body.edits_now()) =>
+        {
+            Err(Error::ChangedMeanwhile)
+        }
+        made => made,
+    }
 }
 
 /// `f`, which tries more than one way to change `body`: each is held to the body as it is now
 /// ([`expecting_unchanged`]).
-pub(crate) fn on_one_body<T>(body: &Body, f: impl FnOnce() -> T) -> T {
+pub(crate) fn on_one_body<T>(body: &Body, f: impl FnOnce() -> Result<T>) -> Result<T> {
     expecting_unchanged(body, body.edits_now(), f)
 }
 
@@ -2093,7 +2110,10 @@ mod tests {
         let (_, seen) = body.copy_counted().unwrap();
         let other =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
-        assert!(!expecting_unchanged(&body, expected, || body.take_from_unchanged(&other, seen)));
+        let taken = expecting_unchanged(&body, expected, || {
+            Ok(body.take_from_unchanged(&other, seen))
+        });
+        assert_eq!(taken, Ok(false));
         assert_eq!(body.lock().face_list().len(), 6);
 
         // on the body as expected: kept, and nothing more is expected after the first kept edit
