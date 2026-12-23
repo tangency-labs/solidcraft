@@ -1557,7 +1557,7 @@ fn add_zone(
             let (u_end, v_end) = side_end(sheet, other, over, frame, (u_over, beyond), depth.signum()).unwrap_or((u_over, beyond));
             if (l1 - past_band) * depth.signum() > EDGE_TOL
                 && ((u_over - u).abs() > EDGE_TOL || (u_end - u_over).abs() > EDGE_TOL)
-                && band_extent(sheet, panel, place, frame, past_band, l1 - past_band)?
+                && band_extent(region, region_place, frame, past_band, l1 - past_band)
                     .is_some_and(|(lo, hi)| if out_dir < 0.0 { lo < u } else { hi > u })
             {
                 // Folded, the two sides are one line on the surfaces. The flat brings the other
