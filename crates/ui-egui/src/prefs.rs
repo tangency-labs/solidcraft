@@ -4033,6 +4033,41 @@ fn button_job_picker(
     picked_job(jobs, &chosen)
 }
 
+/// The settings of a request that can be taken when it is refused as a whole, what they make of
+/// the preferences, and why each of the others is refused (one sentence). None when none can be
+/// taken. Settings that depend on each other are found in whatever order they were sent.
+fn without_refused(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    prepare: impl Fn(&serde_json::Map<String, serde_json::Value>) -> Result<Prefs, String>,
+) -> Option<(Prefs, serde_json::Map<String, serde_json::Value>, String)> {
+    let mut taken = serde_json::Map::new();
+    let mut new = None;
+    let mut waiting: Vec<_> = asked.iter().map(|(key, value)| (key, value, String::new())).collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain_mut(|(key, value, why)| {
+            taken.insert((*key).clone(), (*value).clone());
+            match prepare(&taken) {
+                Ok(prefs) => {
+                    new = Some(prefs);
+                    false
+                }
+                Err(error) => {
+                    taken.remove(*key);
+                    *why = error;
+                    true
+                }
+            }
+        });
+        if waiting.is_empty() || waiting.len() == before {
+            break;
+        }
+    }
+    let refused: Vec<_> =
+        waiting.iter().map(|(key, _, why)| if why.contains(key.as_str()) { why.clone() } else { format!("`{key}`: {why}") }).collect();
+    Some((new?, taken, refused.join("; ")))
+}
+
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
 /// presses OK, Cancel, Apply or Restore Defaults, `stand_up: true` answers the stand-up offer,
 /// dialog or note (`false` leaves the file as it is, like "Leave it"), `theme_import` (a theme file's JSON or
@@ -4042,9 +4077,17 @@ fn button_job_picker(
 /// `open: "Interface/Navigation bar"` opens Interface and scrolls to its bar editor.
 /// Returns them all, the open page, the offer (and whether it is the note), the theme ids and the
 /// followed file (`theme_followed`, `theme_follow_error`).
+/// A setting that can't be taken doesn't stop the others: they are set, and the call then fails
+/// with an error that names the refused one. Nothing is done when none can be taken, or when the
+/// call also restarts the graphics, answers the offer, or changes themes or their options.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     // Stage every fallible preference operation before dialogs, document actions or writes.
     let mut rest = p.as_object().cloned().ok_or("preferences must be an object")?;
+    // These go with the settings sent beside them, all or nothing.
+    let whole_only = ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options", "custom_themes"]
+        .iter()
+        .any(|key| rest.contains_key(*key))
+        || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
     let page = rest
         .remove("open")
         .map(|page| {
@@ -4148,10 +4191,28 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         }
     };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
-    if let Some(key) = rest.get("level_key") {
-        level_key::check_request(app, &new, &json!({ "level_key": key }))?;
-    }
+    let followed = followed_theme(&staged, &follow);
+    let prepare = |asked: &serde_json::Map<String, serde_json::Value>| {
+        let new = prepare_preferences(app, &staged, followed, &serde_json::Value::Object(asked.clone()))?;
+        if let Some(key) = asked.get("level_key") {
+            level_key::check_request(app, &new, &json!({ "level_key": key }))?;
+        }
+        Ok(new)
+    };
+    let (mut new, refused) = match prepare(&rest) {
+        Ok(new) => (new, None),
+        Err(whole) if whole_only => return Err(whole),
+        Err(whole) => {
+            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // Picking a theme has stopped the followed one above; a refused pick must not.
+            let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
+            if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
+                return Err(whole);
+            }
+            rest = taken;
+            (new, Some(refused))
+        }
+    };
     if let Some(hex) = &legacy_accent {
         fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
     }
@@ -4236,7 +4297,10 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
             o.insert("theme_file".into(), current_theme_file(app));
         }
     }
-    Ok(out)
+    match refused {
+        Some(refused) => Err(format!("{refused} (the other settings were applied)")),
+        None => Ok(out),
+    }
 }
 
 /// Read stored theme identity/base tables with the existing serde contract, then normalize only
@@ -6631,8 +6695,8 @@ mod tests {
             json!({"idle":10}),
             json!({"unknown":true}),
         ] {
-            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad,"zoom_reverse":true})).is_err());
-            assert_eq!(h.app.preferences, before, "failed updates are atomic");
+            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad})).is_err());
+            assert_eq!(h.app.preferences, before, "a refused bar changes nothing");
         }
         let mut restored = crate::SolveApp::new(Default::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
@@ -8677,6 +8741,30 @@ mod tests {
 
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
     /// Design page shows the most it accepts without changing it (#4866).
+    #[test]
+    fn ui_prefs_sets_the_good_settings_and_names_the_refused_one() {
+        let mut h = crate::scenario::Harness::new();
+        let out = h.call("ui.prefs", json!({"length_decimals": 4, "mass_unit": "oz", "zoom_reverse": true, "no_such_setting": 1}));
+        let error = out["error"].as_str().unwrap_or_default();
+        assert!(error.contains("mass_unit") && error.contains("no_such_setting") && error.contains("other settings were applied"), "{out}");
+        assert!(!error.contains("length_decimals") && !error.contains("zoom_reverse"), "{out}");
+        let now = &h.app.preferences;
+        assert_eq!((now.length_decimals, now.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
+
+        // The same with the dialog's Apply in the call.
+        let out = h.call("ui.prefs", json!({"length_decimals": 5, "mass_unit": "oz", "open": "Design", "button": "apply"}));
+        assert!(out["error"].as_str().is_some_and(|error| error.contains("mass_unit")), "{out}");
+        assert_eq!((h.app.preferences.length_decimals, h.app.preferences.mass_unit.as_str()), (5, "kg"));
+
+        // Nothing to take, or an action that goes with its settings: nothing changes.
+        let before = h.app.preferences.clone();
+        for refused in [json!({"mass_unit": "oz", "no_such_setting": 1}), json!({"length_decimals": 2, "mass_unit": "oz", "forget_stand_up": true})] {
+            let out = h.call("ui.prefs", refused);
+            assert!(out["error"].as_str().is_some_and(|error| !error.contains("were applied")), "{out}");
+            assert_eq!(h.app.preferences, before);
+        }
+    }
+
     #[test]
     fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
         let mut h = crate::scenario::Harness::new();
@@ -13635,8 +13723,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"navigator_style":"unknown", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "invalid settings must fail atomically");
+        assert!(control(&mut h.app, &json!({"navigator_style":"unknown"})).is_err());
+        assert_eq!(h.app.preferences, before, "a refused style changes nothing");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open":"Navigation","navigator_style":"custom"}));
@@ -13809,8 +13897,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.origin_plane_names, TopFrontRight, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"origin_plane_names":"top", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown naming fails atomically");
+        assert!(control(&mut h.app, &json!({"origin_plane_names":"top"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown naming changes nothing");
         h.call("ui.prefs", json!({"open":"Design","origin_plane_names":"xyz"}));
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.origin_plane_names, TopFrontRight, "Cancel takes it back");
@@ -13861,8 +13949,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
+        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown choice changes nothing");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
