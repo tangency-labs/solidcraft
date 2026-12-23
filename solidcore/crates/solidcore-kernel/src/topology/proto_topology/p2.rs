@@ -2813,7 +2813,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let mut pc2_probe = *pc2;
                 match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
                     Ok(found) => Some(found.position),
-                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => None,
                 }
             };
