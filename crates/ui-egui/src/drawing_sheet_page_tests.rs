@@ -7134,7 +7134,7 @@ mod still_sheet_on_the_gpu {
             assert!(one_gpu_picture(&shapes), "step {step}: one stretched picture: {:?}", mesh_textures(&shapes));
         }
         assert_eq!((maker.asks(), maker.textures_made()), (1, 1), "nothing drawn again in 200 steps");
-        let still = (0..10).map(|_| paint(&at)).last().unwrap();
+        let still = (0..10).fold(None, |_, _| Some(paint(&at))).unwrap();
         assert_eq!(maker.asks(), 2, "drawn once at rest");
         assert!(one_gpu_picture(&still.0));
         let difference = largest_difference(&as_meshes(&ctx, &window, &at, &[]), &still.1);
@@ -7153,7 +7153,7 @@ mod still_sheet_on_the_gpu {
         let paint = |at: &OnScreen| {
             frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)))
         };
-        let rest = |at: &OnScreen| (0..10).map(|_| paint(at)).last().unwrap();
+        let rest = |at: &OnScreen| (0..10).fold(None, |_, _| Some(paint(at))).unwrap();
         // At rest whole on screen, then at rest zoomed in, so both pictures are there.
         rest(&OnScreen { scale: 1.2, ..at() });
         rest(&OnScreen { scale: 6.0, ..at() });
