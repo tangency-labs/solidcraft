@@ -3762,3 +3762,125 @@ fn opening_does_not_settle_link_replaced_between_digest_check_and_update_links_r
     assert!((volume(&mut reopened_top) - 1000.0).abs() < 1e-3);
     assert!(!reopened_top.is_dirty());
 }
+
+/// A part of a test assembly: its component's name, its box (length, width, height), the box's
+/// corner and how far along Y each further placement of it goes.
+type StepPart = (&'static str, [f64; 3], [f64; 2], &'static [f64]);
+
+/// Write `parts` to `path` as a STEP assembly.
+fn export_step_parts(path: &Path, parts: &[StepPart]) {
+    let mut source = Session::default();
+    for (name, size, at, further) in parts {
+        run(
+            &mut source,
+            "solid.box",
+            json!({"length": size[0], "width": size[1], "height": size[2], "corner": [at[0], at[1], 0], "body_name": name}),
+        );
+        run(&mut source, "component.create", json!({"name": name, "parent": "root", "activate": false}));
+        run(&mut source, "component.move_bodies", json!({"bodies": [name], "component": name}));
+        for y in *further {
+            run(&mut source, "occurrence.copy", json!({"occurrence": format!("{name}:1"), "translate": [0, y, 0]}));
+        }
+    }
+    run(&mut source, "file.export", json!({"path": path}));
+}
+
+/// Two test points (12 mm3 each) and two capacitors (8 mm3 each), each pair one part placed twice.
+const STEP_V1: &[StepPart] = &[("TP", [2.0, 2.0, 3.0], [0.0, 0.0], &[15.0]), ("C", [4.0, 2.0, 1.0], [20.0, 0.0], &[15.0])];
+/// The second test point is another part (9 mm3), and so is the second capacitor (24 mm3).
+const STEP_V2: &[StepPart] = &[
+    ("TP", [2.0, 2.0, 3.0], [0.0, 0.0], &[]),
+    ("TPbig", [3.0, 3.0, 1.0], [0.0, 15.0], &[]),
+    ("C", [4.0, 2.0, 1.0], [20.0, 0.0], &[]),
+    ("Cbig", [4.0, 3.0, 2.0], [20.0, 15.0], &[]),
+];
+
+fn step_v1_boxes() -> Vec<[i64; 6]> {
+    mm(&[[0, 0, 0, 2, 2, 3], [0, 15, 0, 2, 17, 3], [20, 0, 0, 24, 2, 1], [20, 15, 0, 24, 17, 1]])
+}
+
+fn step_v2_boxes() -> Vec<[i64; 6]> {
+    mm(&[[0, 0, 0, 2, 2, 3], [0, 15, 0, 3, 18, 1], [20, 0, 0, 24, 2, 1], [20, 15, 0, 24, 18, 2]])
+}
+
+/// The names of the components that are placed, one for each placement, sorted.
+fn placed_names(s: &Session) -> Vec<String> {
+    let mut names: Vec<String> =
+        s.doc.occurrences.iter().filter_map(|o| s.doc.components.iter().find(|c| c.id == o.component)).map(|c| c.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// Update Links on a STEP file in which a part placed twice is now placed once, beside a new
+/// part, gives what a new insert of the file gives (#37184).
+#[test]
+fn update_links_drops_the_step_placements_and_parts_the_file_no_longer_has() {
+    for flatten in [false, true] {
+        let dir = scratch(if flatten { "step-places-flat" } else { "step-places" });
+        let step = dir.join("board.step");
+        export_step_parts(&step, STEP_V1);
+        let mut s = Session::default();
+        let comp = run(&mut s, "file.insert_step", json!({"path": step, "flatten": flatten}))["component"].as_u64().unwrap();
+        assert_eq!(boxes(&s), step_v1_boxes(), "flatten {flatten}");
+        let first = placed_names(&s);
+        let kept = (!flatten).then(|| (component(&s, "TP"), component(&s, "C")));
+        let kept_places = kept.map(|(tp, c)| (placements(&s, tp, comp)[0], placements(&s, c, comp)[0]));
+
+        export_step_parts(&step, STEP_V2);
+        let reply = run(&mut s, "component.update_links", json!({}));
+        let mut fresh = Session::default();
+        run(&mut fresh, "file.insert_step", json!({"path": step, "flatten": flatten}));
+        assert_eq!(boxes(&s), step_v2_boxes(), "flatten {flatten}: {reply}");
+        assert_eq!(boxes(&s), boxes(&fresh), "flatten {flatten}: {reply}");
+        assert_eq!(placed_names(&s), placed_names(&fresh), "flatten {flatten}: {reply}");
+        assert!((volume(&mut s) - 53.0).abs() < 1e-6, "flatten {flatten}: {}", volume(&mut s));
+        if let (Some((tp, c)), Some(places)) = (kept, kept_places) {
+            assert_eq!((component(&s, "TP"), component(&s, "C")), (tp, c));
+            assert_eq!((placements(&s, tp, comp), placements(&s, c, comp)), (vec![places.0], vec![places.1]));
+            assert!(reply["warnings"].to_string().contains("no longer has these placements"), "{reply}");
+        }
+
+        // Back again: the new parts go, with their components, and the second placements return.
+        export_step_parts(&step, STEP_V1);
+        let reply = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(boxes(&s), step_v1_boxes(), "flatten {flatten}: {reply}");
+        assert_eq!(placed_names(&s), first, "flatten {flatten}: {reply}");
+        assert!((volume(&mut s) - 40.0).abs() < 1e-6, "flatten {flatten}: {}", volume(&mut s));
+        if !flatten {
+            assert!(reply["warnings"].to_string().contains("no longer has these parts"), "{reply}");
+            assert!(!s.doc.components.iter().any(|c| c.name == "TPbig" || c.name == "Cbig"), "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A feature on a part the new file still has stays on it through Update Links, and a design
+/// that links the part then gets what the part now holds (#37184).
+#[test]
+fn update_links_keeps_a_feature_on_a_step_part_that_stays() {
+    let dir = scratch("step-kept-feature");
+    let (step, part, top) = (dir.join("board.step"), dir.join("part.sc"), dir.join("top.sc"));
+    export_step_parts(&step, STEP_V1);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    // A 1 x 1 x 3 notch out of the first test point's corner: 9 mm3 of 12 stay in each placement.
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 3, "corner": [0, 0, 0], "operation": "cut", "targets": ["TP"]}));
+    assert!((volume(&mut s) - 34.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "file.save", json!({"path": part}));
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": part, "structure": true}));
+    run(&mut host, "file.save", json!({"path": top}));
+
+    export_step_parts(&step, STEP_V2);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 50.0).abs() < 1e-6, "{} {reply}", volume(&mut s));
+    assert_eq!(boxes(&s), step_v2_boxes(), "{reply}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{reply}");
+    run(&mut s, "file.save", json!({}));
+
+    let mut host = open(&top);
+    let reply = run(&mut host, "component.update_links", json!({}));
+    assert_eq!(boxes(&host), step_v2_boxes(), "{reply}");
+    assert!((volume(&mut host) - 50.0).abs() < 1e-6, "{} {reply}", volume(&mut host));
+    let _ = std::fs::remove_dir_all(&dir);
+}

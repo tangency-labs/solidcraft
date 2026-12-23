@@ -299,12 +299,17 @@ fn is_link_mesh_file(doc: &Document, file: &str, link: &DesignLink) -> bool {
     file_name == link_name && (link.importer.is_some() || solidcraft_io::is_design_path(file))
 }
 
+/// Whether bodies of the linked import of `link` sit in components below `comp`.
+fn step_import_nested(doc: &Document, comp: u64, link: &DesignLink) -> bool {
+    doc.feature(link.feature)
+        .is_some_and(|f| f.body_names.iter().any(|name| doc.body_components.get(name).is_some_and(|c| *c != comp && doc.component_within(*c, comp))))
+}
+
 /// Whether the linked STEP import of `link` skips no placement, as a flattened import
 /// (`flatten: true`) never does: it builds every body where the file places it, with no
 /// components below it to show a later placement of a part. The stored skip list says so, and
 /// a save without linked bodies keeps it (only the STEP text is left out). A nested import whose
-/// file placed no part twice skips nothing either, and is read the same way: should its file now
-/// place a part twice, each placement is built where the file puts it, as no component shows it.
+/// file placed no part twice skips nothing either; [`step_import_nested`] tells it apart.
 fn step_import_flat(doc: &Document, link: &DesignLink) -> bool {
     doc.feature(link.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.is_empty()))
 }
@@ -325,7 +330,9 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     if link.step_names.is_none() {
         return StepImportMode::default();
     }
-    let flat_skip = step_import_flat(doc, link);
+    // A nested import that placed no part twice skips nothing either, but has components that
+    // show a later placement of a part (#37184).
+    let flat_skip = step_import_flat(doc, link) && !step_import_nested(doc, comp, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
     let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
         Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
@@ -1355,6 +1362,14 @@ pub(super) fn read_left_out_bodies_with_repairs(
         let renamed_source = if step_file { None } else { source_names_as_now(&link.source_names, &feature.kind, &feature.body_names) };
         let old_source_names = renamed_source.as_deref().unwrap_or(&link.source_names);
         let mut update_source_names = false;
+        // A STEP file that changed: what it made before, for its components to follow.
+        let old_step = match doc.feature(link.feature).map(|f| &f.kind) {
+            Some(FeatureKind::Import { components, skip, .. }) if step_file && changed => {
+                Some(super::file::import::OldStep { tree: components.clone(), names: names_before.clone(), skip: skip.clone() })
+            }
+            _ => None,
+        };
+        let import = feature.import.clone();
         if let Some(f) = doc.feature_mut(link.feature) {
             match (&mut f.kind, feature.kind) {
                 // An unchanged STEP file gives back the text it was saved without; the tree,
@@ -1441,6 +1456,24 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 &mut warnings,
             ) {
                 warnings.push(format!("{name}: {e}"));
+            }
+        }
+        if let Some(old) = old_step
+            && let Some(f) = doc.feature(link.feature)
+            && let FeatureKind::Import { skip, body_index, .. } = &f.kind
+        {
+            let built: std::collections::BTreeMap<usize, String> = f
+                .body_names
+                .iter()
+                .enumerate()
+                .take(import.bodies.len())
+                .filter(|(k, _)| !skip.contains(&(*k as u64)))
+                .map(|(k, name)| (k, name.clone()))
+                .collect();
+            let selected = body_index.is_some();
+            match super::file::import::sync_step_structure(doc, comp, &old, &import, selected, &built) {
+                Ok(notes) => warnings.extend(notes.into_iter().map(|note| format!("{name}: {note}"))),
+                Err(e) => warnings.push(format!("{name}: {e}")),
             }
         }
         let lost = lost_body_overrides(doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited);
@@ -5664,6 +5697,16 @@ struct EvalJob {
     joints: bool,
 }
 
+/// A linked STEP import read anew whose components and placements are to follow its file.
+struct StepSync {
+    slot: usize,
+    comp: u64,
+    feature: u64,
+    old: super::file::import::OldStep,
+    import: std::sync::Arc<solidcraft_kernel::StepImport>,
+    selected: bool,
+}
+
 struct ApplyContext<'a> {
     s: &'a mut Session,
     link_warnings: &'a mut [Vec<String>],
@@ -5676,6 +5719,7 @@ struct ApplyContext<'a> {
     post_entries: &'a mut Vec<PostRefreshEntry>,
     read_components: &'a mut Vec<u64>,
     needs_first_refresh: &'a mut bool,
+    step_queue: &'a mut Vec<StepSync>,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
@@ -5738,6 +5782,7 @@ fn apply_evaluated_link(
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = keep.structure().then(|| ctx.s.model.state());
+    let import = eval.import.clone();
     ctx.kept_imports.push(eval.import);
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
@@ -5813,6 +5858,15 @@ fn apply_evaluated_link(
         None
     };
     let new_source_names = eval.body_names.clone();
+    // What the file last read made, before the feature takes the new one (#37184).
+    if !same
+        && link.step_names.is_some()
+        && let Some(FeatureKind::Import { components, skip, .. }) = ctx.s.doc.feature(link.feature).map(|f| &f.kind)
+        && let FeatureKind::Import { body_index, .. } = &eval.kind
+    {
+        let old = super::file::import::OldStep { tree: components.clone(), names: old_names.clone(), skip: skip.clone() };
+        ctx.step_queue.push(StepSync { slot, comp, feature: link.feature, old, import, selected: body_index.is_some() });
+    }
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
             if old_names.is_empty() {
@@ -6271,6 +6325,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
     let mut needs_first_refresh = false;
     let mut tree_queue: Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
+    let mut step_queue: Vec<StepSync> = Vec::new();
     // How many links still to come read each evaluation: the last of them takes it, the others
     // copy it.
     let mut readers: std::collections::HashMap<UpdateSourceKey, usize> = std::collections::HashMap::new();
@@ -6401,6 +6456,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     post_entries: &mut post_entries,
                     read_components: &mut read_components,
                     needs_first_refresh: &mut needs_first_refresh,
+                    step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
@@ -6575,6 +6631,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     post_entries: &mut post_entries,
                     read_components: &mut read_components,
                     needs_first_refresh: &mut needs_first_refresh,
+                    step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
@@ -6608,6 +6665,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     let mut tree_gone_joints: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let needs_doc_edit = !rebind_queue.is_empty()
         || !image_queue.is_empty()
+        || !step_queue.is_empty()
         || tree_queue.iter().any(|(_, comp, _, source, keep, _)| !tree::is_noop_empty(&s.doc, *comp, source, *keep));
     if needs_doc_edit {
         let mut doc = (*s.doc).clone();
@@ -6637,6 +6695,27 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     any_tree_needs_refresh = true;
                     tree_refreshed_slots.push((slot, comp));
                     tree_gone_joints.extend(out.gone_joints);
+                }
+            }
+        }
+        // A linked STEP assembly's components and placements follow its file the same way.
+        if !step_queue.is_empty() {
+            let state = s.model.state();
+            for StepSync { slot, comp, feature, old, import, selected } in step_queue {
+                let made: Vec<&String> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| &b.name).collect();
+                let slots = doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
+                let built: std::collections::BTreeMap<usize, String> = slots.into_iter().zip(made.into_iter().cloned()).collect();
+                let was = doc.clone();
+                let notes = super::file::import::sync_step_structure(&mut doc, comp, &old, &import, selected, &built)?;
+                let top_name = doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+                link_warnings[slot].extend(notes.into_iter().map(|note| format!("{top_name}: {note}")));
+                if doc != was {
+                    tree_changed.insert(comp, true);
+                    any_tree_doc_changed = true;
+                    any_tree_needs_refresh = true;
+                    tree_refreshed_slots.push((slot, comp));
+                    let left: std::collections::BTreeSet<u64> = doc.assembly.joints.iter().map(|j| j.id).collect();
+                    tree_gone_joints.extend(was.assembly.joints.iter().map(|j| j.id).filter(|j| !left.contains(j)));
                 }
             }
         }
