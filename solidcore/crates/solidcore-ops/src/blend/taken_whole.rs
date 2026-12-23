@@ -8,6 +8,13 @@
 //! rails there have no length. Built here as the face's limiting topology: the face gone, the
 //! blends meeting along the ridge or at the apex.
 //!
+//! The same build serves blends a little short of the limit that the traced build cannot make:
+//! a strip of the face narrower than the kernel's fit margin left
+//! ([`FilletSession::polygons_near_their_limit`](solidcore::blend::fillet_executive::session::FilletSession::polygons_near_their_limit)),
+//! which the intersection keeps (or, narrower than its own tolerance, merges into the ridge).
+//! Within the tolerance of the limit the caller asks for rounds at the limit itself, so their
+//! rims are one edge rather than two surfaces a tolerance apart.
+//!
 //! The kernel decides the event from the face's own geometry
 //! ([`FilletSession::polygons_taken_at_their_limit`](solidcore::blend::fillet_executive::session::FilletSession::polygons_taken_at_their_limit):
 //! every face taken is taken within the edges' tolerance of its bound, none past it), so a
@@ -142,19 +149,22 @@ pub(super) fn at_limit_apart(
             }
             None => (snapshot.copy()?, None),
         };
-        let made = match blend_impl_in(
-            &alone,
-            mapped.as_ref(),
-            kind,
-            &[i],
-            &[size],
-            &[],
-            &[],
-            Corners::Filled,
-            inner,
-            InTurn::Yes,
-            SplitEnds::No,
-        ) {
+        let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
+            blend_impl_in(
+                &alone,
+                mapped.as_ref(),
+                kind,
+                &[i],
+                &[size],
+                &[],
+                &[],
+                Corners::Filled,
+                inner,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        });
+        let made = match alone_made {
             Ok(made) => made.made,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
@@ -171,17 +181,24 @@ pub(super) fn at_limit_apart(
         })??;
         out = Some(match out {
             None => alone,
-            Some(so_far) => match crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)? {
-                Some(both) => both,
-                None => return Ok(None),
-            },
+            Some(so_far) => {
+                match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
+                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
+                })? {
+                    Some(both) => both,
+                    None => return Ok(None),
+                }
+            }
         });
     }
     let Some(out) = out else {
         return Ok(None);
     };
     let made = with_body("taken_whole_at_limit", &out, |k, b| {
-        if let Err(e) = done(k, b, expect, options.contract)? {
+        let finished = crate::attempts::run("ops.blend.taken_whole_done", || {
+            done(k, b, expect, options.contract)
+        })?;
+        if let Err(e) = finished {
             return Ok(Err(e));
         }
         let mut made = Vec::new();

@@ -139,6 +139,28 @@ fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
 }
 
+/// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's
+/// plate 60 x 30 with a V-groove 15 deep, its flat floor 10, 0.5 and 0.5 mm wide at x = 0, 30 and
+/// 60. The smooth curve through those widths goes below zero between the last two sections, so
+/// the groove's sides cross there. That release built it, 101,625.02 mm³. Opened now, the saved
+/// body is shown and kept and the user is told why it is no longer built.
+#[test]
+fn a_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-turns-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let volumes: Vec<f64> = names
+        .iter()
+        .map(|name| run(&mut opened, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap())
+        .collect();
+    assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
