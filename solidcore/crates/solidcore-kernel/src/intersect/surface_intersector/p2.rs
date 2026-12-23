@@ -80,6 +80,7 @@ use core::cmp::Ordering;
 use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
+use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -1548,13 +1549,25 @@ impl SurfaceIntersector<'_> {
             let Some(idx) = sharp_idx else {
                 break;
             };
-            if let Some((l, r, span_dev)) =
+            if let Some(bridge) =
                 self.find_smooth_bridge(k, &pnts, idx, clear_radius, target_radius)?
             {
+                let SmoothBridge {
+                    l,
+                    r,
+                    inserted,
+                    deviation: span_dev,
+                } = bridge;
+                let has_inserted = inserted.is_some();
                 deviation = deviation.max(span_dev);
                 let mut next_pnts = Vec::new();
                 for (i, p) in pnts.into_iter().enumerate() {
-                    if i > l && i < r {
+                    if i == l {
+                        next_pnts.push(p);
+                        if let Some(mid) = inserted.clone() {
+                            next_pnts.push(mid);
+                        }
+                    } else if i > l && i < r {
                         deviation = deviation.max(p.deviation);
                         angle = angle.max(p.tangent_plane_angle_rad);
                         dropped += 1;
@@ -1563,7 +1576,11 @@ impl SurfaceIntersector<'_> {
                     }
                 }
                 pnts = next_pnts;
-                search_from = l.saturating_add(1);
+                search_from = if has_inserted {
+                    l.saturating_add(2)
+                } else {
+                    l.saturating_add(1)
+                };
             } else {
                 search_from = idx.saturating_add(1);
             }
@@ -1575,6 +1592,10 @@ impl SurfaceIntersector<'_> {
     /// C0 corner mark or non-crossing / singular point) whose single cubic Hermite span clears
     /// `clear_radius` (preferring `target_radius`), preserves non-reversing tangents and positive
     /// speed, and stays within `this_approx_tol_3d` of both surfaces.
+    ///
+    /// When the next marcher step jumps too far to stay within `this_approx_tol_3d` before any
+    /// discrete window clears `clear_radius`, bisects along the blocking span to place one exact
+    /// intersection point inside it so the knee bridges smoothly without losing tolerance.
     fn find_smooth_bridge(
         &self,
         k: &Kernel,
@@ -1582,7 +1603,7 @@ impl SurfaceIntersector<'_> {
         idx: usize,
         clear_radius: f64,
         target_radius: f64,
-    ) -> Result<Option<(usize, usize, f64)>> {
+    ) -> Result<Option<SmoothBridge>> {
         let last_idx = pnts.len().saturating_sub(1);
         let mut l = idx;
         let mut r = idx + 1;
@@ -1593,7 +1614,9 @@ impl SurfaceIntersector<'_> {
             && pnts
                 .get(r + 1)
                 .is_some_and(|p| !p.corner && is_regular_crossing(p));
-        let mut best: Option<(usize, usize, f64)> = None;
+        let mut blocked_left = false;
+        let mut blocked_right = false;
+        let mut best: Option<SmoothBridge> = None;
 
         while can_left || can_right {
             k.check_cancelled(OP_FLUSH)?;
@@ -1618,13 +1641,7 @@ impl SurfaceIntersector<'_> {
             let (Some(a), Some(b)) = (pnts.get(cand_l), pnts.get(cand_r)) else {
                 break;
             };
-            let dt = b.curve_parameter - a.curve_parameter;
-            let chord = a.crv_pos().distance(b.crv_pos());
-            let valid_geometry = dt.is_finite()
-                && dt > 0.0
-                && chord >= 0.5 * dt
-                && a.crv_deriv().dot(b.crv_deriv()) > 0.0;
-            let within = if valid_geometry {
+            let within = if bridge_geometry_ok(a, b) {
                 self.run_span_within_tolerance(k, a, b)?
             } else {
                 None
@@ -1632,8 +1649,10 @@ impl SurfaceIntersector<'_> {
             let Some(span_dev) = within else {
                 if step_left {
                     can_left = false;
+                    blocked_left = true;
                 } else {
                     can_right = false;
+                    blocked_right = true;
                 }
                 continue;
             };
@@ -1651,14 +1670,254 @@ impl SurfaceIntersector<'_> {
 
             let (min_radius, min_speed_ratio) = span_radius_and_speed(a, b);
             if min_speed_ratio >= 0.25 && min_radius >= clear_radius {
-                best = Some((l, r, span_dev));
+                best = Some(SmoothBridge {
+                    l,
+                    r,
+                    inserted: None,
+                    deviation: span_dev,
+                });
                 if min_radius >= target_radius {
                     return Ok(best);
                 }
             }
         }
+        if best.is_some() {
+            return Ok(best);
+        }
+        if blocked_right && r < last_idx {
+            if let Some(found) =
+                self.subdivide_bridge_span(k, pnts, l, r, true, clear_radius, target_radius)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        if blocked_left && l > 0 {
+            if let Some(found) =
+                self.subdivide_bridge_span(k, pnts, l, r, false, clear_radius, target_radius)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Subdivides the blocking span immediately past `[l, r]` (`(r, r + 1)` when `extend_right`,
+    /// else `(l - 1, l)`) to place one exact intersection point inside it whose bridge across
+    /// the sharp knee clears `clear_radius` while both the bridge and the remaining tail stay
+    /// within `this_approx_tol_3d` of both surfaces.
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide_bridge_span(
+        &self,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        l: usize,
+        r: usize,
+        extend_right: bool,
+        clear_radius: f64,
+        target_radius: f64,
+    ) -> Result<Option<SmoothBridge>> {
+        let (anchor, seg_a, seg_b, out_l, out_r) = if extend_right {
+            let (Some(anchor), Some(seg_a), Some(seg_b)) =
+                (pnts.get(l), pnts.get(r), pnts.get(r + 1))
+            else {
+                return Ok(None);
+            };
+            (anchor, seg_a, seg_b, l, r + 1)
+        } else {
+            let (Some(seg_a), Some(seg_b), Some(anchor)) =
+                (pnts.get(l - 1), pnts.get(l), pnts.get(r))
+            else {
+                return Ok(None);
+            };
+            (anchor, seg_a, seg_b, l - 1, r)
+        };
+
+        let mut best: Option<SmoothBridge> = None;
+        let eval = |u: f64| -> Result<(bool, Option<(SmoothBridge, f64)>)> {
+            let frac = if extend_right { u } else { 1.0 - u };
+            let Some(mid) = self.sample_point_in_span(k, seg_a, seg_b, frac)? else {
+                return Ok((false, None));
+            };
+            let (bridge_a, bridge_b, tail_a, tail_b) = if extend_right {
+                (anchor, &mid, &mid, seg_b)
+            } else {
+                (&mid, anchor, seg_a, &mid)
+            };
+            if !bridge_geometry_ok(bridge_a, bridge_b) {
+                return Ok((false, None));
+            }
+            let Some(bridge_dev) = self.run_span_within_tolerance(k, bridge_a, bridge_b)? else {
+                return Ok((false, None));
+            };
+            let tail_dev = if bridge_geometry_ok(tail_a, tail_b) {
+                self.run_span_within_tolerance(k, tail_a, tail_b)?
+            } else {
+                None
+            };
+            let Some(tail_dev) = tail_dev else {
+                return Ok((true, None));
+            };
+            let (bridge_r, bridge_s) = span_radius_and_speed(bridge_a, bridge_b);
+            let (tail_r, tail_s) = span_radius_and_speed(tail_a, tail_b);
+            if bridge_s >= 0.25
+                && bridge_r >= clear_radius
+                && tail_s >= 0.25
+                && tail_r >= clear_radius
+            {
+                let cand = SmoothBridge {
+                    l: out_l,
+                    r: out_r,
+                    inserted: Some(mid),
+                    deviation: bridge_dev.max(tail_dev),
+                };
+                return Ok((true, Some((cand, bridge_r))));
+            }
+            Ok((true, None))
+        };
+
+        // Phase 1: halve inward from the blocking end until the bridge fits within tolerance.
+        let mut u_hi = 1.0_f64;
+        let mut u = 0.5_f64;
+        let mut u_lo: Option<f64> = None;
+        for _ in 0..20usize {
+            k.check_cancelled(OP_FLUSH)?;
+            let (fits, cand) = eval(u)?;
+            if let Some((bridge, mr)) = cand {
+                best = Some(bridge);
+                if mr >= target_radius {
+                    return Ok(best);
+                }
+            }
+            if fits {
+                u_lo = Some(u);
+                break;
+            }
+            u_hi = u;
+            u *= 0.5;
+        }
+        let Some(mut lo) = u_lo else {
+            return Ok(best);
+        };
+
+        // Phase 2: bisect outward between `lo` (fits) and `u_hi` (fails) to clear `target_radius`.
+        for _ in 0..10usize {
+            k.check_cancelled(OP_FLUSH)?;
+            let mid_u = 0.5 * (lo + u_hi);
+            if !(mid_u > lo && mid_u < u_hi) {
+                break;
+            }
+            let (fits, cand) = eval(mid_u)?;
+            if let Some((bridge, mr)) = cand {
+                best = Some(bridge);
+                if mr >= target_radius {
+                    return Ok(best);
+                }
+            }
+            if fits {
+                lo = mid_u;
+            } else {
+                u_hi = mid_u;
+            }
+        }
         Ok(best)
     }
+
+    /// Evaluates and refines one exact intersection point at fraction `frac` inside `(seg_a, seg_b)`.
+    fn sample_point_in_span(
+        &self,
+        k: &Kernel,
+        seg_a: &TsectPnt,
+        seg_b: &TsectPnt,
+        frac: f64,
+    ) -> Result<Option<TsectPnt>> {
+        let step = seg_b.curve_parameter - seg_a.curve_parameter;
+        if !step.is_finite() || step <= 0.0 || !(frac > 0.0 && frac < 1.0) {
+            return Ok(None);
+        }
+        let uv_crv0 = HermiteCurve::from_2d(
+            seg_a.uv_pos(SrfIndex::First),
+            seg_a.uv_deriv(SrfIndex::First) * step,
+            seg_b.uv_pos(SrfIndex::First),
+            seg_b.uv_deriv(SrfIndex::First) * step,
+            2,
+        );
+        let uv_crv1 = HermiteCurve::from_2d(
+            seg_a.uv_pos(SrfIndex::Second),
+            seg_a.uv_deriv(SrfIndex::Second) * step,
+            seg_b.uv_pos(SrfIndex::Second),
+            seg_b.uv_deriv(SrfIndex::Second) * step,
+            2,
+        );
+        let crv_3d = HermiteCurve::new(
+            seg_a.crv_pos(),
+            seg_a.crv_deriv() * step,
+            seg_b.crv_pos(),
+            seg_b.crv_deriv() * step,
+            3,
+        );
+        let uv0_3d = uv_crv0.evaluate_point(frac);
+        let uv1_3d = uv_crv1.evaluate_point(frac);
+        let uv0 = self.uv_domains[0].clamp_point(Point2::new(uv0_3d.x, uv0_3d.y));
+        let uv1 = self.uv_domains[1].clamp_point(Point2::new(uv1_3d.x, uv1_3d.y));
+        let plane_normal = match crv_3d.evaluate(frac, 1, false) {
+            Ok(eval) => eval.get(1).and_then(|d| d.unitize().ok()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let Some(normal) = plane_normal else {
+            return Ok(None);
+        };
+        let refined = match self.refine_point(
+            k,
+            uv0,
+            uv1,
+            IntersectionPointType::Crossing,
+            Some(normal),
+            None,
+            false,
+        ) {
+            Ok(Some(uvs)) => uvs,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let mut mid = TsectPnt::zeroed();
+        match self.compute_point_values(k, refined, &mut mid, Some(seg_a), None) {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        }
+        if !is_regular_crossing(&mid)
+            || mid.crv_deriv().dot(seg_a.crv_deriv()) <= 0.0
+            || mid.crv_deriv().dot(seg_b.crv_deriv()) <= 0.0
+        {
+            return Ok(None);
+        }
+        let d0 = seg_a.crv_pos().distance(mid.crv_pos());
+        let d1 = mid.crv_pos().distance(seg_b.crv_pos());
+        let sum = d0 + d1;
+        if !(d0 > EFF_ZERO && d1 > EFF_ZERO && sum.is_finite() && sum > 0.0) {
+            return Ok(None);
+        }
+        let param = seg_a.curve_parameter + step * (d0 / sum);
+        if !(param > seg_a.curve_parameter && param < seg_b.curve_parameter) {
+            return Ok(None);
+        }
+        mid.curve_parameter = param;
+        Ok(Some(mid))
+    }
+}
+
+struct SmoothBridge {
+    l: usize,
+    r: usize,
+    inserted: Option<TsectPnt>,
+    deviation: f64,
+}
+
+fn bridge_geometry_ok(a: &TsectPnt, b: &TsectPnt) -> bool {
+    let dt = b.curve_parameter - a.curve_parameter;
+    let chord = a.crv_pos().distance(b.crv_pos());
+    dt.is_finite() && dt > 0.0 && chord >= 0.5 * dt && a.crv_deriv().dot(b.crv_deriv()) > 0.0
 }
 
 /// Whether `p` is an ordinary crossing point away from surface singularities/poles on both

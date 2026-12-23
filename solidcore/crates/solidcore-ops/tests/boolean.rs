@@ -17469,6 +17469,172 @@ fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
             );
         }
     }
+
+    // PR #34746 rev-179 + follow-up: boxes starting close to the bore's nearest point (0.05..1 mm
+    // beside x = 0) with gaps 3e-10..3e-8 mm must still bridge the hyperbolic knee without leaving
+    // a Test #13/#14 Bad CurveCusp when the marcher jumps across a large step past the knee.
+    let make_app_box = |corner: [f64; 3], size: [f64; 3]| {
+        let [cx, cy, cz] = corner;
+        let [lx, ly, lz] = size;
+        let reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(cx, cy),
+                Vec2::new(cx + lx, cy),
+                Vec2::new(cx + lx, cy + ly),
+                Vec2::new(cx, cy + ly),
+            ]),
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[reg], cz, cz + lz).unwrap()
+    };
+    let make_rounded_tube = |r_out: f64, r_bore: f64, fillet_r: f64| {
+        let o = make_app_cyl(0.0, r_out, 10.0);
+        let b = make_app_cyl(-5.0, r_bore, 20.0);
+        let t = boolean(o, b, BooleanOp::Subtract).unwrap().unwrap();
+        let top = common::edge_at(&t, [-r_bore, 0.0, 10.0]);
+        let bot = common::edge_at(&t, [-r_bore, 0.0, 0.0]);
+        blend(
+            &t,
+            Blend::Round,
+            &[top, bot],
+            &[fillet_r, fillet_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        t
+    };
+
+    // 1. Tube R_out=11.5, R_bore=7.5, fillet=0.3: cut=2279.9905, intersect=105.7833.
+    {
+        let part = make_rounded_tube(11.5, 7.5, 0.3);
+        let bx = make_app_box(
+            [
+                -0.070_773_968_017_535_22,
+                4.397_500_547_702_496,
+                1.129_749_352_418_217_6,
+            ],
+            [
+                8.173_395_430_639_12,
+                3.102_499_446_646_107_6,
+                9.154_569_236_087_006,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 2279.9905),
+            (BooleanOp::Intersect, "intersect", 105.7833),
+        ] {
+            let res = boolean(part.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore7.5 {name}: {e:?}"))
+                .expect("rev179 bore7.5 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore7.5 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore7.5 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 2. Tube R_out=16, R_bore=12, fillet=1: cut=3262.1754, intersect=223.4448, join=4601.7683.
+    let tube_12 = make_rounded_tube(16.0, 12.0, 1.0);
+    {
+        let bx = make_app_box(
+            [
+                -0.327_531_284_788_318_1,
+                4.818_645_246_020_387,
+                4.243_243_270_650_414,
+            ],
+            [
+                22.837_566_578_196_764,
+                7.181_354_753_362_073,
+                8.168_016_884_787_221,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 3262.1754),
+            (BooleanOp::Intersect, "intersect", 223.4448),
+            (BooleanOp::Union, "join", 4601.7683),
+        ] {
+            let res = boolean(tube_12.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore12 {name}: {e:?}"))
+                .expect("rev179 bore12 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore12 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore12 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 3. Block 40x40x10 with bore R=3, fillet=1: cut=15656.6979, intersect=51.8661, join=15746.2661.
+    {
+        let blk = make_app_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]);
+        let bore = make_app_cyl(-5.0, 3.0, 20.0);
+        let part = boolean(blk, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let top = common::edge_at(&part, [-3.0, 0.0, 10.0]);
+        let bot = common::edge_at(&part, [-3.0, 0.0, 0.0]);
+        blend(
+            &part,
+            Blend::Round,
+            &[top, bot],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let bx = make_app_box(
+            [
+                -0.074_425_014_045_395_25,
+                1.315_128_648_975_661_7,
+                2.654_606_538_157_841,
+            ],
+            [
+                6.241_392_270_969_78,
+                1.684_871_350_319_988,
+                8.517_373_803_287_626,
+            ],
+        );
+        for (op, name, want) in [
+            (BooleanOp::Subtract, "cut", 15656.6979),
+            (BooleanOp::Intersect, "intersect", 51.8661),
+            (BooleanOp::Union, "join", 15746.2661),
+        ] {
+            let res = boolean(part.copy().unwrap(), bx.copy().unwrap(), op)
+                .unwrap_or_else(|e| panic!("rev179 bore3 {name}: {e:?}"))
+                .expect("rev179 bore3 must not be empty");
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "rev179 bore3 {name}: {}", rep.text);
+            let got = volume(&res);
+            assert!(
+                (got - want).abs() < 0.01,
+                "rev179 bore3 {name}: {got:.4} vs {want:.4}"
+            );
+        }
+    }
+
+    // 4. Follow-up table on tube R_out=16, R_bore=12, fillet=1: box starting at x0 in
+    //    [-0.006..-1.0] and stopping gap in [1e-10..3e-8] short of y = 12.
+    for &bx0 in &[-0.006_f64, -0.05, -0.1, -0.2, -0.3, -0.5, -1.0] {
+        for &gap in &[1e-10_f64, 3e-10, 1e-9, 3e-9, 1e-8, 3e-8] {
+            let bx = make_app_box([bx0, 8.0, 4.0], [20.0, 4.0 - gap, 8.0]);
+            let cut = boolean(tube_12.copy().unwrap(), bx, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("table x0={bx0} gap={gap:.0e}: {e:?}"))
+                .expect("table cut must not be empty");
+            let rep = cut.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "table x0={bx0} gap={gap:.0e}: {}", rep.text);
+            if (bx0 + 0.1).abs() < 1e-12 && (gap - 1e-8).abs() < 1e-15 {
+                let got = volume(&cut);
+                assert!(
+                    (got - 3338.4707).abs() < 0.01,
+                    "table x0=-0.1 gap=1e-8: {got:.4} vs 3338.4707"
+                );
+            }
+        }
+    }
 }
 
 /// #35225: a hole drilled through an open, hollowed block (`0.6k x 0.4k x 0.25k`, wall
