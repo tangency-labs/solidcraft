@@ -286,6 +286,16 @@ fn decal_on_unsupported_modified_face_offers_explicit_fixed_plane() {
     assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("canvas.decal"), "another face can still be clicked");
     assert_eq!(h.app.session.doc.to_json(), before);
     assert_eq!(h.app.session.undo.len(), undo);
+    // While a save runs nothing can be placed: that is said, and the offer stays.
+    let (_save, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    crate::sketch_tools::place_on_fixed_plane(&mut h.app);
+    let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("file operation is in progress"), "{said}");
+    h.app.saving = None;
+    assert!(crate::sketch_tools::fixed_plane_offered(&h.app), "it can be used again");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.frames(2);
     h.step(&json!({"widget":"Use fixed plane"})).unwrap();
     h.frames(4);
     assert!(h.app.tool.is_none(), "placing it ends the tool");

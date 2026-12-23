@@ -528,8 +528,9 @@ pub(crate) fn place_on_fixed_plane(app: &mut SolveApp) {
 }
 
 /// Place the Canvas or Decal tool's image on `plane` where it was clicked, and end the tool. On a
-/// face that can't keep an attachment the tool stays on and "Use fixed plane" is offered.
-fn place_image(app: &mut SolveApp, cmd: &'static str, plane: Value, at: Vec3) {
+/// face that can't keep an attachment the tool stays on and "Use fixed plane" is offered; the offer
+/// stays when it was used and refused, for another try.
+fn place_image(app: &mut SolveApp, cmd: &'static str, mut plane: Value, at: Vec3) {
     FIXED_OFFER.with(|offer| *offer.borrow_mut() = None);
     let Some(path) = IMAGE.with(|i| i.borrow().clone()) else { return };
     // On the plane of the sketch being edited, the image follows a construction rectangle
@@ -547,6 +548,8 @@ fn place_image(app: &mut SolveApp, cmd: &'static str, plane: Value, at: Vec3) {
     if let (Some(frame), Some(o)) = (frame, p.as_object_mut()) {
         o.insert("frame".into(), frame);
     }
+    let used = plane.get("fixed").is_some();
+    let said = app.notice_frame.status_revision;
     match app.run(cmd, p) {
         Ok(v) => {
             IMAGE.with(|i| *i.borrow_mut() = None);
@@ -556,11 +559,20 @@ fn place_image(app: &mut SolveApp, cmd: &'static str, plane: Value, at: Vec3) {
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
             }
         }
-        Err(error) if on_face && crate::dialogs::names_fixed_plane(&error) => {
-            let design = offer_design(app);
-            FIXED_OFFER.with(|offer| *offer.borrow_mut() = Some(FixedOffer { cmd, plane, at, design }));
+        Err(error) => {
+            if on_face && (used || crate::dialogs::names_fixed_plane(&error)) {
+                if let Some(pick) = plane.as_object_mut() {
+                    pick.remove("fixed");
+                }
+                let design = offer_design(app);
+                FIXED_OFFER.with(|offer| *offer.borrow_mut() = Some(FixedOffer { cmd, plane, at, design }));
+            }
+            // `SolveApp::run` reports what a command refuses, but not that a file operation is in
+            // progress, which it says before the command runs.
+            if app.notice_frame.status_revision == said {
+                app.set_status(error, true);
+            }
         }
-        Err(_) => {}
     }
 }
 
