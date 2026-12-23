@@ -1414,10 +1414,32 @@ fn section_keeps_a_single_planar_face_in_the_plane_field() {
     assert!(!input.multi && d.listed.is_none());
     assert_eq!(input.items, [face.clone()]);
     assert_eq!(dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, &face), format!("{body} · face {index}"));
+    let again = dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 22.)).unwrap();
+    assert!(crate::selection::same_item(&face, &again));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, again.clone());
+    assert_eq!(d.inputs[0].items, [again]);
+    assert!(!d.inputs[0].multi && d.listed.is_none());
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 1);
     ok(&mut h);
     dialogs::edit_section_plane(&mut h.app, None);
     let d = h.app.dialog.as_ref().unwrap();
     assert!(!d.inputs[0].multi && d.listed.is_none());
+}
+
+#[test]
+fn section_picking_the_only_plane_again_keeps_the_cut() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    let mut d = h.app.dialog.take().unwrap();
+    let before = crate::dialogs::section_cut(&h.app.session, &d).unwrap();
+    d.pick(&h.app.session, xy.clone());
+    assert_eq!(d.inputs[0].items, [xy]);
+    assert!(!d.inputs[0].multi && d.listed.is_none());
+    assert_eq!(crate::dialogs::section_cut(&h.app.session, &d).unwrap(), before);
 }
 
 #[test]
@@ -1620,6 +1642,24 @@ fn section_hover_wakes_the_other_bores_centre_before_click() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items[1], hover);
     assert_eq!(dialogs::section_cut(&h.app.session, d).unwrap().0, preview);
+}
+
+#[test]
+fn removing_the_support_previews_the_last_cut_when_the_remaining_point_is_on_the_axis() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.session.selection = vec![xy.clone(), section_point(0., 0., 0.), Sel::Axis { name: "X".into(), feature: None }];
+    h.app.start("inspect.section");
+    let mut d = h.app.dialog.take().unwrap();
+    let before = crate::viewport::section_preview(&h.app, &d);
+    assert_eq!(before.len(), 1);
+    d.remove_listed(&h.app.session, 0, 0, &xy);
+    let error = crate::dialogs::apply_commands(&h.app, &d).unwrap_err();
+    assert!(error.contains("on the axis"), "{error}");
+    let preview = crate::viewport::section_preview(&h.app, &d);
+    assert_eq!(preview.len(), 1);
+    assert_eq!((preview[0].origin, preview[0].normal), (before[0].origin, before[0].normal));
 }
 
 #[test]
