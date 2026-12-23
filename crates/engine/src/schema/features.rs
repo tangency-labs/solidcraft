@@ -17,11 +17,11 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, ChamferCornerParam, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs,
-    ExtentKeyword, ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam,
-    FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis,
-    PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam,
-    ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
+    DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
+    FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
+    OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
+    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -338,7 +338,8 @@ pub struct RevolveParams {
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
-    /// points. The handler ignores every other value.
+    /// points. `positive` turns one way, the same as leaving it out. The command refuses every
+    /// other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// When true, the same as `direction: symmetric`.
@@ -1606,6 +1607,8 @@ pub struct ChamferParams {
     pub tangent_chain: Option<bool>,
     #[serde(default)]
     pub corner: Option<ChamferCornerParam>,
+    #[serde(default)]
+    pub overflow: Option<ChamferOverflowParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1693,8 +1696,8 @@ pub struct PatternCircularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
@@ -1979,8 +1982,8 @@ pub struct PatternRectangularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
@@ -2257,8 +2260,8 @@ pub struct PatternPathParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]

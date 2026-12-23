@@ -216,7 +216,7 @@ fn stations_along_a_quarter_circle_stay_square_to_it() {
             curves: last.iter().collect(),
         },
     ];
-    let mut made = loft_centerline(&mut k, &sections, &quarter(), true).unwrap();
+    let mut made = loft_centerline(&mut k, &sections, &quarter(), true, false).unwrap();
     assert_eq!(made.crossings, vec![0.0, 1.0]);
     assert!(made.wires >= 18, "{}", made.wires);
     let h = PI / 180.0;
@@ -267,7 +267,7 @@ fn a_straight_centerline_gives_the_plain_loft() {
             b: Point3::new(7.0, 3.0, 20.0),
         }],
     };
-    let mut made = loft_centerline(&mut k, &sections, &path, true).unwrap();
+    let mut made = loft_centerline(&mut k, &sections, &path, true, false).unwrap();
     assert!((made.crossings[0] - 0.2).abs() <= 1e-12 && (made.crossings[1] - 0.6).abs() <= 1e-12);
     let volume =
         solidcore::mass::integrator::properties::brep_volume_default(&k, &mut made.skin.brep, 1e-9)

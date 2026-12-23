@@ -2,6 +2,8 @@
 use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
+use solidcore_step::tessellated;
+
 use super::p21::{Entity, Param};
 use super::{Body, Exchange, IDENTITY, KernelError, M4, Units};
 
@@ -179,8 +181,14 @@ fn bspline_surface_weight(e: &Entity, steps: &mut usize, max_walk: usize) -> u64
 pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
     const MAX_WALK: usize = 65_536;
     let Some(root) = ex.get(item) else { return 0 };
-    if super::tessellated::is_item(root) {
-        return root.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+    if tessellated::is_item(root) {
+        let size =
+            |e: &Entity| e.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+        if !tessellated::is_faced(root) {
+            return size(root);
+        }
+        let faces = root.params().get(1).and_then(Param::as_list).unwrap_or_default().iter().take(MAX_WALK);
+        return faces.filter_map(Param::as_ref_id).filter_map(|id| ex.get(id)).map(size).fold(0, u64::saturating_add);
     }
     let mut steps = 0usize;
     let mut shells: Vec<u64> = Vec::new();
@@ -340,10 +348,17 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
         Source::Item { item, units } | Source::LegacyItem { item, units } => {
             let closed_surface_models = matches!(job.source, Source::Item { .. });
             // AP242 triangles (#3924): a mesh body, as STL and 3MF bring in.
-            if ex.get(*item).is_some_and(super::tessellated::is_item) {
-                let body = super::tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
+            if ex.get(*item).is_some_and(tessellated::is_item) {
+                let tessellated::Tessellation { positions, triangles, left_out } =
+                    tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
+                let body = crate::mesh_body(&positions, &triangles).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 let closed = body.is_closed_mesh();
-                (Arc::new(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 }), Some(Vec::new()))
+                let mut part = Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 };
+                let read: Vec<Note> = left_out.into_iter().map(|why| Note::LeftOut(format!("left out: {why}"))).collect();
+                if let Some(note) = missing_note(&part, &read) {
+                    part.body = part.body.with_import_note(note);
+                }
+                (Arc::new(part), Some(read))
             } else {
                 let read = || {
                     smlib_part_mode(ex, *item, *units, closed_surface_models).or_else(|refused| {
