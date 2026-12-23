@@ -2216,8 +2216,11 @@ fn map_local_with_input(
             && let Some((name, dir)) = world_axis(&saved)
         {
             let frame = context.active_component_frame();
-            let near =
-                |key: &str, shown: Vec3| given.get(key).and_then(crate::params::vec3).is_some_and(|g| g.dist(shown) <= 1e-9 * (1.0 + shown.len()));
+            // To float dust, as an untouched line is compared above.
+            let near = |key: &str, shown: Vec3| {
+                let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * (1.0 + w.abs());
+                given.get(key).and_then(crate::params::vec3).is_some_and(|g| close(g.x, shown.x) && close(g.y, shown.y) && close(g.z, shown.z))
+            };
             let shown = || !is_identity(&frame) && near("origin", apply_point(&frame, Vec3::ZERO)) && near("dir", apply_vector(&frame, dir));
             let named = (given.is_object() || is_identity(&frame)) && world_axis(given).is_some_and(|(given, _)| given == name);
             if named || shown() {

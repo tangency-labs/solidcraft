@@ -519,7 +519,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
         // The world's X, Y or Z in a component placed elsewhere is a line, which `add_feature`
         // takes into the component's frame (#37646).
         Some((_, dir)) if super::component::moves_into_active_frame(s) => {
-            solidcraft_doc::AxisRef::Line { origin: solidcraft_doc::point_expr(Vec3::ZERO), dir: Dir(dir) }
+            solidcraft_doc::AxisRef::Line { origin: solidcraft_doc::point_expr(cad_values::Vec3::ZERO), dir: Dir(dir) }
         }
         _ => axis_param(s, sketch, p, cmd)?,
     };
