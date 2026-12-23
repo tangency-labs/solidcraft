@@ -619,6 +619,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork) The blends from this one on are the rounds behind the others
     /// ([`Self::rounds_behind`]), put back once those are there.
     behind_from: Option<usize>,
+    /// (not in the fork, tangency-labs/solidcraft#37981) Whether only the blends in an inside
+    /// corner of a moved face follow ([`Self::inside_corners`]).
+    inside_only: bool,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -638,6 +641,17 @@ impl OffsetFacesExecutive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// (not in the fork, tangency-labs/solidcraft#37981) The move of flat faces that takes only
+    /// the blends in an inside corner along ([`rises_from`]): any other blend beside a moved face
+    /// is a neighbour like the rest, extended or trimmed to meet it.
+    #[must_use]
+    pub fn inside_corners() -> Self {
+        Self {
+            inside_only: true,
+            ..Self::default()
+        }
     }
 
     /// `GetRefusal`.
@@ -750,6 +764,9 @@ impl OffsetFacesExecutive {
                 if !id.is_fillet
                     || !(id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e))
                 {
+                    continue;
+                }
+                if self.inside_only && !rises_from(k, b, moved, &id, e)? {
                     continue;
                 }
                 match Self::recognised(k, b, blend, &id, tol)? {
@@ -2795,6 +2812,40 @@ fn outward_normal(
     };
     let same = b.faceuse(fu)?.orientation == OrientType::Same;
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
+}
+
+/// How far `by` takes the flat face `f` out of the body, along the face's outward normal:
+/// negative into it, zero for a face without a normal.
+///
+/// # Errors
+/// Those of the surface's evaluation and of the topology queries.
+pub fn outward_move(k: &Kernel, b: &Brep, f: FaceId, by: crate::math::Vec3) -> Result<f64> {
+    Ok(outward_normal(k, b, f)?.map_or(0.0, |(_, out)| out.dot(by)))
+}
+
+/// Whether the blend `id`, whose contact line `rail` lies on the flat face `moved`, fills an inside
+/// corner of it: its other contact line stands off the face on the outer side. A round on an
+/// outside edge has it below.
+fn rises_from(
+    k: &Kernel,
+    b: &Brep,
+    moved: FaceId,
+    id: &crate::blend::identify_fillet::FilletIdentification,
+    rail: EdgeId,
+) -> Result<bool> {
+    let across = if id.rail_edges_min.contains(&rail) {
+        &id.rail_edges_max
+    } else {
+        &id.rail_edges_min
+    };
+    let (Some((at, out)), Some(&other)) = (outward_normal(k, b, moved)?, across.first()) else {
+        return Ok(false);
+    };
+    let Some(curve) = edge::curve(b, other)? else {
+        return Ok(false);
+    };
+    let on = curve.evaluate_point(k, edge::interval(b, other)?.mid())?;
+    Ok((on - at).dot(out) > 0.0)
 }
 
 /// On the private source of an open shell, take off convex rounds whose two walls

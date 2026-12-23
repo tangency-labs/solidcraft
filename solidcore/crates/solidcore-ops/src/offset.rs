@@ -44,7 +44,7 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
-use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
+use solidcore::offset::offset_faces::{outward_move, OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -975,8 +975,9 @@ fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Res
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
 /// then translate it. Lengths are in mm. The remaining faces stay on their supports and
-/// extend or trim to meet it, except the tangent rounds beside a flat face: they follow it at
-/// their sizes, as in [`offset_faces`]. Returns `false` without rebuilding for an invariant support.
+/// extend or trim to meet it, except the fillets in the inside corners of a flat face moved
+/// straight out: they follow it at their sizes, as in [`offset_faces`]. Returns `false` without
+/// rebuilding for an invariant support.
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid record face, a body that is not an outward solid,
@@ -1062,11 +1063,13 @@ pub fn transform_face_with(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
-        // (solidcraft#37981) a flat face takes the tangent rounds beside it along, as a face
-        // offset does: left where they were, they stood off it by the move, behind a step
-        // nobody asked for. A round that cannot be taken along leaves the move as without this.
-        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-            match transformed_with_rounds(k, b, picked, &surface, contract, expect, kept) {
+        // (solidcraft#37981) a flat face moved straight out takes the fillets in its inside
+        // corners along: left where they were, they stood in a pit as deep as the move, which
+        // nobody modelled. A fillet that cannot be taken along leaves the move as without this,
+        // and so does any other move, whose result designs already hold.
+        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            let by = Vec3::from_array(translate);
+            match moved_out_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1085,26 +1088,32 @@ pub fn transform_face_with(
     })?
 }
 
-/// Moves face `picked` of `b` onto `surface` with the tangent rounds beside it following
-/// ([`OffsetFacesExecutive::move_onto`]): taken off, the face moved, put back at their sizes.
-/// `false`, with `b` as it came in, where no round is beside the face or the body made does not
-/// meet `expect` under `contract`; the operation's error only where the check of the body made
-/// was cancelled or ran out of fuel.
+/// Moves the flat face `picked` of `b`, which `by` takes out of the body, onto `surface` with the
+/// fillets in its inside corners following ([`OffsetFacesExecutive::inside_corners`]): taken off,
+/// the face moved, put back at their sizes. `false`, with `b` as it came in, where the move does
+/// not go out, no such fillet is beside the face, or the body made does not meet `expect` under
+/// `contract`; the operation's error only where the check of the body made was cancelled or ran
+/// out of fuel.
 ///
 /// # Errors
-/// The kernel's, from finding the rounds, the move or the proof; `b` is then as it came in.
-fn transformed_with_rounds(
+/// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
+#[allow(clippy::too_many_arguments)] // the call's own state, handed on
+fn moved_out_with_fillets(
     k: &mut Kernel,
     b: &mut Brep,
     picked: FaceId,
+    by: Vec3,
     surface: &Surface,
     contract: Contract,
     expect: Expect,
     kept: &mut Proof,
 ) -> solidcore::Result<Result<bool>> {
+    if outward_move(k, b, picked, by)? <= b.tolerance() {
+        return Ok(Ok(false));
+    }
     b.with_rollback(
         |b| {
-            let mut exec = OffsetFacesExecutive::new();
+            let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
             if exec.collect(k, b, &[picked], tol)?.is_empty() {
                 return Ok(Ok(false));
