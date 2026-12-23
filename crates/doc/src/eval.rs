@@ -4587,6 +4587,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved sheets made from surfaces predating a cut keeping the left of two equal halves of a
         // lone panel rebuild once, with the features after them (the chain includes `prev`).
         "sheet-equal-halves-31750".hash(&mut h);
+        // Saved sheets predating a cut that lands on the next wall's face keeping that wall
+        // (#34075) rebuild once, so a design that comes out differently says so.
+        "sheet-cut-on-face-34075".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())

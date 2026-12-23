@@ -2211,13 +2211,30 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
     out
 }
 
+/// A step of [`without_surviving_panels`] that could not be worked out. A cancel still fails the
+/// cut. Any other miss keeps the shadow as it was, so the cut goes on as it did before the
+/// surviving-panel filter (#34075).
+enum ShadowStep {
+    Cancel(String),
+    Keep,
+}
+
+fn shadow_step<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> std::result::Result<T, ShadowStep> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if e.to_string().to_ascii_lowercase().contains("cancel") => Err(ShadowStep::Cancel(e.to_string())),
+        Err(_) => Err(ShadowStep::Keep),
+    }
+}
+
 /// A crossing cut's shadow is what it takes in the flat. A wall that lands exactly on a panel's
 /// face merges with it, so the shadow includes that panel even though the panel is still there
-/// (#34075). Where both faces still show a piece of the shadow thicker than the sheet, that piece
-/// is the panel, and it goes. A bore along the panel is only a thin band past either face, no
-/// wider than the sheet is thick, and that band stays. A bend the shadow squared through is not a
-/// panel face, and stays. A panel the shadow only shares an edge with is left alone: cutting it
-/// out would rewrite the shadow's loops.
+/// (#34075). Where both faces still show a piece of the shadow, and that piece is the whole of
+/// what they show, it is the panel, however narrow, and it goes. A bore along the panel is only
+/// a thin band past either face, no wider than the sheet is thick, and that band stays. A bend
+/// the shadow squared through is not a panel face, and stays. A panel the shadow only shares an
+/// edge with is left alone: cutting it out would rewrite the shadow's loops. A region step that
+/// cannot be worked out leaves the shadow as it was; a cancel still fails the cut.
 #[allow(clippy::too_many_arguments)]
 fn without_surviving_panels(
     sk: &SurfaceSheet,
@@ -2229,43 +2246,53 @@ fn without_surviving_panels(
     t: f64,
     tol: f64,
 ) -> std::result::Result<Vec<Region2>, String> {
-    let mut keep = Vec::new();
-    for (p, panel) in sk.sheet.panels.iter().enumerate() {
-        if !matches!(panel.surface, Surface::Plane) {
-            continue;
+    let filtered = (|| -> std::result::Result<Vec<Region2>, ShadowStep> {
+        let mut keep = Vec::new();
+        for (p, panel) in sk.sheet.panels.iter().enumerate() {
+            if !matches!(panel.surface, Surface::Plane) {
+                continue;
+            }
+            let Some(Some(frame)) = frames.get(p) else { continue };
+            let Some(place) = dev.placements.get(p).copied().flatten() else { continue };
+            let after = shadow_step(on_panel(now, qb, frame, t, std::slice::from_ref(&panel.region), tol, tol, None))?;
+            let seen = if after.near.is_empty() {
+                after.far
+            } else if after.far.is_empty() {
+                after.near
+            } else {
+                shadow_step(planar_regions_boolean(&after.near, &after.far, BoolOp::Intersect, tol))?
+            };
+            let seen = shadow_step(union(seen, tol))?;
+            let slack = tol * 10.0 * perimeter(&seen).max(1.0);
+            if area(&seen) <= slack {
+                continue;
+            }
+            let flat: Vec<Region2> = seen.iter().map(|r| place.region(r)).collect();
+            let overlap = shadow_step(planar_regions_boolean(through, &flat, BoolOp::Intersect, tol))?;
+            if area(&overlap) <= slack {
+                continue;
+            }
+            // Both faces still show this. When the overlap is the whole of what they show, it is
+            // the panel, even a flange no taller than the sheet: the width check would take that
+            // panel for a bore's band. The width check is only for a piece of the panel. A bore's
+            // shadow runs past either face in a band no wider than the sheet. For a long band,
+            // twice the area over the perimeter is that width.
+            let whole = area(&seen) - area(&overlap) <= slack;
+            if !whole && 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
+                continue;
+            }
+            keep.extend(flat);
         }
-        let Some(Some(frame)) = frames.get(p) else { continue };
-        let Some(place) = dev.placements.get(p).copied().flatten() else { continue };
-        let after = on_panel(now, qb, frame, t, std::slice::from_ref(&panel.region), tol, tol, None).map_err(|e| e.to_string())?;
-        let seen = if after.near.is_empty() {
-            after.far
-        } else if after.far.is_empty() {
-            after.near
-        } else {
-            planar_regions_boolean(&after.near, &after.far, BoolOp::Intersect, tol).map_err(|e| e.to_string())?
-        };
-        let seen = union(seen, tol).map_err(|e| e.to_string())?;
-        let slack = tol * 10.0 * perimeter(&seen).max(1.0);
-        if area(&seen) <= slack {
-            continue;
+        if keep.is_empty() {
+            return Ok(through.to_vec());
         }
-        let flat: Vec<Region2> = seen.iter().map(|r| place.region(r)).collect();
-        let overlap = planar_regions_boolean(through, &flat, BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-        if area(&overlap) <= slack {
-            continue;
-        }
-        // Both faces still show this. A bore's shadow runs past either face in a band no wider
-        // than the sheet. For a long band, twice the area over the perimeter is that width.
-        // A panel swallowed whole is wider than the sheet, and comes out of the shadow.
-        if 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
-            continue;
-        }
-        keep.extend(flat);
+        shadow_step(planar_regions_boolean(through, &keep, BoolOp::Cut, tol))
+    })();
+    match filtered {
+        Ok(regions) => Ok(regions),
+        Err(ShadowStep::Cancel(why)) => Err(why),
+        Err(ShadowStep::Keep) => Ok(through.to_vec()),
     }
-    if keep.is_empty() {
-        return Ok(through.to_vec());
-    }
-    planar_regions_boolean(through, &keep, BoolOp::Cut, tol).map_err(|e| e.to_string())
 }
 
 /// The sheet `sk` with what its body lost between `was` and `now` read onto its flat panels: what
