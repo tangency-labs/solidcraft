@@ -4,15 +4,34 @@ use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
+use solidcraft_engine::Session;
 
 use crate::{Headless, PROTOCOL_VERSION, Server, tool_definitions};
 
+/// `session` with a plugins folder that isn't there, so that no test reads, lists or changes the
+/// plugins the user has installed (#37250). A test about plugins gives its session a folder of
+/// its own.
+fn without_installed_plugins(mut session: Session) -> Session {
+    session.plugin_state.plugins_dir = Some(std::env::temp_dir().join(format!("solidcraft-mcp-no-plugins-{}", std::process::id())));
+    session
+}
+
+/// The app's session, without the user's plugins.
+pub(crate) fn app_session() -> Session {
+    without_installed_plugins(solidcraft_engine_app::session())
+}
+
+/// [`Headless::default`], without the user's plugins.
+pub(crate) fn plain_headless() -> Headless {
+    Headless::new(without_installed_plugins(Session::default()))
+}
+
 fn server() -> Server {
-    Server::new(Box::new(Headless::new(solidcraft_engine_app::session())))
+    Server::new(Box::new(Headless::new(app_session())))
 }
 
 fn panel_headless() -> Headless {
-    Headless::new(solidcraft_engine_app::session()).with_panels(solidcraft_engine::panels::fixture_command_backend().unwrap())
+    Headless::new(app_session()).with_panels(solidcraft_engine::panels::fixture_command_backend().unwrap())
 }
 fn panel_mcp_steps() -> Vec<Value> {
     vec![
@@ -91,12 +110,12 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert_eq!(solidcraft_engine::panels::commands::structured_error(&error).unwrap()["rule"], "missing_target");
     assert_eq!(h.panels.as_ref().unwrap().service.inspect(), state);
     assert_eq!(h.panels.as_ref().unwrap().catalogue.state(), &catalogue);
-    let mut plain = Headless::new(solidcraft_engine_app::session());
+    let mut plain = Headless::new(app_session());
     let got = plain.call("engine.execute", json!({"command":"panel.list"})).unwrap();
     assert!(got["kinds"].as_array().unwrap().is_empty());
     assert_eq!(got["state"]["capabilities"]["native_windows"], false);
     assert!(plain.call("engine.execute", json!({"command":"layout.reset"})).is_err());
-    assert!(solidcraft_engine_app::session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
+    assert!(app_session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
 /// A headless server's own design, named in `document` by its file's path, is found whichever way
@@ -108,7 +127,7 @@ fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Plate.sc");
-    let mut h = Headless::new(solidcraft_engine_app::session());
+    let mut h = Headless::new(app_session());
     h.call("engine.execute", json!({"command": "file.save", "params": {"path": path}})).unwrap();
     let text = path.to_string_lossy().into_owned();
     let mut spellings = vec![text.clone(), dir.join(".").join("Plate.sc").to_string_lossy().into_owned()];
@@ -454,7 +473,7 @@ fn quoted_flags_run_a_tool_as_the_booleans_do() {
         assert_eq!(tool(&mut s, "measure", json!({"summary": "true"})), tool(&mut s, "measure", json!({"summary": true})));
         // A caller that does not come through the server's check.
         let opts = crate::Options { compact, ..Default::default() };
-        let mut b = Headless::new(solidcraft_engine_app::session());
+        let mut b = Headless::new(app_session());
         let direct = |b: &mut Headless, args: Value| crate::tools::call_tool_with(b, "inspect_design", &args, opts);
         assert_eq!(direct(&mut b, quoted.clone()), direct(&mut b, plain.clone()));
         // Anything else is refused, never read as the default.
@@ -553,7 +572,7 @@ fn version_reply(backend: &mut dyn crate::Backend, args: Value) -> Value {
 #[test]
 fn version_identifies_the_headless_build_without_changing_the_design() {
     use crate::Backend;
-    let mut backend = Headless::new(solidcraft_engine_app::session());
+    let mut backend = Headless::new(app_session());
     let before = (backend.session.revision, backend.session.undo.len(), backend.session.is_dirty());
     assert_eq!(
         version_reply(&mut backend, json!({})),
@@ -605,15 +624,14 @@ fn version_uses_the_backend_found_during_automatic_discovery() {
     });
     let port = Rc::new(Cell::new(None));
     let discover = port.clone();
-    let mut auto =
-        crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || discover.get()), Some("0123456789abcdef0123456789abcdef"));
+    let mut auto = crate::Auto::new(Headless::new(app_session()), Box::new(move || discover.get()), Some("0123456789abcdef0123456789abcdef"));
     assert_eq!(version_reply(&mut auto, json!({}))["mode"], "headless");
     port.set(Some(addr.parse::<std::net::SocketAddr>().unwrap().port()));
     assert!(!auto.has_ui());
     assert_eq!(version_reply(&mut auto, json!({})), json!({"version": "0.12.3", "commit": "abc1234", "mode": "app"}));
     assert!(auto.has_ui());
 
-    let mut headless = Headless::new(solidcraft_engine_app::session());
+    let mut headless = Headless::new(app_session());
     headless.session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut kept = crate::Auto::new(headless, Box::new(move || port.get()), None);
     assert_eq!(version_reply(&mut kept, json!({}))["mode"], "headless");
@@ -639,7 +657,7 @@ fn an_auto_bridge_follows_the_app_to_its_new_port() {
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
-    let mut auto = crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || discover.get()), token);
+    let mut auto = crate::Auto::new(Headless::new(app_session()), Box::new(move || discover.get()), token);
     let error = auto.call("ui.help", json!({})).unwrap_err();
     assert!(error.starts_with(crate::backend::NOT_RUNNING) && error.contains(&gone.to_string()), "{error}");
     assert!(auto.has_ui(), "bridged to the app's first port");
@@ -664,7 +682,7 @@ fn an_auto_screenshot_follows_a_moved_app_before_checking_body_labels() {
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
-    let mut auto = crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || discover.get()), token);
+    let mut auto = crate::Auto::new(Headless::new(app_session()), Box::new(move || discover.get()), token);
     assert!(auto.supports_body_labels().unwrap_err().starts_with(crate::backend::NOT_RUNNING));
     port.set(Some(moved));
     assert!(auto.supports_body_labels().unwrap());
@@ -1378,7 +1396,7 @@ fn inspect_design_lists_joint_definitions() {
     // A sub-assembly held together as an import holds it: with `joints: "summary"` its rigid
     // joints are counted, not listed.
     for opts in [crate::Options::default(), crate::Options { compact: true, ..Default::default() }] {
-        let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(opts);
+        let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(opts);
         let mut exec = |command: &str, params: Value| tool(&mut s, "execute", json!({"command": command, "params": params}));
         for (name, corner) in [("A", [0, 0, 0]), ("B", [20, 0, 0])] {
             exec("component.activate", json!({"component": "root"}));
@@ -1428,7 +1446,7 @@ impl crate::Backend for NoJointList {
 /// `joints: "summary"` when the summary can't be had still says what the filter left out.
 #[test]
 fn inspect_design_keeps_the_omitted_count_without_a_summary() {
-    let mut s = Server::new(Box::new(NoJointList(Headless::new(solidcraft_engine_app::session()))));
+    let mut s = Server::new(Box::new(NoJointList(Headless::new(app_session()))));
     let mut exec = |command: &str, params: Value| tool(&mut s, "execute", json!({"command": command, "params": params}));
     exec("component.create", json!({"name": "Kit", "grounded": false}));
     for name in ["P1", "P2"] {
@@ -1619,7 +1637,7 @@ fn inspect_design_accepts_quoted_body_flags() {
 #[test]
 fn inspect_design_gives_a_timeline_summary_and_body_names_when_asked() {
     for opts in [crate::Options::default(), crate::Options { compact: true, ..Default::default() }] {
-        let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(opts);
+        let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(opts);
         parametric_box_with_cylinder(&mut s);
         tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}}));
         let base = json!({"measure": true, "sketches": false, "joints": false});
@@ -2178,7 +2196,7 @@ fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
     let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-opened-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("thick-wall.sc");
-    let mut saved = solidcraft_engine_app::session();
+    let mut saved = app_session();
     for (command, params) in [
         ("parameters.add", json!({"name": "wall", "expression": "1 mm"})),
         ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]})),
@@ -2446,7 +2464,7 @@ fn a_failed_headless_batch_can_restore_its_design_after_opening_another() {
     let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-open-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("replacement.sc");
-    solidcraft_engine_app::session().execute("file.save_as", &json!({"path": path, "overwrite": true})).unwrap();
+    app_session().execute("file.save_as", &json!({"path": path, "overwrite": true})).unwrap();
 
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "width", "value": 5}));
@@ -2749,7 +2767,7 @@ fn execute_delta_reports_what_each_step_did() {
 /// A server in step mode adds the delta without being asked, and `delta: false` still turns it off.
 #[test]
 fn batch_delta_per_step_and_step_mode() {
-    let mut s = Server::new(Box::new(Headless::default())).with_options(crate::Options { step_mode: true, ..Default::default() });
+    let mut s = Server::new(Box::new(plain_headless())).with_options(crate::Options { step_mode: true, ..Default::default() });
     let hole = std::f64::consts::PI * 2.5 * 2.5 * 10.0;
     let r = tool(
         &mut s,
@@ -3321,7 +3339,7 @@ fn compare_picture_returns_the_overlay_as_an_image() {
     let recovery = base.join("recovery");
     std::fs::create_dir_all(&recovery).unwrap();
     let scope = crate::agent_scope_with(Some(recovery.clone()), []);
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_path_scope(Some(scope));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(scope));
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 30}}));
     // A white rectangle on grey with the box's front-view proportions (20 x 30 mm).
     let (w, h) = (200u32, 300u32);
@@ -3385,7 +3403,7 @@ fn compare_picture_part_fills_crop_is_accepted_and_forwarded() {
     let recovery = base.join("recovery");
     std::fs::create_dir_all(&recovery).unwrap();
     let scope = crate::agent_scope_with(Some(recovery.clone()), []);
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_path_scope(Some(scope));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(scope));
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 30}}));
 
     let (w, h) = (100u32, 150u32);
@@ -3446,7 +3464,7 @@ fn the_default_folders_are_the_designs_the_recovery_folder_and_the_scratch_folde
     assert!(scope.roots().contains(&std::fs::canonicalize(&recovery).unwrap()), "{scope:?}");
     assert!(scope.roots().contains(&std::fs::canonicalize(crate::scratch_dir().unwrap()).unwrap()), "{scope:?}");
 
-    let mut session = solidcraft_engine_app::session();
+    let mut session = app_session();
     session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
     session.execute("file.save_as", &json!({"path": at(&proj, "part.solidcraft")})).unwrap();
     let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(scope));
@@ -3488,7 +3506,7 @@ fn a_folder_the_agent_saved_a_design_in_stays_its_folder() {
     std::fs::create_dir_all(proj.join("sub")).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
-    let mut session = solidcraft_engine_app::session();
+    let mut session = app_session();
     session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
     session.execute("file.save_as", &json!({"path": at(&proj, "part.solidcraft")})).unwrap();
     let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(PathScope::new([])));
@@ -3544,7 +3562,7 @@ fn tool_calls_stay_inside_the_agents_folders() {
     assert!(defaults.roots().contains(&std::fs::canonicalize(&root).unwrap()), "{defaults:?}");
     assert!(!defaults.roots().contains(&std::fs::canonicalize(std::env::temp_dir()).unwrap()), "{defaults:?}");
     // Only `root` here, to tell inside from outside within the temporary folder.
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_path_scope(Some(PathScope::new([root.clone()])));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(PathScope::new([root.clone()])));
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
     tool(&mut s, "save", json!({"path": at(&root, "part.solidcraft")}));
     tool(&mut s, "export", json!({"path": at(&root, "part.step")}));
@@ -3630,7 +3648,7 @@ fn short_names_child() {
     use solidcraft_engine::io::vfs::windows_refusal;
     let temp = std::env::temp_dir();
     assert!(windows_refusal(&temp.to_string_lossy()).is_some_and(|why| why.contains("8.3")), "{}", temp.display());
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_path_scope(Some(crate::agent_scope([])));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(crate::agent_scope([])));
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
     if renders() {
         tool(&mut s, "screenshot", json!({"width": 32, "height": 32}));
@@ -6106,7 +6124,7 @@ fn batch_runs_a_script_file() {
         {"command": "set_parameter", "params": {"name": "w", "value": 20}},
         {"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10}},
     ]);
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_path_scope(Some(PathScope::new([root.clone()])));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(PathScope::new([root.clone()])));
     let array = file(&root, "steps.json", &steps.to_string());
     let r = tool(&mut s, "batch", json!({"path": array}));
     assert_eq!((&r["completed"], &r["results"][0]["value"]), (&json!(2), &json!(20.0)), "{r}");
@@ -6316,7 +6334,7 @@ fn describe_command_and_strict_parameter_checking() {
     assert!(d["input"]["properties"].get("operation").is_some(), "{d}");
     assert!(d["output"]["properties"].get("created_bodies").is_some(), "{d}");
 
-    let mut headless = Headless::new(solidcraft_engine_app::session());
+    let mut headless = Headless::new(app_session());
     headless.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
     let mut s = Server::new(Box::new(headless));
     call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}));
@@ -6476,7 +6494,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     // A port nothing listens on: the bridge exists, its calls say the app is not running.
     let port = Rc::new(Cell::new(None::<u16>));
     let seen = port.clone();
-    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || seen.get()), None)));
+    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(app_session()), Box::new(move || seen.get()), None)));
     let text = |r: &Value| r["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
 
     let r = raw_tool(&mut s, "list_commands", json!({}));
@@ -6493,7 +6511,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     assert!(s.backend().has_ui());
     assert!(s.backend().describe().contains("connected to the SolidCraft app"));
     // The headless session's `--param-check` level goes on checking the bridged calls.
-    let mut headless = Headless::new(solidcraft_engine_app::session());
+    let mut headless = Headless::new(app_session());
     headless.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
     let mut strict = Server::new(Box::new(crate::Auto::new(headless, Box::new(|| Some(1)), None)));
     raw_tool(&mut strict, "inspect_design", json!({}));
@@ -6501,7 +6519,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     assert_eq!(strict.backend().param_check(), solidcraft_engine::schema::ParamCheck::Strict);
 
     // A batch runs directly on the headless backend. Its own reply must already say it stays there.
-    let mut batch = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(|| None), None)));
+    let mut batch = Server::new(Box::new(crate::Auto::new(Headless::new(app_session()), Box::new(|| None), None)));
     let step = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
     let reply = raw_tool(&mut batch, "batch", json!({"commands": [step]}));
     assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
@@ -6510,7 +6528,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     // With work in the headless session, the app showing up changes nothing.
     port.set(None);
     let mut s = Server::new(Box::new(crate::Auto::new(
-        Headless::new(solidcraft_engine_app::session()),
+        Headless::new(app_session()),
         Box::new({
             let p = port.clone();
             move || p.get()
@@ -6539,7 +6557,7 @@ fn auto_session_stays_headless_after_new_design() {
     // 1) Headless work followed by `new_design` stays headless even after an app starts.
     let port = Rc::new(Cell::new(None::<u16>));
     let seen = port.clone();
-    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || seen.get()), None)));
+    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(app_session()), Box::new(move || seen.get()), None)));
     let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
     assert_ne!(r["result"]["isError"], json!(true), "{r}");
     let r = raw_tool(&mut s, "new_design", json!({"name": "PartB"}));
@@ -6552,7 +6570,7 @@ fn auto_session_stays_headless_after_new_design() {
     // 2) Calling `new_design` directly from a fresh headless session also commits the session to headless.
     let port = Rc::new(Cell::new(None::<u16>));
     let seen = port.clone();
-    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || seen.get()), None)));
+    let mut s = Server::new(Box::new(crate::Auto::new(Headless::new(app_session()), Box::new(move || seen.get()), None)));
     let r = raw_tool(&mut s, "new_design", json!({}));
     assert_ne!(r["result"]["isError"], json!(true), "{r}");
     port.set(Some(1));
@@ -6564,7 +6582,7 @@ fn auto_session_stays_headless_after_new_design() {
     // still commits the session to headless (its `file.new` effect was kept on the session).
     let port = Rc::new(Cell::new(None::<u16>));
     let seen = port.clone();
-    let mut auto = crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || seen.get()), None);
+    let mut auto = crate::Auto::new(Headless::new(app_session()), Box::new(move || seen.get()), None);
     let err = auto.call("engine.script", json!({"commands": [{"command": "file.new", "params": {}}, {"command": "no.such.command", "params": {}}]}));
     assert!(err.is_err(), "expected failing script step: {err:?}");
     port.set(Some(1));
@@ -6575,7 +6593,7 @@ fn auto_session_stays_headless_after_new_design() {
     // so a desktop app appearing afterward can still take over.
     let port = Rc::new(Cell::new(None::<u16>));
     let seen = port.clone();
-    let mut auto = crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || seen.get()), None);
+    let mut auto = crate::Auto::new(Headless::new(app_session()), Box::new(move || seen.get()), None);
     let err = auto.call("engine.script", json!({"commands": [{"command": "no.such.command", "params": {}}, {"command": "file.new", "params": {}}]}));
     assert!(err.is_err(), "expected failing script step: {err:?}");
     port.set(Some(1));
@@ -6587,8 +6605,7 @@ fn auto_session_stays_headless_after_new_design() {
 fn batch_keeps_the_auto_session_it_was_checked_in() {
     use crate::Backend;
     let mut ready = false;
-    let mut backend =
-        crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || std::mem::replace(&mut ready, true).then_some(1)), None);
+    let mut backend = crate::Auto::new(Headless::new(app_session()), Box::new(move || std::mem::replace(&mut ready, true).then_some(1)), None);
     let r = crate::tools::call_tool(
         &mut backend,
         "batch",
@@ -6611,7 +6628,7 @@ fn plain_headless_adds_no_notice() {
 
 /// A design with one 720-point sketch extruded into Body1, on a server with these options.
 fn server_with_big_sketch(options: crate::Options) -> Server {
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(options);
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(options);
     let points: Vec<[f64; 2]> = (0..720)
         .map(|i| {
             let t = f64::from(i) / 720.0 * std::f64::consts::TAU;
@@ -6788,7 +6805,7 @@ fn inspect_design_is_compact(s: &mut Server) -> bool {
 fn compact_output_follows_the_apps_preference() {
     let asked = std::rc::Rc::new(std::cell::Cell::new(0));
     let app = |replies: Vec<Result<Option<Value>, String>>| {
-        Box::new(AppWithPrefs { inner: Headless::new(solidcraft_engine_app::session()), replies, asked: asked.clone() }) as Box<dyn crate::Backend>
+        Box::new(AppWithPrefs { inner: Headless::new(app_session()), replies, asked: asked.clone() }) as Box<dyn crate::Backend>
     };
     let not_running = Err(format!("{} 127.0.0.1:7878 (refused)", crate::backend::NOT_RUNNING));
 
@@ -7446,7 +7463,7 @@ fn plugin_panel_row_action_runs_the_same_entry_over_mcp() {
         .replace("__ARGS_LEN__", "2");
     std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
     std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
-    let mut session = solidcraft_engine_app::session();
+    let mut session = app_session();
     session.plugin_state.plugins_dir = Some(root.clone());
     let mut backend = Headless::new(session);
     let initial = crate::call_tool(&mut backend, "sample.make", &json!({"panel":"jobs","event":"refresh"}));
@@ -7496,7 +7513,7 @@ fn installed_plugins_are_listed_and_called_as_tools_until_removed() {
         "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"save","kind":"exporter","extensions":["out"],
         "input_schema":{"type":"object","properties":{"precision":{"type":"integer","minimum":1}}}}]}}),
     );
-    let mut session = solidcraft_engine_app::session();
+    let mut session = app_session();
     session.plugin_state.plugins_dir = Some(plugins.clone());
     // Grants approved for an older package: this one needs approving again.
     session
@@ -7663,7 +7680,7 @@ fn the_instructions_tell_the_agent_to_use_the_selection() {
 #[test]
 fn inspect_design_lists_repeated_body_placements_and_filters_their_world_names() {
     for opts in [crate::Options::default(), crate::Options { compact: true, ..Default::default() }] {
-        let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(opts);
+        let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(opts);
         let exec = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command":command, "params":params}));
         let part = exec(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
         exec(&mut s, "solid.box", json!({"corner":[0,0,0], "length":10, "width":20, "height":30, "body_name":"Box", "name":"MadeBox"}));
@@ -8772,7 +8789,7 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
     }
 
     let step0_done = Arc::new(AtomicBool::new(false));
-    let backend = GatedBatchBackend { headless: Headless::new(solidcraft_engine_app::session()), step0_done: step0_done.clone(), cancel_flag: None };
+    let backend = GatedBatchBackend { headless: Headless::new(app_session()), step0_done: step0_done.clone(), cancel_flag: None };
     let (stdin, mut to_server) = std::io::pipe().unwrap();
     let (from_server, stdout) = std::io::pipe().unwrap();
     let server_thread = std::thread::spawn(move || {
@@ -8835,7 +8852,7 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
 #[test]
 fn structured_results_carry_the_reply_as_data() {
     let structured = crate::Options { structured: true, ..Default::default() };
-    let mut s = Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(structured);
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(structured);
     let made = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
     let r = &made["result"];
     assert_ne!(r["isError"], json!(true), "{r}");
@@ -8852,7 +8869,7 @@ fn structured_results_carry_the_reply_as_data() {
     assert!(refused["result"]["structuredContent"]["result"].as_str().is_some_and(|m| m.contains("no_such_command")), "{refused}");
 
     // Off: no structured copy on a success, as before.
-    let mut plain = Server::new(Box::new(Headless::new(solidcraft_engine_app::session())));
+    let mut plain = Server::new(Box::new(Headless::new(app_session())));
     let made = raw_tool(&mut plain, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
     assert!(made["result"].get("structuredContent").is_none(), "{made}");
 }
@@ -8870,7 +8887,7 @@ fn structured_results_keep_notes_and_existing_keys() {
 }
 
 fn core_server() -> Server {
-    Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(crate::Options { core_tools: true, ..Default::default() })
+    Server::new(Box::new(Headless::new(app_session()))).with_options(crate::Options { core_tools: true, ..Default::default() })
 }
 
 /// The core listing has the command search and call pair and the session tools, nothing else;
@@ -8957,12 +8974,9 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
         listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
     };
 
-    let mut external = Server::new(Box::new(DesktopCoreBackend {
-        headless: Headless::new(solidcraft_engine_app::session()),
-        in_app_assistant: false,
-        fail_app_options: false,
-    }))
-    .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let mut external =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::new(app_session()), in_app_assistant: false, fail_app_options: false }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
     let external_names = list_names(&mut external);
     for name in crate::CORE_TOOLS {
         assert!(external_names.iter().any(|n| n == name), "missing core tool `{name}`: {external_names:?}");
@@ -8972,21 +8986,15 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
     }
     assert_eq!(external_names.len(), crate::CORE_TOOLS.len() + crate::ASSISTANT_TOOLS.len());
 
-    let mut in_app = Server::new(Box::new(DesktopCoreBackend {
-        headless: Headless::new(solidcraft_engine_app::session()),
-        in_app_assistant: true,
-        fail_app_options: false,
-    }))
-    .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let mut in_app =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::new(app_session()), in_app_assistant: true, fail_app_options: false }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
     let in_app_names = list_names(&mut in_app);
     assert_eq!(in_app_names, crate::CORE_TOOLS);
 
-    let mut unavailable = Server::new(Box::new(DesktopCoreBackend {
-        headless: Headless::new(solidcraft_engine_app::session()),
-        in_app_assistant: false,
-        fail_app_options: true,
-    }))
-    .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let mut unavailable =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::new(app_session()), in_app_assistant: false, fail_app_options: true }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
     let unavailable_names = list_names(&mut unavailable);
     assert_eq!(unavailable_names, crate::CORE_TOOLS);
 }
@@ -9195,8 +9203,7 @@ fn mutating_tools_emit_resource_list_changed_and_updated_notifications() {
 
     let seen: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
-    let mut s =
-        Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_notification_sink(move |note| sink.borrow_mut().push(note));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_notification_sink(move |note| sink.borrow_mut().push(note));
     let take = |seen: &Rc<RefCell<Vec<Value>>>| std::mem::take(&mut *seen.borrow_mut());
 
     // Subscribe to both design and static command catalog.
@@ -9295,8 +9302,7 @@ fn read_only_and_rolled_back_calls_emit_zero_spurious_notifications() {
 
     let seen: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
-    let mut s =
-        Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_notification_sink(move |note| sink.borrow_mut().push(note));
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_notification_sink(move |note| sink.borrow_mut().push(note));
 
     assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
     assert_eq!(call(&mut s, 1, "resources/subscribe", json!({"uri": "solidcraft://design"}))["result"], json!({}));
@@ -9565,7 +9571,7 @@ fn a_side_call_the_system_gives_no_thread_takes_its_turn() {
     server_thread.join().unwrap();
 
     // No thread at all: serving fails with the reason.
-    let mut s = Server::new(Box::new(Headless::default()));
+    let mut s = Server::new(Box::new(plain_headless()));
     s.refuse_threads = Arc::new(AtomicBool::new(true));
     let served = s.serve(std::io::Cursor::new(Vec::new()), Vec::new());
     assert_eq!(served.map_err(|e| e.kind()), Err(std::io::ErrorKind::WouldBlock));
@@ -9867,7 +9873,7 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     assert_ne!(r["isError"], true, "{r}");
     let _log = seen.lock().unwrap();
 
-    let mut headless = Server::new(Box::new(crate::Headless::new(solidcraft_engine_app::session())));
+    let mut headless = Server::new(Box::new(Headless::new(app_session())));
     let bad = raw_tool(&mut headless, "inspect_design", json!({"document": "other-tab", "measure": false}));
     assert_eq!(bad["result"]["isError"], true, "{bad}");
     let matching_id = {
@@ -10399,7 +10405,7 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
 
 fn conjure_server(text_only: bool) -> Server {
     solidcraft_engine_app::install();
-    Server::new(Box::new(Headless::default())).with_options(crate::Options {
+    Server::new(Box::new(plain_headless())).with_options(crate::Options {
         core_tools: true,
         conjure: true,
         conjure_text_only: text_only,
@@ -10710,7 +10716,7 @@ fn conjure_bridged_internal_checkpoint_preserves_all_16_user_slots() {
     use crate::Backend;
     use std::sync::{Arc, Mutex};
     solidcraft_engine_app::install();
-    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    let app = Arc::new(Mutex::new(Headless::new(app_session())));
     let app_for_srv = Arc::clone(&app);
     let (addr, _seen) = scripted_app(move |request| {
         let method = request["method"].as_str().unwrap_or("");
@@ -10770,7 +10776,7 @@ fn conjure_bridged_rollback_refuses_when_revision_moved_externally() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     solidcraft_engine_app::install();
-    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    let app = Arc::new(Mutex::new(Headless::new(app_session())));
     let app_for_srv = Arc::clone(&app);
     let inject_user_edit = Arc::new(AtomicBool::new(false));
     let inject_for_srv = Arc::clone(&inject_user_edit);
@@ -10829,7 +10835,7 @@ fn conjure_bridged_camera_is_restored_via_ui_camera() {
     use crate::Backend;
     use std::sync::{Arc, Mutex};
     solidcraft_engine_app::install();
-    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    let app = Arc::new(Mutex::new(Headless::new(app_session())));
     // Simulate a live desktop viewport camera whose `ui.camera` reply includes `up: "z"`
     // (which `view.apply` rejects, while `ui.camera` accepts verbatim).
     let initial_cam = json!({
@@ -11019,8 +11025,7 @@ fn inspect_design_and_measure_count_and_page() {
     assert!(r["results"][1]["bodies_total"] == 12 && r["results"][1]["truncated"] == true, "{r}");
 
     for compact in [false, true] {
-        let mut s =
-            Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(crate::Options { compact, ..Default::default() });
+        let mut s = Server::new(Box::new(Headless::new(app_session()))).with_options(crate::Options { compact, ..Default::default() });
         build(&mut s);
         let quiet = json!({"measure": false, "sketches": false, "joints": false});
         let plain = tool(&mut s, "inspect_design", quiet.clone());
@@ -11172,7 +11177,7 @@ fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
 /// is checked after it, and the design keeps what the script built.
 #[test]
 fn run_script_builds_with_checked_steps_and_keeps_the_design() {
-    let mut s = Server::new(Box::new(Headless::default()));
+    let mut s = Server::new(Box::new(plain_headless()));
     let listed: Vec<String> = tool_definitions().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
     assert!(listed.contains(&"run_script".to_string()));
     let source = "const t: number = 8;\n\
@@ -11211,7 +11216,7 @@ fn failed_script(s: &mut Server, args: Value) -> Value {
 /// back to where it was before the script.
 #[test]
 fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
-    let mut s = Server::new(Box::new(Headless::default()));
+    let mut s = Server::new(Box::new(plain_headless()));
     let r = failed_script(
         &mut s,
         json!({"source": "try {\n  solid.box({ length: 10, width: 10, height: 10 }, { expect: { volume_mm3: 2000 } });\n} catch (e) {}\nsolid.box({ length: 5, width: 5, height: 5, corner: [50, 0, 0] });"}),
@@ -11259,7 +11264,7 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
 /// that reaches files is refused before it runs.
 #[test]
 fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
-    let mut s = Server::new(Box::new(Headless::default()));
+    let mut s = Server::new(Box::new(plain_headless()));
     let r = tool(
         &mut s,
         "run_script",
@@ -11286,6 +11291,319 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
         let r = raw_tool(&mut s, "run_script", args);
         assert!(r.get("error").is_some() || r["result"]["isError"] == json!(true), "{r}");
     }
+}
+
+/// #35343: a `run_script` that only reads before failing (or in `dry_run: true`) forgets its
+/// checkpoint without restoring it, so the design revision and dirty state stay untouched and the
+/// reply reports `commands: 0`, `rolled_back: false`, `undone: 0`. When a mutating step ran before
+/// the failure, the checkpoint is restored and `undone` counts only the mutating command.
+#[test]
+fn run_script_readonly_failure_and_dry_run_do_not_restore_checkpoint() {
+    struct Spy {
+        headless: Headless,
+        calls: Vec<(String, Value)>,
+    }
+    impl crate::Backend for Spy {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            if method == "engine.execute" {
+                let cmd = params["command"].as_str().unwrap_or_default().to_owned();
+                self.calls.push((cmd, params.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn in_process(&self) -> bool {
+            true
+        }
+        fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+            crate::Backend::step_state(&mut self.headless)
+        }
+        fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+            crate::Backend::param_check(&self.headless)
+        }
+        fn describe(&self) -> String {
+            "run_script rollback spy".into()
+        }
+    }
+    let restored_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true))
+    };
+    let forgot_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) == Some(true))
+    };
+    let run = |spy: &mut Spy, args: Value| -> (bool, Value) {
+        spy.calls.clear();
+        let reply = crate::tools::call_tool(spy, "run_script", &args);
+        let is_error = reply["isError"] == json!(true);
+        let body = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_error, body)
+    };
+    let state = |spy: &mut Spy| {
+        (
+            spy.headless.session.design_token().revision,
+            spy.headless.session.design_revision(),
+            spy.headless.session.doc_revision(),
+            spy.headless.session.revision,
+            spy.headless.session.undo.len(),
+            spy.headless.session.is_dirty(),
+        )
+    };
+
+    let mut spy = Spy { headless: Headless::default(), calls: Vec::new() };
+    let before = state(&mut spy);
+
+    // Reads followed by a failure (default rollback: true): no restore, design unchanged.
+    let (is_error, r) = run(&mut spy, json!({"source": "inspect.measure({});\ninspect.holes({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Reads followed by a failure with rollback: false: no restore and no misleading stay note.
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "inspect.measure({});\ninspect.holes({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r.get("note").is_none(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Read-only dry_run: no restore, design unchanged.
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "inspect.measure({});\ninspect.holes({}).holes.length"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only dry_run restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Mixed read + mutation + failure: checkpoint IS restored, mutation is undone, undone counts only the mutation.
+    let mixed = "inspect.measure({});\n\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        solid.hole({ position: [5, 5, 10], diameter: '2 kg' });";
+    let (is_error, r) = run(&mut spy, json!({"source": mixed}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "mutating failure did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 0, "{m}");
+
+    // Non-undoable mutating commands (edit.undo, sketch.edit) still count as requiring rollback even with commands == 0.
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))
+        .unwrap();
+    let (is_error, r) = run(&mut spy, json!({"source": "edit.undo({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "edit.undo failure did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 1, "{m}");
+
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "edit.undo({});"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "edit.undo dry_run did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 1, "{m}");
+
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "edit.undo({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r["note"].is_string(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "rollback: false should not restore: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 0, "{m}");
+
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}}))
+        .unwrap();
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.finish", "params": {}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'Base' });\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "sketch.edit failure did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "sketch.edit({ sketch: 'Base' });"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "sketch.edit dry_run did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+}
+
+/// #35445 review: a failing non-read command such as `sketch.edit({ sketch: 'missing' })` closes
+/// an active sketch before returning `Err`, and a JS `catch` clears `steps.failed`. Track whether
+/// any non-read command reached execution so rollback still restores the checkpoint (reporting
+/// `rolled_back: true, undone: 0`), while failing pure reads still skip rollback and `Undo::None`
+/// never falsely reports `rolled_back: true`.
+#[test]
+fn run_script_failed_non_read_command_restores_checkpoint() {
+    struct Spy {
+        headless: Headless,
+        calls: Vec<(String, Value)>,
+        no_undo: bool,
+    }
+    impl crate::Backend for Spy {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            if self.no_undo {
+                if method == "document.inspect" {
+                    return Err("no undo depth".into());
+                }
+                if method == "engine.execute" && params["command"] == "edit.checkpoint" {
+                    return Err("no checkpoint".into());
+                }
+            }
+            if method == "engine.execute" {
+                let cmd = params["command"].as_str().unwrap_or_default().to_owned();
+                self.calls.push((cmd, params.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn in_process(&self) -> bool {
+            true
+        }
+        fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+            crate::Backend::step_state(&mut self.headless)
+        }
+        fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+            crate::Backend::param_check(&self.headless)
+        }
+        fn describe(&self) -> String {
+            "run_script attempted_write spy".into()
+        }
+    }
+    let restored_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true))
+    };
+    let forgot_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) == Some(true))
+    };
+    let ran_command = |calls: &[(String, Value)], id: &str| calls.iter().any(|(cmd, _)| cmd == id);
+    let run = |spy: &mut Spy, args: Value| -> (bool, Value) {
+        spy.calls.clear();
+        let reply = crate::tools::call_tool(spy, "run_script", &args);
+        let is_error = reply["isError"] == json!(true);
+        let body = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_error, body)
+    };
+    let state = |spy: &mut Spy| {
+        (
+            spy.headless.session.design_token().revision,
+            spy.headless.session.design_revision(),
+            spy.headless.session.doc_revision(),
+            spy.headless.session.revision,
+            spy.headless.session.undo.len(),
+            spy.headless.session.is_dirty(),
+        )
+    };
+
+    let mut spy = Spy { headless: Headless::default(), calls: Vec::new(), no_undo: false };
+    let clean = state(&mut spy);
+    assert!(!spy.headless.session.is_dirty());
+
+    // Failing pure-read command on a clean design: no restore, design stays clean.
+    let (is_error, r) = run(&mut spy, json!({"source": "timeline.inspect({ feature: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "timeline.inspect"), "expected timeline.inspect to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "pure-read failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), clean);
+
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Active"}}))
+        .unwrap();
+    let active = spy.headless.session.active_sketch.expect("sketch.create leaves the sketch active");
+    let before = state(&mut spy);
+
+    // Failing pure-read command with an active sketch: still no restore, active sketch untouched.
+    let (is_error, r) = run(&mut spy, json!({"source": "timeline.inspect({ feature: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "timeline.inspect"), "expected timeline.inspect to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "pure-read failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    assert_eq!(state(&mut spy), before);
+
+    // Uncaught failing `sketch.edit` with rollback: true restores the active sketch and reports undone: 0.
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "failing sketch.edit did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Caught failing `sketch.edit` followed by a read (clears `steps.failed`) and a later throw still rolls back.
+    let caught_then_fail = "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n\
+        inspect.measure({});\n\
+        throw new Error('boom');";
+    let (is_error, r) = run(&mut spy, json!({"source": caught_then_fail}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "caught sketch.edit before failure did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Caught failing `sketch.edit` in dry_run: true still restores the active sketch.
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n'ok'"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "caught sketch.edit dry_run did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Uncaught failing `sketch.edit` with rollback: false leaves the sketch closed and notes it.
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r["note"].is_string(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "rollback: false should not restore: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Caught failing `sketch.edit` in a successful non-dry run keeps the script's outcome (no rollback).
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    let (is_error, r) = run(&mut spy, json!({"source": "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n'ok'"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["value"], "ok", "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert!(r.get("rolled_back").is_none(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "successful script should not restore: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Without checkpoints or undo depth (`Undo::None`), a failing non-read command reports rolled_back: false.
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    spy.no_undo = true;
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert_eq!(spy.headless.session.active_sketch, None);
 }
 
 /// A dry run never writes a file (review of #33429): every command that writes one, by batch's
@@ -11466,7 +11784,7 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
 
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
-    assert!(e.contains("radians") && e.contains("0.56"), "{e}");
+    assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
 }
 
 /// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one

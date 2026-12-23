@@ -6,7 +6,11 @@
 //! One line in [`FORMATS`] registers it; the path checks ([`crate::is_step_path`] and the others),
 //! the dialogs and the commands that open and insert files take it from there. Designs, SolidCraft
 //! drawings, KiCad boards and sketch drawings have commands of their own that read them, so their
-//! rows name no reader. The writers are still [`crate::Format`]'s; a row describes them.
+//! rows name no reader.
+//!
+//! A format that is written lists its kinds of file ([`WriteKind`]), each with its writer
+//! ([`FormatWriter`]); [`Format`] is the one a caller named. Formats written from the whole design
+//! (URDF, SDF, MJCF, GLB, OpenUSD, Rhino) are written by the export command, which has it.
 
 mod creo;
 mod e57;
@@ -14,6 +18,7 @@ mod freecad;
 mod gltf;
 mod iges;
 mod obj;
+mod osd;
 mod pcd;
 mod ply;
 mod read;
@@ -23,8 +28,11 @@ mod stl;
 mod text_points;
 mod threemf;
 mod usd;
+mod write;
 
 pub use read::{BrepRead, FormatReader, Imported, MeshRead, ReadOptions, SourceFile, read_brep, read_cloud, read_mesh};
+pub(crate) use write::Cadmpeg;
+pub use write::{Format, FormatWriter, WriteKind, WriteRequest};
 
 /// Which side of the save/export line a format sits on. Design serializations hold the whole
 /// document and reopen losslessly (Save / Save As); artifacts are derived output (Export) or
@@ -147,6 +155,8 @@ pub struct FormatSpec {
     /// case variants their file dialogs need.
     pub extensions: &'static [&'static str],
     pub role: Role,
+    /// The kinds of file it is written as, first the one its extension alone names.
+    pub writes: &'static [&'static WriteKind],
     pub import: Option<ImportSpec>,
     pub export: Option<ExportSpec>,
 }
@@ -209,8 +219,11 @@ const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Kee
 
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
 
+/// The file's semantic PMI (datums and geometric tolerances) as model annotations.
+const STEP_PMI: OptionSpec = OptionSpec { param: "pmi", label: "Include GD&T and dimensions", kind: OptionKind::Bool { default: false } };
+
 /// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
-const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, STEP_PMI, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
@@ -329,11 +342,40 @@ pub static DESIGN_SAVE_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "preview", label: "Display preview", kind: OptionKind::Bool { default: false } },
 ];
 
+/// Every kind in this file is written from the design by the command that exports it.
+const fn from_design(
+    names: &'static [&'static str],
+    reply: &'static str,
+    label: &'static str,
+    takes: &'static [&'static str],
+    writer: &'static dyn FormatWriter,
+) -> WriteKind {
+    WriteKind { names, reply, label, extension: names[0], takes, thumbnail: false, writer, cadmpeg: None }
+}
+
+static DESIGN_KIND: WriteKind = from_design(
+    &["json", crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], crate::DESIGN_EXTS[2], crate::DESIGN_EXTS[3]],
+    "Design",
+    "SolidCraft design",
+    &[],
+    &write::FromDesign("sc (save the document instead)"),
+);
+static GLB_KIND: WriteKind =
+    from_design(&["glb"], "Glb", "GLB", &["hierarchy", "visible_only"], &write::FromDesign("glb (its looks come from the design; use file.export)"));
+/// A robot description of the assembly with its mesh files ([`crate::urdf()`]).
+static URDF_KIND: WriteKind = from_design(&["urdf"], "Urdf", "URDF", &[], &write::FromDesign("urdf (an assembly package; use file.export)"));
+/// A Gazebo model folder of the design ([`crate::sdf_model`]).
+static SDF_KIND: WriteKind = from_design(&["sdf"], "Sdf", "SDF", &[], &write::FromDesign("sdf (a model folder; use file.export)"));
+/// A MuJoCo model of the assembly with its mesh files ([`crate::mjcf()`]). By name only: `.xml` is
+/// any XML, which an exporter plugin may claim.
+static MJCF_KIND: WriteKind = from_design(&["mjcf"], "Mjcf", "MJCF", &[], &write::FromDesign("mjcf (an assembly package; use file.export)"));
+
 static DESIGN: FormatSpec = FormatSpec {
     id: "design",
     label: "SolidCraft design",
     extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], crate::DESIGN_EXTS[2], crate::DESIGN_EXTS[3], "json"],
     role: Role::Design,
+    writes: &[],
     import: Some(ImportSpec { target: ImportTarget::Design, options: &[], native_only: false, also_as: &[], also_takes: &[], reader: None }),
     export: None,
 };
@@ -343,6 +385,7 @@ static DRAWING: FormatSpec = FormatSpec {
     label: "SolidCraft drawing",
     extensions: &[crate::DRAWING_EXT],
     role: Role::Design,
+    writes: &[],
     import: Some(ImportSpec { target: ImportTarget::Drawing, options: &[], native_only: false, also_as: &[], also_takes: &[], reader: None }),
     export: None,
 };
@@ -352,6 +395,7 @@ static KICAD: FormatSpec = FormatSpec {
     label: "KiCad PCB",
     extensions: &["kicad_pcb", "kicad_pro"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec { target: ImportTarget::Kicad, options: KICAD_IMPORT, native_only: false, also_as: &[], also_takes: &[], reader: None }),
     export: None,
 };
@@ -361,6 +405,7 @@ static THREEMF_TAGGED: FormatSpec = FormatSpec {
     label: "3MF with face tags",
     extensions: &["3mf"],
     role: Role::Artifact,
+    writes: &[&threemf::TAGGED_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: Some("3mf-tagged"), options: &[], scope: ExportScope::Bodies, lossless: false }),
 };
@@ -372,6 +417,7 @@ static GLB: FormatSpec = FormatSpec {
     label: "GLB (glTF binary)",
     extensions: &["glb"],
     role: Role::Artifact,
+    writes: &[&GLB_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
 };
@@ -381,6 +427,7 @@ static URDF: FormatSpec = FormatSpec {
     label: "URDF robot",
     extensions: &["urdf"],
     role: Role::Artifact,
+    writes: &[&URDF_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: None, options: URDF_OPTIONS, scope: ExportScope::Design, lossless: false }),
 };
@@ -390,6 +437,7 @@ static SDF: FormatSpec = FormatSpec {
     label: "Gazebo model (SDF)",
     extensions: &["sdf"],
     role: Role::Artifact,
+    writes: &[&SDF_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: None, options: SDF_OPTIONS, scope: ExportScope::Design, lossless: false }),
 };
@@ -399,6 +447,7 @@ static MJCF: FormatSpec = FormatSpec {
     label: "MuJoCo model (MJCF)",
     extensions: &["xml"],
     role: Role::Artifact,
+    writes: &[&MJCF_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: Some("mjcf"), options: &[], scope: ExportScope::Design, lossless: false }),
 };
@@ -408,6 +457,7 @@ static DESIGN_JSON: FormatSpec = FormatSpec {
     label: "Design as JSON",
     extensions: &["json"],
     role: Role::Design,
+    writes: &[&DESIGN_KIND],
     import: None,
     export: Some(ExportSpec { command: "file.export", format: Some("json"), options: &[], scope: ExportScope::Design, lossless: true }),
 };
@@ -417,6 +467,7 @@ static DXF_SKETCH: FormatSpec = FormatSpec {
     label: "DXF drawing",
     extensions: &["dxf"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec { target: ImportTarget::Sketch, options: &[], native_only: false, also_as: &[], also_takes: &[], reader: None }),
     export: None,
 };
@@ -426,6 +477,7 @@ static VIEW_DXF: FormatSpec = FormatSpec {
     label: "DXF of the current view",
     extensions: &["dxf"],
     role: Role::Artifact,
+    writes: &[],
     import: None,
     export: Some(ExportSpec { command: "file.export_view_dxf", format: None, options: VIEW_DXF_OPTIONS, scope: ExportScope::View, lossless: false }),
 };
@@ -435,6 +487,7 @@ static SVG_SKETCH: FormatSpec = FormatSpec {
     label: "SVG drawing",
     extensions: &["svg"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec { target: ImportTarget::Sketch, options: &[], native_only: false, also_as: &[], also_takes: &[], reader: None }),
     export: None,
 };
@@ -455,6 +508,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &threemf::FORMAT,
     &THREEMF_TAGGED,
     &obj::FORMAT,
+    &osd::FORMAT,
     &gltf::FORMAT,
     &GLB,
     &usd::FORMAT,
@@ -545,6 +599,23 @@ pub fn import_extensions(native: bool) -> Vec<&'static str> {
     extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Kicad | ImportTarget::Mesh | ImportTarget::PointCloud))
 }
 
+/// The extensions of the files that can be read as `target`, each once, in table order.
+pub fn extensions_read_as(target: ImportTarget) -> Vec<&'static str> {
+    let mut exts: Vec<&'static str> = Vec::new();
+    for e in importable(true).filter(|f| f.reads_as(target)).flat_map(|f| f.extensions) {
+        if !exts.contains(e) {
+            exts.push(e);
+        }
+    }
+    exts
+}
+
+/// The extensions of the CAD files and meshes, what bodies come from: no designs, boards, scans
+/// or sketch drawings. Each once, in table order.
+pub fn part_extensions(native: bool) -> Vec<&'static str> {
+    extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Mesh))
+}
+
 /// The extensions of the importing rows whose target `keep` takes, each once, in table order.
 fn extensions_where(native: bool, keep: impl Fn(ImportTarget) -> bool) -> Vec<&'static str> {
     let mut exts = Vec::new();
@@ -560,17 +631,21 @@ fn extensions_where(native: bool, keep: impl Fn(ImportTarget) -> bool) -> Vec<&'
 
 /// The Open dialog's filter groups beyond the leading "everything importable" one:
 /// (English label, lower-case extensions). Hosts add the case variants their dialogs need.
-pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-    let mut add = |label: &'static str, exts: &[&'static str]| {
-        if let Some((_, g)) = groups.iter_mut().find(|(l, _)| *l == label) {
+pub fn import_filters(native: bool) -> Vec<(String, Vec<&'static str>)> {
+    // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
+    let is_mesh = |f: &FormatSpec| f.id != "usd" && f.import.as_ref().is_some_and(|i| i.target == ImportTarget::Mesh);
+    let meshes = importable(native).filter(|f| is_mesh(f)).map(|f| f.label).collect::<Vec<_>>().join(", ");
+    let meshes = format!("Mesh ({meshes})");
+    let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    let mut add = |label: &str, exts: &[&'static str]| {
+        if let Some((_, g)) = groups.iter_mut().find(|(l, _)| l == label) {
             for e in exts {
                 if !g.contains(e) {
                     g.push(e);
                 }
             }
         } else {
-            groups.push((label, exts.to_vec()));
+            groups.push((label.to_string(), exts.to_vec()));
         }
     };
     for f in importable(native) {
@@ -582,9 +657,8 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
-            // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
-            ImportTarget::Mesh if f.id == "usd" => add(f.label, f.extensions),
-            ImportTarget::Mesh => add("Mesh (3MF, STL, OBJ, glTF)", f.extensions),
+            ImportTarget::Mesh if is_mesh(f) => add(&meshes, f.extensions),
+            ImportTarget::Mesh => add(f.label, f.extensions),
             ImportTarget::PointCloud => add("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)", f.extensions),
             ImportTarget::Sketch => add("Sketch drawings (DXF, SVG)", f.extensions),
         }
@@ -815,7 +889,7 @@ mod tests {
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
-        assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "glb", "gltf"]);
+        assert_eq!(find("Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);

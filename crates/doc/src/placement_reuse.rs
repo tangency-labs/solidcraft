@@ -1117,6 +1117,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             profile,
             anchor: _,
             locate: _,
+            offset: _,
             corner: _,
             flip: _,
             fit_ends,
@@ -1394,6 +1395,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
+        weld_standard: _,
         weld_bodies: _,
         weld_symbol_look: _,
         weld_execution_class: _,
@@ -1494,6 +1496,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         closed_surface_models,
         pattern_names_in_order,
+        pattern_names_by_place,
         made_component,
         link_faces,
         link_threads,
@@ -1526,6 +1529,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
+        && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads

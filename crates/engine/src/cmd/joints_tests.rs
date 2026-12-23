@@ -4938,6 +4938,70 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
     assert_eq!(r3["name"], "CustomRigid");
 }
 
+/// An automatic name says the joint's type, so changing the type changes it to the name a new joint
+/// of that type gets, in one undo; a name somebody typed stays (#36080).
+#[test]
+fn an_automatic_joint_name_follows_the_type_and_a_typed_one_stays() {
+    let mut s = two_cubes();
+    let (a, b) = (occ(&s, "A"), occ(&s, "B"));
+    let sides = json!({"type": "rigid", "a": {"occurrence": a, "face": [5, 5, 10]}, "b": {"occurrence": b, "face": [25, 5, 0]}});
+    let id = run(&mut s, "joint.create", sides)["joint"].clone();
+    let held = |s: &Session| {
+        let j = s.doc.assembly.joints.first().unwrap();
+        (j.kind, j.name.clone())
+    };
+    let was = held(&s);
+    assert_eq!(was, (solidcraft_doc::joints::JointKind::Rigid, "Rigid Joint1".to_string()));
+
+    // The type alone, and the same type again: only a changed type changes the name.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(r["name"], "Cylindrical Joint1", "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Cylindrical, "Cylindrical Joint1".to_string()));
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical", "offset": 1}));
+    assert!(r.get("name").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(held(&s), was, "one undo brings back the type and the name");
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "keep_in_place": true, "name": " "}));
+    assert_eq!(r["name"], "Slider Joint1", "{r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // A name given with the type is taken, also the one the joint has.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "name": "Rigid Joint1"}));
+    assert!(r.get("name").is_none(), "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Slider, "Rigid Joint1".to_string()));
+    run(&mut s, "edit.undo", json!({}));
+
+    // Names nobody but the user gives stay; a copy's name is as automatic as the joint's it copies.
+    for (name, after) in [
+        ("Left hinge", "Left hinge"),
+        ("Rigid Joint", "Rigid Joint"),
+        ("Rigid Joint1 left", "Rigid Joint1 left"),
+        ("Rigid Joint1 (left)", "Rigid Joint1 (left)"),
+        ("Slider Joint1", "Slider Joint1"),
+        ("Rigid Joint01", "Rigid Joint01"),
+        ("Rigid Joint1(2)", "Rigid Joint1(2)"),
+        ("Rigid Joint12", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)(3)", "Cylindrical Joint1"),
+    ] {
+        s.doc_mut().assembly.joints[0].name = name.to_string();
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+        assert_eq!(held(&s).1, after, "{name}");
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "rigid", "name": name}));
+    }
+
+    // The next number no joint has.
+    s.doc_mut().assembly.joints[0].name = "Rigid Joint1".to_string();
+    let mut other = s.doc.assembly.joints[0].clone();
+    other.id += 1000;
+    other.name = "Cylindrical Joint1".to_string();
+    other.suppressed = true;
+    s.doc_mut().assembly.joints.push(other);
+    run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(held(&s).1, "Cylindrical Joint2");
+}
+
 /// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
 /// grounded 40 x 40 x 5 plate) holds Bar, an r4 rod standing on (100, 0, 0), 20 mm tall. The
 /// joint was refused with "no cylindrical face there" alone, and with Bar's path and Frame's

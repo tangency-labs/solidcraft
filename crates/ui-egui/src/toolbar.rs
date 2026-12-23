@@ -515,7 +515,7 @@ pub(crate) fn command_search(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = ctx
         .data(|data| data.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")))
         .filter(|rect| rect.top() >= 0.0 && rect.bottom() <= app_bar::HEIGHT);
-    let closed = !app.ui.palette_open
+    let closed = !crate::shortcut_box::open_here(app)
         && egui::containers::AreaState::load(ctx, egui::Id::unique("sc_sbox")).is_none_or(|area| area.rect().height() <= app_bar::HEIGHT);
     if let Some(rect) = anchor.filter(|_| closed) {
         let layers = [egui::Order::Background, egui::Order::Foreground].map(|order| egui::LayerId::new(order, egui::Id::unique("sc_sbox")));
@@ -837,10 +837,8 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .keep_open(true)
         .on_if(shown);
     let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
-    // Keep STEP and its shortcut going straight to Save, even when the design has face groups.
-    if app.session.named_face_selections().next().is_some() {
-        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", FileAction::Export("step").enabled(app)));
-    }
+    // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
+    cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
@@ -1037,7 +1035,10 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             if app.dialog.is_some() {
                 crate::dialogs::cancel(app);
             }
-            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
+            app.dialog = Some(crate::dialogs::Dialog::new(
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app) },
+                Vec::new(),
+            ));
         }
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
@@ -1313,8 +1314,7 @@ pub(crate) fn start_export(app: &mut SolveApp, id: &str) -> bool {
 /// file while Preferences › General › Export STEP and IGES with cadmpeg is on; else left out, so
 /// SolidCraft's own writer writes it. The command never reads the preference itself.
 pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value) {
-    let step_or_iges =
-        matches!(solidcraft_engine::io::Format::from_name(name), Ok(solidcraft_engine::io::Format::Step | solidcraft_engine::io::Format::Iges));
+    let step_or_iges = solidcraft_engine::io::Format::from_name(name).is_ok_and(|f| f.takes("writer"));
     if app.preferences.cadmpeg_export && step_or_iges {
         params["writer"] = json!("cadmpeg");
     }
@@ -1325,16 +1325,37 @@ fn export_filename(app: &SolveApp, ext: &str) -> String {
     format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name))
 }
 
-/// Only SolidCraft's STEP writer supports named faces. Leave the user's usual writer
-/// and assembly structure alone when the box is clear.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool) {
-    if !named_selections {
+/// Whether a STEP file's GD&T and dimensions are written, and read in, unless the person says
+/// otherwise: where the STEP options' and the import options' tick starts, and what an export or an
+/// import that shows no options does.
+pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
+
+/// Whether the shown design's STEP export starts with its GD&T and dimensions included.
+fn step_pmi_default(app: &SolveApp) -> bool {
+    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+}
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file. Leave the
+/// user's usual writer and assembly structure alone when the boxes are clear.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool) {
+    if !named_selections && !pmi {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
-    app.pick_save(&name, &["step"], |app, path| {
+    app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({"named_selections": true});
+            let mut params = json!({});
+            if named_selections {
+                params["named_selections"] = json!(true);
+            }
+            if pmi {
+                params["pmi"] = json!(true);
+                // A flat file of a design with components names the placed bodies it holds.
+                if !named_selections && !app.preferences.export_visible_only && !app.session.doc.occurrences.is_empty() {
+                    let world = crate::open_meshing::session_world(&app.session);
+                    params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+                }
+            }
             // File › Export › Visible bodies only (#26619): named faces on hidden bodies are left
             // out with their bodies.
             if app.preferences.export_visible_only {
@@ -1377,7 +1398,7 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// whole design and refuse `visible_only`.
 fn takes_visible_only(name: &str) -> bool {
     use solidcraft_engine::io::Format;
-    Format::from_name(name).is_ok_and(|format| !matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf))
+    Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
@@ -1409,7 +1430,53 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
     if visible_only {
         line.push_str(tr!(language, "ui.exported_visible_only"));
     }
+    // What of the GD&T the file holds, and each item it leaves out in Messages.
+    if let Some(pmi) = result.get("pmi") {
+        let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
+        let (datums, tolerances, dimensions) = (count("datums"), count("tolerances"), count("dimensions"));
+        line.push_str(" · ");
+        line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
+        say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
+    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+        // Written without it: say so, so nobody sends the file on thinking it is there.
+        line.push_str(" · ");
+        line.push_str(tr!(language, "ui.exported_without_pmi"));
+    }
     app.set_localized_status(line, false);
+}
+
+/// The items of a STEP file's GD&T that were not written, or not read: each with its reason in
+/// Messages, and how many on the status line `line`.
+fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, items: Option<&Value>, line: &mut String, item: &str) {
+    use crate::i18n::LocaleNames as _;
+
+    let items: Vec<&str> = items.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    for text in &items {
+        app.messages.push(&language.format(item, &[("item", &language.diagnostic(text))]), false, crate::now_ms());
+    }
+    if !items.is_empty() {
+        line.push(' ');
+        line.push_str(&tr!(language, "ui.pmi_left_out", count = &items.len().to_string()));
+    }
+}
+
+/// After a STEP file is opened or inserted with its GD&T: what came in on the status line, and each
+/// item that did not in Messages. `joins`: the status line is about this file, and keeps its text,
+/// its error and what it offers (Undo) with the counts added.
+pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
+    let Some(pmi) = reply.get("pmi").filter(|pmi| pmi.is_object()) else { return };
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
+    let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
+    say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
+    match app.status.as_mut().filter(|_| joins) {
+        Some((text, ..)) => {
+            text.push_str(" · ");
+            text.push_str(&line);
+            app.messages.push(&line, false, crate::now_ms());
+        }
+        None => app.set_localized_status(line, false),
+    }
 }
 
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
@@ -3544,8 +3611,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, and an open Search commands box,
+    // handle Escape before clean view.
     if crate::view_windows::is_clean(app)
+        && !app.ui.palette_open
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3686,11 +3755,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     }
+    // Search commands open in another window takes only Escape here, which closes it: S moves it to
+    // this window (#36860).
+    let search_has_key = crate::shortcut_box::open_here(app) || (app.ui.palette_open && ctx.input(|input| input.key_pressed(egui::Key::Escape)));
     if popup_owner
         || inline_editor
         || chat_owner
         || crate::ui_kit::text_edit_owned_escape(ctx)
-        || (crate::viewport_status::enabled(app) && app.ui.palette_open)
+        || (crate::viewport_status::enabled(app) && search_has_key)
         || (ctx.egui_wants_keyboard_input() && !(crate::viewport_status::enabled(app) && app.viewport_status.owns_focus(ctx)))
     {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -3970,14 +4042,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A sketch left blank is taken away instead, in one undo step, so no empty
                     // sketch stays behind.
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
-                    let depth = app.session.undo.len();
+                    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     app.finish_sketch();
                     if blank
                         && app.session.active_sketch.is_none()
                         && app.session.doc.feature(sketch).is_some()
                         && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
                     {
-                        app.session.undo.truncate(depth + 1);
+                        start.fold(&mut app.session.undo);
                     }
                     continue;
                 }
@@ -4477,7 +4549,14 @@ mod header_report_tests {
         h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
         h.app.session.doc_mut().name = "Airbox".into();
         h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
-        assert_eq!(options_enabled(&file_rows(&h.app)), None);
+        // STEP options is always offered, for its GD&T; the face names only with a group of faces.
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(true));
+        run_file_row(&mut h.app, "export_step_options");
+        h.frames(3);
+        assert!(crate::scenario::handle_at("dialog:step:named_selections").is_none());
+        assert!(crate::scenario::handle_at("dialog:step:pmi").is_some());
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
         let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
         h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
         h.app.disk_prompt = true;
@@ -4498,7 +4577,7 @@ mod header_report_tests {
             h.call("ui.resize", json!({"width":width,"height":height}));
             run_file_row(&mut h.app, "export_step_options");
             h.frames(3);
-            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false })));
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false, .. })));
             assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
             if checked {
                 h.step(&json!({"click":{"handle":"dialog:step:named_selections"}})).unwrap();
@@ -4516,6 +4595,101 @@ mod header_report_tests {
             assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), if checked { 6 } else { 0 });
             assert_eq!(text.matches("ADVANCED_FACE('',").count(), if checked { 0 } else { 6 });
         }
+    }
+
+    /// STEP options › Include GD&T and dimensions: greyed out while the model has none; ticked, the
+    /// file holds them, the status line says how many, and what is left out is in Messages. The
+    /// file opened with the same tick brings the datums and tolerances back, and that design, which
+    /// has a component, exports them again.
+    #[test]
+    fn step_options_write_gdt_and_the_import_options_read_it_back() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        // Opens the options, ticks the box when it can be, exports to `file`, and gives its text.
+        let export = |h: &mut crate::scenario::Harness, file: &str| {
+            let path = h.dir.join(file);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"dialog:step:pmi"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            std::fs::read_to_string(path).unwrap()
+        };
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(!export(&mut h, "none.step").contains("DATUM"), "greyed out: a click leaves it off");
+        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
+        h.app
+            .run(
+                "annotation.frame.add",
+                json!({"plane": plane, "controls": {"face": [20, 15, 10]}, "at": [0, 30], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+            )
+            .unwrap();
+        h.app
+            .run(
+                "sketch.dimension",
+                json!({"sketch": plane, "entities": [{"edge": [0, 0, 5], "body": "Block"}, {"edge": [40, 0, 5], "body": "Block"}], "text_at": [20, -15]}),
+            )
+            .unwrap();
+        h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Deburr"})).unwrap();
+        let text = export(&mut h, "gdt.step");
+        assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "{text}");
+        let line = status(&h);
+        assert!(line.contains("GD&T written: datums 1, tolerances 1, dimensions 1.") && line.contains("Left out: 1"), "{line}");
+        let said = |h: &crate::scenario::Harness, text: &str| h.app.messages.iter().any(|m| m.text.contains(text));
+        assert!(said(&h, "GD&T not written: 1 note"), "the note is listed with why");
+
+        // The plain STEP… row writes none, and says so. A format that never holds it says nothing.
+        let path = h.dir.join("plain.step");
+        *target.borrow_mut() = path.to_string_lossy().into_owned();
+        run_file_row(&mut h.app, "file.export_step");
+        h.frames(3);
+        h.settle();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("DATUM_FEATURE("));
+        let left_out = "GD&T and dimensions left out: STEP options… can include them.";
+        assert!(status(&h).ends_with(left_out), "{}", status(&h));
+        exported(&mut h.app, "plain.stl", &json!({}), false);
+        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+
+        // Open it with the tick on.
+        let file = h.dir.join("gdt.step").to_string_lossy().into_owned();
+        crate::file_load::begin(&mut h.app, &file, false);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"import_options:pmi"}})).unwrap();
+        h.step(&json!({"click":{"handle":"import_options:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.session.doc.annotations.has_pmi() && !h.app.session.doc.occurrences.is_empty());
+        let line = status(&h);
+        assert!(line.contains("GD&T read in: datums 1, tolerances 1.") && line.contains("Left out: 1"), "{line}");
+        assert!(said(&h, "GD&T not read in:"), "the dimension is listed with why");
+        let text = export(&mut h, "again.step");
+        assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
+    }
+
+    /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
+    /// status about something else is replaced.
+    #[test]
+    fn the_gdt_counts_keep_what_the_status_line_says_and_offers() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let reply = json!({"pmi": {"datums": 2, "tolerances": 3}});
+        app.set_status("1 body could not be read", true);
+        app.status_undo = true;
+        say_pmi_read(&mut app, &reply, true);
+        let counts = "GD&T read in: datums 2, tolerances 3.";
+        assert_eq!(app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((format!("1 body could not be read · {counts}"), true)));
+        assert!(app.status_undo);
+        say_pmi_read(&mut app, &reply, false);
+        assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
+        say_pmi_read(&mut app, &json!({}), false);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
