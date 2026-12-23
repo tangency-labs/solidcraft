@@ -85,3 +85,27 @@ fn a_block_turned_over_by_its_move_is_not_dropped() {
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "{got} not {want}");
 }
+
+/// A block with a closed hollow of its own is grown 10 on every side, from the hollow of a box
+/// around it exactly onto the box's outside. The two outsides lie on each other, so none of them
+/// counts as inside the other: the move is refused, or gives the whole box less the block's hollow.
+#[test]
+fn a_piece_grown_exactly_onto_the_outer_piece_is_not_a_wrong_block() {
+    let mut s = Session::default();
+    let mut cuboid = |at: [f64; 3], size: [f64; 3], more: serde_json::Value| {
+        let mut p = json!({"corner": at, "length": size[0], "width": size[1], "height": size[2]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "solid.box", p);
+    };
+    cuboid([0.0; 3], [60.0, 50.0, 20.0], json!({"operation": "new", "body_name": "P"}));
+    cuboid([40.0, 34.0, 4.0], [12.0; 3], json!({"operation": "cut", "targets": ["P"]}));
+    cuboid([-10.0; 3], [80.0, 70.0, 40.0], json!({"operation": "new", "body_name": "Out"}));
+    cuboid([-4.0; 3], [68.0, 58.0, 28.0], json!({"operation": "cut", "targets": ["Out"]}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Out"], "operation": "join"}));
+    let sides = json!([[2, 2, 20], [2, 2, 0], [0, 2, 2], [60, 2, 2], [2, 0, 2], [2, 50, 2]]);
+    if s.execute("solid.offset_face", &json!({"faces": sides, "distance": 10, "body": "P"})).is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 80.0 * 70.0 * 40.0 - 12.0 * 12.0 * 12.0;
+        assert!(rel(got, want) < 1e-9, "{got} not {want}");
+    }
+}

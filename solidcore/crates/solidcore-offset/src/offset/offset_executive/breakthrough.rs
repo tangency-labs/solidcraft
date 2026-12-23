@@ -734,6 +734,8 @@ pub(super) struct VoidSide {
     /// Whether the face is of the outer skin of a piece, not of a hollow in one: the material is
     /// on its far side from the infinite region.
     piece: bool,
+    /// The skin of the body the face is of, by the shell on its void side.
+    skin: ShellId,
 }
 
 /// For every face of the offset of a body of more than one closed skin (separate pieces, or
@@ -762,8 +764,15 @@ pub(super) fn void_sides(
             return Ok(BTreeMap::new());
         };
         let piece = depth.get(&void) < depth.get(&material);
+        let Some(skin) = original.faceuse(orig_fu)?.shell else {
+            return Ok(BTreeMap::new());
+        };
         for off_face in exec.faceuse_to_faces.seconds(orig_fu) {
-            sides.entry(off_face).or_insert(VoidSide { orient, piece });
+            sides.entry(off_face).or_insert(VoidSide {
+                orient,
+                piece,
+                skin,
+            });
         }
     }
     Ok(sides)
@@ -876,7 +885,7 @@ pub(super) fn material_past_swallowed_skins(
             return Ok(None);
         }
     }
-    if skins_meet(kernel, result)? {
+    if skins_meet(kernel, result, sides)? {
         return Ok(None);
     }
     Ok(Some(material(winding)))
@@ -897,19 +906,21 @@ fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
 ///
 /// # Errors
 /// Cancellation, unported dependencies, and those of the topology queries.
-fn skins_meet(kernel: &Kernel, built: &mut Brep) -> Result<bool> {
+fn skins_meet(
+    kernel: &Kernel,
+    built: &mut Brep,
+    sides: &BTreeMap<FaceId, VoidSide>,
+) -> Result<bool> {
     let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
     let tol = built.tolerance();
-    // each face with its skin, named by the shells of its two sides (the
-    // same two for all faces of a skin), its surface and its box
-    let mut faces: Vec<([Option<ShellId>; 2], FaceId, Surface, Extent3d)> = Vec::new();
+    // each face with the skin of the body it is of (two skins that lie on each other are
+    // stitched into one here), its surface and its box
+    let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d)> = Vec::new();
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
-        let (Some(a), Some(b)) = face_p2::faceuses(built, f)? else {
+        let Some(skin) = sides.get(&f).map(|s| s.skin) else {
             return Ok(true);
         };
-        let mut skin = [built.faceuse(a)?.shell, built.faceuse(b)?.shell];
-        skin.sort_unstable();
         let surface = built.face(f)?.surface.clone();
         let bounds = ignored(face_bounding_box(kernel, built, f, false))?;
         let (Some(surface), Some(bounds)) = (surface, bounds) else {
