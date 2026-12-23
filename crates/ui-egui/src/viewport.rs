@@ -15926,8 +15926,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         return;
     }
     if crate::tspline_edit::active(app) {
-        let size = egui::Vec2::splat(2.0 * crate::cage_edit::POINT_REACH);
-        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
         return;
     }
