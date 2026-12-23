@@ -5931,6 +5931,7 @@ mod tests {
             tag: None,
             coverage: None,
             analytic: true,
+            cut: false,
             curve: 0,
         };
         let check_peel = |n: usize, edges: &[Edge], init_alive: &[bool]| {
