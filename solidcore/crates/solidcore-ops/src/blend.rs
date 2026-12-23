@@ -2585,8 +2585,8 @@ fn mixed_saddle_passes(
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
 /// `dropped`, unless a first round runs on into it, which then does not go first
 /// ([`chain_as_one`]). Two rounds coupled at a mitre or an overflowing end go first together.
-/// Where none goes first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
-/// result is `fresh`, untagged.
+/// Where none goes first, or all do, the edges are rounded together as before. Every pass turns
+/// as `turn`. The result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
     k: &mut Kernel,
@@ -2856,11 +2856,12 @@ fn chain_as_one(
         trim,
     );
     let alone = b.with_rollback_untouched(|probe| pass_or_refuse(k, probe, alone), |_| false)?;
+    let no_room = |e: &Error| matches!(e, Error::NoRoom | Error::TooLarge { .. });
     let named = match alone {
         Err(e @ Error::TooLarge { at: Some(_), .. }) => return Ok(Err(e)),
         Err(e @ Error::TooLarge { .. }) => e,
-        // no size is known to fit, but the pick with no room is
-        Err(Error::NoRoom) => Error::TooLarge {
+        // no size is known to fit, but the pick not built is
+        Err(e) if no_room(&e) || no_room(&refused) => Error::TooLarge {
             size: 0.0,
             kind: match section(sizes) {
                 Section::Chord(_) => FitKind::Chord,
