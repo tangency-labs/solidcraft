@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::{Batch, Tally, upload};
+use super::{Batch, Maker, Pipe, Tally, upload};
 
 /// A point cloud as the GPU draws it.
 #[derive(Clone)]
@@ -151,13 +151,14 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
 /// The pipelines that draw clouds: dots, segments and triangles.
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
-    pipes: [wgpu::RenderPipeline; 3],
+    pipes: [Pipe; 3],
     bead: wgpu::Buffer,
 }
 
 impl CloudPipes {
     pub(super) fn new(
         device: &wgpu::Device,
+        make: &Maker,
         module: &wgpu::ShaderModule,
         viewport: &wgpu::BindGroupLayout,
         target: super::GpuTarget,
@@ -178,7 +179,7 @@ impl CloudPipes {
             immediate_size: 0,
         });
         let pipe = |vs: &str, cull: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(cell_layout())], compilation_options: Default::default() },

@@ -9,8 +9,8 @@
 //! the frame's depth (tested, not written), so the opaque model hides what lies behind it.
 
 use super::{
-    SEE_THROUGH_BIAS, TriSource, color_layout, depth_bias, depth_compare, face_push, instance_layout, planned_layout, push_options, shared_layout,
-    split_push, tri_layout,
+    Maker, Pipe, SEE_THROUGH_BIAS, TriSource, color_layout, depth_bias, depth_compare, face_push, instance_layout, planned_layout, push_options,
+    shared_layout, split_push, tri_layout,
 };
 
 /// The accumulated colour (premultiplied, weighted) and alpha.
@@ -40,12 +40,12 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 /// The pipelines, made once per target kind.
 pub(super) struct Pipelines {
     /// Built triangles ([`tri_layout`]), and instanced meshes smooth and flat.
-    pub built: wgpu::RenderPipeline,
+    pub built: Pipe,
     /// Faded and see-through bodies drawn from their plans' evaluated vertices.
-    pub planned: wgpu::RenderPipeline,
-    pub instanced: wgpu::RenderPipeline,
-    pub instanced_flat: wgpu::RenderPipeline,
-    composite: wgpu::RenderPipeline,
+    pub planned: Pipe,
+    pub instanced: Pipe,
+    pub instanced_flat: Pipe,
+    composite: Pipe,
     bgl: wgpu::BindGroupLayout,
 }
 
@@ -71,6 +71,7 @@ impl Pipelines {
     /// shader `module` and uniform `layout`; `None` where the device cannot blend into a float
     /// target (the model's see-through surfaces are then sorted as before).
     pub fn new(
+        make: &Maker,
         device: &wgpu::Device,
         module: &wgpu::ShaderModule,
         layout: &wgpu::PipelineLayout,
@@ -112,37 +113,43 @@ impl Pipelines {
             bias: depth_bias(reversed, SEE_THROUGH_BIAS),
         }));
         let push = face_push(push);
-        let pipeline = |label: &str, source: TriSource| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(source.entry()),
-                    buffers: match source {
-                        TriSource::Built => &built_buffers[..],
-                        TriSource::Planned => &evaluated[..],
-                        TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
+        // `build` is `make.now` or `make.pipe`.
+        let pipeline = |build: fn(&Maker, &wgpu::RenderPipelineDescriptor<'_>) -> Pipe, label: &str, source: TriSource| {
+            build(
+                make,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(source.entry()),
+                        buffers: match source {
+                            TriSource::Built => &built_buffers[..],
+                            TriSource::Planned => &evaluated[..],
+                            TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
+                        },
+                        compilation_options: push_options(&push),
                     },
-                    compilation_options: push_options(&push),
+                    primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                    depth_stencil: depth_stencil.clone(),
+                    multisample,
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(&source.fragment("fs_oit")),
+                        targets: &targets,
+                        compilation_options: Default::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: depth_stencil.clone(),
-                multisample,
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(&source.fragment("fs_oit")),
-                    targets: &targets,
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            )
         };
-        let built = pipeline("sc_oit", TriSource::Built);
-        let planned = pipeline("sc_oit_planned", TriSource::Planned);
-        let instanced = pipeline("sc_oit_instanced", TriSource::Instanced);
-        let instanced_flat = pipeline("sc_oit_instanced_flat", TriSource::InstancedFlat);
+        // `built` and the composite are made now on every device: whether they can be is what
+        // decides below whether it does this at all (the others share `built`'s targets).
+        let built = pipeline(Maker::now, "sc_oit", TriSource::Built);
+        let planned = pipeline(Maker::pipe, "sc_oit_planned", TriSource::Planned);
+        let instanced = pipeline(Maker::pipe, "sc_oit_instanced", TriSource::Instanced);
+        let instanced_flat = pipeline(Maker::pipe, "sc_oit_instanced_flat", TriSource::InstancedFlat);
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -177,7 +184,7 @@ impl Pipelines {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let composite = make.now(&wgpu::RenderPipelineDescriptor {
             label: Some("sc_oit_composite"),
             layout: Some(&composite_layout),
             vertex: wgpu::VertexState { module: &composite_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },

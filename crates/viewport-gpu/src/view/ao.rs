@@ -8,7 +8,7 @@
 //! bits for portable integer texel reads. GLSL cannot load from a depth texture, and float
 //! colour attachments are not available on every GL adapter.
 
-use super::{Batches, TriSource, color_layout, depth_compare, far_depth, instance_layout, planned_layout, shared_layout, tri_layout};
+use super::{Batches, Pipe, TriSource, color_layout, depth_compare, far_depth, instance_layout, planned_layout, shared_layout, tri_layout};
 
 const TERM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// The normal map's format: 8 bits per axis is plenty to aim a hemisphere of samples, and it can
@@ -17,10 +17,10 @@ const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// What the opaque triangles are drawn with in one pass, by where they come from.
 struct OpaquePipelines {
-    built: wgpu::RenderPipeline,
-    planned: wgpu::RenderPipeline,
-    instanced: wgpu::RenderPipeline,
-    instanced_flat: wgpu::RenderPipeline,
+    built: Pipe,
+    planned: Pipe,
+    instanced: Pipe,
+    instanced_flat: Pipe,
 }
 
 /// The maps at their current size. Group 2 of the shader is the depth map and a term: `bind` has
@@ -113,8 +113,8 @@ pub(super) struct Resources {
     pub maps: Maps,
     size: [u32; 2],
     prepass: OpaquePipelines,
-    term: wgpu::RenderPipeline,
-    blur: wgpu::RenderPipeline,
+    term: Pipe,
+    blur: Pipe,
 }
 
 fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -> Maps {
@@ -167,8 +167,8 @@ fn term_target(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachme
 fn draw_opaque(pass: &mut wgpu::RenderPass<'_>, pipelines: &OpaquePipelines, layers: &[(&wgpu::BindGroup, &Batches)]) {
     for &(bind, batch) in layers {
         pass.set_bind_group(0, bind, &[]);
-        pass.set_pipeline(&pipelines.built);
         for tris in [&batch.tris, &batch.open_tris, &batch.ground_ao].into_iter().flatten() {
+            pass.set_pipeline(&pipelines.built);
             for (buffer, count) in &tris.parts {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
@@ -177,12 +177,13 @@ fn draw_opaque(pass: &mut wgpu::RenderPass<'_>, pipelines: &OpaquePipelines, lay
         let uncounted = super::Tally::default();
         // The blocks' opaque triangles, for the same depth.
         for key in &batch.block_order {
-            if let Some(block) = batch.blocks.get(key) {
+            if let Some(block) = batch.blocks.get(key).filter(|b| b.class(super::TriClass::Opaque).is_some()) {
+                pass.set_pipeline(&pipelines.built);
                 block.draw(pass, super::TriClass::Opaque, &uncounted);
             }
         }
-        pass.set_pipeline(&pipelines.planned);
         for draw in batch.planned.iter().filter(|d| d.class == super::TriClass::Opaque) {
+            pass.set_pipeline(&pipelines.planned);
             pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
             pass.set_vertex_buffer(1, draw.colors.slice(..));
             pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -218,6 +219,7 @@ impl Resources {
     /// The passes' pipelines and 1 x 1 stand-in maps, bound with `layout` ([`Resources::layout`]).
     pub fn new(
         device: &wgpu::Device,
+        make: &super::Maker,
         layout: &wgpu::BindGroupLayout,
         uniform: &wgpu::BindGroupLayout,
         module: &wgpu::ShaderModule,
@@ -241,7 +243,7 @@ impl Resources {
         let depth_and_normal = prepass_targets();
         let opaque = |label, layout: &wgpu::PipelineLayout, fragment: &str, depth_write_enabled, compare| {
             let pipeline = |source: TriSource| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                make.pipe(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(layout),
                     vertex: wgpu::VertexState {
@@ -283,7 +285,7 @@ impl Resources {
         let prepass = opaque("sc_ao_prepass", &prepass_layout, "fs_ao_depth", true, wgpu::CompareFunction::Less);
         // The term once per pixel of the maps, from the depth and normal the prepass left there.
         let screen = |label, fragment| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&term_layout),
                 vertex: wgpu::VertexState { module, entry_point: Some("vs_ao_blur"), buffers: &[], compilation_options: Default::default() },

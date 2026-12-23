@@ -24,15 +24,15 @@ fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
 "#;
 
 pub(super) struct DepthPipelines {
-    built: wgpu::RenderPipeline,
-    pbr: wgpu::RenderPipeline,
-    planned: wgpu::RenderPipeline,
-    instanced: wgpu::RenderPipeline,
-    feedback_smooth: wgpu::RenderPipeline,
-    feedback_flat: wgpu::RenderPipeline,
+    built: Pipe,
+    pbr: Pipe,
+    planned: Pipe,
+    instanced: Pipe,
+    feedback_smooth: Pipe,
+    feedback_flat: Pipe,
 }
 impl DepthPipelines {
-    fn new(device: &wgpu::Device, uniform: &wgpu::BindGroupLayout, target: GpuTarget) -> Self {
+    fn new(device: &wgpu::Device, make: &Maker, uniform: &wgpu::BindGroupLayout, target: GpuTarget) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_depth"),
             source: wgpu::ShaderSource::Wgsl(DEPTH_SHADER.into()),
@@ -51,7 +51,7 @@ impl DepthPipelines {
                 bias: depth_bias(target.reversed_depth(), FACE_BIAS),
             }));
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_product_highlight_depth"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -84,7 +84,7 @@ impl DepthPipelines {
             let fragment = source.fragment("fs_tri");
             let (depth_stencil, push) = split_push(highlight_depth(target.depth));
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_product_highlight_instanced"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -197,7 +197,7 @@ impl Renderer {
             return;
         }
         if self.product_depth.is_none() {
-            self.product_depth = Some(DepthPipelines::new(device, &self.uniform_bgl.layout, self.target));
+            self.product_depth = Some(DepthPipelines::new(device, &self.maker, &self.uniform_bgl.layout, self.target));
         }
         if !self.prepare_product_geometry(device, queue, frame) {
             return;
@@ -220,7 +220,7 @@ impl Renderer {
 
     pub(super) fn draw_product_highlights(&self, pass: &mut wgpu::RenderPass<'static>, tally: &Tally) {
         let Some(depth) = &self.product_depth else { return };
-        let triangles = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline, batch: &Option<Batch>| {
+        let triangles = |pass: &mut wgpu::RenderPass<'static>, pipeline: &Pipe, batch: &Option<Batch>| {
             if let Some(batch) = batch {
                 pass.set_pipeline(pipeline);
                 for (buffer, count) in &batch.parts {
@@ -230,7 +230,7 @@ impl Renderer {
                 }
             }
         };
-        let lines = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline, batch: &Option<Batch>| {
+        let lines = |pass: &mut wgpu::RenderPass<'static>, pipeline: &Pipe, batch: &Option<Batch>| {
             if let Some(batch) = batch {
                 pass.set_pipeline(pipeline);
                 for (buffer, count) in &batch.parts {
