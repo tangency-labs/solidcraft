@@ -112,3 +112,47 @@ fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
         }
     }
 }
+
+/// #38230: a revolved part whose outer wall is an arc of a little more than half a circle, so that
+/// the wall reaches 0.002 past its flat end. The end moved in by `d` leaves the wall past it as a
+/// lip: the wall meets the moved end on the inside of the arc's top, not on the outside.
+///
+/// The wall ends 1.96 degrees past its top, which was taken for a round that is tangent to the end
+/// and was carried on straight, so that only the outside meeting was left: 8376.493 at 1.106.
+///
+/// By hand, with the arc's centre `(a, b)` and radius `r` from its three points: the volume is
+/// `pi` times the integral of `x^2 dy` along the arc, from its foot at the lower end to the inner
+/// meeting. At `x = a + r c`, `y = b + r s`, `t` the angle, the integral is `r F`,
+/// `F = a^2 s + a r (t + s c) + r^2 (s - s^3 / 3)`: 9697.759 before the move, 8821.688 at 1.106.
+#[test]
+fn an_end_moved_in_below_a_wall_that_reaches_past_it_keeps_the_lip() {
+    let [p, q, e]: [[f64; 2]; 3] = [[17.554, 0.0], [21.333, -3.648], [17.947, -7.296]];
+    // the circle through the three points
+    let square = |[x, y]: [f64; 2]| x * x + y * y;
+    let twice = 2.0 * (p[0] * (q[1] - e[1]) + q[0] * (e[1] - p[1]) + e[0] * (p[1] - q[1]));
+    let a = (square(p) * (q[1] - e[1]) + square(q) * (e[1] - p[1]) + square(e) * (p[1] - q[1])) / twice;
+    let b = (square(p) * (e[0] - q[0]) + square(q) * (p[0] - e[0]) + square(e) * (q[0] - p[0])) / twice;
+    let r = square([p[0] - a, p[1] - b]).sqrt();
+    let along = |[x, y]: [f64; 2]| {
+        let (c, s) = ((x - a) / r, (y - b) / r);
+        a * a * s + a * r * (s.det_atan2(c) + s * c) + r * r * (s - s * s * s / 3.0)
+    };
+    let part = |end: [f64; 2]| PI * r * (along(end) - along(e));
+    assert!((part(p) - 9_697.759).abs() < 1e-3, "{}", part(p));
+    for d in [0.1, 1.106] {
+        let up = -d - b;
+        let lipped = part([a - (r * r - up * up).sqrt(), -d]);
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": p, "through": q, "end": e}));
+        run(&mut s, "sketch.line", json!({"points": [e, [0, e[1]]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, e[1]], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], p]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        assert!(rel(volume(&mut s), part(p)) < 1e-9, "before: {} against {}", volume(&mut s), part(p));
+        run(&mut s, "solid.transform_face", json!({"face": [4.0, 3.0, 0], "translate": [0, 0, d]}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), lipped) < 1e-9, "{d}: {} against {lipped}", volume(&mut s));
+    }
+}

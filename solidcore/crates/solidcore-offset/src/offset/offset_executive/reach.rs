@@ -61,7 +61,7 @@ use crate::surface::implicit::{self, AnalyticSupport, Implicit};
 use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -349,12 +349,14 @@ const SMOOTH_AT: [f64; 3] = [0.25, 0.5, 0.75];
 /// it that stays at an angle. A round that is tangent to the moved face turns back into the part
 /// past their edge, so carried on it cuts the moved face's new surface a second time inside, and
 /// a wall is built there (a block's top moved in below the rounds round it, their corners quarter
-/// tori). An edge whose angle cannot be read counts as smooth.
+/// tori). A torus that stands past the moved face ([`stands_past`]) is no such round, however
+/// small the angle: it turns back before their edge, and the face moved in meets it again on the
+/// inside of the lip that is left (#38230). An edge whose angle cannot be read counts as smooth.
 ///
 /// # Errors
 ///
 /// Those of the topology's queries; a cancellation.
-pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bool> {
+pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Result<bool> {
     for &face in moved {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             for beside in edge::faces(b, e, None)? {
@@ -362,6 +364,12 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bo
                     continue;
                 }
                 match meet_at_an_angle(k, b, e, [face, beside]) {
+                    Ok(true) => continue,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) => {}
+                    Err(_) => return Ok(false),
+                }
+                match stands_past(k, b, e, [face, beside]) {
                     Ok(true) => {}
                     Err(e) if e.is_cancelled() => return Err(e),
                     Ok(false) | Err(_) => return Ok(false),
@@ -370,6 +378,62 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bo
         }
     }
     Ok(true)
+}
+
+/// Whether the torus of the second of `faces` stands past the flat first one at their edge `e`,
+/// as a lip round it: the plane is square to the torus's axis, the tube's top (or bottom) is
+/// farther from its centre than the plane by more than the body's tolerance, and the two faces
+/// meet there in a concave edge, so that the wall runs from the edge over that top. A round that
+/// ends on the plane where it is tangent to it has its top there, and one that ends short of its
+/// top meets the plane in a convex edge: neither stands past it. `false` for any other surfaces.
+///
+/// # Errors
+///
+/// Those of the surfaces' classes, of the topology's queries and of the edge's binormals.
+fn stands_past(
+    k: &Kernel,
+    b: &mut Brep,
+    e: crate::topology::EdgeId,
+    [face, beside]: [FaceId; 2],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let (Some(flat), Some(wall)) = (
+        crate::topology::face::p2::surface(b, face)?,
+        crate::topology::face::p2::surface(b, beside)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(Exact::Plane(flat)) = exact_class(k, flat, tolerance)? else {
+        return Ok(false);
+    };
+    // (after an earlier move the wall is held as a revolution: recognised, not read off its label)
+    let Some(ring) = analytic_of(k, wall, 0.0)?.filter(|found| found.exact) else {
+        return Ok(false);
+    };
+    let Implicit::Torus {
+        centre,
+        axis,
+        minor,
+        ..
+    } = ring.implicit
+    else {
+        return Ok(false);
+    };
+    if flat.normal.cross(axis).length() > EFF_ZERO {
+        return Ok(false);
+    }
+    let lip = minor.abs() - flat.normal.dot(flat.point - centre).abs();
+    if lip.is_nan() || lip <= tolerance {
+        return Ok(false);
+    }
+    // on the outside of the part, where the faces' normals point out of it
+    let outside = crate::topology::face::p2::outer_faceuse(b, face)?;
+    for edgeuse in edge::edgeuses(b, e, None, None)? {
+        if outside.is_some() && eu::faceuse(b, edgeuse)? == outside {
+            return Ok(!eu2::is_convex_radial_sector(k, b, edgeuse, 1, false, 0.0)?);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the surfaces of the faces `faces` of edge `e` are more than [`SMOOTH_DEG`] apart at
