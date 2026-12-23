@@ -45,7 +45,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
-use solidcore::offset::thin_features::shell_brep;
+use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
@@ -563,17 +563,45 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
+    shell_brep_full_with_walls(k, b, distance, open).map(|(made, _)| made)
+}
+
+/// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
+fn shell_brep_full_with_walls(
+    k: &mut Kernel,
+    b: &Brep,
+    distance: f64,
+    open: &[FaceId],
+) -> solidcore::Result<(Brep, Vec<ThickWall>)> {
     let options = ShellOptions {
         offset: offset_options(distance),
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
-    if let Some(made) = shell_by_shell(k, b, options, open)? {
-        return Ok(made);
-    }
-    // (a feature narrower than twice an inward wall stays solid: `thin_features`)
-    shell_brep(k, b, options, open)
+    let (made, walls) = match shell_by_shell(k, b, options, open)? {
+        Some(made) => made,
+        // (a feature narrower than twice an inward wall stays solid: `thin_features`)
+        None => shell_brep_with_walls(k, b, options, open)?,
+    };
+    let walls = walls.into_iter().map(|w| ThickWall {
+        at: [w.at.x, w.at.y, w.at.z],
+        outside: [w.outside.x, w.outside.y, w.outside.z],
+        thickness: w.thickness,
+    });
+    Ok((made, walls.collect()))
+}
+
+/// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
+/// faces cannot be offset by the wall ([`shell_with_walls`], solidcraft#36479).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThickWall {
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: [f64; 3],
+    /// The point of the feature nearest to it, on a face of the body shelled.
+    pub outside: [f64; 3],
+    /// How far apart the hollow and the outside of the body are there.
+    pub thickness: f64,
 }
 
 /// The kernel's room test for a wall of `wall` (> 0) inward from every face of `b` but `open`:
@@ -704,9 +732,25 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
+    shell_with_walls(body, order, open, thickness, contract).map(|_| ())
+}
+
+/// [`shell_with`], with each place where a feature it left solid leaves the wall thicker than
+/// asked: none for most shells.
+///
+/// # Errors
+/// Those of [`shell_with`].
+pub fn shell_with_walls(
+    body: &Body,
+    order: &Order,
+    open: &[usize],
+    thickness: f64,
+    contract: Contract,
+) -> Result<Vec<ThickWall>> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
+    let mut thick = Vec::new();
     with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         let open = match faces_of(b, order, open) {
             Ok(f) => f,
@@ -750,19 +794,23 @@ pub fn shell_with(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
-        match shell_brep_full(k, b, thickness, &open) {
-            Ok(made) if closed_inset && made.regions().iter().count() <= regions => {
+        match shell_brep_full_with_walls(k, b, thickness, &open) {
+            Ok((made, _)) if closed_inset && made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok(made) => match contract {
-                Contract::Proved => replace_keeping(k, b, made, expect, kept),
-                Contract::Closed => replace_closed(k, b, made, expect),
-            },
+            Ok((made, walls)) => {
+                thick = walls;
+                match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                }
+            }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
-    })?
+    })??;
+    Ok(thick)
 }
 
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
