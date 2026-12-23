@@ -884,11 +884,13 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// - which skin lies in which cannot be told ([`nest_loose_skins`]);
 /// - the winding cannot be read (a face `sides`, from [`void_sides`], does not know);
 /// - a skin is turned inside out: a piece's bounds void on its inside now, or a hollow's material;
-/// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other;
+/// - two skins cross, or lie on each other where neither can be shown to be whole on one side of
+///   the other ([`skins_touching`], [`touching_skins_are_nested`]);
 /// - a face is gone, as where the stitching made one face of two that lie on each other.
 ///
 /// # Errors
-/// Those of the face, face use and shell queries, and of [`skins_meet`].
+/// Those of the face, face use and shell queries, of [`skins_touching`] and of
+/// [`touching_skins_are_nested`].
 pub(super) fn material_past_swallowed_skins(
     kernel: &mut Kernel,
     result: &mut Brep,
@@ -931,7 +933,12 @@ pub(super) fn material_past_swallowed_skins(
             return Ok(None);
         }
     }
-    if skins_meet(kernel, result, sides)? {
+    let Some(touching) = skins_touching(kernel, result, sides)? else {
+        return Ok(None);
+    };
+    if !touching.is_empty()
+        && !touching_skins_are_nested(kernel, result, sides, &depth, &winding, &touching)?
+    {
         return Ok(None);
     }
     Ok(Some(material(winding)))
@@ -943,7 +950,7 @@ pub(super) fn material_past_swallowed_skins(
 /// that cannot be told, or a skin to be moved could cross another, nothing is moved.
 ///
 /// # Errors
-/// Those of the region query and of [`skins_meet`], cancellation and unported dependencies.
+/// Those of the region query and of [`skins_touching`], cancellation and unported dependencies.
 fn nest_loose_skins(
     kernel: &mut Kernel,
     result: &mut Brep,
@@ -959,7 +966,7 @@ fn nest_loose_skins(
     if moves.is_empty() {
         return Ok(true);
     }
-    if skins_meet(kernel, result, sides)? {
+    if skins_touching(kernel, result, sides)?.is_none_or(|on| !on.is_empty()) {
         return Ok(false);
     }
     p6::place_skins(kernel, result, &moves)?;
@@ -975,17 +982,17 @@ fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
         .collect()
 }
 
-/// Whether two closed skins of `built` cross or lie on each other: a face of one meets a face of
-/// the other at an angle inside both, or both lie on one plane, sphere or cylinder where their
-/// boxes meet. A pair that cannot be decided counts as meeting.
+/// The pairs of faces of different closed skins of `built` that lie on one plane where their boxes
+/// meet. `None` where two skins cross, touch another way or cannot be told apart: a face of one
+/// meets a face of the other at an angle inside both, or both lie on one sphere or cylinder.
 ///
 /// # Errors
 /// Cancellation, unported dependencies, and those of the topology queries.
-fn skins_meet(
+fn skins_touching(
     kernel: &Kernel,
     built: &mut Brep,
     sides: &BTreeMap<FaceId, VoidSide>,
-) -> Result<bool> {
+) -> Result<Option<Vec<[FaceId; 2]>>> {
     let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
     let tol = built.tolerance();
     // each face with the skin of the body it is of (two skins that lie on each other are
@@ -994,15 +1001,16 @@ fn skins_meet(
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
         let Some(skin) = sides.get(&f).map(|s| s.skin) else {
-            return Ok(true);
+            return Ok(None);
         };
         let surface = built.face(f)?.surface.clone();
         let bounds = ignored(face_bounding_box(kernel, built, f, false))?;
         let (Some(surface), Some(bounds)) = (surface, bounds) else {
-            return Ok(true);
+            return Ok(None);
         };
         faces.push((skin, f, surface, bounds));
     }
+    let mut touching = Vec::new();
     for (i, (skin, m, s1, bm)) in faces.iter().enumerate() {
         for (other, u, s2, bu) in faces.iter().skip(i + 1) {
             kernel.check_cancelled(OP_WINDING)?;
@@ -1015,7 +1023,11 @@ fn skins_meet(
             }
             if !surfaces_can_cross_transversally(s1, s2, tol) {
                 if on_one_surface(s1, s2, tol) {
-                    return Ok(true);
+                    let flat = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+                    if !flat(s1) || !flat(s2) {
+                        return Ok(None);
+                    }
+                    touching.push([*m, *u]);
                 }
                 continue;
             }
@@ -1025,11 +1037,273 @@ fn skins_meet(
                 || lies_on(kernel, built, (*m, s1), (*u, s2), tol)?
                 || lies_on(kernel, built, (*u, s2), (*m, s1), tol)?
             {
-                return Ok(true);
+                return Ok(None);
             }
         }
     }
-    Ok(false)
+    Ok(Some(touching))
+}
+
+/// A face of a closed skin with its surface and its box.
+type SkinFace = (FaceId, Surface, Extent3d);
+
+/// Whether every two skins of `built` with faces on one plane (`touching`, from [`skins_touching`])
+/// are one inside the other or apart, as the regions of `built` have them, no part of either going
+/// into the other. No face of one crosses a face of the other inside both, so a part that did would
+/// be bounded by edges of the other lying on the face: [`clear_points`] looks at both sides of
+/// those and all over each face.
+///
+/// Not so either, for the body to be refused or kept as it is, where the two leave a wall of no
+/// thickness between them: material with nothing on both sides.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the topology queries.
+fn touching_skins_are_nested(
+    kernel: &mut Kernel,
+    built: &mut Brep,
+    sides: &BTreeMap<FaceId, VoidSide>,
+    depth: &BTreeMap<RegionId, usize>,
+    winding: &BTreeMap<RegionId, i32>,
+    touching: &[[FaceId; 2]],
+) -> Result<bool> {
+    let Some(skins) = p6::closed_skins(kernel, built, depth)? else {
+        return Ok(false);
+    };
+    // each skin's faces, all of them of one skin of the body, and that skin of no other
+    let mut faces: Vec<Vec<SkinFace>> = vec![Vec::new(); skins.len()];
+    let mut skin_of: BTreeMap<ShellId, usize> = BTreeMap::new();
+    let mut source_of: BTreeMap<usize, ShellId> = BTreeMap::new();
+    for f in bp1::faces(built, None)? {
+        let (Some(one), _) = face_p2::faceuses(built, f)? else {
+            return Ok(false);
+        };
+        let shell = built.faceuse(one)?.shell;
+        let at = skins
+            .iter()
+            .position(|&(_, inner, outer)| shell == Some(inner) || shell == Some(outer));
+        let surface = built.face(f)?.surface.clone();
+        let bounds = ignored(face_bounding_box(kernel, built, f, false))?;
+        let (Some(at), Some(source), Some(surface), Some(bounds)) =
+            (at, sides.get(&f).map(|s| s.skin), surface, bounds)
+        else {
+            return Ok(false);
+        };
+        if *skin_of.entry(source).or_insert(at) != at
+            || *source_of.entry(at).or_insert(source) != source
+        {
+            return Ok(false);
+        }
+        if let Some(list) = faces.get_mut(at) {
+            list.push((f, surface, bounds));
+        }
+    }
+    let holds = |r: &RegionId| winding.get(r).is_some_and(|&w| w > 0);
+    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &[m, u] in touching {
+        let skin = |f: FaceId| faces.iter().position(|list| list.iter().any(|g| g.0 == f));
+        let (Some(a), Some(b)) = (skin(m), skin(u)) else {
+            return Ok(false);
+        };
+        pairs.insert((a.min(b), a.max(b)));
+        let surface = |s: usize, f: FaceId| {
+            let list = faces.get(s)?;
+            list.iter().find(|g| g.0 == f).map(|g| &g.1)
+        };
+        let (Some(on_m), Some(on_u)) = (surface(a, m), surface(b, u)) else {
+            return Ok(false);
+        };
+        let tol = built.tolerance();
+        if !lies_on(kernel, built, (m, on_m), (u, on_u), tol)?
+            && !lies_on(kernel, built, (u, on_u), (m, on_m), tol)?
+        {
+            continue;
+        }
+        let (Some(by_m), Some(by_u)) = (
+            regions_across(built, m, OrientType::Same)?,
+            regions_across(built, u, OrientType::Same)?,
+        ) else {
+            return Ok(false);
+        };
+        let Some(between) = by_m.iter().find(|r| by_u.contains(r)) else {
+            return Ok(false);
+        };
+        let beyond = |by: &[RegionId; 2]| by.iter().any(|r| r != between && holds(r));
+        if holds(between) && !beyond(&by_m) && !beyond(&by_u) {
+            return Ok(false);
+        }
+    }
+    for (a, b) in pairs {
+        let (Some(of_a), Some(of_b)) = (faces.get(a), faces.get(b)) else {
+            return Ok(false);
+        };
+        let (Some(a_in_b), Some(b_in_a)) = (
+            nested_in(built, &skins, a, b)?,
+            nested_in(built, &skins, b, a)?,
+        ) else {
+            return Ok(false);
+        };
+        for (what, against, s, within) in [(of_a, of_b, b, a_in_b), (of_b, of_a, a, b_in_a)] {
+            let Some(&(region, inner, _)) = skins.get(s) else {
+                return Ok(false);
+            };
+            let points = clear_points(kernel, built, what, against)?;
+            let found = p6::points_in_skin(kernel, built, (region, inner), &points)?;
+            if found.is_empty() || found.iter().any(|&p| p != Some(within)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether skin `a` of `skins` ([`p6::closed_skins`]) lies inside skin `b` as the regions of `built`
+/// are nested. `None` where they do not lead out to the infinite one.
+///
+/// # Errors
+/// Those of the shell query.
+fn nested_in(
+    built: &Brep,
+    skins: &[(RegionId, ShellId, ShellId)],
+    a: usize,
+    b: usize,
+) -> Result<Option<bool>> {
+    let mut at = a;
+    for _ in skins {
+        let Some(&(_, _, outer)) = skins.get(at) else {
+            return Ok(None);
+        };
+        let around = built.shell(outer)?.region;
+        if around == built.infinite_region() {
+            return Ok(Some(false));
+        }
+        let Some(next) = skins.iter().position(|s| Some(s.0) == around) else {
+            return Ok(None);
+        };
+        if next == b {
+            return Ok(Some(true));
+        }
+        at = next;
+    }
+    Ok(None)
+}
+
+/// Points of the faces `of` a closed skin that are not on the faces `against` of another, for which
+/// side of it they lie on: one inside each face the other comes nowhere near; elsewhere a grid over
+/// the face, and points a little to either side of each edge of the other that runs on it.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the face and edge queries.
+fn clear_points(
+    kernel: &Kernel,
+    built: &mut Brep,
+    of: &[SkinFace],
+    against: &[SkinFace],
+) -> Result<Vec<Point3>> {
+    let tol = built.tolerance();
+    let mut edges = BTreeSet::new();
+    for (g, _, _) in against {
+        edges.extend(face_edges(built, *g)?);
+    }
+    // points along the other's edges, each with the way the edge runs there
+    let mut along: Vec<(Point3, Vec3)> = Vec::new();
+    for e in edges {
+        let (interval, curve) = (edge::interval(built, e)?, built.edge(e)?.curve.clone());
+        let Some(curve) = curve else { continue };
+        for i in 0..8u8 {
+            let at = |x: f64| interval.evaluate((f64::from(i) + x) / 8.0);
+            let p = ignored(curve.evaluate_point(kernel, at(0.47)))?;
+            let q = ignored(curve.evaluate_point(kernel, at(0.48)))?;
+            if let (Some(p), Some(q)) = (p, q) {
+                if let Ok(way) = (q - p).unitize() {
+                    along.push((p, way));
+                }
+            }
+        }
+    }
+    let grid = [0.03, 0.17, 0.37, 0.61, 0.83, 0.97];
+    let mut points = Vec::new();
+    for (f, surface, bounds) in of {
+        kernel.check_cancelled(OP_WINDING)?;
+        let near: Vec<&SkinFace> = against
+            .iter()
+            .filter(|g| boxes_overlap(bounds, &g.2, tol))
+            .collect();
+        let domain = built.face(*f)?.uv_domain;
+        let (us, vs) = (domain.u_interval(), domain.v_interval());
+        let mut tried = Vec::new();
+        for uv in grid
+            .iter()
+            .flat_map(|&x| grid.map(|y| Point2::new(us.evaluate(x), vs.evaluate(y))))
+        {
+            if ignored(face_classify_uv(kernel, built, *f, uv))? != Some(PointClassType::Face) {
+                continue;
+            }
+            tried.extend(ignored(surface.evaluate_point(kernel, uv))?);
+            if near.is_empty() {
+                break;
+            }
+        }
+        for &(p, way) in along.iter().filter(|_| !near.is_empty()) {
+            let Some(uv) = curve_uv(kernel, None, surface, &domain, 0.0, p)? else {
+                continue;
+            };
+            let on = ignored(surface.evaluate_point(kernel, uv))?;
+            let normal = ignored(surface.evaluate_normal(kernel, uv, Side::Left, Side::Left))?;
+            let (Some(on), Some(normal)) = (on, normal) else {
+                continue;
+            };
+            if on.distance(p) > tol {
+                continue;
+            }
+            for step in [-100.0 * tol, 100.0 * tol] {
+                let beside = p + normal.cross(way) * step;
+                let Some(uv) = curve_uv(kernel, None, surface, &domain, 0.0, beside)? else {
+                    continue;
+                };
+                if ignored(face_classify_uv(kernel, built, *f, uv))? == Some(PointClassType::Face) {
+                    tried.extend(ignored(surface.evaluate_point(kernel, uv))?);
+                }
+            }
+        }
+        for p in tried {
+            let mut clear = true;
+            for (g, on_g, _) in &near {
+                clear = clear && !is_on(kernel, built, p, (*g, on_g), tol)?;
+            }
+            if clear {
+                points.push(p);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// Whether `p` lies on face `g` of `built` or on its edges.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the face queries.
+fn is_on(
+    kernel: &Kernel,
+    built: &mut Brep,
+    p: Point3,
+    (g, on_g): (FaceId, &Surface),
+    tol: f64,
+) -> Result<bool> {
+    let domain = built.face(g)?.uv_domain;
+    let Some(uv) = curve_uv(kernel, None, on_g, &domain, 0.0, p)? else {
+        return Ok(false);
+    };
+    let near = ignored(on_g.evaluate_point(kernel, uv))?;
+    if near.is_none_or(|q| p.distance(q) > tol) {
+        return Ok(false);
+    }
+    let class = ignored(face_classify_uv(kernel, built, g, uv))?;
+    let on = [
+        PointClassType::Face,
+        PointClassType::Edge,
+        PointClassType::Vertex,
+    ];
+    Ok(class.is_some_and(|c| on.contains(&c)))
 }
 
 /// Whether a point inside face `f` of `built` lies on face `g`, looked for on a grid over `f`'s
