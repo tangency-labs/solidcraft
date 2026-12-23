@@ -3022,7 +3022,11 @@ fn continues_through_tangent_point(
 /// one curve comes out as two pieces; an edge whose end lies past the tangent point
 /// (its offset vertex on the far piece) found no trim on either. An end is joined only
 /// to the one other end that continues it ([`continues_through_tangent_point`]); an
-/// end with none, or more than one, is left. The three curves of the two pieces are
+/// end with none, or more than one, is left. A piece the marching gave twice counts once
+/// (solidcraft#37584): where two ends that continue the same one are of pieces that are one
+/// curve ([`is_repeated_piece`]), the later is dropped. Left in, the two halves of an edge's
+/// offset stayed apart, and what closed the gap could take the other branch: a wall too
+/// thick, with nothing said. The three curves of the two pieces are
 /// joined alike ([`BSplineCurve::create_by_joining`]: the first keeps its parameters,
 /// the second follows on), so the joined 3D and UV curves keep one parameter. Before the
 /// join, each of the second piece's three curves has its end control point at the joint
@@ -3048,7 +3052,7 @@ fn join_through_tangent_points(
     tangency_tol_radians: f64,
 ) -> Result<()> {
     let sine = det::sin(tangency_tol_radians.abs().min(PI / 2.0));
-    // each join removes a piece: at most one fewer than the pieces
+    // each join, and each repeat, removes a piece: at most one fewer than the pieces
     for _ in 1..ssi.curves_3d.len() {
         let mut ends = Vec::new();
         for piece in 0..ssi.curves_3d.len() {
@@ -3057,11 +3061,16 @@ fn join_through_tangent_points(
             }
         }
         let mut join = None;
+        let mut repeat = None;
         'ends: for a in &ends {
-            let mut found = None;
+            let mut found: Option<PieceEnd> = None;
             for b in ends.iter().filter(|b| b.piece != a.piece) {
                 if continues_through_tangent_point(k, surfaces, a, b, tol, sine)? {
-                    if found.is_some() {
+                    if let Some(first) = found {
+                        if is_repeated_piece(k, ssi, &ends, first.piece, b.piece, tol)? {
+                            repeat = Some(first.piece.max(b.piece));
+                            break 'ends;
+                        }
                         continue 'ends;
                     }
                     found = Some(*b);
@@ -3076,11 +3085,19 @@ fn join_through_tangent_points(
                 .filter(|c| c.piece != b.piece && (c.piece, c.last) != (a.piece, a.last))
             {
                 if continues_through_tangent_point(k, surfaces, &b, c, tol, sine)? {
+                    if is_repeated_piece(k, ssi, &ends, a.piece, c.piece, tol)? {
+                        repeat = Some(a.piece.max(c.piece));
+                        break 'ends;
+                    }
                     continue 'ends;
                 }
             }
             join = Some((*a, b));
             break;
+        }
+        if let Some(repeat) = repeat {
+            drop_piece(ssi, repeat);
+            continue;
         }
         let Some((a, b)) = join else {
             return Ok(());
@@ -3164,13 +3181,55 @@ fn join_through_tangent_points(
         if let Some(d) = ssi.deviations.get_mut(keep) {
             *d = worst;
         }
-        drop_index(&mut ssi.surface1_uv_curves, drop);
-        drop_index(&mut ssi.surface2_uv_curves, drop);
-        drop_index(&mut ssi.curves_3d, drop);
-        drop_index(&mut ssi.curve_types, drop);
-        drop_index(&mut ssi.deviations, drop);
+        drop_piece(ssi, drop);
     }
     Ok(())
+}
+
+/// Not upstream (solidcraft#37584): whether the pieces `a` and `b` of an intersection are one
+/// curve found twice, run either way: both ends the same points within `tol`, and each on the
+/// other between them ([`curve_lies_on`]). Two branches with both ends in common are not: they
+/// part between the ends.
+///
+/// # Errors
+///
+/// Those of the drops.
+fn is_repeated_piece(
+    k: &Kernel,
+    ssi: &SurfaceIntersection,
+    ends: &[PieceEnd],
+    a: usize,
+    b: usize,
+    tol: f64,
+) -> Result<bool> {
+    let end = |piece: usize, last: bool| {
+        ends.iter()
+            .find(|e| e.piece == piece && e.last == last)
+            .map(|e| e.point)
+    };
+    let (Some(a0), Some(a1), Some(b0), Some(b1)) =
+        (end(a, false), end(a, true), end(b, false), end(b, true))
+    else {
+        return Ok(false);
+    };
+    let same = |p: Point3, q: Point3| distance(p, q) <= tol;
+    if a == b || !(same(a0, b0) && same(a1, b1) || same(a0, b1) && same(a1, b0)) {
+        return Ok(false);
+    }
+    let (Some(a), Some(b)) = (ssi.curves_3d.get(a), ssi.curves_3d.get(b)) else {
+        return Ok(false);
+    };
+    let (on_a, on_b) = (a.natural_interval(), b.natural_interval());
+    Ok(curve_lies_on(k, a, &on_a, b, &on_b, tol)? && curve_lies_on(k, b, &on_b, a, &on_a, tol)?)
+}
+
+/// Not upstream: drops the piece `piece` of an intersection, with all that is kept of it.
+fn drop_piece(ssi: &mut SurfaceIntersection, piece: usize) {
+    drop_index(&mut ssi.surface1_uv_curves, piece);
+    drop_index(&mut ssi.surface2_uv_curves, piece);
+    drop_index(&mut ssi.curves_3d, piece);
+    drop_index(&mut ssi.curve_types, piece);
+    drop_index(&mut ssi.deviations, piece);
 }
 
 /// Not upstream: the joined 3D curve and its two UV curves, each with its joint knot,
@@ -13577,7 +13636,8 @@ mod tests {
     /// out as two pieces that end there. The pieces of each line are joined into one curve
     /// (one of them given backwards), whose 3D and UV curves keep one parameter, and the two
     /// lines, which cross there, are not joined to each other. Pieces that meet where the
-    /// surfaces cross are not joined.
+    /// surfaces cross are not joined. #37584: two of the pieces are given twice, once each
+    /// way round, and count once.
     #[test]
     fn intersection_pieces_through_a_tangent_point_are_one_curve() {
         let k = Kernel::default();
@@ -13612,6 +13672,8 @@ mod tests {
             ((1.0, 0.0), (0.0, 0.0)),
             ((0.0, -1.0), (0.0, 0.0)),
             ((0.0, 0.0), (0.0, 1.0)),
+            ((1.0, 0.0), (0.0, 0.0)),
+            ((0.0, 0.0), (0.0, -1.0)),
         ] {
             ssi.curves_3d
                 .push(line(3, p(a.0, a.1, 0.0), p(b.0, b.1, 0.0)));
