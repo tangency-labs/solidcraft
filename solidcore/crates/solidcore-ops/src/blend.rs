@@ -2778,12 +2778,15 @@ fn overflow_first(
     }
     // only of rounds that are built: a refusal above keeps its own reason, which other
     // constructions of the blend are tried for
-    if dropped.contains(&true)
-        && solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?
-    {
-        return Ok(Err(Error::Unsupported(
-            "one edge of a narrow strip would be left sharp beside the round of the other",
-        )));
+    if dropped.contains(&true) {
+        let sharp = solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?;
+        if let Some(&e) = sharp.and_then(|i| edges.get(i)) {
+            let at = edge_end_points(b, e)?.map(|[p, q]| {
+                let mid = p + (q - p) * 0.5;
+                [mid.x, mid.y, mid.z]
+            });
+            return Ok(Err(Error::StripEdgeLeftSharp { at }));
+        }
     }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))

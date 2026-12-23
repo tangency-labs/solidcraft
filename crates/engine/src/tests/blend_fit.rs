@@ -2030,10 +2030,11 @@ fn strip_rounds_saved_wrong_and_refused_now_are_kept_and_say_so() {
     let boss = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
     // the slot from x = 0.739 to 3.249, 0.332 deep, less the corner already cut there
     let slot = 7990.0 - (7.75 - 5.06) * ((3.249 - 0.739) * 0.332 - 0.5 * 0.261 * 0.261);
-    for (file, saved, before) in [
-        ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss),
-        ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss),
-        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot),
+    let (large, sharp) = ("larger than the faces beside its edges allow", "leave this edge out, or use a smaller radius");
+    for (file, saved, before, why) in [
+        ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss, large),
+        ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss, large),
+        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot, sharp),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -2045,7 +2046,7 @@ fn strip_rounds_saved_wrong_and_refused_now_are_kept_and_say_so() {
         run(&mut opened, "edit.undo", json!({}));
         assert!((volume(&mut opened) - before).abs() < 1e-6, "{file}: rebuilt: {} vs {before}", volume(&mut opened));
         let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| e.to_string()).collect();
-        assert!(matches!(said.as_slice(), [e] if e.contains("not supported yet")), "{file}: {said:?}");
+        assert!(matches!(said.as_slice(), [e] if e.contains(why)), "{file}: {said:?}");
     }
 }
 

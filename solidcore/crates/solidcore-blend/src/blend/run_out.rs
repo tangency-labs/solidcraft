@@ -859,7 +859,7 @@ pub fn swallowed_strips(
     Ok(pairs)
 }
 
-/// Whether one of `edges` that a round built without it (`dropped`) is left sharp: it is one of
+/// The first of `edges` (by place) that a round built without it (`dropped`) leaves sharp: it is one of
 /// the two long edges of a narrow flat strip ([`swallowed_strips`]), and its own round would
 /// take off material the round of the other leaves, or one ball rounds both ([`rolls_off_one`]).
 /// An edge the other's round takes with all that its own would is gone; otherwise the other's
@@ -873,19 +873,22 @@ pub fn leaves_sharp(
     edges: &[EdgeId],
     each: &[f64],
     dropped: &[bool],
-) -> Result<bool> {
+) -> Result<Option<usize>> {
     let kind = RunOutKind::Round;
     let gone = |i: usize| dropped.get(i) == Some(&true);
     let pairs = swallowed_strips(k, b, edges, kind, each)?;
     if !pairs.iter().any(|&[i, j]| gone(i) != gone(j)) {
-        return Ok(false);
+        return Ok(None);
     }
     // of a dropped edge and one still rounded: a strip elsewhere has no part in it
-    if rolls_off_one(k, b, edges, each, |[i, j]| gone(i) != gone(j))? {
-        return Ok(true);
+    for lost in (0..edges.len()).filter(|&i| gone(i)) {
+        let with_kept = |[i, j]: [usize; 2]| (i == lost && !gone(j)) || (j == lost && !gone(i));
+        if rolls_off_one(k, b, edges, each, with_kept)? {
+            return Ok(Some(lost));
+        }
     }
     let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let band = |i: usize| wedges.iter().find(|(at, ..)| *at == i);
     for [i, j] in pairs {
@@ -900,10 +903,10 @@ pub fn leaves_sharp(
             continue;
         };
         if !round_holds([c, a], [*tc, *ta], [rc, ra], tolerance) {
-            return Ok(true);
+            return Ok(Some(lost));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether the round of radius `rc` of the convex edge `c`, its contact lines `tc` from the edge,
@@ -4105,10 +4108,10 @@ mod tests {
         assert_eq!(picks.len(), 4);
         let sizes = [8.0, 1.0, 6.0, 6.0];
         for (dropped, sharp) in [
-            ([false, true, false, false], false),
-            ([true, false, false, false], true),
-            ([false, false, true, false], true),
-            ([false, true, false, true], true),
+            ([false, true, false, false], None),
+            ([true, false, false, false], Some(0)),
+            ([false, false, true, false], Some(2)),
+            ([false, true, false, true], Some(3)),
         ] {
             let left = leaves_sharp(&k, &mut b, &picks, &sizes, &dropped)?;
             assert_eq!(left, sharp, "dropped {dropped:?}");

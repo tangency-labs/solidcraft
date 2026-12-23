@@ -4382,7 +4382,15 @@ fn a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp() {
     ];
     for _ in 0..2 {
         let made = blend(&b, Blend::Round, &edges, &[3.507; 2], &[], Corners::Filled);
-        assert!(made.is_err(), "{made:?}");
+        // the edge is named, and without it the other is rounded, as the refusal says
+        let Err(Error::StripEdgeLeftSharp { at: Some(at) }) = made else {
+            panic!("{made:?}");
+        };
+        let sharp = edge_at(&b, at);
+        let other: Vec<_> = edges.iter().copied().filter(|&e| e != sharp).collect();
+        assert_eq!(other.len(), 1, "{at:?}");
+        let alone = b.copy().unwrap();
+        blend(&alone, Blend::Round, &other, &[3.507], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();

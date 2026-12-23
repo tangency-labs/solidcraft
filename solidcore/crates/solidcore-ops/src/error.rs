@@ -189,6 +189,12 @@ pub enum Error {
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
     Dome(DomeRefusal),
+    /// A round of the two long edges of a narrow strip that only builds with one of them left out,
+    /// though that edge would be left sharp or one ball fits both: that edge.
+    StripEdgeLeftSharp {
+        /// The middle of the edge that would be left sharp.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -777,6 +783,7 @@ impl Error {
             Error::SectionOpen { .. } => "SectionOpen",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
+            Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -921,6 +928,7 @@ impl Error {
                     resize(*size, kind.measure(), Bound::AtMost, true, None)
                 }
             }
+            Error::StripEdgeLeftSharp { .. } => SOME_SIZE,
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
             Error::TooFar { largest, .. } => at_most(*largest, Distance),
@@ -1981,6 +1989,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+            }
+            Error::StripEdgeLeftSharp { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -3409,6 +3424,7 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
