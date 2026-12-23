@@ -1,0 +1,1 @@
+offset: a rounded outward offset of a convex body with flat faces keeps every face; a grown body that does not contain the original is refused (#37280)
