@@ -10913,9 +10913,8 @@ fn fillet_variable_impl(
 /// too slight for it), `attempt` again with such corners left to that test, as before: the
 /// round built smoothly across the corner, a little off its balls there. That answer, its
 /// result or its refusal, is then the fillet's. The split does not yet build every such corner:
-/// a dip 0.00084 mm deep on a 40 mm edge (1.5 to 1.94916 to 3, the corner at 0.3) left a result
-/// that is not a closed solid, and a corner 0.04 mm from the edge's end (1.5 to 2.99854 to 3,
-/// at 0.999) a face on no piece, where the round as before builds. A cancellation, a fuel limit
+/// a corner 0.04 mm from the end of a 40 mm edge (1.5 to 2.99854 to 3, at 0.999) left a face on no
+/// piece, where the round as before builds. A cancellation, a fuel limit
 /// or a body changed meanwhile ends it at once.
 fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_standard_solver::touch_circle::{

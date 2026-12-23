@@ -92,3 +92,25 @@ fn a_variable_round_is_split_at_a_slight_law_corner_or_built_as_0_69_0_built_it(
         assert!((got - want).abs() <= 1e-4 && faces == want_faces, "{middle} at {at}: {got} with {faces} faces, want {want} with {want_faces}");
     }
 }
+
+/// `variable-round-dip-shelled-0.70.0.sc`, saved by SolidCraft 0.70.0: the same box with its edge
+/// rounded from 2 to 2, 1.998 at 0.95, then shelled 1 mm open at the bottom. 0.70.0 smoothed the
+/// dip over, 0.0152 mm³ off. Split at it, the shell met the ball's face between the round's two
+/// sides and was refused. It builds with the balls' volume, 7077.83597 mm³ (derived at the same
+/// row in `solidcore-ops`, `tests/blend.rs`).
+#[test]
+fn a_shell_over_a_slight_dip_saved_by_0_70_0_rebuilds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-dip-shelled-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = volume(&mut s);
+    assert!((saved - 7077.82074).abs() < 1e-4, "as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 7077.83597).abs() < 1e-3, "rebuilt: {rebuilt}");
+}
