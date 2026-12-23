@@ -5262,6 +5262,26 @@ mod tests {
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P", "path": ["nope"]})).is_err());
     }
 
+    /// A curve drawn part way along the path is swept over the whole path, from whichever end it is
+    /// nearer to, as Sweep does (#2816): it used to run on past the path's end, or back past its
+    /// start when it was drawn in the path's second half.
+    #[test]
+    fn surface_sweep_of_a_curve_part_way_along_the_path_covers_the_path() {
+        for at in [0.0, 5.0, 15.0, 20.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [at, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [1, 10]], "ids": ["l"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["p"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.sweep", json!({"sketch": "S", "curves": ["l"], "path_sketch": "P", "path": ["p"], "body_name": "W"}));
+            let b = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+            let x = |end: &str| b[end][0].as_f64().unwrap();
+            assert!(x("min").abs() < 1e-6 && (x("max") - 20.0).abs() < 1e-6, "drawn at {at}: {b}");
+        }
+    }
+
     /// A profile drawn in a 3D sketch is refused when the sweep is asked for, naming the curve
     /// and what to draw instead, not as a curve the sketch does not have (#35740).
     #[test]
