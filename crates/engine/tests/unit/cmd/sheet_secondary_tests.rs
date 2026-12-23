@@ -110,6 +110,41 @@ fn a_hole_through_the_sheet_after_forming_says_it_is_not_in_the_blank() {
     assert!(near(volume(&s, "Plate"), whole - PI * (6.25 * T + 16.0 * 0.5)));
 }
 
+/// A perforation kept in the flat pattern comes off the measured volume hole by hole, and a cut made
+/// in the formed part takes some of those holes with the metal: each hole left still comes off, one
+/// whose metal is gone no longer does, and the flat pattern keeps the whole field. On the 60 x 40
+/// plate, holes of 2 mm every 10 mm start 2 mm in: 6 columns by 4 rows. The 20 mm notch at the left
+/// takes the 2 columns at x = 2 and 12.
+#[test]
+fn a_cut_in_a_perforated_part_takes_the_holes_in_it_off_the_measure() {
+    let mut s = plate();
+    run(&mut s, "sheet.perforate", json!({"diameter": 2, "pitch": 10, "margin": 1, "pattern": "square", "cut": "annotate"}));
+    let measured = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let holes = |n: f64| n * PI * T;
+    assert!(near(measured(&mut s), 60.0 * 40.0 * T - holes(24.0)), "{}", measured(&mut s));
+    let flat = run(&mut s, FLAT, json!({}));
+    run(&mut s, END, json!({}));
+    let notch = json!({"corner": [-1, -1, -1], "length": 21, "width": 42, "height": 4, "operation": "cut"});
+    run(&mut s, "solid.box", notch);
+    assert!(near(measured(&mut s), 40.0 * 40.0 * T - holes(16.0)), "{}", measured(&mut s));
+    assert_eq!(run(&mut s, FLAT, json!({})), flat);
+    // Drilled out one at a time, the next hole goes too.
+    run(&mut s, "solid.hole", json!({"position": [22, 2, T], "diameter": 3}));
+    assert!(near(measured(&mut s), (1600.0 - PI * 2.25) * T - holes(15.0)), "{}", measured(&mut s));
+}
+
+/// In a part placed twice, the body is named as the view shows it, with its placement.
+#[test]
+fn a_part_placed_twice_takes_the_name_the_view_shows() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "active": true, "thickness": T, "k_factor": 0.44, "bend_radius": T}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    base(&mut s, "Plate", 0.0);
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 100, 0]}));
+    run(&mut s, END, json!({"body": "Plate (Part:2)"}));
+    assert!(s.model.state().surface_sheets.iter().all(|x| x.secondary.is_some()));
+}
+
 /// What a sheet can't hold is ordinary work on the formed part: a gusset joined on, and
 /// a second sheet metal body goes on as one.
 #[test]

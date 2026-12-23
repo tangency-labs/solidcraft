@@ -298,7 +298,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The panel that stays is found on the sheet as it is stored.
         "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
-        "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
+        "sheet.perforate" | "sheet.tab" | "sheet.bead" | "sheet.secondary_operations" => &[("body", Body)],
         "solid.cell_grid" | "solid.living_hinge" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],

@@ -94,7 +94,11 @@ pub(crate) fn put_back(doc: &Document, before: &ModelState, after: &mut ModelSta
         let mut sheet = old.clone();
         if !now.body.same_shape(&was.body) {
             // What it said of its body's faces no longer holds.
-            Arc::make_mut(&mut sheet).parts.clear();
+            let changed = Arc::make_mut(&mut sheet);
+            changed.parts.clear();
+            if cuts {
+                crate::sheet_surface_perforation::lose_holes(changed, &now.body);
+            }
             if cuts && crate::sheet_surface_cuts::goes_through(&sheet, &was.body, &now.body) {
                 through.push(sheet.body.clone());
             }
