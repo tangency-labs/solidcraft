@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
+    ClosingPart as KPart, CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -52,8 +52,8 @@ use solidcore_ops::sweep::skin_with_round_walls;
 
 use super::blend::status;
 use super::{Body, run};
-use crate::sweeps::{Affine, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
-use crate::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS};
+use crate::sweeps::{Affine, ClosingPart, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
+use crate::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS, WallClosing, closing_size};
 use crate::{Error, Result};
 
 /// The capi's statuses as SolidCraft errors: an operation's own result.
@@ -338,10 +338,65 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
         };
         match create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule) {
             Ok(TaperExtrude::Solid(r)) => finish(r, cap),
-            Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
+            Ok(TaperExtrude::Refused(r)) => {
+                let build = |height: f64, angle: f64| create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule).ok();
+                let (r, closing) = first_closing(r, height, angle, build);
+                Ok(Err(corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]), closing)))
+            }
             Err(e) => Ok(Err(status(e))),
         }
     })
+}
+
+/// Tries of [`first_closing`]: each finds a wall that closes lower than the last.
+const CLOSING_TRIES: usize = 6;
+
+/// How far short of a closing [`first_closing`] tries a build, as a share of the way to it: past
+/// the kernel's tolerance for any part of a profile it can draw, and past what a caller's tool
+/// runs beyond the distance asked for.
+const SHORT_OF_CLOSING: f64 = 0.002;
+
+/// The wall of a refused draft of `height` (signed) and `angle` (degrees) that closes lowest, and
+/// where: `refusal`, or the one a shorter draft is refused for. `build` drafts the same profile
+/// over a height at an angle; a distance or an angle is named only when that built.
+fn first_closing(
+    mut refusal: CornerRefusal,
+    height: f64,
+    angle: f64,
+    mut build: impl FnMut(f64, f64) -> Option<TaperExtrude>,
+) -> (CornerRefusal, Option<WallClosing>) {
+    let Some(mut at) = refusal.closes else { return (refusal, None) };
+    let mut depth = at.share * height.abs();
+    // rounded down to what the words say, so that what is named is what was built
+    let under = |x: f64| (x * (1.0 - SHORT_OF_CLOSING) * 1e4).floor() / 1e4;
+    let mut distance = None;
+    for _ in 0..CLOSING_TRIES {
+        let tried = under(depth);
+        if !(tried > 0.0) {
+            break;
+        }
+        match build(tried.copysign(height), angle) {
+            Some(TaperExtrude::Solid(_)) => {
+                distance = Some(tried);
+                break;
+            }
+            Some(TaperExtrude::Refused(lower)) => {
+                let Some(closes) = lower.closes else { break };
+                (refusal, at, depth) = (lower, closes, closes.share * tried);
+            }
+            None => break,
+        }
+    }
+    let slope = (angle / 180.0 * PI).abs();
+    let gentler = under((depth * slope.det_tan() / height.abs()).det_atan() * 180.0 / PI);
+    let draft = (gentler > 0.0 && matches!(build(height, gentler.copysign(angle)), Some(TaperExtrude::Solid(_)))).then_some(gentler);
+    let part = match at.part {
+        KPart::Strip => ClosingPart::Strip,
+        KPart::Arc => ClosingPart::Arc,
+        KPart::Other => ClosingPart::Other,
+    };
+    let size = (part != ClosingPart::Other).then(|| closing_size(part, depth, slope));
+    (refusal, Some(WallClosing { depth, part, size, distance, draft }))
 }
 
 /// The capi's statuses for a draft corner whose continued curves do not meet, and for a wall that
@@ -349,14 +404,9 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
 const ERR_CORNER_APART: i32 = -1108;
 const ERR_WALL_CLOSES: i32 = -1109;
 
-/// A refused draft corner of the kernel's drafted extrusion, as [`corner_refused`] words it.
-fn refused(r: CornerRefusal) -> Error {
-    corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]))
-}
-
-/// A refused draft corner, `why` at `at`, as the capi reports it: [`Error::Corner`] where the
-/// point is finite, else the reason's own error.
-fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
+/// A refused draft corner, `why` at `at` (`closing` there), as the capi reports it:
+/// [`Error::Corner`] where the point is finite, else the reason's own error.
+fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>, closing: Option<WallClosing>) -> Error {
     use solidcore_ops::sweep::CornerRefusal as TaperCornerRefusal;
     let (why, otherwise) = match why {
         TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
@@ -364,7 +414,7 @@ fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>
         TaperCornerRefusal::NotExact => (crate::sweeps::CornerRefusal::NotExact, Error::NotExact),
     };
     match at {
-        Some(at) if at.iter().all(|x| x.is_finite()) => Error::Corner { why, at },
+        Some(at) if at.iter().all(|x| x.is_finite()) => Error::Corner { why, at, closing },
         _ => otherwise,
     }
 }
@@ -377,7 +427,7 @@ fn sweep_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Strin
         return Error::NotSolid;
     }
     match e {
-        solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at),
+        solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at, None),
         solidcore_ops::Error::Empty => Error::Empty,
         solidcore_ops::Error::NotSolid => Error::NotSolid,
         e => super::blend::refused(call, e, detail),

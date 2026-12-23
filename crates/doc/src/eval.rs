@@ -14904,6 +14904,30 @@ fn drafted_tool(
     Ok(roles.tool(body, None))
 }
 
+/// How far short of the distance asked for (mm) a tapered tool may end without a word: past what
+/// the kernel takes as the same point.
+const TAPER_SHORT_TOL: f64 = 1e-4;
+
+/// What an extrude says when its `taper` closes a profile before the distance `asked` for (#36572):
+/// `tools` are its profiles' tools, drafted from `start` along `travel`. None when all run the
+/// distance, as they do with a taper that grows them, and when the kernel can't measure one.
+fn taper_short_note<'a>(tools: impl IntoIterator<Item = &'a Body>, start: Vec3, travel: Vec3, taper: f64, asked: f64) -> Option<String> {
+    if !(taper < 0.0) || !(asked > 0.0) {
+        return None;
+    }
+    let reached = tools.into_iter().map(|b| kernel::reach_past(b, start, travel)).collect::<std::result::Result<Vec<f64>, _>>().ok()?;
+    let short: Vec<f64> = reached.iter().copied().filter(|r| *r < asked - TAPER_SHORT_TOL).collect();
+    let (lo, hi) = short.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
+    let mm = |v: f64| show_mm((v * 1e3).round() / 1e3);
+    let (lo, hi, asked) = (mm(lo), mm(hi), mm(asked));
+    let span = if lo == hi { format!("{lo} mm") } else { format!("{lo} to {hi} mm") };
+    match (short.len(), reached.len()) {
+        (0, _) => None,
+        (1, 1) => Some(format!("the taper closes the profile {span} from the start, short of the {asked} mm asked for")),
+        (n, all) => Some(format!("the taper closes {n} of {all} profiles {span} from the start, short of the {asked} mm asked for")),
+    }
+}
+
 /// The thin wall `r` of one closed chain of curves of `ss` (its outline the chain's outer side,
 /// `hole` its inner side) drafted by `taper` over `len` along `sign` times the normal of
 /// `start_plane`, both sides leaning the way the outline does: the wall's section at every height
@@ -23639,6 +23663,8 @@ fn feature_tools_with_constructor(
                         };
                         tools.push(drafted_tool(&ss, r, &start_plane, (-a.abs(), b.abs()), b.signum(), taper, extent.corner, roles, &mut notes)?);
                     }
+                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, b.abs()));
+                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * a.signum(), taper2, a.abs()));
                 } else {
                     // Each side drafted on its own from the start plane, and the two joined per
                     // profile: one tool per profile, as on one side.
@@ -23696,6 +23722,11 @@ fn feature_tools_with_constructor(
                         cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
                     let second = side(a, b, taper2, &mut notes)?;
+                    // (To a curved face the first side was cut back to it: the face ends it.)
+                    if target.is_none() {
+                        notes.extend(taper_short_note(first.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, b.abs()));
+                    }
+                    notes.extend(taper_short_note(second.iter().map(|t| &t.body), start_plane.origin, n * a.signum(), taper2, a.abs()));
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
                     // of one face, numbered by where they lie as the straight extrude's are; the
                     // union numbers pieces from different operands in operand order, so the
@@ -23798,6 +23829,10 @@ fn feature_tools_with_constructor(
                         drafted_tool(&ss, r, &start_plane, (0.0, len), sign, taper, extent.corner, roles, &mut notes)
                     })
                     .collect::<Result<_>>()?;
+                // (To a curved face the tools run past it and are cut back to it.)
+                if target.is_none() {
+                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, start_plane.normal() * sign, taper, len));
+                }
                 for note in notes {
                     append_warning(warning, note);
                 }

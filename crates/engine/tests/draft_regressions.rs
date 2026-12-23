@@ -36,3 +36,49 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 22.495725), "rebuilt: {rebuilt}");
 }
+
+/// A session with one tapered extrude of the closed polygon `pts`, or the refusal.
+fn tapered(pts: serde_json::Value, extent: serde_json::Value) -> Result<Session, String> {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.polyline", json!({"points": pts, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "S"});
+    if let (Some(p), Some(extent)) = (p.as_object_mut(), extent.as_object()) {
+        p.extend(extent.clone());
+    }
+    s.execute("solid.extrude", &p).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+fn warning(s: &Session) -> Option<String> {
+    s.model.results.last().and_then(|r| r.warning.clone())
+}
+
+/// #36572: a 0.2 mm strip leaning in 3 degrees closes at 0.1 / tan 3 deg = 1.9081 mm, and the
+/// extrude says so; one that runs its whole distance says nothing.
+#[test]
+fn a_taper_that_closes_the_profile_says_how_far_it_reached() {
+    let strip = json!([[0, 0], [0.2, 0], [0.2, 20], [0, 20]]);
+    let note = "the taper closes the profile 1.908 mm from the start, short of the 10 mm asked for";
+    let one = tapered(strip.clone(), json!({"distance": 10, "taper": "-3 deg"})).unwrap();
+    assert_eq!(warning(&one).as_deref(), Some(note));
+    let both = tapered(strip.clone(), json!({"distance": 10, "distance2": 1, "taper": "-3 deg"})).unwrap();
+    assert_eq!(warning(&both).as_deref(), Some(note), "only the first side is short");
+    for extent in [json!({"distance": 1.9, "taper": "-3 deg"}), json!({"distance": 10, "taper": "-0.5 deg"}), json!({"distance": 10, "taper": "3 deg"})] {
+        assert_eq!(warning(&tapered(strip.clone(), extent.clone()).unwrap()), None, "{extent}");
+    }
+}
+
+/// #36572: a 0.2 mm strip beside a 2 mm one is refused with its width, the depth 0.1 / tan 3 deg
+/// it closes at, and a distance and a taper (below atan(0.1 / 10) = 0.5729 deg) that build.
+#[test]
+fn a_refused_taper_names_the_narrow_part_and_what_builds() {
+    let step = json!([[0, 0], [2, 0], [2, 20], [0.2, 20], [0.2, 40], [0, 40]]);
+    let Err(e) = tapered(step.clone(), json!({"distance": 10, "taper": "-3 deg"})) else { panic!("built") };
+    assert!(e.contains("the profile is 0.2 mm wide there, which closes 1.9081 mm from the start"), "{e}");
+    assert!(e.contains("a distance of 1.9042 mm builds, and so does a taper within 0.5717° of straight"), "{e}");
+    for extent in [json!({"distance": 1.9042, "taper": "-3 deg"}), json!({"distance": 10, "taper": "-0.5717 deg"})] {
+        assert_eq!(warning(&tapered(step.clone(), extent.clone()).unwrap()), None, "{extent}");
+    }
+}

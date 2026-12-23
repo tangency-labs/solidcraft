@@ -365,7 +365,7 @@ fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
         (Expect::Corner(why), Err(g)) => {
             assert!(
-                matches!(g, Error::Corner { why: w, at } if w == why && at.iter().all(|x| x.is_finite())),
+                matches!(g, Error::Corner { why: w, at, .. } if w == why && at.iter().all(|x| x.is_finite())),
                 "{name}: {who} failed otherwise: {g:?}"
             )
         }

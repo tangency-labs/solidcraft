@@ -126,6 +126,36 @@ pub struct CornerRefusal {
     pub reason: TaperCornerRefusal,
     /// The corner's point on the profile curves.
     pub corner: Point3,
+    /// Where a wall closes ([`TaperCornerRefusal::WallCloses`]), when it is known to be below
+    /// the far end.
+    pub closes: Option<WallClosing>,
+}
+
+/// Where a drafted wall closes before the far end (SolidCraft change, solidcraft#36572).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallClosing {
+    /// The share of the height it closes at, above 0 and below 1.
+    pub share: f64,
+    /// What closes there.
+    pub part: ClosingPart,
+}
+
+/// The part of the profile that closes ([`WallClosing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClosingPart {
+    /// The strip between two parallel lines, twice as wide as the section is offset there.
+    Strip,
+    /// An arc, its radius the section's offset there.
+    Arc,
+    /// Walls that meet otherwise: the offset there gives no size of the profile.
+    Other,
+}
+
+impl WallClosing {
+    /// `part` closing at `share` of the height; none when that is not below the far end.
+    pub(super) fn below_far_end(share: f64, part: ClosingPart) -> Option<Self> {
+        (share > 0.0 && share < 1.0).then_some(Self { share, part })
+    }
 }
 
 /// One profile curve, as its wall reads it (`sm_DraftWall`).
@@ -1014,7 +1044,11 @@ pub(super) fn lines_and_arcs(
 
 /// A refusal of `reason` at `corner`.
 const fn refuse(reason: TaperCornerRefusal, corner: Point3) -> Walls {
-    Err(CornerRefusal { reason, corner })
+    Err(CornerRefusal {
+        reason,
+        corner,
+        closes: None,
+    })
 }
 
 /// The far end's curves, or the refused corner.
@@ -1119,6 +1153,7 @@ fn read_walls(
                 return Ok(Err(CornerRefusal {
                     reason: TaperCornerRefusal::NotExact,
                     corner: start,
+                    closes: None,
                 }));
             }
         };
@@ -1127,6 +1162,7 @@ fn read_walls(
             return Ok(Err(CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
                 corner,
+                closes: WallClosing::below_far_end(w.radius / w.shrink, ClosingPart::Arc),
             }));
         }
         walls.push(w);
@@ -1269,7 +1305,13 @@ fn sharp_seam(
     let p2 = seam.p - seam.f0 * h;
     let x2 = seam.x - seam.f1 * h;
     let f_mid = 0.5 * (seam.f0 + seam.f1);
-    let refusal = |reason| Ok(Err(CornerRefusal { reason, corner: p2 }));
+    let refusal = |reason| {
+        Ok(Err(CornerRefusal {
+            reason,
+            corner: p2,
+            closes: None,
+        }))
+    };
     let Some(mut mid) = crossing(a, b, f_mid, n, p2) else {
         return refusal(TaperCornerRefusal::Apart);
     };
@@ -1652,6 +1694,17 @@ impl Sections<'_> {
     fn refuse(&self, reason: TaperCornerRefusal, p: usize) -> Result<Walls> {
         let seam = at_ref(&self.pieces, p)?.seam;
         Ok(refuse(reason, seam.p - seam.f0 * self.h))
+    }
+
+    /// Refuses a wall as [`TaperCornerRefusal::WallCloses`] at piece `p`'s low end, `part` of
+    /// the profile closing at `f`.
+    fn refuse_closing(&self, p: usize, f: f64, part: ClosingPart) -> Result<Walls> {
+        Ok(self
+            .refuse(TaperCornerRefusal::WallCloses, p)?
+            .map_err(|refusal| CornerRefusal {
+                closes: WallClosing::below_far_end(f, part),
+                ..refusal
+            }))
     }
 
     /// Refuses live wall `w` as [`TaperCornerRefusal::Apart`] at the corner of the piece it
@@ -2179,7 +2232,7 @@ fn walls_closing_at_apexes(
         let w = w_event;
         let w_in = at(&sections.ins, w)?;
         if sections.wall(w)?.point {
-            return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+            return sections.refuse_closing(w_in, f_event, ClosingPart::Other);
         }
         // a wall closing within the tolerance of the far end closes on it: the section must
         // then shrink there to a point or a ridge, the far end's apex or ridge with no far
@@ -2213,7 +2266,7 @@ fn walls_closing_at_apexes(
                 return Ok(refuse(TaperCornerRefusal::WallCloses, pinch));
             }
             Closure::Ambiguous => {
-                return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                return sections.refuse_closing(w_in, f, ClosingPart::Other);
             }
             Closure::Open => {}
         }
@@ -2231,7 +2284,7 @@ fn walls_closing_at_apexes(
         let mut collapsed = false;
         for _ in 0..=count {
             if live_count < 3 || wa == wb {
-                return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                return sections.refuse_closing(w_in, f, ClosingPart::Other);
             }
             let ta = tangent_at(sections.wall(wa)?, apex)?;
             let tb = tangent_at(sections.wall(wb)?, apex)?;
@@ -2246,7 +2299,7 @@ fn walls_closing_at_apexes(
                     return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, wa)?);
                 };
                 if ea.distance(eb) > tol {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                    return sections.refuse_closing(w_in, f, ClosingPart::Strip);
                 }
                 let end = 0.5 * (ea + eb);
                 sections.pieces.push(Piece {
@@ -2281,13 +2334,13 @@ fn walls_closing_at_apexes(
                         break;
                     }
                     Closure::Ambiguous => {
-                        return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                        return sections.refuse_closing(w_in, f, ClosingPart::Strip);
                     }
                     Closure::Open => {}
                 }
                 live_count = loop_count(&live, &next, c)?;
                 if live_count < 3 || c == wb || d == wa {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                    return sections.refuse_closing(w_in, f, ClosingPart::Strip);
                 }
                 wa = c;
                 wb = d;
