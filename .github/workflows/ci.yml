@@ -1889,6 +1889,9 @@ jobs:
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # Only Windows hides `AppData` and opens a folder under other spellings of its name.
+      - name: Hidden folders on Windows
+        run: cargo test -p solidcraft-io --lib --profile ci --locked -- vfs::tests::hidden_beneath
       # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
       # `test-support`, which only adds test helpers), so this reuses the test step's build instead
       # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again

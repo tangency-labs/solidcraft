@@ -2752,6 +2752,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        folder: root.clone(),
         dialog: None,
         name: "Part.BIN".into(),
         input_folder: true,

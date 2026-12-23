@@ -319,6 +319,8 @@ struct State<H> {
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
     dir: Dir,
+    /// Where `dir` is, for the host's check of hidden names.
+    folder: PathBuf,
     /// Prefix snapshot and full size during a read-only dialog hook.
     dialog: Option<(Vec<u8>, u64)>,
     name: String,
@@ -775,7 +777,8 @@ impl<H: PluginHost> State<H> {
         let plain = path.len() <= 4096
             && !relative.as_os_str().is_empty()
             && relative.components().count() <= MAX_PATH_COMPONENTS
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(name) if !name.to_string_lossy().starts_with('.')));
+            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)))
+            && self.import.as_ref().is_some_and(|import| !self.host.hidden_beside_import(&import.folder, &relative));
         if !plain {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
         }
@@ -2222,6 +2225,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         // operation and guest execution share one deadline, including open/stat on a slow mount.
         let dialog_deadline = dialog.then(|| Instant::now() + Duration::from_millis(runtime.limits.deadline_ms));
         let filename = name.clone();
+        let source_folder = folder.clone();
         let open = move || {
             let dir = Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
                 .map_err(|e| HostError::PermissionDenied { permission: format!("source: {}: {e}", folder.display()) })?;
@@ -2256,6 +2260,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let import = ImportState {
             dialog: prefix,
             dir,
+            folder: source_folder,
             name: name.clone(),
             input_folder: !dialog && request.input_folder && runtime.permissions.input_folder,
             read_bytes: 0,
