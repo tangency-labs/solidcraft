@@ -2692,6 +2692,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }
+    super::features::check_component_pattern_skips(s, id, &f.kind, &nf.kind, cmd)?;
     super::features::normalize_pattern_exclusions(
         s,
         &mut nf.kind,
