@@ -1595,97 +1595,6 @@ fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_f
     }
 }
 
-/// #36539: a plate 108 x 216, 4.76 thick, on a block of the same outline whose sides lean 15° in
-/// as they go down 41.6, with a hole r 1.6383 down through both at x = 50.8 that widens 5° a side
-/// from z = -4.445: it breaks out through the leaning side. The widening wall is a band between
-/// the circle where it starts and the ellipse where the side cuts it, its seam at +X, where the
-/// ellipse is highest. In the shell the seam's two ends move towards each other, and past a wall of
-/// 0.8135 they pass: the shell was refused (`EdgeVanishes`).
-///
-/// The cavity is bounded by the faces' offsets alone, so both solids are the integral over z of a
-/// rectangle's area less the part of a disc inside it. With t = tan 15°, u = tan 5° and a wall w
-/// (0 for the part itself):
-/// - the side stands at x = min(54 - w, 54 + (4.76 + z) t - w / cos 15°), and the other three
-///   as far in, so the rectangle is 2x by 2(x + 54);
-/// - the disc, at 50.8, has the radius r = max(r0 + w, r0 - (4.445 + z) u + w / cos 5°), and
-///   its part inside is the disc less the segment beyond x - 50.8, none once x - 50.8 <= -r.
-///
-/// The integrand changes its form where the side starts to lean (`ridge`), where the hole starts to
-/// widen (`rim`), and where the leaning side touches the disc from outside (`near`, for the part;
-/// in the cavity the disc runs out through the upright side already) and from inside (`far`).
-#[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_hole_that_widens_out_through_a_leaning_side_shells_past_where_its_seam_closes() {
-    all_fixes();
-    let (t, u) = (det::tan(PI / 12.0), det::tan(PI / 36.0));
-    let (c15, c5) = (det::cos(PI / 12.0), det::cos(PI / 36.0));
-    let r0: f64 = 1.6383;
-    let inside = |w: f64| {
-        let section = |z: f64| {
-            let x = (54.0 - w).min(54.0 + (4.76 + z) * t - w / c15);
-            let r = (r0 + w).max(r0 - (4.445 + z) * u + w / c5);
-            let d = x - 50.8;
-            let disc = if d <= -r {
-                0.0
-            } else {
-                PI * r * r - disc_segment(r, d)
-            };
-            4.0 * x * (x + 54.0) - disc
-        };
-        let ridge = -4.76 + w * (1.0 / c15 - 1.0) / t;
-        let rim = -4.445 + w * (1.0 / c5 - 1.0) / u;
-        let far = -4.445 - (3.2 + 0.315 * t + r0 + w / c5 - w / c15) / (t - u);
-        let near = -4.445 - (3.2 + 0.315 * t - r0 - w / c5 - w / c15) / (t + u);
-        let mut at = vec![-46.36 + w, far];
-        if near < ridge {
-            at.push(near);
-        }
-        at.extend([ridge, rim, 0.0]);
-        at.windows(2)
-            .map(|p| integral(p[0], p[1], section))
-            .sum::<f64>()
-    };
-    let part = inside(0.0);
-    // 0.8 is short of where the seam closes and built before
-    for wall in [0.8, 0.85, 0.9, 2.0] {
-        let plate = make_box([-54.0, -108.0, -4.76], [108.0, 216.0, 4.76]).unwrap();
-        // drawn along +Y, then turned so that it narrows downwards
-        let lean = 41.6 * t;
-        let block = crate::make_wedge(
-            [-54.0, 4.76, -108.0],
-            [108.0, 41.6, 216.0],
-            [lean, 108.0 - lean],
-            [lean, 216.0 - lean],
-        )
-        .unwrap();
-        let down = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
-        block.transform(&down).unwrap();
-        let mut body = crate::boolean::boolean(plate, block, crate::BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        for hole in [
-            make_cylinder([50.8, 0.0, -41.275], r0, 41.275).unwrap(),
-            crate::make_cone([50.8, 0.0, -45.72], r0 + 41.275 * u, r0, 41.275).unwrap(),
-        ] {
-            body = crate::boolean::boolean(body, hole, crate::BooleanOp::Subtract)
-                .unwrap()
-                .unwrap();
-        }
-        let got = volume(&body);
-        assert!(rel(got, part) < 1e-9, "the part: {got} vs {part}");
-        let o = order(&body);
-        let top = face(&body, &o, |bx| {
-            bx.min().z.abs() < 1e-6 && bx.max().z.abs() < 1e-6
-        });
-        shell(&body, &o, &[top], -wall).unwrap_or_else(|e| panic!("wall {wall}: {e:?}"));
-        let (got, want) = (volume(&body), part - inside(wall));
-        assert!(rel(got, want) < 1e-9, "wall {wall}: {got} vs {want}");
-        assert!(body.is_manifold_solid().unwrap(), "wall {wall}");
-        let report = body.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "wall {wall}: {}", report.text);
-    }
-}
-
 /// solidcraft#31827: a pointed cone 100 high or higher could not be shelled (99.9 built). The
 /// cavity of a cone of radius R and height h shelled by t is the cone's own shape, its side
 /// t √(R² + h²) / R lower along the axis and its bottom, where that is closed, t higher: its
@@ -21195,9 +21104,15 @@ fn a_hole_widening_through_a_leaning_side_shells() {
             .sum::<f64>()
     };
     for (wall, seams) in [
+        // 0.8 is short of where the seam's offset vanishes and built before
+        (0.8, [0.0, 0.0]),
+        (0.85, [0.0, 0.0]),
+        (0.9, [0.0, 0.0]),
         (0.9, [180.0, 180.0]),
         (0.9, [40.0, 40.0]),
         (2.0, [0.0, 0.0]),
+        (3.5, [0.0, 0.0]),
+        (5.08, [0.0, 0.0]),
         (5.08, [180.0, 180.0]),
         (5.08, [90.0, 200.0]),
     ] {

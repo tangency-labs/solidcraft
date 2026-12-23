@@ -1535,6 +1535,54 @@ mod tests {
         assert!(on_cone(&part, cyl_face, &input));
     }
 
+    /// #36539: a drum r 5 about Z, its seam at +X, cut off by the plane z = 20 - x / 2, which
+    /// leans along X: its side is shortest at +X and longest at -X. The side has no hole and no
+    /// feature, so the seam stayed at +X. It is moved to -X, where the band is longest, and is
+    /// put back after. A drum with parallel rims is left.
+    #[test]
+    fn a_slanted_rims_band_has_its_seam_put_on_its_longest_ruling() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let drum = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 30.0).unwrap();
+        let mut plain = drum.clone_standing_for_self().unwrap();
+        let mut cutter =
+            create_box(&mut k, Point3::new(-50.0, -50.0, 20.0), 100.0, 100.0, 50.0).unwrap();
+        let lean = crate::math::det::atan2(0.5, 1.0).to_degrees();
+        let turned = Some(TransformObject::Brep(&mut cutter));
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        api_rotate(&mut k, turned, Point3::new(0.0, 0.0, 20.0), y, lean).unwrap();
+        let mut part = boolean_difference(&mut k, drum, cutter).unwrap();
+        part.refresh_cached_topology();
+        let side = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| on_cylinder(&part, f, 5.0))
+            .unwrap();
+        let input = part.face(side).unwrap().surface.clone().unwrap();
+
+        let features = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Features).unwrap();
+        assert!(features.turned.is_empty());
+        let slanted = Clearance::SlantedRims;
+        let cleared = seams_clear_of_loops(&mut k, &mut part, &[], slanted).unwrap();
+        assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
+        assert_eq!((cleared.features, cleared.turned.len()), (1, 1));
+        let Some(SurfaceKind::Cone(turned)) =
+            part.face(side).unwrap().surface.as_ref().map(Surface::kind)
+        else {
+            panic!("a cylinder still");
+        };
+        let x = turned.rev().position().x_axis();
+        assert!(x.x < -1.0 + 1e-9, "the seam is at -X: {x:?}");
+
+        let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+        assert!(on_cone(&part, side, &input));
+
+        let left = seams_clear_of_loops(&mut k, &mut plain, &[], slanted).unwrap();
+        assert_eq!((left.features, left.turned.len()), (0, 0));
+    }
+
     /// A block with a ball's half standing on its side (solidcraft#31454): the ball's poles are
     /// vertices of the rim, and its sphere is placed about the side's normal, the poles then
     /// clear of the rim, where a second pass leaves it. So is the sphere of the same ball a
