@@ -496,6 +496,10 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             // No frame runs, so none is left to go on with.
             *behind = false;
         }
+    } else if let Frames::Applied { behind, .. } = &mut d.frames {
+        // A view edge-on to the drag's plane runs no frame either: none is left to go on with
+        // until the pointer can aim at the plane again.
+        *behind = false;
     }
     app.viewport.joint_drag = Some(d);
 }
@@ -1436,6 +1440,58 @@ mod tests {
         h.app.viewport.palette.lock().unwrap().slots(name).map_or(0, |s| s.motion)
     }
 
+    /// W73: a weld bead on a dragged part keeps its texture. The frames of the drag move the arm's
+    /// bodies on the GPU without building the scene again, so each triangle of the bead's picture
+    /// names the bead's own slot in the motion table, which the drag moves.
+    #[test]
+    fn a_drag_moves_a_weld_bead_s_texture_with_its_part() {
+        let (mut h, _, a, b) = hinged_arm();
+        run(&mut h, "assemble.finish", json!({}));
+        let arm = h.app.session.doc.find_component("Arm").expect("the arm");
+        run(&mut h, "component.activate", json!({"component": arm}));
+        run(&mut h, "solid.box", json!({"length": 30, "width": 2, "height": 10, "corner": [10, -1, 10], "operation": "new", "body_name": "Rib"}));
+        let state = h.app.session.world_state().unwrap();
+        // The arm's top and the rib's side: the fillet weld lies between them.
+        let face = |n: [f64; 3], p: [f64; 3]| {
+            let mut faces = state.bodies.iter().flat_map(|b| (0..b.body.face_count()).map(move |f| (b, f)));
+            let (body, index) = faces
+                .find(|(b, f)| b.body.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .expect("the face");
+            json!({"face": p, "body": body.name, "index": index})
+        };
+        let line = [face([0.0, 0.0, 1.0], [25.0, -2.0, 10.0]), face([0.0, -1.0, 0.0], [25.0, -1.0, 15.0])];
+        run(&mut h, "weld.create", json!({"weld_type": "fillet", "process": "135", "size": {"a": 1}, "picks": {"line": line}}));
+        // As a body, the bead can be one of the arm's.
+        let made = run(&mut h, "weld.to_bodies", json!({}));
+        let bead = made["converted"][0]["body"].as_str().expect("the bead's body").to_string();
+        run(&mut h, "component.move_bodies", json!({"bodies": [bead], "component": arm}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(2);
+        let slots = |h: &Harness| -> Vec<u32> {
+            crate::viewport::build_scene(&h.app).images.iter().filter(|i| i.tiled).flat_map(|i| i.moved_by.clone()).collect()
+        };
+        let slot = slot_of(&h, &bead);
+        assert_ne!(slot, 0, "the bead has a slot in the motion table");
+        let named = slots(&h);
+        assert!(!named.is_empty() && named.iter().all(|s| *s == slot), "every triangle of its picture names it: {named:?}, not {slot}");
+        press_and_move(&mut h, a, b);
+        h.frames(1);
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert_eq!(motions.len(), 3, "the arm, the rib and the bead move on the GPU");
+        assert_ne!(motions.of(slot), solidcraft_viewport_gpu::view::UNMOVED, "the bead, and its picture with it");
+        release(&mut h, b);
+    }
+
     /// #6325: on a GPU viewport the frames of a drag move the arm on the GPU. The world shown
     /// stays the one the drag began on (nothing is placed again, and no scene is built again),
     /// the arm's motion puts it where the frame's solve has it, the view's extent follows it, and
@@ -1739,6 +1795,44 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(start) < 1e-9, "undo takes the whole drag back: {:?}", arm_at(&h, end));
+    }
+
+    /// A drag whose part trails the pointer goes on with the pointer still only while frames run: a
+    /// view turned edge-on to the drag's plane runs none, so it stops asking to be drawn at once and
+    /// leaves the arm where it is. Facing the plane again, the drag takes the arm on.
+    #[test]
+    fn a_drag_whose_plane_turns_edge_on_to_the_view_stops_asking_for_frames() {
+        let (mut h, end, a, b) = blocked_arm();
+        run(&mut h, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
+        h.frames(2);
+        super::CHECKS.with(|c| c.set(1));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.app.synthetic.push(egui::Event::PointerMoved(b));
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+        }
+        let first = arm_at(&h, end);
+        assert!(super::behind(&h.app), "one check does not take the arm all the way: {first:?}");
+        // The view turned a quarter turn down: its rays lie in the drag's plane, square to the view
+        // the drag began in.
+        let mut side = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("a viewport"));
+        side.cam.pitch -= std::f64::consts::FRAC_PI_2;
+        let normal = h.app.viewport.joint_drag.as_ref().expect("the drag").normal;
+        assert!(side.ray(b).1.dot(normal).abs() < 1e-9, "the turned view is edge-on to the drag's plane");
+        super::to(&mut h.app, &side, b);
+        assert!(!super::behind(&h.app), "a frame that cannot aim at the plane does not ask for another");
+        assert!(arm_at(&h, end).dist(first) < 1e-9, "and leaves the arm where it was: {:?}", arm_at(&h, end));
+        h.frame();
+        super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
+        assert!(arm_at(&h, end).dist(first) > 1e-3, "facing the plane again, the drag takes the arm on: {:?}", arm_at(&h, end));
+        release(&mut h, b);
     }
 
     /// The ball of [`ball_on_socket`] (turned about its pivot, no limits) in a contact set with a
@@ -2171,5 +2265,103 @@ mod tests {
         let (_, world) = h.app.session.doc.path_placement(&[copy, arm]).expect("second copy placement");
         let moved = apply_point(&world, Vec3::new(15.0, 0.0, 6.0));
         assert!(moved.dist(end_pt) < 0.5, "second copy rotated 90 deg to follow pointer: {moved:?}");
+    }
+
+    /// `count` copies of a linked, flexible hinge 60 mm apart along Y, none of them grounded or
+    /// joined to anything, next to a grounded wall; from the top, with Drag on Local joint.
+    fn linked_hinges(name: &str, count: usize) -> (Harness, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("solidcraft-arm-drag-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, arm, hinge) = (dir.join("base.sc"), dir.join("arm.sc"), dir.join("hinge.sc"));
+        for (path, corner, size) in [(&base, [-5, -5, 0], [10, 10, 5]), (&arm, [-3, -3, 5], [63, 6, 5])] {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner})).unwrap();
+            s.execute("file.save", &json!({"path": path})).unwrap();
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+        s.execute("component.insert_design", &json!({"path": arm, "structure": true})).unwrap();
+        let at = |part: &str| json!({"occurrence": part, "point": [0, 0, 5], "z": [0, 0, 1]});
+        s.execute("joint.create", &json!({"type": "revolute", "name": "Pivot", "a": at("base"), "b": at("arm"), "flip": true})).unwrap();
+        s.execute("file.save", &json!({"path": hinge})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "component.create", json!({"name": "Wall", "grounded": true}));
+        run(&mut h, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-60, 0, 0]}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        for i in 0..count {
+            run(
+                &mut h,
+                "component.insert_design",
+                json!({"path": hinge, "name": "Hinge", "structure": true, "flexible": true, "translate": [0, 60 * i, 0]}),
+            );
+        }
+        run(&mut h, "assembly.drag_scope", json!({"scope": "joint"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = Vec3::new(0.0, 30.0, 5.0);
+        h.app.cam.distance = 300.0;
+        h.frames(3);
+        (h, dir)
+    }
+
+    /// The angle, in degrees, of each joint named with "Pivot".
+    fn pivots(h: &Harness) -> Vec<f64> {
+        let joints = &h.app.session.doc.assembly.joints;
+        joints.iter().filter(|j| j.name.contains("Pivot")).map(|j| j.values.first().copied().unwrap_or(f64::NAN).to_degrees()).collect()
+    }
+
+    /// The design's top placements.
+    fn tops(h: &Harness) -> Vec<(u64, solidcraft_engine::doc::Mat)> {
+        h.app.session.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| (o.id, o.transform)).collect()
+    }
+
+    /// Drag the arm of the hinge at `y` a quarter round.
+    fn turn_arm(h: &mut Harness, y: f64) {
+        let (a, b) = (screen(h, Vec3::new(50.0, y, 10.0)), screen(h, Vec3::new(0.0, y + 50.0, 10.0)));
+        press_and_move(h, a, b);
+        release(h, b);
+    }
+
+    /// #36275: on Local joint, the arm of a flexible linked subassembly that nothing holds turns
+    /// about its hinge, in every copy of the subassembly and not in the first one alone. The
+    /// other copy's arm and the subassemblies themselves stay.
+    #[test]
+    fn the_arm_of_every_loose_flexible_subassembly_turns_about_its_joint() {
+        let (mut h, dir) = linked_hinges("copies", 2);
+        let placed = tops(&h);
+        assert_eq!(pivots(&h), [0.0, 0.0]);
+        turn_arm(&mut h, 60.0);
+        let now = pivots(&h);
+        assert!(now[0].abs() < 1e-9 && (now[1].abs() - 90.0).abs() < 1.0, "the second copy's arm alone: {now:?}");
+        turn_arm(&mut h, 0.0);
+        let now = pivots(&h);
+        assert!((now[0].abs() - 90.0).abs() < 1.0 && (now[1].abs() - 90.0).abs() < 1.0, "then the first copy's: {now:?}");
+        assert_eq!(tops(&h), placed, "the subassemblies stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36275: a joint that lost its origin between two other parts does not hold the arm of a
+    /// flexible linked subassembly.
+    #[test]
+    fn a_broken_joint_elsewhere_does_not_hold_the_arm_of_a_flexible_subassembly() {
+        let (mut h, dir) = linked_hinges("broken", 1);
+        run(&mut h, "assemble.finish", json!({}));
+        run(&mut h, "component.create", json!({"name": "Loose", "grounded": false}));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-60, 40, 0]}));
+        run(&mut h, "solid.cylinder", json!({"base": [-55, 45, 5], "diameter": 4, "height": 5, "operation": "join", "name": "Peg"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        let lost = json!({"occurrence": "Loose:1", "circle": [-55, 47, 10]});
+        run(&mut h, "joint.create", json!({"type": "rigid", "name": "Lost", "a": {"occurrence": "Wall:1", "point": [-55, 45, 10]}, "b": lost}));
+        run(&mut h, "timeline.delete", json!({"feature": "Peg"}));
+        let listed = run(&mut h, "joint.list", json!({}));
+        assert_eq!(listed["errors"].as_array().map(Vec::len), Some(1), "the joint is broken: {listed}");
+        run(&mut h, "assemble.begin", json!({}));
+        h.frames(3);
+        turn_arm(&mut h, 0.0);
+        let now = pivots(&h);
+        assert!((now[0].abs() - 90.0).abs() < 1.0, "{now:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
