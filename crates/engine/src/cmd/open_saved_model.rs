@@ -12,7 +12,8 @@
 //! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
 //! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
 //! cut a curve short a little way off a face it touches, where another ends it on that face, so the
-//! counts are compared without such vertices and the geometry decides. One held the same way in the
+//! counts are compared without such vertices and the geometry decides; so are the corners, where
+//! both bodies split a curve but not at the same place. One held the same way in the
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
@@ -55,20 +56,26 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count(), x.shell_count());
     let (ca, cb) = (counts(a), counts(b));
-    let split = if ca == cb { (Vec::new(), Vec::new()) } else { (split_vertices(a), split_vertices(b)) };
-    // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
-    let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
-    if net(ca, split.0.len()) != net(cb, split.1.len()) {
-        let mut parts = Vec::new();
-        for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
-            if x != y {
-                parts.push(format!("{x} {what} saved, {y} rebuilt"));
+    let same_counts = ca == cb;
+    let moved = if same_counts { moved_vertex(a, b, [&[], &[]]) } else { None };
+    // Bodies with other counts, or with a corner in another place, are compared without the
+    // vertices that only split a curve: both may split the same curve, in different places.
+    if !same_counts || moved.is_some() {
+        let split = (split_vertices(a), split_vertices(b));
+        // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
+        let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
+        if net(ca, split.0.len()) != net(cb, split.1.len()) {
+            let mut parts = Vec::new();
+            for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
+                if x != y {
+                    parts.push(format!("{x} {what} saved, {y} rebuilt"));
+                }
             }
+            return Some(with_volume(moved.unwrap_or_else(|| parts.join(", ")), saved, rebuilt));
         }
-        return Some(with_volume(parts.join(", "), saved, rebuilt));
-    }
-    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
-        return Some(with_volume(moved, saved, rebuilt));
+        if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
+            return Some(with_volume(moved, saved, rebuilt));
+        }
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
