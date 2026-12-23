@@ -2803,11 +2803,11 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
-/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
-/// the design opened behind the one shown, and the turn goes on with it there.
+/// The `note` of a `doc.open` or `file.import` the Assistant sent while Follow tabs opened by the
+/// Assistant is off: the design opened behind the one shown, and the turn goes on with it there.
 const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
      keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
-     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     that need it on screen (inserting a file, picking in the viewport, ui.screenshot) are \
      refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
 
 /// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
