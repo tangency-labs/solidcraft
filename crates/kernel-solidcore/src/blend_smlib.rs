@@ -32,8 +32,21 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 
 /// [`fillet`], with the picks whose edges a larger, overflowing round removed whole.
 pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()])?;
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], false)?;
     Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+}
+
+/// [`fillet_removing`] as the caller's last try (solidcore#3466): a round refused as running into
+/// an open run of walls square to its face, that its edge runs into at its end, built cut off by
+/// those walls carried on.
+pub(crate) fn fillet_removing_into_square_walls(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], true)?;
+    Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+}
+
+/// [`chamfer`] as the caller's last try, as [`fillet_removing_into_square_walls`].
+pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    imp::blend_dropping(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()], true).map(|(b, _)| b)
 }
 
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
@@ -327,8 +340,12 @@ mod imp {
         if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
             return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
         }
-        if sizes.iter().any(|s| !(s.is_finite() && *s > 1e-6 && *s < 1e6)) {
-            return Err(KernelError::Invalid(format!("{what}: the size must be positive and finite")));
+        if let Some(bad) = sizes.iter().find(|s| !crate::checks::blend_size_ok(**s)) {
+            return Err(crate::checks::blend_size_refusal(
+                *bad,
+                &format!("{what}: the size"),
+                &format!("{what}: the size must be positive and finite"),
+            ));
         }
         Ok(())
     }
@@ -354,18 +371,27 @@ mod imp {
     }
 
     pub(super) fn blend(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<Body> {
-        blend_dropping(body, what, kind, edges, sizes).map(|(b, _)| b)
+        blend_dropping(body, what, kind, edges, sizes, false).map(|(b, _)| b)
     }
 
     /// [`blend`], with whether each of `edges` picked an edge a larger round removed whole: a
     /// round overflowing its faces is built first, and an edge it takes away is gone.
-    pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+    /// `square_walls`: the caller's last try, a blend refused as running into an open run of
+    /// walls square to its face built cut off by them (solidcore#3466).
+    pub(super) fn blend_dropping(
+        body: &Body,
+        what: &str,
+        kind: Kind,
+        edges: &[Vec3],
+        sizes: &[f64],
+        square_walls: bool,
+    ) -> Result<(Body, Vec<bool>)> {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
         let turns = in_turns(body, &picked, |b, group, at| {
             let sizes: Vec<f64> = group.iter().filter_map(|&i| sizes.get(i).copied()).collect();
-            blend_dropping(b, what, kind, at, &sizes)
+            blend_dropping(b, what, kind, at, &sizes, square_walls)
         })?;
         if let Some(done) = turns {
             return Ok(done);
@@ -373,9 +399,11 @@ mod imp {
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
-            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match edge_ids {
-                Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
-                None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
+            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match (edge_ids, square_walls) {
+                (Some(edge_ids), false) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
+                (Some(edge_ids), true) => b.blend_dropping_edges_into_square_walls(kind, Turn::Mitre, edge_ids, sizes),
+                (None, false) => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
+                (None, true) => b.blend_dropping_into_square_walls(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
             .map(|(out, dropped, _)| (out, dropped))
             .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden));
@@ -394,9 +422,11 @@ mod imp {
                     .collect();
                 (b.with_rounds(body, new, fillet_turn), dropped)
             }),
-            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match edge_ids {
-                Some(edge_ids) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
-                None => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
+            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match (edge_ids, square_walls) {
+                (Some(edge_ids), false) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
+                (Some(edge_ids), true) => b.blend_dropping_edges_into_square_walls(Blend::Round, turn, edge_ids, sizes),
+                (None, false) => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
+                (None, true) => b.blend_dropping_into_square_walls(Blend::Round, turn, &picked.points, sizes, tol),
             })
             .map(|(out, dropped, _)| {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
