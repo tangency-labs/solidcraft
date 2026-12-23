@@ -154,15 +154,14 @@ impl RunOut {
         let (u, v) = (self.radial, self.axis.cross(self.radial));
         let centre = self.at([0.0, z]);
         let mut bounds = Extent3d::from_points(self.apex, centre);
-        let mut angles = [0.0, self.turn, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        for (slot, (along, across)) in
-            angles[2..]
-                .chunks_exact_mut(2)
-                .zip([(u.x, v.x), (u.y, v.y), (u.z, v.z)])
-        {
+        let turns_back = |along: f64, across: f64| {
             let furthest = det::atan2(across, along);
-            slot.copy_from_slice(&[furthest, furthest + std::f64::consts::PI]);
-        }
+            [furthest, furthest + std::f64::consts::PI]
+        };
+        let [x0, x1] = turns_back(u.x, v.x);
+        let [y0, y1] = turns_back(u.y, v.y);
+        let [z0, z1] = turns_back(u.z, v.z);
+        let angles = [0.0, self.turn, x0, x1, y0, y1, z0, z1];
         for angle in angles {
             let angle = if angle < 0.0 {
                 angle + std::f64::consts::TAU
