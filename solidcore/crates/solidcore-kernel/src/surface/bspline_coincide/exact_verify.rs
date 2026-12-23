@@ -1853,29 +1853,86 @@ fn pieces_univalent_exact_proj(
     if u_vecs.is_empty() || v_vecs.is_empty() {
         return false;
     }
+    one_turn_throughout(u_vecs, v_vecs)
+}
+
+/// A plane vector's enclosing intervals.
+type Box2 = [(f64, f64); 2];
+
+/// Whether every vector of `us` turns to every vector of `vs` the same way: the determinants of
+/// all pairs are finite and of one sure sign.
+///
+/// Groups are asked first: a group's box holds each of its vectors' intervals, and the interval
+/// product of two boxes holds that of every pair in them, so a sure sign of the boxes is that
+/// sign for every pair. Only a pair of groups with no sure sign is split, down to the vectors
+/// themselves. The answer is the one of asking every pair, whose number grows with the square of
+/// the nets' (an offset loft's extension: 57 s of 58 s).
+fn one_turn_throughout(us: Vec<Box2>, vs: Vec<Box2>) -> bool {
+    let finite = |all: &[Box2]| {
+        all.iter()
+            .flatten()
+            .all(|(lo, hi)| lo.is_finite() && hi.is_finite())
+    };
+    if !finite(&us) || !finite(&vs) {
+        return false;
+    }
+    let (us, vs) = (box_levels(us), box_levels(vs));
     let mut sign: i8 = 0;
-    for u in &u_vecs {
-        for v in &v_vecs {
-            let det = ivl_sub(ivl_mul(u[0], v[1]), ivl_mul(u[1], v[0]));
-            if !(det.0.is_finite() && det.1.is_finite()) {
+    // (the level and place of a group of each)
+    let mut left = vec![(us.len().saturating_sub(1), 0, vs.len().saturating_sub(1), 0)];
+    while let Some((lu, iu, lv, iv)) = left.pop() {
+        let (Some(u), Some(v)) = (
+            us.get(lu).and_then(|l: &Vec<Box2>| l.get(iu)),
+            vs.get(lv).and_then(|l: &Vec<Box2>| l.get(iv)),
+        ) else {
+            // the second half of a group of one
+            continue;
+        };
+        let det = ivl_sub(ivl_mul(u[0], v[1]), ivl_mul(u[1], v[0]));
+        let turn = if !(det.0.is_finite() && det.1.is_finite()) {
+            0
+        } else if det.0 > 0.0 {
+            1
+        } else if det.1 < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if turn != 0 {
+            if sign == -turn {
                 return false;
             }
-            if det.0 > 0.0 {
-                if sign < 0 {
-                    return false;
-                }
-                sign = 1;
-            } else if det.1 < 0.0 {
-                if sign > 0 {
-                    return false;
-                }
-                sign = -1;
-            } else {
-                return false;
-            }
+            sign = turn;
+        } else if lu == 0 && lv == 0 {
+            return false;
+        } else if lu >= lv {
+            left.push((lu - 1, 2 * iu + 1, lv, iv));
+            left.push((lu - 1, 2 * iu, lv, iv));
+        } else {
+            left.push((lu, iu, lv - 1, 2 * iv + 1));
+            left.push((lu, iu, lv - 1, 2 * iv));
         }
     }
     sign != 0
+}
+
+/// `all`, then the boxes around each two of the level before, up to the one around them all.
+fn box_levels(all: Vec<Box2>) -> Vec<Vec<Box2>> {
+    let around = |(a0, a1): (f64, f64), (b0, b1): (f64, f64)| (a0.min(b0), a1.max(b1));
+    let mut levels = vec![all];
+    while let Some(last) = levels.last().filter(|l| l.len() > 1) {
+        let mut next = Vec::with_capacity(last.len().div_ceil(2));
+        let mut boxes = last.iter();
+        while let Some(&a) = boxes.next() {
+            next.push(
+                boxes
+                    .next()
+                    .map_or(a, |b| [around(a[0], b[0]), around(a[1], b[1])]),
+            );
+        }
+        levels.push(next);
+    }
+    levels
 }
 
 fn union_univalent_default_normal(
@@ -3254,6 +3311,77 @@ impl ExactCertData {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Asking groups of vectors first answers as asking every pair does: for lists that turn one
+    /// way throughout, for ones with a single pair that does not, wherever it is, and for wide
+    /// lists of every kind.
+    #[test]
+    fn groups_of_directions_turn_as_every_pair_of_them_does() {
+        let every_pair = |us: &[Box2], vs: &[Box2]| {
+            let mut sign = 0;
+            for u in us {
+                for v in vs {
+                    let det = ivl_sub(ivl_mul(u[0], v[1]), ivl_mul(u[1], v[0]));
+                    let turn = i8::from(det.0 > 0.0) - i8::from(det.1 < 0.0);
+                    if turn == 0 || sign == -turn || !(det.0.is_finite() && det.1.is_finite()) {
+                        return false;
+                    }
+                    sign = turn;
+                }
+            }
+            sign != 0
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut seen = [0, 0];
+        for round in 0..400 {
+            // u near the x axis and v near the y axis (or turned the other way), each within a
+            // slope of its axis; past a slope of 1 some pairs may turn the other way
+            let slope = 0.1 + 0.004 * f64::from(round);
+            let side = if round % 2 == 0 { 1.0 } else { -1.0 };
+            let mut list = |n: usize, along_x: bool| -> Vec<Box2> {
+                (0..n)
+                    .map(|_| {
+                        let long = 0.01 + 5.0 * unit();
+                        let off = long * slope * (2.0 * unit() - 1.0);
+                        let w = 1e-9 * unit();
+                        let (x, y) = if along_x {
+                            (long, off)
+                        } else {
+                            (off, side * long)
+                        };
+                        [(x - w, x + w), (y - w, y + w)]
+                    })
+                    .collect()
+            };
+            let (nu, nv) = (1 + round as usize % 37, 1 + round as usize % 23);
+            let (mut us, vs) = (list(nu, true), list(nv, false));
+            let answer = every_pair(&us, &vs);
+            assert_eq!(
+                one_turn_throughout(us.clone(), vs.clone()),
+                answer,
+                "{round}"
+            );
+            seen[usize::from(answer)] += 1;
+            // one vector turned round, at any place
+            us[round as usize % nu] = [(-1.0, -1.0), (0.0, 0.0)];
+            let answer = every_pair(&us, &vs);
+            assert_eq!(
+                one_turn_throughout(us.clone(), vs.clone()),
+                answer,
+                "{round}"
+            );
+            us[round as usize % nu] = [(1.0, f64::INFINITY), (0.0, 0.0)];
+            assert!(!one_turn_throughout(us, vs), "{round}");
+        }
+        assert!(seen[0] > 50 && seen[1] > 50, "{seen:?}");
+        assert!(!one_turn_throughout(Vec::new(), Vec::new()));
+    }
 
     fn raw_probe_graph(du: usize, knots: &[f64], rows: &[(f64, f64)], w: f64) -> RawBSplineNet {
         RawBSplineNet {
