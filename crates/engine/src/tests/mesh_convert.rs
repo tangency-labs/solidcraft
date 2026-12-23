@@ -810,38 +810,21 @@ fn rounded_tapered_block(w: f64, d: f64, h: f64, lean: f64, r: f64) -> f64 {
     sharp - tops - 4. * corner - 4. * section(slant) * length
 }
 
-/// For a failure: each face of `body` left without triangles at the chord its validity is meshed
-/// at, with its centre, its normal where flat, and each of its edges as the number of points and
-/// the first, middle and last of them.
-fn faces_without_triangles(body: &solidcraft_kernel::Body) -> String {
+/// For a failure: each edge, ending within 0.01 mm of where it starts, of a face of `body` left without triangles
+/// (where two corners were not joined), as its faces, its number of points, and its first, middle and last ones.
+fn short_edges_of_unmeshed_faces(body: &solidcraft_kernel::Body) -> String {
     let chord = solidcraft_kernel::MeshTolerance::chord((body.size() * 0.01).clamp(1e-3, 1.0));
     let meshed = match body.mesh(&chord) {
         Ok(mesh) => mesh.tri_face,
         Err(error) => return format!("; no mesh: {error}"),
     };
-    let faces = match body.faces(0.01) {
-        Ok(faces) => faces,
-        Err(error) => return format!("; no faces: {error}"),
-    };
-    let edges = body.edge_faces_and_points();
-    let mut out = String::new();
-    for face in faces {
-        let Ok(index) = u32::try_from(face.index) else { continue };
-        if meshed.contains(&index) {
-            continue;
-        }
-        let bounds: Vec<_> = edges
-            .iter()
-            .filter(|(of, _)| of.contains(&index))
-            .map(|(of, points)| (of, points.len(), points.first(), points.get(points.len() / 2), points.last()))
-            .collect();
-        // writing to a String can't fail
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!("\nface {index}, centre {:?}, normal {:?}, edges {bounds:?}", face.centroid, face.plane_normal),
-        );
-    }
-    out
+    let short: Vec<_> = body
+        .edge_faces_and_points()
+        .into_iter()
+        .filter(|(of, points)| of.iter().any(|f| !meshed.contains(f)) && points.first().zip(points.last()).is_some_and(|(&a, &b)| a.dist(b) < 0.01))
+        .map(|(of, points)| (of, points.len(), points.first().copied(), points.get(points.len() / 2).copied(), points.last().copied()))
+        .collect();
+    format!("; {short:?}")
 }
 
 /// #36883: a plate with two rounded, tapered blocks, saved as STL, comes back from Reconstruct as
@@ -888,7 +871,7 @@ fn reconstruct_rebuilds_rounded_tapered_blocks_whose_corner_balls_touch_the_top(
         {
             let state = s.model.state();
             let solid = &state.bodies[0].body;
-            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{tolerance}: {:?}{}", solid.validity(), faces_without_triangles(solid));
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{tolerance}: {:?}{}", solid.validity(), short_edges_of_unmeshed_faces(solid));
             let measured = solidcraft_kernel::measure(solid).unwrap();
             let count = |kind: &str| measured.merged.face_types.get(kind).copied().unwrap_or(0);
             // the plate's six planes and each block's four sides and top; its eight rounded edges;

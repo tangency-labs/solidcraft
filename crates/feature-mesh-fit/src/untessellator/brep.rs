@@ -317,7 +317,7 @@ fn lay_out(
     for v in (0..nv).filter(|&v| !out[v].is_empty()) {
         let on: Vec<Surface> = faces_at[v].iter().filter_map(|&f| surfaces[f]).collect();
         match snap(verts[v], &on, tol, 100.0 * tol) {
-            Some(p) => pos[v] = p,
+            Some((p, _)) => pos[v] = p,
             None => return Ok(Err(vec![faces_at[v].clone()])),
         }
     }
@@ -492,11 +492,11 @@ fn lay_out(
 /// goes, and both corners' other edges end at the one of the two nearer all the surfaces.
 ///
 /// Only where nothing of the shape goes with it: the corners are within the tolerance, the edge encloses nothing
-/// between them, every face there is on a surface, and one of the corners is on all those surfaces far closer than the
-/// corners are apart (surfaces that cross tell two corners apart as far as they are). The corner is judged where it
-/// is: where the surfaces are tangent, a solve for their common point slides along the band where they are within
-/// the tolerance of each other, farther than the corners are apart. Each of the edge's faces keeps three edges or
-/// more, and no other face has both corners (it would touch itself there).
+/// between them, every face there is on a surface, and all those surfaces hold one of the corners far closer than
+/// the corners are apart (surfaces that cross tell two corners apart as far as they are). That is their distance from
+/// the corner, not the corner's from the point they solve to: where they are tangent, a corner can lie on them all
+/// and still be far along the tangent band from that point. Each of the edge's faces keeps three
+/// edges or more, and no other face has both corners (it would touch itself there).
 fn join_corners(
     chains: &mut Vec<Vec<usize>>,
     sides: &mut Vec<(usize, usize)>,
@@ -543,9 +543,9 @@ fn join_corners(
         if on.len() != faces.len() {
             continue;
         }
-        // how far off the surfaces a corner is, where it is that near all of them
+        // how far the surfaces are from a corner, where they all hold it
         let near = (0.01 * gap).max(1e-3 * tol);
-        let off = |v: usize| Some(on.iter().map(|s| s.distance(pos[v]).abs()).fold(0.0, f64::max)).filter(|&d| d <= near);
+        let off = |v: usize| snap(pos[v], &on, near, f64::INFINITY).map(|(_, off)| off).filter(|&off| off <= near);
         let (keep, other) = match (off(va), off(vb)) {
             (Some(a), Some(b)) if b < a => (vb, va),
             (Some(_), _) => (va, vb),
@@ -891,14 +891,15 @@ fn volume(verts: &[V3], tv: &[[u32; 3]], tris: &[usize]) -> f64 {
         .sum()
 }
 
-/// The point nearest `x0` on every surface (Gauss-Newton, the least-norm step, halved while it does not bring the
+/// The point nearest `x0` on every surface, and how far the surfaces are from `x0` itself (Gauss-Newton, the least-norm step, halved while it does not bring the
 /// point closer; least squares past three surfaces), or None when they do not meet within `reach` of it, to `tol`.
 /// Where a step cannot be solved, the point so far is judged.
 /// Steps stop short of the surfaces only where they are tangent and the point is on both already.
-fn snap(x0: V3, on: &[Surface], tol: f64, reach: f64) -> Option<V3> {
+fn snap(x0: V3, on: &[Surface], tol: f64, reach: f64) -> Option<(V3, f64)> {
     let worst = |x: V3| on.iter().map(|f| f.distance(x).abs()).fold(0.0, f64::max);
     let mut x = x0;
     let mut now = worst(x);
+    let off = now;
     for _ in 0..50 {
         if !(now > 1e-6 * tol) {
             break;
@@ -938,7 +939,7 @@ fn snap(x0: V3, on: &[Surface], tol: f64, reach: f64) -> Option<V3> {
         x = add(x, dx);
         now = worst(x);
     }
-    (finite3(x) && now <= tol && norm(sub(x, x0)) <= reach).then_some(x)
+    (finite3(x) && now <= tol && norm(sub(x, x0)) <= reach).then_some((x, off))
 }
 
 /// Points along an edge on both surfaces: between each two, while the chord's middle strays from either by more
@@ -953,7 +954,7 @@ fn refine(p: &[V3], on: &[Surface; 2], tol: f64) -> Option<Vec<V3>> {
         }
         let reach = (0.25 * norm(sub(b, a))).max(100.0 * tol);
         let m = if depth > 0 {
-            snap(m, on, tol, reach)?
+            snap(m, on, tol, reach)?.0
         } else {
             return None;
         };
