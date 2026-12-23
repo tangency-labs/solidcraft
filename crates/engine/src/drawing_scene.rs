@@ -588,11 +588,11 @@ fn boxed_hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<(f
 }
 
 /// What a click at `point_mm` takes on a sheet of `d` drawn as `scene`: a sketch by its lines, within
-/// `band_mm`, else the smaller of the fill painted there and what [`hit`] finds. A line gives way to
-/// text and tables drawn there, never to the box round a view, a dimension or a picture, so a sketch
-/// over a view can be picked and the view inside it still can. A fill is only where its region of
-/// `fills` is, so the hole in one is not it. Only the sketches and fills whose box holds the point
-/// have their lines and regions measured.
+/// `band_mm`, else the smaller of the fill painted there, by the area it paints, and what [`hit`]
+/// finds. A line gives way to text and tables drawn there, never to the box round a view, a dimension
+/// or a picture, so a sketch over a view can be picked and the view inside it still can. A fill is only
+/// where its region of `fills` is, so the hole in one is not it. Only the sketches and fills whose box
+/// holds the point have their lines and regions measured.
 pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], fills: &[FillState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
     let sized = boxed_hit(objects, point_mm, band_mm);
     let boxed = sized.map(|(_, hit)| hit);
@@ -603,9 +603,12 @@ pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], fills: &[FillSt
     let mut under = boxed;
     for object in objects.iter().filter(|o| o.kind == ObjectKind::Fill && o.bounds_mm.contains(point_mm) && d.has_object(o.object)) {
         let Some(region) = fills.iter().find(|fill| fill.fill == object.object).and_then(|fill| fill.region.as_ref()) else { continue };
-        let area = object.bounds_mm.size().x * object.bounds_mm.size().y;
+        if !region.contains(point_mm) {
+            continue;
+        }
+        let area = region.area();
         // `<=`: of two the same size, the one painted later is on top.
-        if smallest.is_none_or(|smallest| area <= smallest) && region.contains(point_mm) {
+        if smallest.is_none_or(|smallest| area <= smallest) {
             smallest = Some(area);
             under = Some(Hit { object: object.object, kind: ObjectKind::Fill, on_edge: false });
         }

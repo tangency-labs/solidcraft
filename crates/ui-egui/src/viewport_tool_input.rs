@@ -131,8 +131,8 @@ impl ToolInput<'_> {
                     // or let go close to the press (#2448): keep a single first point and its value
                     // boxes. Clearing and re-clicking used to wipe the Diameter box on release.
                     let pen_click = released.map(|_| ui.input(|i| i.pointer.could_any_button_be_click()));
-                    let keep_first = pen_click.unwrap_or_else(|| p.distance(from) < DRAW_DRAG_MIN)
-                        || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
+                    let dragged = pen_click.map_or_else(|| (p - from).length() >= DRAW_DRAG_MIN, |click| !click);
+                    let keep_first = !dragged || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
                     if keep_first {
                         if let Some(pt) = release
                             && let Some(t) = app.tool.as_mut()
@@ -144,9 +144,7 @@ impl ToolInput<'_> {
                         crate::tools::on_click(app, proj, p, mods.shift);
                     }
                     // A line dragged out is that one line: no chain goes on from its end (#7247).
-                    if pen_click.map_or_else(|| p.distance(from) >= DRAW_DRAG_MIN, |click| !click)
-                        && let Some(t) = app.tool.as_mut().filter(|t| t.cmd == "sketch.line")
-                    {
+                    if dragged && let Some(t) = app.tool.as_mut().filter(|t| t.cmd == "sketch.line") {
                         t.pts.clear();
                         crate::sketch_dims::reset(t);
                     }
