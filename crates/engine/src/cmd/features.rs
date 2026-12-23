@@ -10630,6 +10630,41 @@ mod optional_value_tests {
         }
     }
 
+    /// Body Scale accepts factors between 1e-9 and 1e6. A positive factor outside them was told it
+    /// "must be positive"; it is told the limits, as Sketch Scale tells it.
+    #[test]
+    fn a_body_scale_factor_out_of_range_is_named_as_out_of_range() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", solidcraft_derive::json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        let made = s.doc.features.len();
+        let mut refusal = |mut p: Value| {
+            p["bodies"] = solidcraft_derive::json!(["A"]);
+            let err = s.execute("solid.scale", &p).expect_err("refused").to_string();
+            assert_eq!(s.doc.features.len(), made, "{p}: a refused Scale left a feature");
+            err
+        };
+        for p in [
+            solidcraft_derive::json!({"factor": 1e6}),
+            solidcraft_derive::json!({"factor": 1e7}),
+            solidcraft_derive::json!({"factor": 1e-10}),
+            solidcraft_derive::json!({"factor": "1000 * 10000"}),
+            solidcraft_derive::json!({"factors": [1, 1e8, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("between 1e-9 and 1e6"), "{p}: {err}");
+        }
+        // Not a size problem: zero and a negative are still "positive", also beside a huge one.
+        for p in [
+            solidcraft_derive::json!({"factor": 0}),
+            solidcraft_derive::json!({"factor": -2}),
+            solidcraft_derive::json!({"factors": [1, 0, 1]}),
+            solidcraft_derive::json!({"factors": [1e8, -1, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("must be positive"), "{p}: {err}");
+        }
+    }
+
     fn rectangle(s: &mut Session, center: [f64; 2]) {
         run(s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
         run(s, "sketch.rectangle.center", json!({"center": center, "corner": [center[0] + 5.0, center[1] + 5.0]}));
