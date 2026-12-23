@@ -50,6 +50,8 @@ pub struct DocSlot {
     pre_edit_component: Option<crate::PreEditComponent>,
     view: DocView,
     reveals: crate::browser::PendingReveals,
+    /// What is picked in its browser, kept while another design is shown (#6990).
+    picks: crate::browser::BrowserPicks,
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
@@ -255,6 +257,7 @@ impl DocSlot {
             pre_edit_component: None,
             view: DocView::default(),
             reveals: Default::default(),
+            picks: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
             link_scope: None,
@@ -703,6 +706,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    let picks = crate::browser::take_picks(app);
     let mut shared_follow_held = Vec::new();
     let follow_targeted = !presenting
         && !shared_chat
@@ -833,6 +837,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
         view: take_view(app),
         reveals,
+        picks,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
         link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
@@ -851,12 +856,13 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         app.chat_jobs.held.push_front(req);
     }
     crate::browser::restore_reveals(app, slot.reveals);
+    // The picks are this design's own: what was picked in the other one is named by numbers every
+    // design reuses, so Copy and Delete must never act on it here (#6990).
+    crate::browser::restore_picks(app, slot.picks);
     // Only the displayed design owns the process-wide crash replay journal.
     app.session.crash_journal = out.session.crash_journal;
     out.session.crash_journal = false;
     put_view(app, slot.view);
-    // Components picked in the browser are the outgoing design's: Copy must not copy them here.
-    app.tree.picked_components.clear();
     // Preferences the session holds go with the user, not the tab (#680).
     app.session.auto_project = out.session.auto_project;
     app.session.project_construction = out.session.project_construction;
@@ -9671,6 +9677,53 @@ mod tests {
         a.run("sketch.finish", json!({})).unwrap();
         assert!(a.session.active_sheet_sketch.is_none());
         a.run("solid.sphere", json!({"diameter":4})).unwrap();
+    }
+
+    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links,
+    /// timeline folders, and the timeline's Shift-click start) is named by numbers every design
+    /// reuses. Each design keeps its own: the design switched to never sees the other one's, so
+    /// Delete there acts on nothing of it, and switching back brings them back. A design shown
+    /// only to draw its view window (`select_tab`) leaves them as they were. Only the parts were
+    /// dropped before, also by that drawing.
+    #[test]
+    fn a_tab_switch_drops_the_browser_picks_of_the_other_design() {
+        use solidcraft_engine::doc::ids::ObjectId;
+        let mut a = app();
+        a.run("component.create", json!({"name": "Bracket A"})).unwrap();
+        a.run("solid.box", json!({"length": 30, "width": 20, "height": 10})).unwrap();
+        new_design(&mut a);
+        a.run("component.create", json!({"name": "Bracket B"})).unwrap();
+        a.run("solid.box", json!({"length": 20, "width": 20, "height": 40})).unwrap();
+        let second = a.docs.current_tab();
+        switch(&mut a, 0);
+        let first = a.docs.current_tab();
+        a.tree.picked_components = vec![1];
+        a.tree.picked_canvases = vec![ObjectId::numbered(3)];
+        a.tree.picked_joints = vec![4];
+        a.tree.picked_links = vec![0];
+        a.tree.picked_timeline_groups = vec![ObjectId::numbered(5)];
+        a.tree.timeline_anchor = Some("f6".into());
+        let picks = |a: &SolveApp| {
+            let t = &a.tree;
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?}",
+                t.picked_components, t.picked_canvases, t.picked_joints, t.picked_links, t.picked_timeline_groups, t.timeline_anchor
+            )
+        };
+        let picked = picks(&a);
+        let none = "[] [] [] [] [] None";
+        // Shown only to draw its view window, the other design brings none of its own and
+        // leaves this one's.
+        assert!(select_tab(&mut a, second));
+        assert_eq!(picks(&a), none, "the other design drawn sees this one's picks");
+        assert!(select_tab(&mut a, first));
+        assert_eq!(picks(&a), picked, "drawing the other design dropped this one's picks");
+        switch(&mut a, 1);
+        assert_eq!(picks(&a), none, "picks carried over to the other design");
+        crate::delete::delete_selection(&mut a);
+        assert!(a.menu.confirm.is_none(), "Delete in tab 2 asks about: {:?}", a.menu.confirm.as_ref().map(|c| (&c.params, &c.report)));
+        switch(&mut a, 0);
+        assert_eq!(picks(&a), picked, "switching back brings this design's picks back");
     }
 
     /// K10 (#3890): without "Keep dialogs and tools open when switching designs", a tab switch
