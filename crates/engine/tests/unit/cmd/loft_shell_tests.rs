@@ -171,7 +171,7 @@ fn closed_volume(mesh: &solidcraft_geom::Mesh) -> f64 {
             *at.entry([p.x, p.y, p.z].map(|x| (x + 0.0).to_bits())).or_insert(next)
         })
         .collect();
-    let mut sides: HashMap<(u32, u32), i32> = HashMap::new();
+    let mut sides: HashMap<(u32, u32), [u32; 2]> = HashMap::new();
     let mut volume = 0.0;
     for t in &mesh.triangles {
         let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
@@ -182,10 +182,10 @@ fn closed_volume(mesh: &solidcraft_geom::Mesh) -> f64 {
             if p == q {
                 continue;
             }
-            *sides.entry((p.min(q), p.max(q))).or_default() += if p < q { 1 } else { -1 };
+            sides.entry((p.min(q), p.max(q))).or_default()[usize::from(p < q)] += 1;
         }
     }
-    let open = sides.values().filter(|&&n| n != 0).count();
+    let open = sides.values().filter(|&&n| n != [1, 1]).count();
     assert_eq!(open, 0, "open sides of {}", sides.len());
     volume
 }

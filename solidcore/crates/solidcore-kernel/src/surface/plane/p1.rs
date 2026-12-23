@@ -1867,7 +1867,8 @@ impl Plane {
             }
 
             // arrive here when all control points drop nicely within the plane trim boundaries
-            if keep_all || max_drop_sq < approx_tol * approx_tol {
+            // (a drop that is exact is within a tolerance of 0 too, as for the line above)
+            if keep_all || max_drop_sq <= approx_tol * approx_tol {
                 // build 2d UVDropCurve
                 let rational = b_spline.is_rational()?;
                 let uv_curve = BSplineCurve::create_canonical(&CanonicalData {
