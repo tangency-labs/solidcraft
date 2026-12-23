@@ -26,7 +26,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
-use crate::topology::brep::p1 as bp1;
+use crate::topology::brep::{p1 as bp1, p6};
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
@@ -842,6 +842,7 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// `None`, for the body to be kept and checked as it is, where that is not what happened:
 ///
 /// - every region is 0 or 1, no skin having moved over another;
+/// - which skin lies in which cannot be told ([`nest_loose_skins`]);
 /// - the winding cannot be read (a face `sides`, from [`void_sides`], does not know);
 /// - a skin is turned inside out: a piece's bounds void on its inside now, or a hollow's material;
 /// - two skins cross or touch ([`skins_meet`]), one being neither inside nor outside the other;
@@ -850,13 +851,14 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// # Errors
 /// Those of the face, face use and shell queries, and of [`skins_meet`].
 pub(super) fn material_past_swallowed_skins(
-    kernel: &Kernel,
+    kernel: &mut Kernel,
     result: &mut Brep,
     sides: &BTreeMap<FaceId, VoidSide>,
 ) -> Result<Option<Vec<RegionId>>> {
     if sides.is_empty() {
         return Ok(None);
     }
+    let nested = nest_loose_skins(kernel, result, sides)?;
     let winding = match region_windings(result, |f| sides.get(&f).map(|s| s.orient)) {
         Ok(winding) => winding,
         Err(e)
@@ -869,7 +871,7 @@ pub(super) fn material_past_swallowed_skins(
         }
         Err(e) => return Err(e),
     };
-    if winding.values().all(|w| matches!(w, 0 | 1)) {
+    if !nested || winding.values().all(|w| matches!(w, 0 | 1)) {
         return Ok(None);
     }
     let Some(depth) = region_depths(result)? else {
@@ -894,6 +896,35 @@ pub(super) fn material_past_swallowed_skins(
         return Ok(None);
     }
     Ok(Some(material(winding)))
+}
+
+/// Puts each skin of `result` left outside the region it lies in into it
+/// ([`p6::misplaced_skins`]): a whole ball closes when its
+/// face is made, before the skins inside it are. Whether every skin is in its region now; where
+/// that cannot be told, or a skin to be moved could cross another, nothing is moved.
+///
+/// # Errors
+/// Those of the region query and of [`skins_meet`], cancellation and unported dependencies.
+fn nest_loose_skins(
+    kernel: &mut Kernel,
+    result: &mut Brep,
+    sides: &BTreeMap<FaceId, VoidSide>,
+) -> Result<bool> {
+    let Some(depth) = region_depths(result)? else {
+        return Ok(false);
+    };
+    let moves = ignored(p6::misplaced_skins(kernel, result, &depth))?.flatten();
+    let Some(moves) = moves else {
+        return Ok(false);
+    };
+    if moves.is_empty() {
+        return Ok(true);
+    }
+    if skins_meet(kernel, result, sides)? {
+        return Ok(false);
+    }
+    p6::place_skins(kernel, result, &moves)?;
+    Ok(true)
 }
 
 /// The regions a winding number above 0 makes material.
