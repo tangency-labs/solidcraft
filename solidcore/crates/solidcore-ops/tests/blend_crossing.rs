@@ -1734,6 +1734,153 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(corner_faces, 2);
 }
 
+/// SolidCraft #37449: a 20 cube with one upright corner cut to (2, 0), (0.75, 0.75), (0, 2),
+/// leaving two narrow faces, the edge between them not picked. The part's volume is
+/// 20 (400 - 1.5) = 7970, the cut corner's section being 1.5.
+fn notched_cube() -> Body {
+    let corners = [
+        [2.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+        [0.0, 2.0],
+        [0.75, 0.75],
+    ];
+    let sides: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The volume of [`notched_cube`] with its two outer edges at (2, 0) and (0, 2) blended.
+fn notched_blended(kind: Blend, size: f64) -> f64 {
+    let body = notched_cube();
+    let edges = [[2.0, 0.0, 10.0], [0.0, 2.0, 10.0]].map(|p| edge_at(&body, p));
+    blend(&body, kind, &edges, &[size], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    volume(&body)
+}
+
+/// Each chamfer's flat at distance `d` runs from (2 + d, 0) through (2 - d c, d s), with
+/// (c, s) = (1.25, 0.75) / sqrt(2.125) the direction of the narrow face, past the edge between
+/// the narrow faces. By symmetry the two flats meet on x = y, at x = (2 + d) s / (1 + s + c).
+/// The section left out of the square is then the quadrilateral (0, 0), (2 + d, 0), (x, x),
+/// (0, 2 + d), of area (2 + d) x, so the volume is 8000 - 20 (2 + d) x.
+#[test]
+fn chamfers_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
+    all_fixes();
+    let len = det::sqrt(2.125);
+    let (c, s) = (1.25 / len, 0.75 / len);
+    for d in [1.6, 1.8] {
+        let x = (2.0 + d) * s / (1.0 + s + c);
+        let want = 8000.0 - 20.0 * (2.0 + d) * x;
+        let v = notched_blended(Blend::Chamfer, d);
+        assert!((v - want).abs() < 1e-6, "{d}: {v} against {want}");
+    }
+}
+
+/// Each round of radius `r` touches the square's side at T = 2 + t from the corner,
+/// t = r sqrt((1 - c) / (1 + c)) with c as above, its centre (T, r). The two arcs cross on
+/// x = y, at the smaller root of 2 x^2 - 2 (T + r) x + T^2 = 0. Left out of the square is the
+/// triangle (0, 0), (T, 0), (x, x) less the arc's segment on its chord, r^2 (p - sin p) / 2
+/// for the angle p the chord subtends, and the mirror image of both.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn rounds_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
+    all_fixes();
+    let c = 1.25 / det::sqrt(2.125);
+    for r in [7.0, 8.0] {
+        let t = 2.0 + r * det::sqrt((1.0 - c) / (1.0 + c));
+        let x = 0.5 * (t + r - det::sqrt((t + r) * (t + r) - 2.0 * t * t));
+        let half = 0.5 * det::sqrt((t - x) * (t - x) + x * x);
+        let p = 2.0 * det::atan2(half, det::sqrt(r * r - half * half));
+        let want = 8000.0 - 20.0 * (t * x - r * r * (p - det::sin(p)));
+        let v = notched_blended(Blend::Round, r);
+        assert!((v - want).abs() < 1e-6, "{r}: {v} against {want}");
+    }
+}
+
+/// SolidCraft #37449: [`notched_cube`] with a notch over x in [-1, 6], y in [1.5, 10.5] from
+/// z = 10 up, which ends the edge at (0, 2) there and leaves the narrow face beside it standing
+/// for y < 1.5. Its chamfer stops at the end of its edge.
+///
+/// Below z = 10 the section left is the square less the quadrilateral of
+/// [`chamfers_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross`], 400 - (2 + d) x.
+/// Above it the notch has 6 x 9 = 54 less the 0.3 x 0.5 / 2 = 0.075 the cut corner had there
+/// already, out of 398.5, and only the chamfer at (2, 0) goes on. Its flat runs from
+/// (2 + d, 0) with slope s / (1 + c) and leaves the part through the far narrow face, at
+/// (0.75 (1 - u), 0.75 + 1.25 u), u = ((1.25 + d) k - 0.75) / (1.25 - 0.75 k), k that slope.
+/// It takes off the quadrilateral (2, 0), (2 + d, 0), that point, (0.75, 0.75).
+#[test]
+fn a_crossing_chamfer_on_a_short_edge_stops_at_its_end() {
+    all_fixes();
+    let corners = [[-1.0, 1.5], [6.0, 1.5], [6.0, 10.5], [-1.0, 10.5]];
+    let notch: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (a, b): ([f64; 2], [f64; 2]) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [a[0], a[1], 10.0],
+                end: [b[0], b[1], 10.0],
+            }
+        })
+        .collect();
+    let tool = extrude(
+        &notch,
+        [0.0, 0.0, 1.0],
+        11.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let body = boolean(notched_cube(), tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edges = [[2.0, 0.0, 10.0], [0.0, 2.0, 5.0]].map(|p| edge_at(&body, p));
+    let d = 1.6;
+    blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    let len = det::sqrt(2.125);
+    let (c, s) = (1.25 / len, 0.75 / len);
+    let x = (2.0 + d) * s / (1.0 + s + c);
+    let k = s / (1.0 + c);
+    let u = ((1.25 + d) * k - 0.75) / (1.25 - 0.75 * k);
+    let taken = [
+        [2.0, 0.0],
+        [2.0 + d, 0.0],
+        [0.75 * (1.0 - u), 0.75 + 1.25 * u],
+        [0.75, 0.75],
+    ];
+    let above: f64 = (0..4)
+        .map(|i| {
+            let (a, b): ([f64; 2], [f64; 2]) = (taken[i], taken[(i + 1) % 4]);
+            0.5 * (a[0] * b[1] - b[0] * a[1])
+        })
+        .sum();
+    let want = 10.0 * (400.0 - (2.0 + d) * x) + 10.0 * (398.5 - 53.925 - above);
+    let v = volume(&body);
+    assert!((v - want).abs() < 1e-6, "{v} against {want}");
+}
+
 /// Two rounds that meet where the edge turns by a fraction of a degree, just where the flat top runs
 /// on into the round (radius 2) of the bar's end: the side wall turns there, to run
 /// `rise` out or in over the last 2 (0.0035 is a tenth of a degree, 0.105 three). The two

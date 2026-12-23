@@ -4519,6 +4519,12 @@ fn blend_routes(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#37449) chamfers or rounds that cross over an edge
+    // not picked: built one by one each passes through the other and the overlap is taken off
+    // twice, so they are cut together below or refused
+    let cross = in_turn == InTurn::No
+        && matches!(kind, Blend::Chamfer | Blend::Round)
+        && cross_over_unpicked_edge(body, order, kind, edges, &each)?;
     // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
     // swallow a short edge of it: the corners of a chain do not build the neighbours' bands
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
@@ -4553,6 +4559,13 @@ fn blend_routes(
             }
             Ok(None) | Err(_) => {}
         }
+    }
+    if cross {
+        return Err(Error::Unsupported(if kind == Blend::Chamfer {
+            "the two chamfers cross each other over an edge that was not picked"
+        } else {
+            "the two rounds cross each other over an edge that was not picked"
+        }));
     }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
@@ -9059,6 +9072,57 @@ fn blend_running_out(
     Ok(Some(made))
 }
 
+/// Whether the blends of two of the picked edges cross over an edge that was not picked
+/// ([`solidcore::blend::run_out::cross_over_unpicked_edge`]), read on a copy of `body`. A read
+/// the kernel cannot make says no: the blend goes on as it would.
+///
+/// # Errors
+/// A cancel or running out of fuel.
+fn cross_over_unpicked_edge(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+) -> Result<bool> {
+    use solidcore::blend::run_out::{self, RunOutKind};
+    let kind = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(false),
+    };
+    if edges.len() < 2 {
+        return Ok(false);
+    }
+    let read = || -> Result<bool> {
+        let (snapshot, copied_order) = if let Some(o) = order {
+            let (copy, mapped, _) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped))
+        } else {
+            (body.copy_counted()?.0, None)
+        };
+        let cross = with_body("blend_crossing_bands", &snapshot, |k, b| {
+            let edge_order = copied_order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let mut picked = Vec::new();
+            for &i in edges {
+                match edge_order.get(i) {
+                    Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                    _ => return Ok(Ok(false)),
+                }
+            }
+            let cross = run_out::cross_over_unpicked_edge(k, b, &picked, kind, each)?;
+            Ok(Ok::<_, Error>(cross))
+        })??;
+        Ok(cross)
+    };
+    match read() {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        other => Ok(other.unwrap_or(false)),
+    }
+}
+
 /// Which plan [`blend_running_out`] asks the kernel for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunOutPlan {
@@ -9174,8 +9238,9 @@ impl Prism {
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
     /// ([`RunOutMade`]): its blend face, and the flat face at each end that stops short of the
-    /// full run (only a stopped end introduces a face of its own). They are found on the prism
-    /// itself, before any boolean, where each holds the plan's point whole.
+    /// full run or at the edge's own end (only such an end introduces a face of its own). They
+    /// are found on the prism itself, before any boolean, where each holds the plan's point
+    /// whole.
     ///
     /// # Errors
     /// The kernel's errors from the extrusion and the face lookups.
@@ -9190,8 +9255,9 @@ impl Prism {
             self.to,
         )?;
         let mut on = vec![p.face_point];
-        for (end, full) in [(self.from, p.from), (self.to, p.to)] {
-            if end != full {
+        let ends = [(self.from, p.from), (self.to, p.to)];
+        for ((end, full), at_edge) in ends.into_iter().zip(p.ends_at_edge) {
+            if end != full || at_edge {
                 on.push(p.end_point(end));
             }
         }
