@@ -5398,7 +5398,8 @@ mod tests {
     /// turn of radius 10 and 6 back: the path runs on past the plane halving the corner, and
     /// only the walls at the corner are cut there. Each run's tube is 2π × 1 × its length (the
     /// mitre's cut averages out to the centre line, and a half torus is 2π × its tube radius ×
-    /// its centre line by Pappus): 2π × (20 + 10 + 10π + 6). The path the other way round, from the end of the 6 (the circle on YZ there).
+    /// its centre line by Pappus): 2π × (20 + 10 + 10π + 6). Then the path the other way round,
+    /// from the end of the 6, with the circle on YZ there.
     #[test]
     fn a_sweep_corner_trims_only_the_walls_beside_it() {
         use crate::PathSeg;

@@ -4263,6 +4263,24 @@ mod tests {
         assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "the top, on which the point lies");
     }
 
+    /// #37105: `surface-sweep-corner-0.69.0.sc`, a circle of radius 1 swept by SolidCraft 0.69.0
+    /// along 20 up y, a sharp corner, 10 along x, a half turn of radius 10 and 6 back, lost the
+    /// walls past the plane halving the corner. It opens showing what it saved; the rebuild
+    /// beside the window has every wall, says so, and Undo shows it: 2π × (20 + 10 + 10π + 6).
+    #[test]
+    fn a_surface_sweep_saved_by_0_69_without_its_far_walls_rebuilds_once() {
+        let mut s = opened_0_62_0("surface-sweep-corner-0.69.0.sc");
+        let saved = area(&s, "Tube");
+        let whole = std::f64::consts::TAU * (36.0 + 10.0 * std::f64::consts::PI);
+        assert!(saved < 0.8 * whole, "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Tube came out differently"), "{said}");
+        assert!((area(&s, "Tube") - saved).abs() < 1e-9 * whole, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let got = area(&s, "Tube");
+        assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
+    }
+
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
     #[test]
     fn stitch_does_not_count_a_periodic_seam_as_open() {
