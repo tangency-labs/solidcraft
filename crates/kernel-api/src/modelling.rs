@@ -673,6 +673,17 @@ pub trait Modelling: Backend {
     /// Everything `body` passes through as `motion` carries it (its swept volume), the body
     /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
     fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::swept_volume`] where the kernel joins it directly, refused where only a slower
+    /// way round would: for asking what the motion meets, with [`Modelling::swept_parts`] where it
+    /// is refused. By default the swept volume itself.
+    fn swept_volume_direct(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error> {
+        self.swept_volume(body, motion)
+    }
+    /// Bodies that together are [`Modelling::swept_volume`], not joined: for asking what the
+    /// motion meets where they do not join into one solid. By default the swept volume itself.
+    fn swept_parts(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Vec<Self::Form>, Self::Error> {
+        self.swept_volume(body, motion).map(|swept| vec![swept])
+    }
     /// Everything `body` passes through as it is carried along `path` without turning (its
     /// swept volume), the body unchanged: `path` is the motion of the body's points, a chain of
     /// spans end to end. A kernel builds what it can exactly (a ball's canal, a solid of
