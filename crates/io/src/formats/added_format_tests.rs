@@ -27,6 +27,7 @@ const fn mesh_row(id: &'static str, label: &'static str, reader: &'static dyn Fo
         label,
         extensions: &["tri"],
         role: Role::Artifact,
+        writes: &[],
         import: Some(ImportSpec {
             target: ImportTarget::Mesh,
             options: &[],
@@ -112,4 +113,77 @@ fn rows_name_their_readers() {
         let own_command = matches!(import.target, ImportTarget::Design | ImportTarget::Drawing | ImportTarget::Kicad | ImportTarget::Sketch);
         assert_eq!(import.reader.is_none(), own_command, "{}", f.id);
     }
+}
+
+/// Writes how many bodies it is given.
+struct Count;
+
+impl FormatWriter for Count {
+    fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
+        Ok((what.selected()?.len().to_string().into_bytes(), Vec::new()))
+    }
+}
+
+static COUNT: WriteKind = WriteKind {
+    names: &["cnt"],
+    reply: "Count",
+    label: "Count",
+    extension: "cnt",
+    takes: &["flat_faces"],
+    thumbnail: false,
+    writer: &Count,
+    cadmpeg: None,
+};
+static COUNTS: FormatSpec =
+    FormatSpec { id: "cnt", label: "Count", extensions: &["cnt"], role: Role::Artifact, writes: &[&COUNT], import: None, export: None };
+
+#[test]
+fn one_row_adds_a_format_to_the_way_out() {
+    use crate::Format;
+    assert!(Format::from_name("a.cnt").is_err());
+    static ROWS: &[&FormatSpec] = &[&COUNTS];
+    with(ROWS, || {
+        let format = Format::from_name("dir/a.CNT").unwrap();
+        assert_eq!(format!("{format:?}"), "Count");
+        assert!(format.takes("flat_faces") && !format.takes("physics") && !format.only_by_cadmpeg());
+        // An empty model has no body to write, whatever the format.
+        let empty = solidcraft_doc::ModelState::default();
+        assert!(matches!(crate::export(&empty, &[], format, "a"), Err(IoError::Empty)));
+    });
+}
+
+/// Every name a caller can give means one kind of file, whichever row it stands in.
+#[test]
+fn a_name_means_one_kind_of_file() {
+    let mut seen = std::collections::HashMap::new();
+    for kind in FORMATS.iter().flat_map(|f| f.writes) {
+        for name in kind.names {
+            assert_eq!(seen.insert(*name, kind.reply), None, "{name}");
+            assert_eq!(name.to_ascii_lowercase(), *name);
+        }
+    }
+    let mut kinds: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+    seen.into_iter().for_each(|(name, reply)| kinds.entry(reply).or_default().push(name));
+    kinds.values_mut().for_each(|names| names.sort_unstable());
+    let kinds: Vec<String> = kinds.into_iter().map(|(reply, names)| format!("{reply}: {}", names.join(" "))).collect();
+    assert_eq!(
+        kinds,
+        [
+            "Design: json sc scasm scprt solidcraft",
+            "FreeCad: fcstd",
+            "Glb: glb",
+            "Iges: iges igs",
+            "Mjcf: mjcf",
+            "Obj: obj",
+            "Rhino: 3dm",
+            "Sdf: sdf",
+            "Step: step stp",
+            "StlAscii: stl-ascii stla",
+            "StlBinary: stl",
+            "ThreeMf: 3mf",
+            "ThreeMfTagged: 3mf-tagged",
+            "Urdf: urdf",
+            "Usd: usd usda usdc usdz",
+        ]
+    );
 }
