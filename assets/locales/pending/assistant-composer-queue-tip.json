@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_chat_queue_send_tip": "Queue message (Enter)\nSend immediately (Ctrl+Enter)"
+  },
+  "fr": {
+    "ui.agent_chat_queue_send_tip": "Mettre en file (Entrée)\nEnvoyer immédiatement (Ctrl+Entrée)"
+  },
+  "de": {
+    "ui.agent_chat_queue_send_tip": "In Warteschlange stellen (Eingabe)\nSofort senden (Strg+Eingabe)"
+  },
+  "ko": {
+    "ui.agent_chat_queue_send_tip": "대기열에 추가 (Enter)\n즉시 보내기 (Ctrl+Enter)"
+  },
+  "ar": {
+    "ui.agent_chat_queue_send_tip": "إضافة إلى قائمة الانتظار (Enter)\nإرسال فوراً (Ctrl+Enter)"
+  },
+  "he": {
+    "ui.agent_chat_queue_send_tip": "הוספה לתור (Enter)\nשליחה מיד (Ctrl+Enter)"
+  },
+  "ja": {
+    "ui.agent_chat_queue_send_tip": "キューに追加 (Enter)\n今すぐ送信 (Ctrl+Enter)"
+  },
+  "vi": {
+    "ui.agent_chat_queue_send_tip": "Đưa vào hàng đợi (Enter)\nGửi ngay (Ctrl+Enter)"
+  },
+  "zh": {
+    "ui.agent_chat_queue_send_tip": "加入队列 (Enter)\n立即发送 (Ctrl+Enter)"
+  }
+}
