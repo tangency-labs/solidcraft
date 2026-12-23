@@ -4166,6 +4166,30 @@ fn lies_on(
     Ok(ignored(drop)?.is_some_and(|d| d.success))
 }
 
+/// Not upstream (#29866): whether `curve` has a corner at `t`, its directions from the left
+/// and from the right apart by more than rounding. A direction that cannot be read counts as
+/// a corner, as it says nothing sure.
+///
+/// # Errors
+///
+/// The kernel's cancellation and unported evaluators.
+fn turns_at(k: &Kernel, curve: &Curve, t: f64) -> Result<bool> {
+    let mut directions = [Vec3::UNDEF; 2];
+    for (direction, from_left) in directions.iter_mut().zip([true, false]) {
+        let read = curve
+            .evaluate(k, t, 1, from_left, true)
+            .and_then(|e| pv(&e, OP_SECTOR))
+            .and_then(|at| at[1].unitize());
+        *direction = match read {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(true),
+        };
+    }
+    let [left, right] = directions;
+    Ok(left.distance(right) > EFF_ZERO_SQRT)
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -4553,7 +4577,15 @@ pub fn sector_classify_curve_on(
         // tolerance as wide as the face calls points across the whole face one, and the
         // tangents at them bound no sector.
         let one_point = curve_zone_tol_3d.min(crate::geom::tol::ZONE_TOL_3D) / 1000.0;
-        let at_crossing = !input.on_singularity && first_max_dist < one_point;
+        // A curve that turns there has two tangents, and the one read may be that of the
+        // span past the crossing (for a use that ends there): such a reading is stepped off,
+        // as upstream.
+        let at_crossing = count == 0
+            && !input.on_singularity
+            && first_max_dist < one_point
+            && !turns_at(k, cp_curve, curve_param)?
+            && !turns_at(k, &eu1_curve, eu1_in.param)?
+            && !turns_at(k, &eu2_curve, eu2_in.param)?;
         if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
@@ -6595,6 +6627,94 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// [`sector_classify_curve_on`] at the corner (1, 0) of the square for a curve of the
+    /// default tolerance over `interval`, the square's bottom and right
+    /// edges, the ones that meet there, on `edges` where given, over their intervals.
+    fn classify_at_corner(
+        curve: &Curve,
+        interval: Extent1d,
+        orientation: OrientType,
+        edges: Option<[(Curve, Extent1d); 2]>,
+    ) -> SectorClass {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let (mut bottom_param, mut right_param) = (1.0, 0.0);
+        if let Some(edges) = edges {
+            (bottom_param, right_param) = (edges[0].1.max(), edges[1].1.min());
+            for (i, (edge_curve, interval)) in (0..).zip(edges) {
+                let edge = eu_edge(&b, EdgeuseId::from_index(i), OP_SECTOR).unwrap();
+                let edge = b.edge_mut(edge).unwrap();
+                edge.curve = Some(edge_curve);
+                edge.interval = interval;
+            }
+        }
+        let input = SectorClassifyInput {
+            eu1: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(1),
+                param: right_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Same,
+            },
+            eu2: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(0),
+                param: bottom_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Opposite,
+            },
+            curve,
+            curve_interval: interval,
+            curve_orientation: orientation,
+            curve_zone_tol_3d: 1e-5,
+            on_singularity: false,
+            singularity_uv: Point2::new(0.0, 0.0),
+            uv_space_okay: true,
+        };
+        sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// #29866: a curve with a corner at the crossing has two directions there, and the span
+    /// that counts is the one its interval runs along. The curve goes through the square's
+    /// corner (1, 0): one leg runs up and left into the square (3, 4 and 5 long), the other
+    /// comes from below left, so that its direction runs up and right, out of the square.
+    #[test]
+    fn a_curve_that_turns_at_the_crossing_is_classified_by_its_own_span() {
+        let (into, away, at) = ((0.7, 0.4), (0.7, -0.4), (1.0, 0.0));
+        // (points, whether the leg into the square is the first span)
+        for (points, first) in [([away, at, into], false), ([into, at, away], true)] {
+            let curve = polyline(&points);
+            for (span, inside) in [(first, true), (!first, false)] {
+                let (interval, orientation) = if span {
+                    (Extent1d::from_raw(0.0, 0.5), OrientType::Opposite)
+                } else {
+                    (Extent1d::from_raw(0.5, 1.0), OrientType::Same)
+                };
+                let r = classify_at_corner(&curve, interval, orientation, None);
+                assert_eq!(r.inside, inside, "{points:?}, first span: {span}");
+            }
+        }
+    }
+
+    /// The same for an edge that turns at the crossing. The face's corner at (1, 0) opens
+    /// 233 degrees, from the second edge, down and right, to the first, which comes along the
+    /// bottom; the first edge's curve goes on straight down. Read from there, that edge would
+    /// leave the corner straight up, and the curve, at 127 degrees, would lie past it.
+    #[test]
+    fn an_edge_that_turns_at_the_crossing_bounds_the_sector_by_its_own_span() {
+        let first = polyline(&[(0.0, 0.0), (1.0, 0.0), (1.0, -1.0)]);
+        let second = polyline(&[(1.0, 0.0), (1.6, -0.8)]);
+        let curve = polyline(&[(1.0, 0.0), (0.4, 0.8)]);
+        let unit = Extent1d::from_raw(0.0, 1.0);
+        let edges = [(first, unit), (second, unit)];
+        let r = classify_at_corner(
+            &curve,
+            curve.natural_interval(),
+            OrientType::Same,
+            Some(edges),
+        );
+        assert!(r.inside, "{r:?}");
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no
