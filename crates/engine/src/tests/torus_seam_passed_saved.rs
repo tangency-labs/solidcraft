@@ -1,0 +1,49 @@
+use super::*;
+use cad_geom::det::DetMath;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// The integral of `f` over `[a, b]` (Simpson).
+fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 2000;
+    let step = (b - a) / f64::from(n);
+    let weight = |i: i32| if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+    (0..=n).map(|i| weight(i) * f(a + step * f64::from(i))).sum::<f64>() * step / 3.0
+}
+
+/// `torus-seam-passed-by-cylinder-0.69.0.sc`, saved by SolidCraft 0.69.0: #37600's torus (major
+/// 10, minor 2.5) joined with a cylinder (radius 4, z from -1 to 10) whose axis is 8.500001 from
+/// the torus's, so that its wall is 1e-6 past the outer equator where both of the torus's seams
+/// meet. 0.69.0 saved the cylinder alone, with no message. The design opens as saved, the note
+/// says it came out differently, and Undo shows the two joined (the boolean family's pending
+/// result version, `boolean-torus-seam-passed-by-cylinder.txt`).
+#[test]
+fn a_join_a_hair_past_a_torus_seam_saved_by_0_69_0_keeps_the_torus_after_undo() {
+    let (major, minor, radius, apart) = (10.0_f64, 2.5_f64, 4.0_f64, 8.500_001_f64);
+    // At the distance r = 10 + 2.5 sin t from its axis the torus reaches h = 2.5 cos t above and
+    // below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that circle,
+    // from z = -1 (or -h) to h. The integrand has a kink where h = 1.
+    let held = |t: f64| {
+        let (r, h) = (major + minor * t.det_sin(), minor * t.det_cos());
+        let past = (r * r + apart * apart - radius * radius) / (2.0 * apart * r);
+        2.0 * past.clamp(-1.0, 1.0).det_acos() * r * (h + h.min(1.0)) * h
+    };
+    let kink = (1.0 / minor).det_acos();
+    let shared = integral(-FRAC_PI_2, -kink, held) + integral(-kink, kink, held) + integral(kink, FRAC_PI_2, held);
+    let (torus, cylinder) = (TAU * PI * major * minor * minor, PI * radius * radius * 11.0);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-seam-passed-by-cylinder-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let is = |s: &Session, want: f64, when: &str| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{when}: one body");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-6 * want, "{when}: {volume} vs {want}");
+    };
+    is(&opened, cylinder, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    is(&opened, cylinder, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&opened, torus + cylinder - shared, "rebuilt");
+}

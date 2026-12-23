@@ -4460,6 +4460,69 @@ fn one_valid_solid_of_volume(r: &Body, counts: [usize; 3], want: f64, rel: f64) 
     );
 }
 
+/// #37600: a torus (major 10, minor 2.5) and a cylinder (radius 4, z from -1 to 10) whose wall is
+/// 1e-7 to 4e-6 past the outer equator where the torus's two seams meet. The two surfaces cross
+/// in a saddle there, so the branches of the intersection pass that point by about 2e-3 and none
+/// runs through it. A join kept the cylinder alone and an intersection the whole torus.
+///
+/// By hand: at the distance r = 10 + 2.5 sin t from its axis the torus reaches h = 2.5 cos t
+/// above and below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that
+/// circle, from z = -1 (or -h) to h; the integrand has a kink where h = 1.
+#[test]
+fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
+    // the integral of f over [a, b] (Simpson)
+    let integral = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+        let n = 2000;
+        let step = (b - a) / f64::from(n);
+        let weight = |i: i32| {
+            if i == 0 || i == n {
+                1.0
+            } else {
+                f64::from(2 + 2 * (i % 2))
+            }
+        };
+        (0..=n)
+            .map(|i| weight(i) * f(a + step * f64::from(i)))
+            .sum::<f64>()
+            * step
+            / 3.0
+    };
+    for past in [1e-7, 1e-6, 4e-6] {
+        let d = 8.5 + past;
+        let held = |t: f64| {
+            let (sin, cos) = det::sin_cos(t);
+            let (r, h) = (10.0 + 2.5 * sin, 2.5 * cos);
+            let c = ((r * r + d * d - 16.0) / (2.0 * d * r)).clamp(-1.0, 1.0);
+            2.0 * det::acos(c) * r * (h + h.min(1.0)) * h
+        };
+        let kink = det::acos(0.4);
+        let shared = integral(-PI / 2.0, -kink, &held)
+            + integral(-kink, kink, &held)
+            + integral(kink, PI / 2.0, &held);
+        let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
+        for (op, want) in [
+            (BooleanOp::Union, torus + cylinder - shared),
+            (BooleanOp::Subtract, torus - shared),
+            (BooleanOp::Intersect, shared),
+        ] {
+            let a = solidcore_ops::make_torus([0.0; 3], 10.0, 2.5).unwrap();
+            let base = [d, 0.0, -1.0];
+            let b = solidcore_ops::make_cylinder(base, 4.0, 11.0).unwrap();
+            // the cylinder's own seam turned away from the contact
+            b.transform(&solidcore_ops::affine::rotation(base, [0.0, 0.0, 1.0], 0.6131).unwrap())
+                .unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{past} {op:?}: {}", report.text);
+            let v = out.volume(1e-11).unwrap();
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "{past} {op:?}: volume {v}, by integration {want}"
+            );
+        }
+    }
+}
+
 /// A box cut from z = 12 up, its bottom face on the stadium's flat bottom, which lies 3.756e-11
 /// below it (as a sketch solve leaves it, #16237), and its back face flush with the block's. The
 /// line where the box's bottom meets the block's back face runs along the stadium's bottom edge

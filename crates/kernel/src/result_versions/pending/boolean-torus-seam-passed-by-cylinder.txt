@@ -1,0 +1,1 @@
+boolean: a cylinder a hair past a torus where its seams meet keeps the torus in a join, cut and intersect (#37600)
