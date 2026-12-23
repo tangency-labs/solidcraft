@@ -1762,6 +1762,49 @@ fn a_hole_that_comes_back_out_is_refused_with_its_wall_in_two_faces_too() {
     }
 }
 
+/// solidcraft#37123: a 70 x 70 x 9 plate with a hole of radius 3 about (-1.8, 3.3) running into a
+/// rectangular one, x 0 to 7 and y 0 to `to`, shelled with the top open. The hole's wall reaches
+/// y 6.3, past the slot's side y = 6. Inset by 4.1 some of the side x = 0 is left (the circle of
+/// radius 7.1 crosses x = -4.1 at y = 10.02, under the corner at 10.1) and the circle crosses
+/// y = 10.1 at x = -3.84 and 0.24, both past that corner: the piece of the hole's wall above the
+/// side is not made, and was left out without a word, so it is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |to: f64| {
+        let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+        let hole = make_cylinder([-1.8, 3.3, -1.0], 3.0, 11.0).unwrap();
+        let slot = make_box([0.0, 0.0, -1.0], [7.0, to, 11.0]).unwrap();
+        cut(cut(plate, hole), slot)
+    };
+    let open = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+        })
+    };
+
+    let b = part(6.0);
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[open(&b)], -4.1);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+
+    // With the slot's side at y = 6.5, moved to 10.6, the circle (up to 10.4) stays under it
+    // and the part is built: the cavity is 4.9 high on the 61.8 square less the 15.2 x 14.7
+    // rectangle and the part of the disc left of x = -4.1.
+    let b = part(6.5);
+    let holes = 15.2 * 14.7 + disc_segment(7.1, 2.3);
+    let want = volume(&b) - 4.9 * (61.8 * 61.8 - holes);
+    shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its

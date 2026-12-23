@@ -24,6 +24,12 @@
 //! changed places along P'. N1' and N2' then meet on the branch they meet on at the distance
 //! where the three curves pass through one point.
 //!
+//! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
+//! moved in, can still cross the line of the side beyond P's reentrant corner twice past that
+//! corner: a second piece of the hole's wall belongs to the outline there. No edge of the body
+//! leads to it, as the hole and that side do not meet, so it is not made and the offset is
+//! refused.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::eliminated_strip::neighbour;
@@ -271,6 +277,23 @@ impl Wall {
             .all(|m| dot(sub(m, corner), t) * away > tol)
     }
 
+    /// How far the hole inset by `d` reaches past the line of the side beyond the reentrant
+    /// corner; `None` unless that neighbour is a plane and the other a hole.
+    fn passes(&self, d: f64, tol: f64) -> Option<f64> {
+        let [first, second] = self.beside;
+        let (next, hole) = if self.reentrant == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        match (next.inset(d, tol)?, hole.inset(d, tol)?) {
+            (Section::Line { n, c }, Section::Circle { at, r, out }) if out < 0.0 => {
+                Some(r + c - dot(n, at))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
     fn closes(&self, d: f64, tol: f64, parallel: f64) -> bool {
         let (Some((open, _)), Some((shut, _))) = (self.length(0.0, tol), self.length(d, tol))
@@ -362,6 +385,106 @@ fn section(
     })
 }
 
+/// A wall with the two neighbours beyond a pair of its opposite edges, read in the section
+/// across their shared direction.
+struct Across {
+    edges: [EdgeId; 2],
+    faces: [FaceId; 2],
+    wall: Wall,
+    /// The section's axes `x`, `y` and the direction across it, from `origin`.
+    axes: [Vec3; 3],
+    origin: Point3,
+    slack: f64,
+}
+
+/// Reads wall `p` between the neighbours beyond its edge uses `ua` and `ub`; `None` where the
+/// three are not ruled along one direction with one reentrant and one convex corner.
+fn across(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    [ua, ub]: [EdgeuseId; 2],
+    parallel: f64,
+) -> Result<Option<Across>> {
+    let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+        return Ok(None);
+    };
+    let (Some((q1, v, l1)), Some((q2, v2, l2))) = (ruling(b, e1)?, ruling(b, e2)?) else {
+        return Ok(None);
+    };
+    let tol = b.tolerance();
+    // over the wall's own length the rulings drift apart by the tolerance at most
+    let slack = tol / l1.max(l2);
+    if !slack.is_finite() || v.cross(v2).length() > slack {
+        return Ok(None);
+    }
+    let Ok(x) = (q2 - q1 - v * (q2 - q1).dot(v)).unitize() else {
+        return Ok(None);
+    };
+    let axes = [x, v.cross(x), v];
+    let of = |f| section(k, b, f, axes, q1, slack);
+    let (Some(wall), Some(n1), Some(n2)) = (of(p)?, of(f1)?, of(f2)?) else {
+        return Ok(None);
+    };
+    let second = [(q2 - q1).dot(axes[0]), (q2 - q1).dot(axes[1])];
+    Ok(
+        Wall::new(wall, [n1, n2], [[0.0, 0.0], second], parallel).map(|wall| Across {
+            edges: [e1, e2],
+            faces: [f1, f2],
+            wall,
+            axes,
+            origin: q1,
+            slack,
+        }),
+    )
+}
+
+/// The side beyond the reentrant corner of wall `p` that the hole across `p` comes back out
+/// past, some of `p` left at the inset `d` (the module notes); `None` where there is none. A
+/// hole that already meets that side has an edge with it, and its wall is trimmed there.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn cut_open(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    uses: [EdgeuseId; 2],
+    d: f64,
+    parallel: f64,
+) -> Result<Option<FaceId>> {
+    let Some(Across {
+        faces: [f1, f2],
+        wall,
+        axes,
+        origin,
+        slack,
+        ..
+    }) = across(k, b, p, uses, parallel)?
+    else {
+        return Ok(None);
+    };
+    let tol = b.tolerance();
+    if !wall.comes_back_out(d, tol) || !wall.passes(d, tol).is_some_and(|past| past > tol) {
+        return Ok(None);
+    }
+    let [first, second] = wall.beside;
+    let (side, next, hole_face, hole) = if wall.reentrant == 0 {
+        (f1, first, f2, second)
+    } else {
+        (f2, second, f1, first)
+    };
+    let of = |f| section(k, b, f, axes, origin, slack);
+    let [_, _, v] = axes;
+    for (_, _, face) in round_wall(k, b, hole_face, hole, &of, v, slack)? {
+        if of(face)?.is_some_and(|s| s.same(next, tol, slack)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(side))
+}
+
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
 /// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance.
 ///
@@ -372,36 +495,29 @@ pub(super) fn closes(
     k: &Kernel,
     b: &Brep,
     p: FaceId,
-    [ua, ub]: [EdgeuseId; 2],
+    uses: [EdgeuseId; 2],
     d: f64,
     parallel: f64,
 ) -> Result<bool> {
-    let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
-        return Ok(false);
-    };
-    let (Some((q1, v, l1)), Some((q2, v2, l2))) = (ruling(b, e1)?, ruling(b, e2)?) else {
+    let Some(Across {
+        edges: [e1, e2],
+        faces: [f1, f2],
+        wall,
+        axes,
+        origin,
+        slack,
+    }) = across(k, b, p, uses, parallel)?
+    else {
         return Ok(false);
     };
     let tol = b.tolerance();
-    // over the wall's own length the rulings drift apart by the tolerance at most
-    let slack = tol / l1.max(l2);
-    if !slack.is_finite() || v.cross(v2).length() > slack {
+    if !wall.closes(d, tol, parallel) {
         return Ok(false);
     }
-    let Ok(x) = (q2 - q1 - v * (q2 - q1).dot(v)).unitize() else {
-        return Ok(false);
-    };
-    let axes = [x, v.cross(x), v];
-    let of = |f| section(k, b, f, axes, q1, slack);
-    let (Some(wall), Some(n1), Some(n2)) = (of(p)?, of(f1)?, of(f2)?) else {
-        return Ok(false);
-    };
-    let flat = |q: Point3| [(q - q1).dot(axes[0]), (q - q1).dot(axes[1])];
-    if !Wall::new(wall, [n1, n2], [[0.0, 0.0], flat(q2)], parallel)
-        .is_some_and(|w| w.closes(d, tol, parallel))
-    {
-        return Ok(false);
-    }
+    let [n1, n2] = wall.beside;
+    let [_, _, v] = axes;
+    let of = |f| section(k, b, f, axes, origin, slack);
+    let flat = |q: Point3| [(q - origin).dot(axes[0]), (q - origin).dot(axes[1])];
     // The walls beyond the two neighbours: where one of them comes back out past the pocket's
     // other end, the outline is not made right with this wall left out either, so the offset is
     // left to the refusal it has.
@@ -409,12 +525,12 @@ pub(super) fn closes(
         if !matches!(hole, Section::Circle { .. }) {
             continue;
         }
-        for (near, q, w) in round_wall(b, f, hole, &of, v, slack)? {
+        for (near, q, w) in round_wall(k, b, f, hole, &of, v, slack)? {
             if near == e {
                 continue;
             }
             let Some(short) = of(w)? else { continue };
-            for (next, r, n) in round_wall(b, w, short, &of, v, slack)? {
+            for (next, r, n) in round_wall(k, b, w, short, &of, v, slack)? {
                 if next == near {
                     continue;
                 }
@@ -434,6 +550,7 @@ pub(super) fn closes(
 /// with a point of it and the face beyond. One wall can be several faces: a round hole is cut in
 /// two along its seam where the seam is on the part of it that is left.
 fn round_wall(
+    k: &Kernel,
     b: &Brep,
     f: FaceId,
     wall: Section,
@@ -446,6 +563,7 @@ fn round_wall(
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(&face) = faces.get(at) {
+        k.check_cancelled("offset::offset_executive::short_wall")?;
         at += 1;
         for e in face_edges(b, face)? {
             let Some((q, other)) = beyond(b, face, e, v, slack)? else {
