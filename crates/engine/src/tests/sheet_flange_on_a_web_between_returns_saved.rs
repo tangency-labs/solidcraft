@@ -100,3 +100,37 @@ fn a_flange_on_a_stepped_web_stays_when_the_returns_are_suppressed() {
     built(&s);
     holds(&mut s, "with them again", (channel_with_a_flange(1.0), 46));
 }
+
+/// #34134: a wall 40 high with a notch in its top, from y = 25 to 35, saved by 0.69.0 with a flange
+/// 8 high on the half before the notch. The notch is made to reach from y = -5 to 35, which takes
+/// that half away: the flange asks for a new pick, as on 0.69.0, and does not move to the half after
+/// the notch. What is left is the base, the bend and the wall, 60 wide, less the notch's 35 x 15.
+#[test]
+fn a_flange_0_69_0_put_beside_a_notch_does_not_jump_over_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-beside-a-notch-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let lip = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect::<Vec<_>>();
+    assert_eq!(lip(&s), Vec::<String>::new(), "opened");
+    run(&mut s, "timeline.edit", json!({"feature": "N", "set": {"corner": [90, -5, 25], "width": "40"}}));
+    let errors = lip(&s);
+    assert!(matches!(errors.as_slice(), [e] if e.contains("free edge") || e.contains("pick")), "{errors:?}");
+    let volume = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let plain = 98.0 * 60.0 + 60.0 * BEND + 60.0 * 38.0 - 35.0 * 15.0;
+    assert!(rel(volume, plain) < 1e-9, "{volume} against {plain}");
+}
+
+/// #34134: a wall 40 high beside one 10 high, saved by 0.69.0 with its end, picked 25 up, moved out
+/// by an Offset Face. The end is now two faces, the upper stepped out, and that is the one moved: it
+/// is 40 - 10 - c high and 1 thick.
+#[test]
+fn an_offset_face_0_69_0_put_on_a_taller_walls_end_moves_the_part_above_its_neighbour() {
+    let c = 0.5_f64.sqrt();
+    let walls = 98.0 * 58.0 + (98.0 + 58.0) * BEND + (59.0 - c) * 38.0 + 8.0 * (99.0 - c) + (1.0 + c) * (30.0 - c);
+    for (file, by, saved) in [
+        ("sheet-offset-face-on-a-taller-walls-end-1mm-0.69.0.sc", 1.0, 9091.039428514008),
+        ("sheet-offset-face-on-a-taller-walls-end-2mm-0.69.0.sc", 2.0, 9129.039428514016),
+    ] {
+        opens(file, (saved, 20), (walls + by * (30.0 - c), 22));
+    }
+}

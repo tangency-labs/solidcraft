@@ -29393,6 +29393,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // start or To face, …) stay valid when an unrelated split elsewhere on the same face
             // appears (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
+        } else if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
+            crate::name_lookup::locate_moved_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };

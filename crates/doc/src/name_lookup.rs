@@ -2564,6 +2564,50 @@ pub fn locate_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: V
     locate_face_on_body_with(st, body, name, p, false)
 }
 
+/// [`locate_face_on_body`] for an Offset Face, which moves the one face it finds. A flange taller
+/// than its neighbour steps out past it (#19758), so its end, saved as one face, is two: the lower
+/// one beside the neighbour keeps the end's name, and the one above it is that name's piece, moved
+/// out. Where the saved point is no longer beside the face with the name, and is beside a stepped
+/// out piece of that end, the pick was there, so that piece is the face.
+pub(crate) fn locate_moved_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    let hit = locate_face_on_body(st, body, name, p)?;
+    let end = name.split(':').nth(1).is_some_and(|role| matches!(role, "end0" | "end1"));
+    if hit.on_point || !end || naming::strip_piece(name) != name {
+        return Some(hit);
+    }
+    Some(stepped_end_piece(st, &hit, name, p).unwrap_or(hit))
+}
+
+/// The one flat piece of the flange end `name`, parallel to the face `hit` found by that name and
+/// off its plane, that `p` lies straight in front of or behind, where it does not so lie at `hit`'s
+/// face (see [`locate_moved_face_on_body`]).
+fn stepped_end_piece(st: &ModelState, hit: &FaceHit, name: &str, p: Vec3) -> Option<FaceHit> {
+    let b = st.bodies.get(hit.body)?;
+    let named = b.body.planar_face(hit.face)?;
+    let normal = named.normal();
+    let beside = |face: usize| {
+        let plane = b.body.planar_face(face)?;
+        on_face(b, face, p + normal * (plane.origin - p).dot(normal))
+    };
+    if beside(hit.face).is_some() {
+        return None;
+    }
+    let names = naming::names(b);
+    let mut found = names.faces.iter().enumerate().filter_map(|(face, own)| {
+        if face == hit.face || naming::strip_piece(own) != name {
+            return None;
+        }
+        let plane = b.body.planar_face(face)?;
+        let out = (plane.origin - named.origin).dot(normal).abs();
+        if plane.normal().cross(normal).len() > 1e-9 || out <= saved_point_tolerance(b) {
+            return None;
+        }
+        beside(face)
+    });
+    let (face, point) = found.next().filter(|_| found.next().is_none())?;
+    Some(FaceHit { body: hit.body, face, point, verified: names.verified(face), on_point: true })
+}
+
 /// Offset may recover the whole wall of an unchanged standalone cylinder.
 /// The boolean records whether a numbered piece was recovered as the whole wall. Keep this
 /// separate from general face lookup: removing that wall in a shell would remove
