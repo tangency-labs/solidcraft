@@ -1,0 +1,1 @@
+offset: the curve check holds a radius of curvature to the curve's own size, not its control points' box, so a body with a shallow grazing edge it refused can pass (#29630)

@@ -32,6 +32,8 @@ pub use measure::MassProperties;
 pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
+pub use ops::ChamferCorner;
+pub use ops::ChamferCornerScope;
 pub use ops::ChamferSecond;
 pub use ops::EdgeTurn;
 pub use ops::Hole;
@@ -40,10 +42,15 @@ pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
 pub use ops::Overflow;
 pub use ops::OverflowScope;
+pub use ops::PairedRiserScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::chamfer_corner;
+pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
+pub use ops::paired_riser;
+pub use ops::paired_riser_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +147,12 @@ pub enum Error {
     /// The answer is not exact in the input's geometry (a box that would wrap round its
     /// surface, an analytic surface whose speed across a side varies along it).
     NotExact,
+    /// An extension too far for its surface (solidcore-ops' `TooFar`): why, as the kernel says
+    /// it (a pole, an apex or a full turn reached, a weight vanishing, the length not measurable
+    /// to the kernel's stop; a trimmed face's offset folding or leaving its surface, its grown
+    /// trim running past the surface's continuation or across its outline), and the longest
+    /// distance that works, when the kernel names one. A shorter extension may build.
+    ExtendTooFar { largest: Option<f64>, why: solidcore_ops::extend::ExtendRefusal },
     /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
     Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
@@ -182,6 +195,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
+pub use solidcore_ops::offset::ThickWall;
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -293,6 +307,13 @@ impl std::fmt::Display for Error {
             Error::NoEffect => write!(f, "SMLib made no change: it reported success, but the operation did nothing"),
             Error::ToolStopsShort => write!(f, "the tool runs into the face but ends inside it, so it cuts nothing off"),
             Error::NotExact => write!(f, "SMLib cannot build this exactly in the input's geometry"),
+            Error::ExtendTooFar { largest, why } => {
+                write!(f, "the extension is too far for its surface ({why:?})")?;
+                match largest {
+                    Some(l) => write!(f, "; the longest that works is {l}"),
+                    None => Ok(()),
+                }
+            }
             Error::Corner { why, at } => {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
