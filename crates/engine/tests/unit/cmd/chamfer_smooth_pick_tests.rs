@@ -78,6 +78,59 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
     assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
 }
 
+/// The knife edge between crossing cylinders of radius 14 and 18, 0.1 to 0.3 mm, that 0.69.0
+/// rounds and #32976's longer run-on alone refused: still the round it was.
+#[test]
+fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [4, 2, 1], "length": 5, "width": 14, "height": 12, "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 14, "height": 30, "operation": "intersect", "targets": ["Part"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [-1, 0, 0], "axis": "X", "radius": 18, "height": 30, "operation": "cut", "targets": ["Part"]}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body": "Part", "edges": [[6.3, 12.502399769644226, 12.949517365523706]], "type": "variable", "radius": 0.1, "radius2": 0.3, "start": [9, 10.723805294763608, 14.45683229480096]}),
+    );
+    let b = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0].clone();
+    let volume = b["volume_mm3"].as_f64().expect("a volume");
+    // 0.69.0's own volume and faces
+    assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
+}
+
+/// `variable-fillet-half-bores-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI (0.70.0
+/// builds the same): two 60 × 40 × 10 mm blocks, each with half a bore cut into a long side, the
+/// bore's top rim rounded from its picked half. 0.69.0 rounded only the picked edge of both, with
+/// a warning.
+///
+/// "Kept" (bore radius 14, 1.5 to 0.05 mm) still cannot be rounded round its whole rim, so it
+/// stays the round it was, and opening it says nothing of it. "Whole rim" (radius 18, 0.5 to
+/// 0.1 mm) is now rounded all along, so it is shown as saved and said to come out differently;
+/// Undo shows it rebuilt. The whole rim's round takes off the section (1 - π/4) r² along π·18 mm,
+/// r² averaging (0.5² + 0.5·0.1 + 0.1²) / 3: 1.254 mm³, and up to 1 % more for the section's
+/// centroid lying outside the rim.
+#[test]
+fn half_bores_saved_by_0_69_0_keep_their_round_or_say_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-half-bores-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume =
+        |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().expect("a volume");
+    let (kept, whole) = (20915.242677600327, 18909.60592777759);
+    let shown = [volume(&mut opened, "Kept"), volume(&mut opened, "Whole rim")];
+    assert!((shown[0] - kept).abs() < 1e-6 && (shown[1] - whole).abs() < 1e-6, "shown as 0.69.0 saved them: {shown:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Whole rim came out differently"), "{said}");
+    assert!(!said.contains("Kept"), "{said}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = [volume(&mut opened, "Kept"), volume(&mut opened, "Whole rim")];
+    assert!((rebuilt[0] - kept).abs() < 1e-6, "{rebuilt:?}");
+    let pi = std::f64::consts::PI;
+    let took = 60.0 * 40.0 * 10.0 - pi * 18.0 * 18.0 / 2.0 * 10.0 - rebuilt[1];
+    let along = (1.0 - pi / 4.0) * (0.5 * 0.5 + 0.5 * 0.1 + 0.1 * 0.1) / 3.0 * pi * 18.0;
+    assert!(took > along && took < 1.01 * along, "took {took}, {along} along the rim");
+}
+
 /// `chamfer-post-seam-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: the rounded bar
 /// (`-25..25 × -10..10 × 0..10` with R10 end cylinders) joined to a height-20 R10 post extruded
 /// from a sketch circle and turned −90° about z so its cylinder seam lies on the `y = −10` cusp,

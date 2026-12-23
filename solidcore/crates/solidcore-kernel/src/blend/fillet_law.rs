@@ -71,6 +71,21 @@ pub enum RoundSection {
     SquareToEdge,
 }
 
+/// Where the trace of a variable-radius round stops past the ends of a curved edge whose
+/// law falls outward there (not upstream). Both rounds are the same between the edge's ends;
+/// they differ in how far the surface runs on before the end faces trim it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunOn {
+    /// Both ends run on by one share of the edge, the larger that keeps every falling end
+    /// at a tenth of its radius or more.
+    #[default]
+    Held,
+    /// Each end runs on by itself and stops where its own radius reaches a tenth of the
+    /// end's, or where the trace turns back (#32976): it reaches further at the end where
+    /// the radius grows. Builds rounds the held run-on is too short for, and the reverse.
+    PerEnd,
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -87,6 +102,8 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
+    pub run_on: RunOn,
 }
 
 impl FilletLaw {
@@ -100,6 +117,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            run_on: RunOn::Held,
         }
     }
 
@@ -107,6 +125,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law with the round's trace stopped past the edge as `run_on` says ([`RunOn`]).
+    #[must_use]
+    pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
+        self.run_on = run_on;
         self
     }
 

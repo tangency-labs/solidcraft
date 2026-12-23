@@ -133,6 +133,14 @@ pub const GN_HALVING_BUDGET: usize = 128;
 /// 16^4 = 65,536 times over its target.
 pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
+/// How many spans in all the proof of a radius law's round may leave without a finite bound
+/// (the feet's enclosure failing on every piece) where the error measured at its samples
+/// already did not fall as its spans were halved. Measured on 105 variable rounds on half bores
+/// and knife edges (2026-12-23): of those, the rounds that are proved after all leave at most 4,
+/// and the ones refused after minutes leave 19 to 44 in their first round. Twice the most of the
+/// first. Counted, not timed, so the same on every machine. Not upstream.
+const GN_MAX_UNPROVED: usize = 8;
+
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
 const GN_MAX_STATIONS: usize = 4096;
@@ -762,6 +770,17 @@ impl StationSystem<'_> {
 /// span. Measured on the benchmark designs and the fillet rig, the net's largest distance from
 /// its definition on a dense grid was at most 0.50 of the bound so taken.
 const SAMPLED_SAFETY: f64 = 2.0;
+
+/// How [`GnSectionFsg::certify`] decides a span.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decided {
+    /// Proved, or by its sampled error with "Certify geometry" off.
+    AsTheKernelSays,
+    /// Proved, and given up past [`GN_MAX_UNPROVED`] spans left without a finite bound.
+    InFewUnproved,
+    /// By the error measured at its samples alone, whatever the kernel says.
+    Measured,
+}
 
 /// "Certify geometry" off ([`Kernel::uncertified`]): a span's error estimated by sampling, in
 /// place of [`gn_certify_span_reusing`]'s proof. At a quarter, half and three quarters of the
@@ -1962,6 +1981,35 @@ impl GnSectionFsg {
             stations.push(st);
         }
 
+        // a radius law's round whose measured error does not fall as its spans are halved may
+        // still be proved (the samples carry the station solve's own noise near a knife edge),
+        // but mostly is not, and each span left unproved costs every level of its pieces: its
+        // proof is given up after a few of them. Measuring takes milliseconds
+        let mut decided = Decided::AsTheKernelSays;
+        if law_round.is_some() && !k.uncertified() {
+            let measured = self.certify(
+                k,
+                faces,
+                leader,
+                stations.clone(),
+                r,
+                side,
+                tr,
+                tol,
+                equal_area,
+                gn_law,
+                true,
+                Decided::Measured,
+            );
+            match measured {
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Err(SolidError::NotConverged { .. }) => decided = Decided::InFewUnproved,
+                Ok(_) | Err(_) => {}
+            }
+        }
+
         // the certificate
         let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
             k,
@@ -1975,6 +2023,7 @@ impl GnSectionFsg {
             equal_area,
             gn_law,
             law_round.is_some(),
+            decided,
         )?;
         self.certified_bound = bound;
         self.certified_spans = spans;
@@ -2262,11 +2311,13 @@ impl GnSectionFsg {
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
+        decided: Decided,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
+        let uncertified = decided == Decided::Measured
+            || (k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_))));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2289,7 +2340,11 @@ impl GnSectionFsg {
         let any_defs = defs.faces.iter().any(Option::is_some);
         let face_n = [&n0, &n1];
         let leader = NurbsCurve::of(center)?;
-        let target = 0.1 * tol;
+        let target = match decided {
+            Decided::AsTheKernelSays | Decided::InFewUnproved => 0.1 * tol,
+            // the sampled error without its safety factor: what was measured
+            Decided::Measured => SAMPLED_SAFETY * 0.1 * tol,
+        };
         let solve_tol = |s: f64| -> Result<f64> {
             let m = center.evaluate_point(s)?;
             Ok(1.0e-9 * smax(1.0, m.length()))
@@ -2648,6 +2703,8 @@ impl GnSectionFsg {
         // many halvings in a row, itself included once certified, left a bound no better than
         // half the parent's
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
+        // the certified spans left without a finite bound
+        let mut unproved = 0_usize;
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
         // the halving rounds taken so far
         let mut rounds = 0_u32;
@@ -2751,6 +2808,11 @@ impl GnSectionFsg {
                             &todo,
                             &stations,
                             &vary,
+                            if decided == Decided::InFewUnproved {
+                                2 * GN_MAX_UNPROVED
+                            } else {
+                                usize::MAX
+                            },
                             &certify_ahead,
                         );
                     }
@@ -2785,6 +2847,15 @@ impl GnSectionFsg {
                         )?;
                         reuse.first
                     };
+                    if !bj.is_finite() {
+                        unproved += 1;
+                        if decided == Decided::InFewUnproved && unproved > GN_MAX_UNPROVED {
+                            return Err(SolidError::NotConverged {
+                                operation: OP_CERTIFY,
+                                iterations: rounds,
+                            });
+                        }
+                    }
                     // the next span's first level: one coarser than this one's first proved
                     hint = start_after(first);
                     if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
@@ -3092,7 +3163,8 @@ fn has_ahead(
 /// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
 /// the walk. Each span's pieces are shared over the same workers once more, taken by those
 /// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
-/// longer certifies each one on a single thread.
+/// longer certifies each one on a single thread. At most `most` spans at a time: a walk that
+/// may stop at a span ([`GN_MAX_UNPROVED`]) does not first pay for a whole round.
 #[allow(clippy::too_many_arguments)]
 fn work_ahead(
     k: &Kernel,
@@ -3102,6 +3174,7 @@ fn work_ahead(
     todo: &[(usize, Option<Arc<CertifiedLevel>>)],
     stations: &[GnStation],
     vary: &GnVarying,
+    most: usize,
     certify: &(impl Fn(&Kernel, &GnStation, &GnStation, &AheadItem<'_>) -> SpanAhead + Sync),
 ) -> bool {
     let mut items: Vec<(usize, &GnStation, &GnStation, AheadItem<'_>)> = Vec::new();
@@ -3132,6 +3205,9 @@ fn work_ahead(
         }
         if let Some((s, _)) = fits.or_else(|| made.last()) {
             guess = start_after(s.first);
+        }
+        if items.len() >= most {
+            break;
         }
     }
     // (one span alone is the walk's own: made there, its pieces beside each other)

@@ -116,7 +116,7 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_intersector::FilletIntersector;
-use crate::blend::fillet_law::RoundSection;
+use crate::blend::fillet_law::{RoundSection, RunOn};
 use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
@@ -1640,6 +1640,9 @@ const LAW_RUN_ON: f64 = 0.5;
 /// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
 const TURN_SPANS: usize = 64;
 
+/// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
+const TURN_TOL: f64 = 1.0e-9;
+
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
 /// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
@@ -1812,6 +1815,24 @@ impl VariableRadiusFs {
                 let room = left / (4.0 * turn);
                 if room < factor {
                     factor = room;
+                }
+            }
+            // a turning edge's law: from each end where it falls outward, as far as a tenth
+            // of the end's radius ([`RunOn::PerEnd`] stops each end in the trace instead)
+            if turn > TURN_TOL && self.law.run_on == RunOn::Held {
+                for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
+                    let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
+                        Ok(values) => values,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        // a law with no value there caps nothing
+                        Err(_) => continue,
+                    };
+                    if slope * outward < 0.0 && r.abs() > tol {
+                        let room = LAW_RUN_ON_SHARE * r.abs() / slope.abs() / length;
+                        if room < factor {
+                            factor = room;
+                        }
+                    }
                 }
             }
         }
@@ -2860,7 +2881,7 @@ impl FilletSolverOps for VariableRadiusFs {
     }
 
     fn has_variable_radius_law(&self) -> bool {
-        true
+        self.law.run_on == RunOn::PerEnd
     }
 
     fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
