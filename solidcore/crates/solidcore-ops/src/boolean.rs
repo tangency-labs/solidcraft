@@ -227,7 +227,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             Held::default()
         };
         let skin = if op == BooleanOp::Subtract && expect.solid() {
-            ToolSkin::of(k, &ca, &cb)?
+            ToolSkin::of(&ca, &cb)?
         } else {
             None
         };
@@ -1221,6 +1221,7 @@ mod tests {
 
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
+    use crate::sweep::{screw_sweep, Curve};
     use crate::{make_box, make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
 
@@ -1282,6 +1283,45 @@ mod tests {
         let a = Body::new(Brep::new());
         let b = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
         assert!(boolean2d(a, b, BooleanOp::Union).unwrap().is_none());
+    }
+
+    /// (#38044) The check for a tool left inside classifies points only for a difference that
+    /// left the volume as it was, never for an ordinary thread cut.
+    ///
+    /// The groove's section, radius 5 to 6 and 1 high, turns once about a rod of radius 5.5 and
+    /// height 6 with its ends inside it. By Pappus it takes `2π ∫ r dA` of what lies in the rod,
+    /// `π (5.5² - 5²) = 5.25π`, of `181.5π`. A groove from radius 7 to 8 misses the rod.
+    #[test]
+    fn an_ordinary_thread_cut_classifies_no_tool_points() {
+        all_fixes();
+        let thread = |from: f64, to: f64| {
+            let corners = [
+                [0.0, from, 1.0],
+                [0.0, to, 1.0],
+                [0.0, to, 2.0],
+                [0.0, from, 2.0],
+            ];
+            let profile: Vec<Curve> = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            screw_sweep(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0, 1.0, None, 1e-5).unwrap()
+        };
+        let cut = |tool: Body| {
+            let rod = make_cylinder([0.0; 3], 5.5, 6.0).unwrap();
+            session::counted(
+                |w| w.tool_skin_points(),
+                || boolean(rod, tool, BooleanOp::Subtract).unwrap().unwrap(),
+            )
+        };
+        let (threaded, asked) = cut(thread(5.0, 6.0));
+        let v = threaded.volume(1e-8).unwrap();
+        let want = 176.25 * std::f64::consts::PI;
+        assert!((v - want).abs() < 1e-4 * want, "{v}, want {want}");
+        assert_eq!(asked, 0);
+        let (_, asked) = cut(thread(7.0, 8.0));
+        assert!(asked > 0);
     }
 
     /// Two disjoint boxes intersect to no result (`Ok(None)`), not an error, with the tolerance
