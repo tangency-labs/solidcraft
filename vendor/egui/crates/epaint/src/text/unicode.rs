@@ -78,23 +78,6 @@ pub(super) fn is_cjk(c: char) -> bool {
     is_cjk_ideograph(c) || is_kana(c)
 }
 
-/// `SolidCraft`: text that Chinese and Japanese fonts share: ideographs, kana,
-/// CJK punctuation and full-width forms.
-#[inline]
-pub(super) fn is_han_or_kana_text(c: char) -> bool {
-    is_cjk(c)
-        || matches!(
-            c,
-            '\u{2E80}'..='\u{2FDF}' // Radicals
-            | '\u{3001}'..='\u{303F}' // CJK punctuation
-            | '\u{31F0}'..='\u{31FF}' // Katakana phonetic extensions
-            | '\u{F900}'..='\u{FAFF}' // Compatibility ideographs
-            | '\u{FF01}'..='\u{FF9F}' // Full-width forms and half-width katakana
-            | '\u{1AFF0}'..='\u{1B16F}' // Kana extensions and supplement
-            | '\u{20000}'..='\u{3FFFF}' // The ideographic planes
-        )
-}
-
 #[inline]
 pub(super) fn is_cjk_break_allowed(c: char) -> bool {
     // See: https://en.wikipedia.org/wiki/Line_breaking_rules_in_East_Asian_languages#Characters_not_permitted_on_the_start_of_a_line.

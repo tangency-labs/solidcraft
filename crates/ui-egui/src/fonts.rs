@@ -4,6 +4,7 @@
 //! The same definitions are used on desktop and web; the web shell adds Japanese and Chinese
 //! faces on demand.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,7 +14,9 @@ use egui::{FontDefinitions, FontFamily};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::sketch::fallback;
 
-use crate::ui_kit::type_face::{CHINESE_FALLBACK, CJK_FALLBACK, HANGUL_FALLBACK, UI_FONT, fallback_order, needs_cjk_font, sans_families};
+use crate::ui_kit::type_face::{
+    CHINESE_FALLBACK, CJK_FALLBACK, HANGUL_FALLBACK, UI_FONT, any_painted_text, fallback_order, is_ideograph, is_kana, needs_cjk_font, sans_families,
+};
 use solidcraft_look::fonts::{self as look, with_symbol_fallback};
 // The Thai, Hebrew and Arabic faces come only from the desktop's system font search (and the tests).
 #[cfg(not(target_arch = "wasm32"))]
@@ -246,6 +249,77 @@ fn promote_font_to_front(fonts: &mut FontDefinitions, name: &str) {
             let first = list.iter().take_while(|entry| is_ui_font_entry(entry)).count();
             list.insert(first, item);
         }
+    }
+}
+
+/// Swaps the Chinese and the Japanese fallback in each family where the wrong one comes first.
+/// Whether any moved.
+fn order_chinese_and_japanese(fonts: &mut FontDefinitions, chinese_first: bool) -> bool {
+    let mut moved = false;
+    for list in fonts.families.values_mut() {
+        if let Some(chinese) = list.iter().position(|entry| entry == CHINESE_FALLBACK)
+            && let Some(japanese) = list.iter().position(|entry| entry == CJK_FALLBACK)
+            && (chinese < japanese) != chinese_first
+        {
+            list.swap(chinese, japanese);
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// Which of the Japanese and the Chinese fallback leads in a UI of another language (#37066).
+///
+/// Both have many of the same characters, and egui picks a face per character: a Chinese name took
+/// the characters the Japanese face has from it and the rest from the Chinese one, two designs in
+/// one word. The text on screen decides instead, for the whole window.
+#[derive(Default)]
+pub(crate) struct CjkLead {
+    /// The Japanese and the Chinese face `chinese_only` is about.
+    faces: Option<[Arc<egui::FontData>; 2]>,
+    /// The characters seen so far: whether the Chinese face has it and the Japanese one lacks it.
+    chinese_only: HashMap<char, bool>,
+}
+
+impl CjkLead {
+    /// Called when the window is drawn. Text with a character only the Chinese face has puts that
+    /// face first, from the next frame. With none, text with kana puts the Japanese face back.
+    /// Text with neither changes nothing, so scrolling a name out of sight does not either.
+    /// A Chinese, Japanese or Korean UI keeps the order of its language.
+    pub(crate) fn follow_painted_text(&mut self, ctx: &egui::Context, language: &str) {
+        if needs_cjk_font(language) {
+            return;
+        }
+        let (mut ideographs, mut kana) = (BTreeSet::new(), false);
+        any_painted_text(ctx, &mut |text| {
+            for c in text.chars().filter(|c| !c.is_ascii()) {
+                kana |= is_kana(c);
+                if is_ideograph(c) {
+                    ideographs.insert(c);
+                }
+            }
+            false
+        });
+        if ideographs.is_empty() && !kana {
+            return;
+        }
+        let Some(mut fonts) = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())) else { return };
+        let (Some(japanese), Some(chinese)) = (fonts.font_data.get(CJK_FALLBACK), fonts.font_data.get(CHINESE_FALLBACK)) else { return };
+        let chinese_text = self.any_chinese_only(&ideographs, japanese, chinese);
+        if (chinese_text || kana) && order_chinese_and_japanese(&mut fonts, chinese_text) {
+            install(ctx, fonts);
+            ctx.request_repaint();
+        }
+    }
+
+    fn any_chinese_only(&mut self, ideographs: &BTreeSet<char>, japanese: &Arc<egui::FontData>, chinese: &Arc<egui::FontData>) -> bool {
+        if !self.faces.as_ref().is_some_and(|[j, c]| Arc::ptr_eq(j, japanese) && Arc::ptr_eq(c, chinese)) {
+            self.faces = Some([japanese.clone(), chinese.clone()]);
+            self.chinese_only.clear();
+        }
+        let has =
+            |font: &egui::FontData, c| ttf_parser::Face::parse((*font.font).as_ref(), font.index).is_ok_and(|face| face.glyph_index(c).is_some());
+        ideographs.iter().fold(false, |any, &c| *self.chinese_only.entry(c).or_insert_with(|| has(chinese, c) && !has(japanese, c)) || any)
     }
 }
 
@@ -925,7 +999,7 @@ pub(crate) fn test_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_kit::type_face::{RichTextExt as _, SYMBOL_FALLBACK, bold, has_cjk, medium, semibold};
+    use crate::ui_kit::type_face::{RichTextExt as _, SYMBOL_FALLBACK, bold, medium, semibold};
     use egui::{FontId, RichText};
 
     #[cfg(target_os = "linux")]
@@ -1734,8 +1808,9 @@ mod tests {
         assert!(hangul > 100, "the Korean catalog has Hangul to check");
     }
 
-    /// No one face here has all of "語图": '語' comes from the Japanese fallback, and
-    /// simplified-only '图' from the Chinese one. Whether the fallback faces differ by `hhea.lineGap`
+    /// In an English UI, mixed Chinese text like "草图" splits across two CJK fallbacks:
+    /// shared kanji ('草') hits the Japanese fallback first, while simplified-only '图' falls
+    /// through to the Chinese fallback. Whether the fallback faces differ by `hhea.lineGap`
     /// (like Windows' Yu Gothic at 0.5 em) or by ascent/descent alone (`lineGap == 0`), every
     /// character on the line must share one baseline and one logical y-range with Latin text.
     #[test]
@@ -1776,64 +1851,86 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
             output.textures_delta.clear();
 
-            let galley = ctx.fonts_mut(|f| f.layout_no_wrap("語图 Sketch".to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap("草图 Sketch".to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
             let glyphs = &galley.rows[0].row.glyphs;
             let find = |ch: char| glyphs.iter().find(|g| g.chr == ch).unwrap_or_else(|| panic!("{label}: missing glyph for {ch:?}"));
-            let yu = find('語');
+            let cao = find('草');
             let tu = find('图');
             let latin = find('S');
             assert!(
-                (old_baseline(yu) - old_baseline(tu)).abs() > min_old_shift,
-                "{label}: centering face heights would separate 語 ({}) and 图 ({}) by >{min_old_shift} pt",
-                old_baseline(yu),
+                (old_baseline(cao) - old_baseline(tu)).abs() > min_old_shift,
+                "{label}: centering face heights would separate 草 ({}) and 图 ({}) by >{min_old_shift} pt",
+                old_baseline(cao),
                 old_baseline(tu),
             );
-            assert_eq!(yu.pos.y, tu.pos.y, "{label}: 語 and 图 must sit on the same baseline");
-            assert_eq!(yu.pos.y, latin.pos.y, "{label}: CJK fallbacks and Latin must sit on the same baseline");
-            assert_eq!(yu.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
-            assert_eq!(yu.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
+            assert_eq!(cao.pos.y, tu.pos.y, "{label}: 草 and 图 must sit on the same baseline");
+            assert_eq!(cao.pos.y, latin.pos.y, "{label}: CJK fallbacks and Latin must sit on the same baseline");
+            assert_eq!(cao.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
+            assert_eq!(cao.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
         }
     }
 
     /// #37066: in an English UI, 中文文本测试 took 中文文本 from the Japanese face and 测试, which that
-    /// face lacks, from the Chinese one. One face now draws all of a line's Chinese, also where a
-    /// highlight splits the line, and Japanese text keeps the Japanese face.
+    /// face lacks, from the Chinese one. Chinese text on screen now puts the Chinese face first, and
+    /// Japanese text alone puts the Japanese one back.
     #[test]
-    fn a_line_of_chinese_draws_with_one_face_in_an_english_ui() {
+    fn chinese_text_on_screen_draws_with_one_face_in_an_english_ui() {
         let chinese = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-sc/CraftUI-SC.otf")).to_vec();
+        let ctx = test_context();
         let mut fonts = look::definitions();
         for (name, bytes) in [(CJK_FALLBACK, japanese_font_bytes()), (CHINESE_FALLBACK, chinese)] {
             fonts = with_fallback(fonts, name, bytes).unwrap();
         }
-        let ctx = test_context();
-        install(&ctx, fonts);
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        install(&ctx, fonts.clone());
 
-        // The ascent each Chinese or Japanese character's face has, line by line.
-        let ascents = |parts: &[&str]| -> Vec<Vec<f32>> {
-            let mut job = egui::text::LayoutJob::default();
-            for (part, color) in parts.iter().zip([egui::Color32::WHITE, egui::Color32::RED]) {
-                job.append(part, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), color));
+        let mut lead = CjkLead::default();
+        // Shows `text` for two frames, and returns the ascent of the face each character has then.
+        let mut show = |text: &str, language: &str| -> Vec<f32> {
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.label(text);
+                    lead.follow_painted_text(ui.ctx(), language);
+                });
+                output.textures_delta.clear();
             }
-            assert_eq!(job.sections.len(), parts.len(), "each part is a section of its own");
-            let galley = ctx.fonts_mut(|f| f.layout_job(job));
-            let of_row = |row: &egui::epaint::text::PlacedRow| {
-                row.row.glyphs.iter().filter(|g| has_cjk(&g.chr.to_string())).map(|g| g.font_face_ascent).collect()
-            };
-            galley.rows.iter().map(of_row).collect()
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
+            galley.rows[0].row.glyphs.iter().map(|g| g.font_face_ascent).collect()
         };
-        let japanese = ascents(&["日本語テスト"])[0][0];
-        let chinese = ascents(&["测试"])[0][0];
+        let japanese = show("テスト", "en")[0];
+        let chinese = show("测试", "en")[0];
         assert_ne!(japanese, chinese, "the two faces can be told apart");
 
-        assert_eq!(ascents(&["中文文本测试"]), [vec![chinese; 6]]);
-        assert_eq!(ascents(&["Body 中文文本", "测试 1"]), [vec![chinese; 6]], "a highlight splits the name");
-        assert_eq!(ascents(&["部品テスト"]), [vec![japanese; 5]], "Japanese keeps its own face");
-        assert_eq!(ascents(&["部品\n中文测试"]), [vec![japanese; 2], vec![chinese; 4]], "each line picks its own");
-        assert_eq!(ascents(&["中文ｱ测试"]), [vec![chinese; 5]], "half-width katakana joins in");
-        // The Chinese face has no combining accent, so the accented character keeps the Japanese one.
-        assert_eq!(ascents(&["中\u{301}测"])[0].first(), Some(&japanese), "the accent is kept");
-        assert_eq!(ascents(&["中\u{301}测"])[0].last(), Some(&chinese));
+        assert_eq!(show("部品テスト", "en"), [japanese; 5], "Japanese text has the Japanese face");
+        assert_eq!(show("中文文本测试", "en"), [chinese; 6]);
+        assert_eq!(show("中文", "en"), [chinese; 2], "characters both faces have change nothing");
+        assert_eq!(show("部品テスト", "en"), [japanese; 5], "the Japanese face is back");
+        assert_eq!(show("中文", "en"), [japanese; 2]);
+        let mixed = show("テスト测试中", "en");
+        assert_eq!(mixed, [japanese, japanese, japanese, chinese, chinese, chinese], "with both, Chinese leads");
+
+        // A Japanese UI keeps its order.
+        install(&ctx, fonts);
+        show("测试", "ja");
+        assert_eq!(show("中文", "ja"), [japanese; 2]);
+    }
+
+    /// The app follows the text of its own window: a body named in Chinese is enough.
+    #[test]
+    fn the_app_puts_the_chinese_face_first_for_a_chinese_body_name() {
+        let chinese = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-sc/CraftUI-SC.otf")).to_vec();
+        let mut h = crate::scenario::Harness::new();
+        let first = |h: &crate::scenario::Harness| {
+            let fonts = h.ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
+            let list = &fonts.families[&FontFamily::Proportional];
+            list.iter().find(|name| [CJK_FALLBACK, CHINESE_FALLBACK].contains(&name.as_str())).cloned()
+        };
+        assert!(install_web_script_fonts(&h.ctx, Some(japanese_font_bytes()), Some(chinese), None, "en"));
+        h.frames(2);
+        assert_eq!(first(&h).as_deref(), Some(CJK_FALLBACK));
+        h.app.set_status("中文文本测试", false);
+        h.frames(2);
+        assert_eq!(first(&h).as_deref(), Some(CHINESE_FALLBACK));
     }
 }
 

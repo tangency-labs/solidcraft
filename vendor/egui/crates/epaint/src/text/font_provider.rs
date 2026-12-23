@@ -304,24 +304,6 @@ mod tests {
         assert!(requests.lock().is_empty());
     }
 
-    /// `SolidCraft`: the search for one face for a line of Japanese also asks with whole clusters.
-    #[test]
-    fn provider_sees_the_whole_cluster_of_japanese_text() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let mut fonts = fonts_with(recording_provider(&requests, false), None);
-
-        let text = "か\u{3099}き".to_owned();
-        fonts.with_pixels_per_point(1.0).layout_no_wrap(
-            text,
-            FontId::proportional(14.0),
-            Color32::WHITE,
-        );
-        assert_eq!(
-            *requests.lock(),
-            ["か\u{3099}", "き"].map(|cluster| (FontFamily::Proportional, cluster.to_owned()))
-        );
-    }
-
     #[test]
     fn discovered_fonts_and_misses_survive_an_options_change() {
         let requests = Arc::new(Mutex::new(Vec::new()));

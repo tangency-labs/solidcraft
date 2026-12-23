@@ -164,12 +164,6 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
-- `crates/epaint/src/text/{text_layout.rs,family.rs,fonts.rs,unicode.rs}`: one face draws all the
-  Chinese and Japanese characters of a paragraph: the first in the fallback chain that has them
-  all (`HanFaces`). egui picks a face per character, so with a Japanese font ahead of a Chinese one
-  a Chinese word mixed the two (SolidCraft #37066). When no face has them all, each character
-  picks its own, as before; so does a character whose combining mark the shared face lacks. Test: `a_line_of_chinese_draws_with_one_face_in_an_english_ui`
-  (`crates/ui-egui`).
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The

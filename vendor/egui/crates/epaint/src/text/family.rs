@@ -188,60 +188,6 @@ impl Family {
         })
     }
 
-    /// `SolidCraft`: the first face in the fallback chain that has the first char of every one
-    /// of `clusters`, if any.
-    ///
-    /// `None` when `clusters` is empty.
-    pub fn resolve_shared(
-        &mut self,
-        faces: &mut FaceStore,
-        providers: &mut FontProviders,
-        clusters: &[&str],
-    ) -> Option<FontFaceKey> {
-        // Asks the providers for the clusters that no face has yet, so the chain is complete below.
-        let mut first = None;
-        let mut mixed = false;
-        for cluster in clusters {
-            let key = self.resolve_cluster(faces, providers, cluster);
-            mixed |= *first.get_or_insert(key) != key;
-        }
-        if !mixed {
-            return first;
-        }
-        self.chain.iter().copied().find(|&key| {
-            faces.get_mut(key).is_some_and(|face| {
-                clusters
-                    .iter()
-                    .filter_map(|cluster| cluster.chars().next())
-                    .all(|c| face.glyph_id_resolution(c).is_some())
-            })
-        })
-    }
-
-    /// `SolidCraft`: the face for `cluster` in a paragraph whose shared face is `shared`
-    /// (see [`Self::resolve_shared`]).
-    ///
-    /// That is `shared`, unless it lacks a combining mark that the cluster's own face has.
-    pub fn resolve_cluster_with_shared(
-        &mut self,
-        faces: &mut FaceStore,
-        providers: &mut FontProviders,
-        cluster: &str,
-        shared: FontFaceKey,
-    ) -> FontFaceKey {
-        let has_all = |faces: &mut FaceStore, key| {
-            faces.get_mut(key).is_some_and(|face| {
-                let mut chars = cluster.chars();
-                chars.all(|c| face.glyph_id_resolution(c).is_some())
-            })
-        };
-        if cluster.chars().nth(1).is_none() || has_all(faces, shared) {
-            return shared;
-        }
-        let own = self.resolve_cluster(faces, providers, cluster);
-        if has_all(faces, own) { own } else { shared }
-    }
-
     /// The names of the faces in the fallback chain, in priority order.
     pub fn face_names(&self, faces: &FaceStore) -> Vec<String> {
         self.chain
