@@ -997,9 +997,7 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
                 // (one built with "Certify geometry" off is not: its reader proves it)
-                if let Some(key) =
-                    proof_key(k, PROOF_PROCEDURAL, &rec).filter(|_| !pb.is_uncertified())
-                {
+                if let Some(key) = procedural_key(k, &rec).filter(|_| !pb.is_uncertified()) {
                     remember_proof(k, key, pb.def.bound);
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
@@ -1225,6 +1223,7 @@ fn definition_surface_proved(
 /// least what the proof gives; the reader asks only whether the net is certified within it.
 /// (Until solidcore#3551 this was a memo of its own, keyed by the records' text: an offset sheet
 /// of a lofted face is megabytes of it, and a shell of 64 such faces emptied it again and again.)
+/// A procedural blend's record is keyed through [`procedural_key`].
 fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<ContentId> {
     certificates::key_of_record(k, kind, record)
 }
@@ -1265,7 +1264,7 @@ fn recertify_remembered(
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let key = procedural_key(k, record);
     let rigor = certificates::Rigor::of(k);
     // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
     let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
@@ -1283,6 +1282,22 @@ fn recertify_remembered(
         }
         proved
     })
+}
+
+/// The [`proof_key`] of a procedural blend's record, a net whose weights are all exactly 1 keyed
+/// as the polynomial net without them. It is the same surface (`1 * p` is `p` bit for bit, and the
+/// proof reads a missing weight as 1), so one proof, or one refusal, serves both: a writer leaves
+/// the weights out, and a body imported from the record carries them as 1. Any other weights,
+/// equal ones too, are keyed as they are.
+fn procedural_key(k: &Kernel, record: &ProceduralBlendRecord) -> Option<ContentId> {
+    match &record.net.weights {
+        Some(weights) if weights.iter().all(|&w| w == 1.0) => {
+            let mut plain = record.clone();
+            plain.net.weights = None;
+            proof_key(k, PROOF_PROCEDURAL, &plain)
+        }
+        _ => proof_key(k, PROOF_PROCEDURAL, record),
+    }
 }
 
 /// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its

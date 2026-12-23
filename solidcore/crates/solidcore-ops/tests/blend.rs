@@ -6462,6 +6462,91 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
     }
 }
 
+/// A blend's net written with weights that are all exactly 1 is the polynomial net without them,
+/// so a kernel that certified the one takes the other as certified. An elliptic cylinder
+/// (10 x 6 x 8) with its top rim chamfered by 2 gives polynomial chamfer nets.
+#[test]
+fn a_blend_net_of_unit_weights_is_certified_as_the_polynomial_net_it_is() {
+    all_fixes();
+    let (a, c, w) = (10.0, 6.0, std::f64::consts::FRAC_1_SQRT_2);
+    let axes = [[a, 0.0], [0.0, c], [-a, 0.0], [0.0, -c]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (p, q) = (axes[i], axes[(i + 1) % 4]);
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [p[0] + q[0], p[1] + q[1], 0.0, w],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        8.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let rim = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]
+        .map(|s| edge_at(&b, [s[0] * a * w, s[1] * c * w, 8.0]));
+    blend(&b, Blend::Chamfer, &rim, &[2.0], &[], Corners::Filled).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    // the record with every blend face's net written with the one weight `w`, and their count
+    let with_weights = |w: f64| {
+        let mut r = record.clone();
+        let mut nets = 0_u64;
+        for f in &mut r.faces {
+            if !matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }) {
+                continue;
+            }
+            let Some(solidcore_record::brep::Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            }) = f.nurbs.clone()
+            else {
+                panic!("the blend's net is not polynomial: {:?}", f.nurbs);
+            };
+            f.nurbs = Some(solidcore_record::brep::Surface::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous: points
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|p| [p[0] * w, p[1] * w, p[2] * w, w])
+                            .collect()
+                    })
+                    .collect(),
+            });
+            nets += 1;
+        }
+        (r, nets)
+    };
+    let (unit, blends) = with_weights(1.0);
+    assert!(blends > 0, "the chamfer kept no definition");
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    let certified = |k: &mut Kernel, r: &Record| {
+        let before = k.work_counters.blends_recertified();
+        solidcore_convert::brep::to_kernel(k, r, true).unwrap();
+        k.work_counters.blends_recertified() - before
+    };
+    assert_eq!(certified(&mut k, &record), blends);
+    assert_eq!(certified(&mut k, &unit), 0, "unit weights certified again");
+    // other weights are other numbers: proved on their own
+    assert_eq!(certified(&mut k, &with_weights(2.0).0), blends);
+}
+
 /// A record's blend face keeps the UV trims the record gives its uses: the blend is its net with
 /// the definition over it, on the net's parameters, so the trims the record holds on the net (the
 /// blend's own, as written) are its trims still. Giving the face its definition back on read
