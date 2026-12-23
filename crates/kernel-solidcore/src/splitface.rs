@@ -1192,7 +1192,8 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
 /// no gap) there: the first such point, or `None` ([`solidcore_ops::split::touch_on_plane`]).
 pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
     body.require_brep(SPLIT_BODY)?;
-    let Some(form) = body.ops_body() else { return Ok(None) };
+    // a conversion that was stopped is passed on as stopped, not read as no contact
+    let form = body.ops_body_result(SPLIT_BODY, || KernelError::Invalid(format!("{SPLIT_BODY}: the part is a mesh body")))?;
     let at = solidcore_ops::split::touch_on_plane(&form.0, a3(plane.origin), a3(plane.normal()))
         .map_err(|e| crate::body::ops_failure("where a body touches itself", e))?;
     Ok(at.map(v3))

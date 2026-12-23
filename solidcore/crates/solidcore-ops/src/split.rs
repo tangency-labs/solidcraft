@@ -462,11 +462,16 @@ pub fn split_body(body: &Body, tool: &Tool) -> Result<Option<(Body, Body)>> {
 /// and the body's tolerance. An edge the kernel cannot solve against the plane is passed over.
 ///
 /// # Errors
-/// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+/// [`Error::Argument`] for an origin or normal that is not finite, or a normal of no direction;
+/// the kernel's error; [`Error::Internal`] for a body a panic left unfinished.
 pub fn touch_on_plane(body: &Body, origin: [f64; 3], normal: [f64; 3]) -> Result<Option<[f64; 3]>> {
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    // asked once here: each edge's solve would refuse such a plane, and be passed over
+    if origin.is_undef() || normal.is_undef() || normal.make_unit_ortho_vectors(None).is_err() {
+        return Err(Error::Argument);
+    }
     with_body("touch_on_plane", body, |k, b| {
-        let origin = Point3::new(origin[0], origin[1], origin[2]);
-        let normal = Vec3::new(normal[0], normal[1], normal[2]);
         Ok(touch(k, b, origin, normal))
     })?
 }
