@@ -4449,6 +4449,9 @@ fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     // The Z axis runs through an XY sketch, not along it.
     s.selection = vec![point("p"), point("q"), axis("Z")];
     assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": {"axis": "Z"}})));
+    // A construction axis called `Z` is not the origin's.
+    s.selection = vec![point("p"), point("q"), Sel::Axis { name: "Z".into(), feature: Some(7) }];
+    assert_eq!(spec.for_selection(&s), None);
 
     // In an XZ sketch the Z axis is the sketch's own y.
     let mut s = Session::default();

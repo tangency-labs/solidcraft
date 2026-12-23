@@ -671,8 +671,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let entity = active_entity(app, &hits, tool.cmd).map(|(id, _)| id).or_else(|| {
                 hits.iter().find_map(|h| match h {
                     // Symmetry's other axes come last, below.
-                    Hit::Axis { name, .. } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
-                    Hit::Axis { name, .. } => axis_pick(app, &tool, name),
+                    Hit::Axis { name, feature: None } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
+                    Hit::Axis { name, feature: None } => axis_pick(app, &tool, name),
                     _ => None,
                 })
             });
@@ -818,7 +818,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         // waits for the entity measured to it (a line's distance to the axis).
                         // Only while the dimension takes another pick: once it has two, a click
                         // on an axis places the dimension as a click on empty space does.
-                        Hit::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
+                        Hit::Axis { name, feature: None } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
                             Some((json!({"axis": name}).to_string(), false, false))
                         }
                         _ => None,
@@ -1331,7 +1331,8 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             }
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
-            Axis { name, .. } => axis_pick(app, tool, name),
+            // A construction axis (`feature`) is no origin axis, though it may be called `X`.
+            Axis { name, feature: None } => axis_pick(app, tool, name),
             _ => None,
         }) else {
             return false;

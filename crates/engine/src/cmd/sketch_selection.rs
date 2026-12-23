@@ -239,8 +239,9 @@ fn params_with_axes(
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
                     // An origin axis: the sketch's own x or y (#24334), else its reference, which
-                    // the command projects into the sketch (#24314).
-                    Sel::Axis { name, .. } => {
+                    // the command projects into the sketch (#24314). A construction axis is not one,
+                    // though its feature may be called `X`.
+                    Sel::Axis { name, feature: None } => {
                         axis_of(name).map(|axis| json!(axis)).or_else(|| matches!(name.as_str(), "X" | "Y" | "Z").then(|| json!({"axis": name})))
                     }
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
