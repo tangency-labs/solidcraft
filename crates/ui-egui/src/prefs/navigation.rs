@@ -138,6 +138,10 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
         }
+        if app.preferences.nav == FREECAD_NAV {
+            let spin = setting::freecad_spin(app, ui).backing_on_hover_text(tr!(app, "nav.freecad_spin.help"));
+            crate::scenario::publish_target("prefs:freecad_spin", spin.rect);
+        }
         if nav_preset(&app.preferences.nav)
             .bindings
             .iter()

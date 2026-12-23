@@ -304,6 +304,8 @@ selects nothing and opens no menu, whichever button is let go first.
 With **FreeCAD**, drag the middle button to pan or click it to center the view on the
 pointer. Hold left or right as well to orbit. You can release middle and keep dragging
 right to finish the turn. Release the side button after a turn to pan again.
+Enable **Keep spinning after a turn** to continue rotating when you release both buttons
+while moving. Click in the view to stop. Pause before releasing to leave the view still.
 
 To zoom, roll the wheel or hold middle, tap left or right and move up or down.
 For one-button navigation, hold **Ctrl** to pan, **Shift** to orbit or **Ctrl+Shift**

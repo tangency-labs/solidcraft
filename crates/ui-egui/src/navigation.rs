@@ -617,6 +617,47 @@ pub(crate) fn toggle_mode_key(app: &mut SolveApp, ctx: &egui::Context, key: egui
     true
 }
 
+/// Last moving part of a two-button turn. Each camera keeps its own release motion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrbitThrow {
+    velocity: egui::Vec2,
+    at: Pos2,
+    time: f64,
+    free: bool,
+}
+
+/// Continue a moving FreeCAD turn using the same pivot and the continuous orbit stop controls.
+/// Allow a short gap between lifting the two buttons, but never start from a pan or a tap.
+fn freecad_spin(app: &mut SolveApp, ui: &egui::Ui, turning: bool, delta: egui::Vec2) {
+    let (time, reset, down, released, velocity) =
+        ui.input(|i| (i.time, !i.focused || i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.any_released(), i.pointer.velocity()));
+    if reset {
+        if app.viewport.freecad_throw.take().is_some() {
+            app.viewport.spin = false;
+        }
+        return;
+    }
+    if turning && delta != egui::Vec2::ZERO {
+        // Ignore small movements on release and cap the speed of a fast flick.
+        let at = app.viewport.nav_pointer.filter(|p| p.is_finite());
+        app.viewport.freecad_throw = at.filter(|_| velocity.is_finite() && velocity.length() > 40.0).map(|at| OrbitThrow {
+            velocity: velocity.normalized() * velocity.length().min(900.0),
+            at,
+            time,
+            free: mouse_free_orbit(app),
+        });
+    } else if !app.viewport.spin || down {
+        let Some(last) = app.viewport.freecad_throw else { return };
+        if !(0.0..=0.08).contains(&(time - last.time)) || (!turning && delta != egui::Vec2::ZERO) || (!down && !released) {
+            app.viewport.freecad_throw = None;
+        } else if released && !down {
+            app.viewport.spin_pivot = app.viewport.orbit_pivot;
+            app.viewport.spin_pivot_at = app.viewport.orbit_pivot_at;
+            app.viewport.spin = true;
+        }
+    }
+}
+
 /// FreeCAD's right click with a modifier starts pointer navigation until the keys
 /// are released. A custom right-button mapping keeps its own clicks and drags.
 pub(crate) fn freecad_right_motion(app: &SolveApp, mods: egui::Modifiers) -> Option<NavMode> {
@@ -1735,6 +1776,12 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }
         }
     }
+    if app.preferences.freecad_spin && app.preferences.nav == crate::prefs::FREECAD_NAV && caps.orbit && !touch.active {
+        let turning = chord == Some(NavMode::Orbit) && mode == Some(NavMode::Orbit) && app.viewport.orbit_roll != Some(true);
+        freecad_spin(app, ui, turning, delta);
+    } else if app.viewport.freecad_throw.take().is_some() {
+        app.viewport.spin = false;
+    }
     if !dragging && motion.is_none() && !(trackpad_orbit && app.viewport.trackpad_gesture) {
         app.viewport.orbit_pivot = None;
         app.viewport.orbit_pivot_at = None;
@@ -1767,10 +1814,22 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.spin_pivot, app.viewport.spin_pivot_at), rect.center());
             (app.viewport.spin_pivot, app.viewport.spin_pivot_at) = kept;
             app.viewport.orbit_mark = orbit_mark(app, pivot);
-            let dx = f64::from(dt.min(0.1)) * 30.0;
-            match pivot {
-                Some(p) => orbit_about(app, rect, dx, 0.0, p),
-                None => orbit_camera(app, dx, 0.0),
+            if let Some(throw) = app.viewport.freecad_throw {
+                let step = throw.velocity * dt.clamp(0.0, 0.1);
+                let (dx, dy) = (f64::from(step.x), f64::from(step.y));
+                if app.preferences.arcball_orbit {
+                    arcball_camera_styled(app, rect, dx, dy, throw.at, pivot);
+                } else if let Some(p) = pivot {
+                    orbit_about_styled(app, rect, dx, dy, p, throw.free);
+                } else {
+                    orbit_camera_styled(app, dx, dy, throw.free);
+                }
+            } else {
+                let dx = f64::from(dt.min(0.1)) * 30.0;
+                match pivot {
+                    Some(p) => orbit_about(app, rect, dx, 0.0, p),
+                    None => orbit_camera(app, dx, 0.0),
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -6410,6 +6469,40 @@ mod tests {
         press(&mut h, Secondary, true);
         press(&mut h, Secondary, false);
         assert!(h.app.viewport.context_menu.is_some(), "a plain right click opens the menu");
+    }
+
+    #[test]
+    fn freecad_spin_requires_an_enabled_moving_orbit_and_stops_on_a_click() {
+        use egui::{
+            Event::*,
+            Modifiers,
+            PointerButton::{Middle, Primary},
+            vec2,
+        };
+        for (enabled, pause, arcball) in [(false, false, false), (true, true, true), (true, false, true), (true, false, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.prefs", serde_json::json!({"nav":"freecad","freecad_spin":enabled,"arcball_orbit":arcball}));
+            let at = h.app.viewport.rect.unwrap().center();
+            let button = |pos, button, pressed| PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![PointerMoved(at)]);
+            h.frame_with(vec![button(at, Middle, true)]);
+            h.frame_with(vec![button(at, Primary, true)]);
+            for i in 1..=8 {
+                h.frame_with(vec![PointerMoved(at + vec2(i as f32 * 6.0, 0.0))]);
+            }
+            if pause {
+                h.frames(20);
+            }
+            let end = at + vec2(48.0, 0.0);
+            h.frame_with(vec![button(end, Primary, false)]);
+            h.frame_with(vec![button(end, Middle, false)]);
+            let before = h.app.cam;
+            h.frames(4);
+            assert_eq!(h.app.cam.back() != before.back(), enabled && !pause);
+            h.frame_with(vec![button(end, Middle, true)]);
+            assert!(!h.app.viewport.spin);
+        }
     }
 
     #[test]
