@@ -2395,9 +2395,11 @@ impl Assembly<'_> {
         let reach = self.tol.max(edge.tolerance);
         let left = |s: f64| {
             let p = c.point(lo + (hi - lo) * s)?;
-            if let Some((centre, turns_about)) = circle {
+            if let Some((centre, turns_about, spread)) = circle {
                 let height = (p - centre).dot(turns_about);
-                return (height.abs() > reach).then_some(height > 0.0);
+                // no other edge's plane puts the point on the other side
+                let sure = reach + self.tol + spread * p.dist(centre);
+                return (height.abs() > sure).then_some(height > 0.0);
             }
             let up = (p - o).normalized()?;
             let Sweep { turns, area, error } = self.sweep(l, &Perpendicular::about(o, up))?;
@@ -2411,21 +2413,24 @@ impl Assembly<'_> {
     }
 
     /// The centre of the circle all of loop `l`'s edges lie on, and the unit axis the loop runs
-    /// counter-clockwise about. `None` for any other loop.
-    fn circle_run(&self, l: &[(u32, bool)]) -> Option<(Vec3, Vec3)> {
-        let mut run: Option<(Vec3, Vec3)> = None;
+    /// counter-clockwise about, both of the first edge, with the most another edge's unit axis
+    /// differs from that one (its centre is within the tolerance). `None` for any other loop.
+    fn circle_run(&self, l: &[(u32, bool)]) -> Option<(Vec3, Vec3, f64)> {
+        let mut run: Option<(Vec3, Vec3, f64)> = None;
         for &(e, forward) in l {
             let BCurve::Circle { frame, .. } = &self.edges.get(e as usize)?.curve else { return None };
             let centre = Vec3::from(frame.origin);
             let normal = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).normalized()?;
             let about = normal * if forward { 1.0 } else { -1.0 };
             // Great circles share their centre, so the planes are compared too.
-            if let Some((c, a)) = run
-                && (c.dist(centre) > self.tol || a.dot(about) < 1.0 - 1e-12)
-            {
+            let Some((c, a, spread)) = &mut run else {
+                run = Some((centre, about, 0.0));
+                continue;
+            };
+            if c.dist(centre) > self.tol || a.dot(about) < 1.0 - 1e-12 {
                 return None;
             }
-            run = Some((centre, about));
+            *spread = spread.max(a.dist(about));
         }
         run
     }
