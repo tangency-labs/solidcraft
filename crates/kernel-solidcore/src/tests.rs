@@ -532,6 +532,23 @@ fn fillet_max_finds_the_largest_radius_that_works() {
     assert_eq!(fillet_max(&b, &[Vec3::new(500.0, 0.0, 5.0)], 1.0, FilletTurn::Mitre).unwrap_err().to_string(), e.to_string());
 }
 
+/// Two upright edges of a 40 x 30 x 20 block that share no face (#33882). R25 rounds each on its
+/// own: 24000 less (1 − π/4)·25² along 20, twice, 18634.95 mm³. R50 overflows both faces of each
+/// edge, and the two rounds meet past them: SMLib's result encloses no positive volume (turned
+/// inside out), which is refused as too large, never returned as a body.
+#[test]
+fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
+    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let (fits, gone) = fillet_removing(&b, &edges, 25.0, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty(), "{gone:?}");
+    let want = 24000.0 - 2.0 * (1.0 - PI / 4.0) * 625.0 * 20.0;
+    assert!((want - 18634.95).abs() < 0.005, "{want}");
+    assert!(rel(measure(&fits).unwrap().volume, want) < 1e-6, "{}", measure(&fits).unwrap().volume);
+    let e = fillet_removing(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
+}
+
 /// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
 /// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
 /// name the search builds it and refuses the next size up (0.501): two blends, where bisecting
@@ -5774,9 +5791,10 @@ struct Before {
     moved: Cell<usize>,
 }
 
-/// [`crate::body::edge_points`] before #28211, word for word but for the two counters. It reads
-/// the curve with the same evaluator (`ExactCurve` since #28560): another one may round a rational
-/// curve's points differently.
+/// [`crate::body::edge_points`] before #28211, word for word but for the two counters and the
+/// test that a spline stays within the chord between the three points (#37225). It reads the curve
+/// with the same evaluator (`ExactCurve` since #28560): another one may round a rational curve's
+/// points differently.
 fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
@@ -5789,6 +5807,7 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         return Ok(vec![at(t0)?, at(t1)?]);
     }
     let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
+    let spline = crate::body::edge_spline(e.parameters());
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
@@ -5798,7 +5817,8 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
             count.moved.set(count.moved.get() + ts.len() - (k + 1));
             ts.insert(k + 1, m);
         } else {
@@ -5972,6 +5992,69 @@ fn edge_points_evaluates_each_point_once_and_each_rejected_midpoint_once() {
     assert!(old >= 3 * new, "{old} vs {new}");
 }
 
+/// The farthest the curve of `e` gets from `polyline`, over a dense grid of its interval.
+fn farthest_from(e: &brep::Edge, polyline: &[Vec3]) -> f64 {
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+    let [t0, t1] = e.interval;
+    let off = |p: Vec3| {
+        let to_segment = |w: &[Vec3]| {
+            let along = w[1] - w[0];
+            let length = along.dot(along);
+            let t = if length > 0.0 { ((p - w[0]).dot(along) / length).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(w[0].lerp(w[1], t))
+        };
+        polyline.windows(2).map(to_segment).fold(f64::INFINITY, f64::min)
+    };
+    (0..=4000).map(|i| off(curve.point(t0 + (t1 - t0) * f64::from(i) / 4000.0).unwrap())).fold(0.0, f64::max)
+}
+
+#[test]
+fn edge_points_follow_an_s_shaped_spline_whose_middle_lies_on_its_chord() {
+    // y = 3h·t(1-t)(1-2t): zero at the middle, 0.289h off at t = 0.21 and 0.79.
+    let s = edge(spline(3, vec![[0.0; 3], [1.3, 0.043, 0.0], [2.6, -0.043, 0.0], [3.9, 0.0, 0.0]]), [0.0, 1.0]);
+    // Two such spans end to end: the whole curve and each half of it cross their chords there.
+    let two = edge(
+        Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [0.13, 0.043, 0.0],
+                [0.26, -0.043, 0.0],
+                [0.39, 0.0, 0.0],
+                [0.52, 0.043, 0.0],
+                [0.65, -0.043, 0.0],
+                [0.78, 0.0, 0.0],
+            ],
+        },
+        [0.0, 1.0],
+    );
+    for (what, e) in [("one span", &s), ("two spans", &two)] {
+        for chord in [0.002, 0.001] {
+            let points = crate::body::edge_points(e, chord).unwrap();
+            let off = farthest_from(e, &points);
+            assert!(off <= chord, "{what}: {off} at chord {chord}, {} points", points.len());
+        }
+    }
+    // What was already within the chord keeps its points: a straight line, a straight spline, a
+    // flat arch, one whose control points (0.0025 off) are outside the chord while the curve
+    // (0.0019 off) is inside it, and a quarter circle of radius 20, whose sagitta at 1/32 of it
+    // is 0.006 and at 1/16 is 0.024.
+    let arch = |h: f64| spline(3, vec![[0.0; 3], [1.3, h, 0.0], [2.6, h, 0.0], [3.9, 0.0, 0.0]]);
+    let kept = [
+        ("line", Curve::Line { start: [0.0; 3], end: [3.9, 0.0, 0.0] }, 0.002, 2),
+        ("straight spline", arch(0.0), 0.002, 2),
+        ("flat arch", arch(0.0011), 0.002, 2),
+        ("arch inside, hull outside", arch(0.0025), 0.002, 2),
+        ("quarter circle", quarter_circle(), 0.01, 33),
+    ];
+    for (what, curve, chord, count) in kept {
+        let e = edge(curve, [0.0, 1.0]);
+        let points = crate::body::edge_points(&e, chord).unwrap();
+        assert_eq!(points.len(), count, "{what}");
+        assert!(farthest_from(&e, &points) <= chord, "{what}");
+    }
+}
+
 #[test]
 #[ignore = "bench: prints the curve points evaluated before and after"]
 fn bench_edge_points_counts() {
@@ -6031,6 +6114,85 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
 
+/// #28775: a Bézier turned past a quarter turn about an axis it does not reach, offset by Offset
+/// Surface. The offset of the B-spline was fitted across the circles' full-multiplicity knots and
+/// missed half the face tolerance, so the face was refused. The face offsets as a surface of
+/// revolution, its profile offset and turned. Each offset lies its distance off the face: its
+/// widest point (square to the axis, on +Z for every turn here) that much farther from the axis or
+/// nearer to it.
+#[test]
+fn offset_a_spline_revolved_past_a_quarter_turn() {
+    let pts = [(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    for angle in [2.0 * PI / 3.0, PI, 2.0 * PI] {
+        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+        let widest = measure(&sheet).unwrap().bbox.max.z;
+        // the profile's middle (t = 1/2, at x = 0, 5.125 from the axis) turned a quarter, on +Z:
+        // the face's normal there is +Z or -Z, the side every offset of it moves to
+        let side = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.125)).unwrap().unwrap().z;
+        assert!((side.abs() - 1.0).abs() < 1e-9, "turned {angle}: normal {side} at the widest point");
+        for d in [0.5, -0.5] {
+            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+            let m = measure(&off).unwrap();
+            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+        }
+    }
+}
+
+/// #28776: a Bézier turned from a smooth pole on the axis (its first leg square to the axis, the
+/// end on it), offset by Offset Surface. The offset of the B-spline was called collapsed at the
+/// pole and the face left out, an empty body. The face offsets as a surface of revolution, its
+/// profile offset: the offset starts on the axis too, and its widest point lies the distance off
+/// the face's.
+#[test]
+fn offset_a_spline_revolved_from_a_smooth_pole() {
+    let pts = [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    for angle in [PI / 2.0, PI, 2.0 * PI] {
+        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+        let widest = measure(&sheet).unwrap().bbox.max.z;
+        // the profile's middle (t = 1/2, at x = 0, 5.0625 from the axis) turned a quarter, on
+        // +Z: its tangent there is (6.25, 0.125), so the face's normal is within 0.02 of +Z or
+        // -Z, its sign the side every offset of it moves to (at the widest point too, where the
+        // normal is radial)
+        let normal = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.0625)).unwrap().unwrap().z;
+        assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
+        let side = normal.signum();
+        for d in [0.5, -0.5] {
+            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+            let m = measure(&off).unwrap();
+            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+            // the pole stays on the axis, moved the distance along it: the normal there is the
+            // axis, out of the nose (-X) on the side the face's normal leaves it
+            assert!((m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4, "turned {angle}, offset {d}: starts at {}", m.bbox.min.x);
+            // and it is a point on the axis, not a rim about it at the same axial place: the
+            // boundary reaches the axis there (the meridians' ends), and every point of it
+            // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
+            // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
+            // much)
+            let radial = |q: &Vec3| q.y.det_hypot(q.z);
+            let nose: Vec<Vec3> = off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
+            assert!(nose.iter().any(|q| radial(q) < 1e-6), "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}");
+            let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
+            assert!(widest_nose < 5e-3, "turned {angle}, offset {d}: a rim of radius {widest_nose} at the nose");
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+        }
+    }
+}
+
 /// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
 /// advises by it (Parting Draft); another failure has none. (Crossing loops: the Parting Draft
 /// engine tests, from a real draft.)
@@ -6054,6 +6216,48 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
     // The words are the library's own, as before.
     assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+}
+
+/// A face SMLib's refusal names, by its index among the faces of the copy it was given, is told
+/// as a face of the body's record: the same index for a copy in the record's own order, the
+/// record face the copy's numbering gives otherwise, and none where the numbering isn't known or
+/// the face isn't the record's. The error keeps its words and its failure code.
+#[test]
+fn a_refusal_names_its_face_in_the_record_s_numbering() {
+    use crate::offset_backend::{on_face, record_face, refused_face};
+    use solidcore_ops::error::OffsetRefusal as Why;
+    use solidcraft_smlib::history::Order;
+    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes });
+    assert_eq!(refused_face(&refused(Some(4))), Some(4));
+    assert_eq!(refused_face(&refused(None)), None);
+    let diagnosed = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(refused_face(&diagnosed), Some(2));
+    assert_eq!(refused_face(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)), None);
+    // numbering: identity, mapped, unknown, past the record
+    let identity = Order::default();
+    let mapped = Order { faces: vec![5, 3, 0, 1, 2, 4], ..Order::default() };
+    assert_eq!(record_face(Some(&identity), 4, 6), Some(4));
+    assert_eq!(record_face(Some(&mapped), 0, 6), Some(5));
+    assert_eq!(record_face(Some(&mapped), 1, 6), Some(3));
+    assert_eq!(record_face(None, 1, 6), None);
+    assert_eq!(record_face(Some(&identity), 6, 6), None);
+    assert_eq!(record_face(Some(&mapped), 6, 6), None);
+    assert_eq!(record_face(Some(&Order { faces: vec![9], ..Order::default() }), 0, 6), None);
+    // the call's error names the face, in its own words and with its code
+    let code = solidcraft_kernel_api::ErrorCode { call: "draft".into(), kind: 3, operation: "offset::draft".into(), class: "refusal".into() };
+    let error = crate::failure::with_code(crate::smlib_error("SMLib draft: operation", refused(Some(1))), Some(code.clone()));
+    let words = error.to_string();
+    let named = on_face(error, Some(3));
+    let KernelError::Wrapper { error: call, .. } = &named else { panic!("{named:?}") };
+    assert_eq!(call.face, Some(3));
+    assert_eq!(named.to_string(), words);
+    assert_eq!(crate::failure::code_for(&named), Some(code));
+    // no face, and any other error, as it was
+    let plain = KernelError::Invalid("no".into());
+    assert_eq!(on_face(plain.clone(), Some(3)), plain);
 }
 
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
@@ -6258,4 +6462,51 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
     assert!(a.meets(&b).unwrap());
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
+}
+
+/// #35263: two equal parallel cylinders overlapping by 2e-5 must join and intersect cleanly
+/// across scales (r = 5, 50, 500, 5000), both at the origin and 100 km away, in either
+/// operand order.
+#[test]
+fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
+    const OVERLAP: f64 = 2.0e-5;
+    let lens_area = |r: f64, delta: f64| -> f64 {
+        let phi = 4.0 * cad_geom::det::asin((delta / (4.0 * r)).sqrt());
+        let diff = if phi < 1.0e-3 {
+            let p2 = phi * phi;
+            phi * p2 * (1.0 / 6.0 - p2 * (1.0 / 120.0 - p2 / 5040.0))
+        } else {
+            phi - cad_geom::det::sin(phi)
+        };
+        r * r * diff
+    };
+
+    let mut failed = Vec::new();
+    for (r, h) in [(5.0, 20.0), (50.0, 200.0), (500.0, 2000.0), (5000.0, 20000.0)] {
+        let d = 2.0 * r - OVERLAP;
+        let lens = lens_area(r, OVERLAP) * h;
+        let cyl = std::f64::consts::PI * r * r * h;
+        for (place, base) in [("origin", Vec3::ZERO), ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
+            let a = cylinder(base, Vec3::Z, r, h).unwrap();
+            let b = cylinder(Vec3::new(base.x + d, base.y, base.z), Vec3::Z, r, h).unwrap();
+            for (op_name, op, want) in [("union", BoolOp::Union, 2.0 * cyl - lens), ("intersect", BoolOp::Intersect, lens)] {
+                for (tag, lhs, rhs) in [("a,b", &a, &b), ("b,a", &b, &a)] {
+                    match boolean(lhs, rhs, op) {
+                        Err(e) => failed.push(format!("r={r} {place} {op_name} ({tag}): {e}")),
+                        Ok(None) => failed.push(format!("r={r} {place} {op_name} ({tag}): empty")),
+                        Ok(Some(out)) => {
+                            let m = crate::measure(&out).unwrap();
+                            let rel = (m.volume - want).abs() / want;
+                            if !out.validity().is_empty() {
+                                failed.push(format!("r={r} {place} {op_name} ({tag}): invalid: {:?}", out.validity()));
+                            } else if rel.is_nan() || rel > 1.0e-5 {
+                                failed.push(format!("r={r} {place} {op_name} ({tag}): vol={} vs {want} (rel={rel:.3e})", m.volume));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
