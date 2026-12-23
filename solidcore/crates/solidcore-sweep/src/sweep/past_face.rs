@@ -544,6 +544,38 @@ fn turns_of(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
     Ok(folds_along(&eval, record.interval, dir).unwrap_or_default())
 }
 
+/// Whether the projection of `curve` along `direction` (any length) that gave `made`
+/// ([`project_past_face`], with this `tolerance`) is on the face where `curve` starts, and where it
+/// ends: a piece on the face ends on the projecting line through that point.
+///
+/// # Errors
+/// `InvalidInput` ([`OP`]) for a direction not finite or not longer than `1e-12`; the evaluator's.
+pub fn on_face_at_ends(
+    k: &Kernel,
+    made: &[PastFace],
+    curve: &Curve,
+    direction: Vec3,
+    tolerance: f64,
+) -> Result<[bool; 2]> {
+    let dir = unit(direction).ok_or_else(|| {
+        SolidError::invalid_input(
+            OP,
+            "a projection direction not finite or not longer than 1e-12",
+        )
+    })?;
+    let near = 10.0 * tolerance;
+    let source = source_ends(k, curve)?;
+    let mut on = [false; 2];
+    for piece in made.iter().flat_map(|p| &p.on_face) {
+        for p in source_ends(k, piece)? {
+            for (on, s) in on.iter_mut().zip(source) {
+                *on |= off_line(p, s, dir) <= near;
+            }
+        }
+    }
+    Ok(on)
+}
+
 /// The two end points of `curve` over its natural interval.
 fn source_ends(k: &Kernel, curve: &Curve) -> Result<[Point3; 2]> {
     let ivl = curve.natural_interval();

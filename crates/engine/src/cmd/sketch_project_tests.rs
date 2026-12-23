@@ -3176,6 +3176,45 @@ fn project_to_surface_past_the_edge_goes_on_through_a_splines_fit_points() {
     }
 }
 
+/// Past the face's edge a spline goes on to the outline where two of its spans meet past the face
+/// and the second leaves the near side there before it comes back onto the face (#34823). The
+/// cylinder of radius 20, z 0..50, and at y = -40 the spline through x, z = (27.521, 36.778),
+/// (7.84, 37.363), (-0.962, 28.102), (-19.961, -5.244) and (20.631, 44.913), projected along y. Its
+/// fourth point lies below the face, 0.04 inside the outline x = -20: the first piece goes on past
+/// it to the outline, and the second starts on the outline too. Both end at x = 20 and -20.
+#[test]
+fn project_to_surface_past_the_edge_goes_on_to_the_outline_past_a_splines_fit_point() {
+    let points = [[27.521, -36.778], [7.84, -37.363], [-0.962, -28.102], [-19.961, 5.244], [20.631, -44.913]];
+    for turned in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 50}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -40}));
+        let mut points = points.to_vec();
+        if turned {
+            points.reverse();
+        }
+        let curve = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let src = s.doc.features.last().unwrap().id;
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -60}));
+        let r =
+            run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": curve}], "face": [0, -20, 20], "past_edge": true}));
+        assert!(r.get("cut_at_edge").is_none(), "turned {turned}: {r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 2, "turned {turned}");
+        for w in &sk.wires {
+            let mut ends = [w.pts[0].x, w.pts[w.pts.len() - 1].x];
+            ends.sort_by(f64::total_cmp);
+            assert!((ends[0] + 20.0).abs() < 1e-3 && (ends[1] - 20.0).abs() < 1e-3, "turned {turned}: {ends:?}");
+            assert!(w.pts.iter().all(|p| p.y < 0.1), "turned {turned}: on the near side");
+        }
+    }
+}
+
 /// Past the face's edge, a part of the curve the body itself hides stays hidden (#34823). A wall
 /// x 0..30, z 0..10 with its front at y = 10 and a window x 12..18, z 2..8 through it; an arm of
 /// the same body stands before it at y 4..7 over x 20..30. The line z = 5, x -5..35 at y = 0,
