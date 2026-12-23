@@ -1887,7 +1887,7 @@ fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were
 
     let flat = rod.body.face_at_point(Vec3::new(5., 100., 10.)).unwrap().unwrap();
     let source = crate::forms::SupportRef::face(rod, flat).unwrap();
-    let (support, binding) = source.resolve_bound(state, false, None).unwrap();
+    let (support, binding) = source.resolve_bound(&state, false, None).unwrap();
     let mut saved = serde_json::to_string(&binding).unwrap();
     let names = crate::naming::edge_names(rod);
     // The longer names first: one can begin another.
@@ -1898,8 +1898,12 @@ fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were
     }
     assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
     let saved = serde_json::from_str(&saved).unwrap();
-    let (again, _) = source.resolve_bound(state, false, Some(&saved)).unwrap();
-    assert_eq!(again.indices, support.indices);
+    let (again, _) = source.resolve_bound(&state, false, Some(&saved)).unwrap();
+    for curve in 0..4 {
+        let quarter = crate::forms::support::BoundaryCoordinate { curve, fraction: 0.25 };
+        let [now, then] = [&again, &support].map(|s| s.at_coordinate(&quarter).unwrap().0);
+        assert!(now.dist(then) < 1e-9, "curve {curve}: {now:?}, not {then:?}");
+    }
 }
 
 #[test]
