@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use egui::{Context, Id, Pos2, Rect, Response, RichText, Sense, Ui, UiBuilder, Vec2, vec2};
+use egui::{Color32, Context, FontId, Id, Pos2, Rect, Response, RichText, Sense, Ui, UiBuilder, Vec2, vec2};
 
 use solidcraft_theme::Tokens;
 
@@ -16,6 +16,7 @@ const NAV: &str = "prefs_search_nav";
 const SINK_NOW: &str = "prefs_search_key_sink";
 const SINK_PREV: &str = "prefs_search_key_sink_prev";
 const REVEAL_ID: &str = "prefs_search_reveal";
+const HEADING_OPEN: &str = "prefs_search_heading_open";
 
 /// How long an opened result stays outlined, in milliseconds.
 const REVEAL_MS: f64 = 900.0;
@@ -62,6 +63,8 @@ struct State {
     prefix: String,
     page: String,
     page_shown: bool,
+    /// The page has a section heading already, so the next one leaves room above itself.
+    page_has_section: bool,
     section: String,
     section_matches: bool,
     section_shown: String,
@@ -124,6 +127,7 @@ pub fn begin(ui: &Ui, filter: &str, prefix: &str) -> SearchFrame {
         state.prefix.push_str(prefix);
         state.page.clear();
         state.page_shown = false;
+        state.page_has_section = false;
         state.section.clear();
         state.section_matches = false;
         state.section_shown.clear();
@@ -202,6 +206,7 @@ pub fn place_search_child(ui: &mut Ui, child: &Ui) {
 
 pub struct SearchLayoutMark {
     page_shown: bool,
+    page_has_section: bool,
     section_shown: String,
     hits: u32,
     heading_open: bool,
@@ -211,17 +216,26 @@ pub struct SearchLayoutMark {
 pub fn search_layout_mark(ui: &Ui) -> SearchLayoutMark {
     with(ui, |state| SearchLayoutMark {
         page_shown: state.page_shown,
+        page_has_section: state.page_has_section,
         section_shown: state.section_shown.clone(),
         hits: state.hits,
         heading_open: state.heading_open,
         child_matched: state.child_matched,
     })
-    .unwrap_or(SearchLayoutMark { page_shown: false, section_shown: String::new(), hits: 0, heading_open: false, child_matched: false })
+    .unwrap_or(SearchLayoutMark {
+        page_shown: false,
+        page_has_section: false,
+        section_shown: String::new(),
+        hits: 0,
+        heading_open: false,
+        child_matched: false,
+    })
 }
 
 pub fn restore_search_layout(ui: &Ui, mark: SearchLayoutMark) {
     with(ui, |state| {
         state.page_shown = mark.page_shown;
+        state.page_has_section = mark.page_has_section;
         state.section_shown = mark.section_shown;
         state.hits = mark.hits;
         state.heading_open = mark.heading_open;
@@ -277,6 +291,7 @@ pub fn begin_page(ui: &Ui, index: usize, label: &str) {
         state.page_index = index;
         state.page = label.to_string();
         state.page_shown = false;
+        state.page_has_section = false;
         state.unlabelled_rows = 0;
         state.section.clear();
         state.key.clear();
@@ -509,7 +524,7 @@ pub fn recheck(ui: &Ui, texts: &[&str]) {
 }
 
 pub fn reveal(ui: &mut Ui) {
-    let Some((page, section, draw_page, draw_section)) = with(ui, |state| {
+    let Some((page, section, draw_page, draw_section, spaced)) = with(ui, |state| {
         if state.hiding > 0 {
             return None;
         }
@@ -522,8 +537,9 @@ pub fn reveal(ui: &mut Ui) {
         if draw_section {
             state.section_shown = state.section.clone();
         }
+        let spaced = draw_section && std::mem::replace(&mut state.page_has_section, true);
         state.hits = state.hits.saturating_add(1);
-        Some((state.page.clone(), state.section.clone(), draw_page, draw_section))
+        Some((state.page.clone(), state.section.clone(), draw_page, draw_section, spaced))
     })
     .flatten() else {
         return;
@@ -534,12 +550,87 @@ pub fn reveal(ui: &mut Ui) {
         ui.label(RichText::new(page).strong().size(t.font_label).color(t.form_ink));
     }
     if draw_section {
-        let response = ui.label(RichText::new(section.to_uppercase()).size(t.font_small).color(t.text_dim));
-        // A setting with the section's name owns its search stop and reveal target.
-        let setting_owns_label = with(ui, |state| state.key.rsplit('\n').next() == Some(section.as_str())).unwrap_or(false);
-        if !setting_owns_label {
-            remember(ui, &section, response.rect);
+        if spaced {
+            ui.add_space(t.space_16);
         }
+        section_heading(ui, &section);
+    }
+}
+
+/// A section's name over its results. A click opens the section on its own page.
+fn section_heading(ui: &mut Ui, section: &str) {
+    let t = Tokens::get();
+    let text = section.to_uppercase();
+    let font = FontId::proportional(t.font_small);
+    let size = ui.painter().layout_no_wrap(text.clone(), font.clone(), t.text_dim).size();
+    let (rect, response) = ui.allocate_exact_size(vec2(size.x.min(ui.available_width().max(0.0)), size.y), Sense::click());
+    // A setting with the section's name owns its search stop and reveal target.
+    let setting_owns_label = with(ui, |state| state.key.rsplit('\n').next() == Some(section)).unwrap_or(false);
+    let current = !setting_owns_label && stop(ui, section, None, rect);
+    paint_heading(ui, rect, &text, &font, t.text_dim, current, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &text));
+    if response.clicked()
+        && let Some(page) = with(ui, |state| state.page_index)
+    {
+        open_heading(ui.ctx(), page, section);
+    }
+}
+
+/// A heading of the results: the current stop, the hovered one and the focused one take the
+/// accent colour and an underline. A frame would make the heading look like a setting (#37116).
+fn paint_heading(ui: &Ui, rect: Rect, text: &str, font: &FontId, ink: Color32, current: bool, response: &Response) {
+    let t = Tokens::get();
+    let lit = current || response.hovered() || response.has_focus();
+    let ink = if lit { t.form_primary } else { ink };
+    crate::paint_text(ui, rect, text, font.clone(), ink, false);
+    if lit {
+        let width = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x.min(rect.width());
+        let y = rect.center().y + font.size / 2.0 + t.space_2;
+        ui.painter().hline(rect.left()..=rect.left() + width, y, egui::Stroke::new(1.0, ink));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+fn open_heading(ctx: &Context, page: usize, section: &str) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique(HEADING_OPEN), (page, section.to_owned())));
+}
+
+/// The heading clicked in this pass: its page, and its section (empty for the page's heading).
+pub fn take_opened_heading(ctx: &Context) -> Option<(usize, String)> {
+    ctx.data_mut(|data| data.remove_temp(Id::unique(HEADING_OPEN)))
+}
+
+/// Leave room for a page's heading over its results. [`page_heading`] draws it after the results,
+/// so that it covers the ones that scroll under it.
+pub fn page_heading_space(ui: &mut Ui, first: bool) -> Rect {
+    let t = Tokens::get();
+    if !first {
+        ui.add_space(t.space_24);
+    }
+    with(ui, |state| state.page_shown = true);
+    ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height), Sense::hover()).0
+}
+
+/// The heading of the page being drawn, in the room `space` left for it. While the page's results,
+/// which end at `bottom`, scroll past the top of the view, the heading stays there. A click opens
+/// the page.
+pub fn page_heading(ui: &Ui, space: Rect, bottom: f32) {
+    let Some((page, path, prefix)) = with(ui, |state| (state.page_index, state.page.clone(), state.prefix.clone())) else { return };
+    let t = Tokens::get();
+    let top = ui.clip_rect().top().min(bottom - space.height()).max(space.top());
+    let rect = Rect::from_min_size(egui::pos2(space.left(), top), space.size());
+    let response = ui.interact(rect, Id::unique(("prefs_search_page_heading", page)), Sense::click());
+    if top > space.top() {
+        ui.painter().rect_filled(rect.expand2(vec2(t.space_8, 0.0)), 0.0, t.dialog_body);
+        t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
+    }
+    paint_heading(ui, rect, &path, &crate::type_face::semibold(t.font_intro), t.form_ink, false, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &path));
+    solidcraft_ui_registry::publish_target(&format!("{prefix}:search:page:{page}"), rect);
+    if response.clicked() {
+        open_heading(ui.ctx(), page, "");
     }
 }
 
@@ -847,11 +938,20 @@ pub fn remember(ui: &mut Ui, label: &str, rect: Rect) {
 /// [`remember`] for a row whose hint can match too: a row found only by its hint is still a
 /// stop for the arrow keys, and its label stays the target Enter opens.
 pub fn remember_matched(ui: &mut Ui, label: &str, hint: Option<&str>, rect: Rect) {
+    if stop(ui, label, hint, rect) {
+        let t = Tokens::get();
+        ui.painter().rect_stroke(outline(rect), t.radius_sm, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Outside);
+    }
+}
+
+/// Add a stop for the arrow keys if `label` or `hint` matches. True when it is the current one;
+/// the caller marks it.
+fn stop(ui: &mut Ui, label: &str, hint: Option<&str>, rect: Rect) -> bool {
     if !ui.is_visible() || !querying(ui) || label.is_empty() || !(text_hit(ui, label) || hint.is_some_and(|hint| text_hit(ui, hint))) {
-        return;
+        return false;
     }
     if with(ui, |state| state.hiding > 0).unwrap_or(true) {
-        return;
+        return false;
     }
     let (cursor, scroll) = ui.ctx().data(|data| {
         let store = data.get_temp::<NavStore>(Id::unique(NAV)).unwrap_or_default();
@@ -863,14 +963,13 @@ pub fn remember_matched(ui: &mut Ui, label: &str, hint: Option<&str>, rect: Rect
         selected.then(|| state.prefix.clone())
     })
     .flatten();
-    let Some(prefix) = selected else { return };
-    let t = Tokens::get();
-    ui.painter().rect_stroke(outline(rect), t.radius_sm, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Outside);
+    let Some(prefix) = selected else { return false };
     // Only when Up/Down moved the cursor: following it every frame pins the list to the match.
     if scroll {
         ui.scroll_to_rect(rect, Some(egui::Align::Center));
     }
     solidcraft_ui_registry::publish_handle(&format!("{prefix}:search:current"), rect.center());
+    true
 }
 
 pub fn set_reveal(ctx: &Context, reveal: Option<Reveal>) {

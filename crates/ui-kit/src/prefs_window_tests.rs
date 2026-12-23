@@ -195,6 +195,33 @@ fn the_window_switches_page_searches_and_highlights_and_cancel_restores_the_snap
     assert_eq!(fake.closed, 1);
 }
 
+/// Each page's results sit under a heading apart from the page before, and the heading opens it
+/// (#37116).
+#[test]
+fn a_page_heading_in_the_results_stands_apart_and_opens_its_page() {
+    let (ctx, mut fake) = opened();
+    frame(&ctx, &mut fake, vec![egui::Event::Text("gr".into())]);
+    for _ in 0..3 {
+        frame(&ctx, &mut fake, Vec::new());
+    }
+    let (_, _, hits) = settings_search::nav(&ctx);
+    assert_eq!(hits.iter().map(|hit| hit.page).collect::<Vec<_>>(), [0, 1], "both pages have a match");
+    let alpha = registry::rect_of("test:search:page:0").expect("the first page's heading");
+    let beta = registry::rect_of("test:search:page:1").expect("the second page's heading");
+    // The first page's one checkbox lies between the headings; the room above the second heading
+    // is more than the room under it.
+    assert!(beta.top() - alpha.bottom() >= Tokens::get().space_24 * 2.0, "{alpha:?} then {beta:?}");
+    assert!(registry::handle_at("test:search:current").is_some_and(|at| !alpha.contains(at)), "the page's heading is not marked as a setting");
+
+    assert_eq!(click(&ctx, &mut fake, "test:search:page:1"), None);
+    assert_eq!((fake.window.section, fake.window.filter.as_str()), (1, ""), "the heading opens its page and leaves search");
+    assert!(fake.window.reveal.is_none(), "no setting is outlined");
+    for _ in 0..2 {
+        frame(&ctx, &mut fake, Vec::new());
+    }
+    assert_eq!(fake.drawn, ["beta"], "the page stays open");
+}
+
 #[test]
 fn apply_keeps_the_change_and_restore_defaults_resets_only_the_page_shown() {
     let (ctx, mut fake) = opened();

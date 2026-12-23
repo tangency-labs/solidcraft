@@ -17932,6 +17932,44 @@ mod settings_search_tests {
         assert!(after.y < next.y - 100.0, "the wheel still scrolls after Down ({} -> {})", next.y, after.y);
     }
 
+    /// A page's heading stays at the top of the results while its settings scroll under it (#37116).
+    #[test]
+    fn a_page_heading_stays_in_view_while_its_results_scroll() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        h.app.prefs_window.shell.filter = "view".into();
+        h.frames(20);
+        let body = crate::scenario::rect_of("dialog:page_body").expect("page body");
+        let headings = || -> Vec<(usize, egui::Rect)> {
+            (0..crate::prefs::PAGES.len()).filter_map(|page| Some((page, crate::scenario::rect_of(&format!("prefs:search:page:{page}"))?))).collect()
+        };
+        let before = headings();
+        assert!(before.len() > 2, "several pages match: {before:?}");
+        let (page, first) = before[0];
+        let next = before[1].1;
+        assert!(next.top() - first.bottom() > 100.0, "the first page has results to scroll: {before:?}");
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with(vec![egui::Event::PointerMoved(body.center()), wheel]);
+        h.frames(60);
+        let after = headings();
+        assert!(after[1].1.top() < next.top() - 30.0, "the results scrolled: {before:?} then {after:?}");
+        assert_eq!(after[0].0, page);
+        assert!((after[0].1.top() - body.top()).abs() < 1.0, "the heading stays at the top: {:?} in {body:?}", after[0].1);
+        h.step(&serde_json::json!({"click": {"handle": format!("prefs:search:page:{page}")}})).expect("click the heading");
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.section, page, "the heading opens its page from there");
+        assert!(h.app.prefs_window.shell.filter.is_empty());
+    }
+
     #[test]
     fn preferences_search_filters_live_controls_across_pages() {
         let mut h = crate::scenario::Harness::new();
