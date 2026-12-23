@@ -6,7 +6,8 @@
 
 use crate::vec::VecExt as _;
 use solidcore::Vec3;
-use solidcore::eval::plan::{EvalCurve, EvalSurface, uv::closed_curve};
+use solidcore::eval::EvalCurve;
+use solidcore::eval::plan::{EvalSurface, uv::closed_curve};
 
 /// A surface that is an open spline moved straight along, as a side extruded from one is (#38082):
 /// the spline, and which parameter runs along it (0: u, 1: v). `None` for any other surface.
@@ -133,6 +134,7 @@ fn lines(knots: &[f64], degree: usize, closed: bool) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::eval::plan::EvalCurve;
 
     /// A side is looked at in every knot span it crosses, whichever way it runs and past a seam,
     /// and one that crosses no knot line, or whose surface runs along its chord however unevenly, is
