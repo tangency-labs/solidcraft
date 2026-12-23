@@ -1805,6 +1805,37 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
     shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
 }
 
+/// solidcraft#37123, the side past the corner round: the slot x 0 to 7 ends in an arc of radius
+/// 25 about (3.5, 30.75) that bulges into it, from y = 6 at its corners, and a hole of radius 2
+/// about (-1.8, 4.8) runs into the side x = 0. Inset by 3, the hole's circle of radius 5 crosses
+/// x = -3 at y = 4.8 + sqrt(25 - 1.44) = 9.65, under the corner with the arc, now of radius 22,
+/// at 30.75 - sqrt(484 - 42.25) = 9.73. The circle's centre is sqrt(28.09 + 673.4025) = 26.49
+/// from the arc's, so it reaches 26.49 - 5 = 21.49 from it, 0.51 past the arc: a second piece
+/// of the hole's wall, which is not made.
+#[test]
+fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+    let hole = make_cylinder([-1.8, 4.8, -1.0], 2.0, 11.0).unwrap();
+    let block = make_box([0.0, 0.0, -1.0], [7.0, 8.0, 11.0]).unwrap();
+    let round = make_cylinder([3.5, 30.75, -2.0], 25.0, 13.0).unwrap();
+    let b = cut(cut(plate, hole), cut(block, round));
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+    });
+
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[top], -3.0);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its

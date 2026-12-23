@@ -25,10 +25,10 @@
 //! where the three curves pass through one point.
 //!
 //! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
-//! moved in, can still cross the line of the side beyond P's reentrant corner twice past that
-//! corner: a second piece of the hole's wall belongs to the outline there. No edge of the body
-//! leads to it, as the hole and that side do not meet, so it is not made and the offset is
-//! refused.
+//! moved in, can still cross the line or circle of the side beyond P's reentrant corner twice
+//! past that corner: a second piece of the hole's wall belongs to the outline there. No edge of
+//! the body leads to it, as the hole and that side do not meet, so it is not made and the offset
+//! is refused.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -277,8 +277,8 @@ impl Wall {
             .all(|m| dot(sub(m, corner), t) * away > tol)
     }
 
-    /// How far the hole inset by `d` reaches past the line of the side beyond the reentrant
-    /// corner; `None` unless that neighbour is a plane and the other a hole.
+    /// How far the hole inset by `d` reaches into the material past the line or circle of the
+    /// side beyond the reentrant corner; `None` unless the other neighbour is a hole.
     fn passes(&self, d: f64, tol: f64) -> Option<f64> {
         let [first, second] = self.beside;
         let (next, hole) = if self.reentrant == 0 {
@@ -286,12 +286,25 @@ impl Wall {
         } else {
             (second, first)
         };
-        match (next.inset(d, tol)?, hole.inset(d, tol)?) {
-            (Section::Line { n, c }, Section::Circle { at, r, out }) if out < 0.0 => {
-                Some(r + c - dot(n, at))
-            }
-            _ => None,
+        let (next, Section::Circle { at, r, out }) = (next.inset(d, tol)?, hole.inset(d, tol)?)
+        else {
+            return None;
+        };
+        if out > 0.0 {
+            return None;
         }
+        Some(match next {
+            Section::Line { n, c } => r + c - dot(n, at),
+            // the material is inside a boss's circle and outside a hole's
+            Section::Circle {
+                at: centre,
+                r: radius,
+                out: side,
+            } => {
+                let apart = sub(at, centre);
+                r + side * (radius - dot(apart, apart).sqrt())
+            }
+        })
     }
 
     /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
