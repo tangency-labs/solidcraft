@@ -2751,7 +2751,7 @@ impl Dialog {
             // fields (and spline handles) remain available, but a single canvas radius
             // field or arrow would misrepresent the feature.
             Kind::Fillet { chamfer: false, .. }
-                if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance")) =>
+                if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round")) =>
             {
                 return None;
             }
@@ -7112,7 +7112,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // issue report. When SMLib reports the largest fitting size, the dialog names it and asks
             // the user whether to apply it (#10849).
             let setback_in_field = d.extra.get("setbacks").is_none();
-            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance"));
+            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
@@ -7402,6 +7402,11 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         && let Some(least) = rest.split_once(" mm").map(|(n, _)| n.trim()).filter(|n| n.parse::<f64>().is_ok())
     {
         return Some(FilletRefusal::Plain(tr!("ui.fillet_error_setback_short", least = &format!("{least} mm"))));
+    }
+    // A narrow bump in the side it runs along: the refusal says where it is and what helps, which
+    // no advice about the radius does (#36318).
+    if let Some(note) = solidcraft_engine::doc::bump_note::bump_note(error) {
+        return Some(FilletRefusal::Plain(note.to_string()));
     }
     let too_large = error.contains("larger than the faces beside its edges allow") || error.contains("into the hollow");
     // The kernel tried smaller radii down to its least and none built: no radius is the cause, so
@@ -8447,6 +8452,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
+        // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
+        // Enter never runs OK here ([`enter_applies`]).
+        Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
@@ -11775,6 +11784,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("solid.revolve", p)
         }
+        Kind::Fillet { chamfer: false, .. } if d.extra.get("type").and_then(Value::as_str) == Some("full_round") => {
+            let picks = sels(d, 0);
+            if !matches!(picks, [Sel::Face { body: a, .. }, Sel::Face { body: m, .. }, Sel::Face { body: b, .. }] if a == m && m == b) {
+                return Err(tr!("ui.fillet_full_round_tip").to_string());
+            }
+            let mut p = with_single_body(json!({}), picks);
+            fillet_face_params(s, &mut p, picks, None)?;
+            ("solid.fillet", p)
+        }
         Kind::Fillet { radius, chamfer, ctype, distance2, angle, flip, setback, chain } => {
             need(0, "edges")?;
             // Tangent Chain unticked: the command rounds the picked edges alone, not their chains
@@ -13288,7 +13306,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
     }
     // Picks on two or more bodies: one command per body, with that body's edges and its name (#12453).
-    if matches!(d.kind, Kind::Fillet { .. }) && !d.extra.contains_key("between_faces") {
+    let own_faces = d.extra.contains_key("between_faces") || d.extra.get("type").and_then(Value::as_str) == Some("full_round");
+    if matches!(d.kind, Kind::Fillet { .. }) && !own_faces {
         let groups = edges_by_body(s, sels(d, 0));
         if groups.len() > 1 {
             if d.editing.is_some() {
@@ -15151,7 +15170,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
             let mut d = start(if chamfer { "solid.chamfer" } else { "solid.fillet" })?;
-            d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
+            if !radius.is_empty() {
+                d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
+            }
             // The saved edges are the picks alone; whether their chains were rounded with them is
             // kept as saved (#15939).
             if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
@@ -15219,6 +15240,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::FullRound => {
+                        d.extra.insert("type".into(), json!("full_round"));
+                        dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
+                    }
                     FilletStyle::Curvature => {
                         d.extra.insert("type".into(), json!("curvature"));
                     }
@@ -15245,7 +15270,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("knots".into(), json!(knots));
                                 d.extra.insert("radii".into(), json!(radii));
                             }
-                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
+                            FilletStyle::Constant
+                            | FilletStyle::FullRound
+                            | FilletStyle::Chord
+                            | FilletStyle::Curvature
+                            | FilletStyle::TwoDistance { .. } => {}
                         }
                         // Swap Ends and the start are filled in below, once the faces are picked.
                     }

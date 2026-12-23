@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -7628,8 +7628,11 @@ mod tests {
             let len = edges.iter().map(|ps| length(ps)).sum::<f64>();
             (area(&s, "Sheet"), edges.concat(), len)
         };
-        // the pins: 12 mm, and the issue's 1 mm on the same edge
-        for (d, want) in [(12.0, 14197.3410881104), (1.0, 12876.066080069)] {
+        // the pins: 12 mm, and the issue's 1 mm on the same edge. The 12 mm one is integrated
+        // apart from the kernel's measure: Green's theorem over the face with 12-point Gauss
+        // sums on every knot span of the trims and the surface, each trim moved to the foot of
+        // its 3D edge
+        for (d, want) in [(12.0, 14197.3410896269), (1.0, 12876.066080069)] {
             let (a, far_points, l_d) = far(d);
             let interior: Vec<f64> = far_points
                 .iter()
@@ -7714,7 +7717,7 @@ mod tests {
     /// result: opened, it is shown as saved, the rebuild says the sheet came out differently and
     /// keeps it, and Undo shows it rebuilt, as the design built fresh here.
     ///
-    /// The rebuilt area, 14197.3410881104, is the pin of
+    /// The rebuilt area, 14197.3410896269, is the pin of
     /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there: in
     /// coordinates along the old edge and across the surface from it (distance `t`), the new
     /// strip's area is `∫₀ᵈ L(t) dt`, with `L(t)` the length of the curve at distance `t`, which
@@ -7724,7 +7727,7 @@ mod tests {
     /// it, and that test then pins the area to 1e-6, the tolerance held here.
     #[test]
     fn a_curvature_extension_of_a_lofted_edge_saved_by_0_67_0_says_it_came_out_differently() {
-        let (saved, rebuilt) = (14502.493509956439, 14197.3410881104);
+        let (saved, rebuilt) = (14502.493509956439, 14197.3410896269);
         let mut fresh = fit_point_loft();
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[30.0, 120.0, 10.0]], "distance": 12, "mode": "curvature"}));
         let now = area(&fresh, "Sheet");
@@ -11254,6 +11257,94 @@ mod tests {
         assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
         assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
         assert!(shell(&s).is_manifold_solid().unwrap());
+    }
+
+    /// #37180: `edit-face-certified-offset-0.69.2.sc`, written by the 0.69.2 release CLI with
+    /// "Certify geometry" on: `Skin` lofted between two splines that bulge to opposite sides,
+    /// offset by 2 mm as `Off`, and Edit Face moving every point of one side of `Off` by -2 in x.
+    /// The edit is stored point by point of the fitted offset's net as 0.69.2 had it; the offset is
+    /// fitted to another net now, and the side's edge is this face's alone, so the edit follows.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_on_a_certified_offset_saved_by_0_69_2_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-certified-offset-0.69.2.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved bodies are shown again: Undo gives the
+        // rebuilt ones, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        // the splines run from x = 0 to x = 30, so no point of `Skin` has x < 0 and no point of its
+        // 2 mm offset has x < -2: only the edit takes `Off` past that
+        let edited = bbox(&s, "Off");
+        assert!(edited.min.x < -2.0, "the edit is kept: {edited:?}");
+    }
+
+    /// The point at `t` of the boundary curve along v at `net`'s u index `row`: de Boor on that
+    /// row of control points (NURBS Book A4.1 along one row).
+    #[cfg(feature = "solidcore")]
+    fn u_side_point(net: &solidcraft_kernel::nets::FaceNet, row: usize, t: f64) -> [f64; 3] {
+        let (p, n, knots) = (net.degree[1], net.count[1], &net.knots[1]);
+        let k = (p..n - 1).find(|&k| t < knots[k + 1]).unwrap_or(n - 1);
+        let mut d: Vec<[f64; 3]> = (k - p..=k).map(|j| net.point(row, j).unwrap()).collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = k - p + j;
+                let a = (t - knots[i]) / (knots[i + p - r + 1] - knots[i]);
+                d[j] = std::array::from_fn(|c| (1.0 - a) * d[j - 1][c] + a * d[j][c]);
+            }
+        }
+        d[p]
+    }
+
+    /// #37180: a surface loft between the splines through (0, 0), (10, 6), (20, 2), (30, 0) at
+    /// z = 0 and (0, 0), (10, 4.5), (20, -1), (30, 0) at z = 30, offset by 0.5 mm with "Certify
+    /// geometry" on, and Edit Face moving every point of the offset's side at u = 0 by -1 in x.
+    /// Saved by 0.69.2, which fitted the offset with 62 x 15 points, and by 0.70.0, which fitted
+    /// it with 61 x 17. Either way the rebuilt edit moves the side's edge by exactly -1 in x (all
+    /// its points move alike, and the basis functions sum to 1) and leaves the opposite edge.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_on_an_offset_follows_it_to_either_releases_net() {
+        for release in ["0.69.2", "0.70.0"] {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/edit-face-certified-offset-loft-{release}.sc"));
+            let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+            let said = s.settle_recheck(true).join(" ");
+            assert!(s.model.recomputed > 0, "{release}: the rebuild evaluates the design again");
+            assert!(!said.contains("failed") && !said.contains("refused"), "{release}: {said}");
+            if said.contains("came out differently") {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{release}: the rebuild fails: {errors:?}");
+            let net = |s: &Session| {
+                let body = s.world_state().unwrap().body("Off").unwrap().body.clone();
+                solidcraft_kernel::nets::face_net(&body, 0, usize::MAX).unwrap()
+            };
+            let edited = net(&s);
+            run(&mut s, "timeline.suppress", json!({"feature": "EditFace1", "suppressed": true}));
+            let plain = net(&s);
+            let [v0, v1] = plain.domain[1];
+            assert_eq!(edited.domain, plain.domain, "{release}");
+            for (row_edited, row_plain, by) in [(0, 0, -1.0), (edited.count[0] - 1, plain.count[0] - 1, 0.0)] {
+                for k in 0..=40 {
+                    let t = v0 + (v1 - v0) * f64::from(k) / 40.0;
+                    let (a, b) = (u_side_point(&plain, row_plain, t), u_side_point(&edited, row_edited, t));
+                    for (c, by) in [by, 0.0, 0.0].into_iter().enumerate() {
+                        assert!((b[c] - a[c] - by).abs() < 1e-9, "{release}: row {row_edited} at {t}: {a:?} -> {b:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of

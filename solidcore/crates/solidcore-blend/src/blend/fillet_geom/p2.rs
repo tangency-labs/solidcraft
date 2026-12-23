@@ -2077,13 +2077,27 @@ fn crossed_seam(
     surfaces: [(&Surface, &Extent2d); 2],
     tol: f64,
 ) -> Result<Option<[bool; 2]>> {
-    let [(surf1, domain1), (surf2, domain2)] = surfaces;
-    let crossed = [
-        on_closed_seam(k, surf1, domain1, Some(at), tol)?,
-        on_closed_seam(k, surf2, domain2, Some(at), tol)?,
-    ];
+    let crossed = seams_through(k, at, surfaces, tol)?;
     let [on1, on2] = crossed;
     Ok((on1 != on2).then_some(crossed))
+}
+
+/// Not upstream (solidcore-native): for each of the two `surfaces`, whether it is closed with its
+/// seam through `at` ([`on_closed_seam`]).
+///
+/// # Errors
+/// Those of the seam tests.
+fn seams_through(
+    k: &Kernel,
+    at: Point3,
+    surfaces: [(&Surface, &Extent2d); 2],
+    tol: f64,
+) -> Result<[bool; 2]> {
+    let [(surf1, domain1), (surf2, domain2)] = surfaces;
+    Ok([
+        on_closed_seam(k, surf1, domain1, Some(at), tol)?,
+        on_closed_seam(k, surf2, domain2, Some(at), tol)?,
+    ])
 }
 
 /// Not upstream (solidcore-native, solidcraft#27122): whether a trace of the intersection of
@@ -2348,6 +2362,12 @@ fn joined_across_seam(
 /// end too. The piece of each between its point and the seam, joined ([`joined_across_seam`]).
 /// `None` where no two candidates are.
 ///
+/// Also two that are one curve cut on no seam (#36541): the closed form of a plane's section of
+/// a sphere or an oblique cylinder is a whole circle or ellipse, and trimmed to the plane's
+/// domain it is cut where its own angle starts too, a point of the curve like any other. Its
+/// halves are joined the same way, with a UV curve on both surfaces. A point on both surfaces'
+/// seams is left as it was.
+///
 /// # Errors
 /// Those of the drops, trims, reversals, the seam tests and the join.
 fn candidates_across_seam(
@@ -2398,9 +2418,10 @@ fn candidates_across_seam(
             if seam.distance(start) < near || seam.distance(end) < near {
                 continue;
             }
-            let Some(crossed) = crossed_seam(k, seam, surfaces, approx_tol)? else {
+            let crossed = seams_through(k, seam, surfaces, approx_tol)?;
+            if crossed == [true, true] {
                 continue;
-            };
+            }
             for (j, b) in candidates.iter().enumerate() {
                 if i == j {
                     continue;
@@ -3007,7 +3028,8 @@ pub fn srf_srf_intersection_with_context(
 
     // error: didn't find a curve within tol of endPoints
     if best_dist == NO_CURVE && best_len == NO_CURVE {
-        // Not upstream (#21416): one curve the intersectors cut at a closed surface's seam
+        // Not upstream (#21416, #36541): one curve the intersectors cut at a closed surface's
+        // seam, or where a closed section's own angle starts
         // (with a heading only by its side, and kept where the joined curve leaves on it)
         let pairs = wanted_heading.is_none() || opts.heading_side_only;
         if let (Some(start_pnt), Some(end_pnt), true) = (start, end, pairs) {
@@ -7608,6 +7630,42 @@ mod tests {
             a.distance(start) <= 1e-9 && b.distance(end) <= 1e-9,
             "{a:?} {b:?}"
         );
+
+        // #36541: the same branch cut at the same point with `a`'s seam elsewhere, through
+        // (0, 0, 1), and `b`'s through (0, 0, -1): a cut on no seam, joined, with a UV curve on
+        // both surfaces
+        assert_eq!(
+            seams_through(&k, seam, surfaces(&top, &about_x), approx_tol).unwrap(),
+            [false, false]
+        );
+        let got =
+            candidates_across_seam(&k, &cands, start, end, surfaces(&top, &about_x), approx_tol)
+                .unwrap()
+                .expect("joined off the seams");
+        assert!(got.uv_curve1.is_some() && got.uv_curve2.is_some());
+        let (a, b) = curve_ends(&k, &got.curve_3d.expect("a curve"));
+        assert!(
+            a.distance(start) <= 1e-9 && b.distance(end) <= 1e-9,
+            "{a:?} {b:?}"
+        );
+        // two branches meeting at the branch point (0, 0, 1) on no seam: still not joined
+        assert_eq!(
+            seams_through(&k, z, surfaces(&at_45, &about_x), approx_tol).unwrap(),
+            [false, false]
+        );
+        let turned = [
+            candidate(branch(&k, 1.0, 0.0, 90.0)),
+            candidate(branch(&k, -1.0, 90.0, 180.0)),
+        ];
+        let got = candidates_across_seam(
+            &k,
+            &turned,
+            on_branch(1.0, 0.0),
+            on_branch(-1.0, 180.0),
+            surfaces(&at_45, &about_x),
+            approx_tol,
+        );
+        assert!(got.unwrap().is_none());
 
         // the second piece turns back over the first at the seam
         let cands = [
