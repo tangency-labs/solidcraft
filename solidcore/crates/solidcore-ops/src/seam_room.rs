@@ -4,7 +4,7 @@
 
 use cad_geom::plane_geom::PlaneGeom;
 use solidcore::blend::contact_room::{
-    edges_have_room, first_covered, BlendSize, BlendedEdge, GoesOn, Picked,
+    edges_have_room, ends_have_room, first_covered, BlendSize, BlendedEdge, GoesOn, Picked,
 };
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::BrepId;
@@ -139,21 +139,47 @@ pub fn first_pick_covered(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let goes_on = runs_on
-        .iter()
-        .map(|x| {
-            Ok(GoesOn {
-                face: order::face(&mapped, x.face)?,
-                edge: order::edge(&mapped, x.edge)?,
-                end: Vec3::from(x.square.origin),
-                leaving: Vec3::from(x.square.normal()),
-                straight: x.straight,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let goes_on = going_on(&mapped, runs_on)?;
     with_body("first_pick_covered", &copy, |k, b| {
         let id = BrepId::from_index(0);
         let covered = first_covered(k, b, id, &chains, &goes_on, &picked, blend.touch)?;
         Ok(Ok::<Option<usize>, Error>(covered))
     })?
+}
+
+/// Whether the blend asked can end at every seam's end past which both faces beside it run on,
+/// as `runs_on` tells ([`crate::seam_ends::faces_running_on`],
+/// [`solidcore::blend::contact_room::ends_have_room`]).
+///
+/// # Errors
+/// As [`first_pick_covered`].
+pub fn seams_can_end(
+    body: &Body,
+    order: &Order,
+    blend: &SeamsToBlend<'_>,
+    runs_on: &[RunsOn],
+) -> Result<bool> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let chains = blend.chains(body, order, &mapped)?;
+    let goes_on = going_on(&mapped, runs_on)?;
+    with_body("seams_can_end", &copy, |k, b| {
+        let fits = ends_have_room(k, b, &chains, &goes_on, blend.touch)?;
+        Ok(Ok::<bool, Error>(fits))
+    })?
+}
+
+/// `runs_on` as the kernel takes it, on the body of `order`.
+fn going_on(order: &Order, runs_on: &[RunsOn]) -> Result<Vec<GoesOn>> {
+    runs_on
+        .iter()
+        .map(|x| {
+            Ok(GoesOn {
+                face: order::face(order, x.face)?,
+                edge: order::edge(order, x.edge)?,
+                end: Vec3::from(x.square.origin),
+                leaving: Vec3::from(x.square.normal()),
+                straight: x.straight,
+            })
+        })
+        .collect()
 }

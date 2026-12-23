@@ -70,6 +70,10 @@ const NEWTON_STEPS: u32 = 40;
 /// The least cosine between the edge's directions at the two ends of a stretch taken whole.
 const LEAST_TURN: f64 = 0.7;
 
+/// The least cosine between two edges of a face's outline where one carries the other straight on
+/// (within 0.26 degrees).
+const STRAIGHT_ON: f64 = 0.999_99;
+
 /// The sine of the angle between the faces below which they fold onto each other or run on
 /// smoothly, and the edge takes no blend.
 const FLAT: f64 = 1e-6;
@@ -128,8 +132,9 @@ fn invalid(why: &'static str) -> SolidError {
 
 /// Whether the blends of `chains` (each the edges of one blend, joined end to end) lie on the
 /// faces beside their edges: every contact line on its face from one end of the edge to the
-/// other, clear of the face's other edges and of the strips the other chains' blends take of the
-/// same face. `touch` is the distance within which two things touch.
+/// other, clear of the face's other edges, of the strips the other chains' blends take of the
+/// same face, and of those its own chain takes where it doubles back over the face. `touch` is
+/// the distance within which two things touch.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `touch` that is not finite and positive;
@@ -153,11 +158,43 @@ pub fn edges_have_room(
     Ok(true)
 }
 
+/// Whether the blends of `chains` can end where both faces beside an edge go on past its end
+/// (`goes_on`): both straight on, where they are cut square, or both along a side the contact
+/// line meets, where the blend runs out to the two. Where one contact line meets a side and the
+/// other runs on past the end, no blend ends.
+///
+/// # Errors
+/// As [`edges_have_room`].
+pub fn ends_have_room(
+    k: &Kernel,
+    b: &mut Brep,
+    chains: &[Vec<BlendedEdge>],
+    goes_on: &[GoesOn],
+    touch: f64,
+) -> Result<bool> {
+    for rail in read(k, b, chains, touch)?.iter().flatten() {
+        let mut here = goes_on.iter().filter(|x| x.edge == rail.edge);
+        while let Some(x) = here.next() {
+            let across = |y: &&GoesOn| y.face != x.face && y.end.distance(x.end) <= touch;
+            let Some(y) = here.clone().find(across) else {
+                continue;
+            };
+            if x.straight && y.straight {
+                continue;
+            }
+            if !(rail.runs_out(k, b, x, touch)? && rail.runs_out(k, b, y, touch)?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The first of `points` that one of the blends of `chains` covers: the point of the face
 /// nearest it lies between an edge and the contact line beside it, or a chamfer passes nearer
-/// it than the face does. A face in `goes_on` that goes straight on past an edge's end is not
-/// covered past it: the blend ends square there. So is a round where one face alone leans back
-/// from the end; where both do, it runs out to their sides, as a chamfer does past either.
+/// it than the face does. Past an edge's end a face in `goes_on` is covered where its side leans
+/// back as far as the contact line, so that the blend runs out to it; where the face goes
+/// straight on, or its side ends short of that line, the blend ends square there.
 ///
 /// # Errors
 /// As [`edges_have_room`].
@@ -179,7 +216,7 @@ pub fn first_covered(
             // one reaches past a corner to points nearer the edge of a narrow one.
             let beside: Vec<&Rail> = chain.iter().filter(|r| r.beside(pick.face)).collect();
             for rail in &beside {
-                if rail.ends_before(goes_on, pick.face, on, touch)
+                if rail.ends_before(k, b, goes_on, (pick.face, on), touch)?
                     || !rail.covers(k, b, pick, on, touch)?
                 {
                     continue;
@@ -259,11 +296,18 @@ fn read(
         return Err(invalid("the touch distance is finite and positive"));
     }
     let bounds = q::brep_bounding_box(k, b, false)?;
+    let ends = [bounds.min(), bounds.max()];
+    let mut corners = Vec::new();
+    for x in ends {
+        for y in ends {
+            corners.extend(ends.map(|z| Point3::new(x.x, y.y, z.z)));
+        }
+    }
     let mut out = Vec::new();
     for chain in chains {
         let mut rails = Vec::new();
         for x in chain {
-            rails.extend(Rail::read(k, b, x, [bounds.min(), bounds.max()])?);
+            rails.extend(Rail::read(k, b, x, &corners)?);
         }
         out.push(rails);
     }
@@ -273,12 +317,7 @@ fn read(
 impl Rail {
     /// `x` read, its surfaces continued over the box `corners`; `None` for an edge not between
     /// two faces.
-    fn read(
-        k: &Kernel,
-        b: &mut Brep,
-        x: &BlendedEdge,
-        corners: [Point3; 2],
-    ) -> Result<Option<Self>> {
+    fn read(k: &Kernel, b: &mut Brep, x: &BlendedEdge, corners: &[Point3]) -> Result<Option<Self>> {
         let faces = edge::faces(b, x.edge, None)?;
         let [f0, f1] = faces.as_slice() else {
             return Ok(None);
@@ -295,8 +334,8 @@ impl Rail {
             .ok_or_else(|| invalid("an edge to blend has no curve"))?;
         let interval = edge::interval(b, x.edge)?;
         let surfaces = [
-            UntrimmedSurface::new(k, b, faces[0], &corners)?,
-            UntrimmedSurface::new(k, b, faces[1], &corners)?,
+            UntrimmedSurface::new(k, b, faces[0], corners)?,
+            UntrimmedSurface::new(k, b, faces[1], corners)?,
         ];
         let reach = match x.size {
             BlendSize::Round(radius) => Reach::Ball(radius),
@@ -326,11 +365,7 @@ impl Rail {
 
     /// The edge's point and unit direction at parameter `t`, and the length of the derivative.
     fn point(&self, k: &Kernel, t: f64) -> Result<(Point3, Vec3, f64)> {
-        let at = self.curve.evaluate(k, t, 1, true, false)?;
-        let (Some(&p), Some(&d)) = (at.first(), at.get(1)) else {
-            return Err(invalid("an edge to blend has no direction"));
-        };
-        Ok((p, d.unitize()?, d.length()))
+        point_on(k, &self.curve, t)
     }
 
     /// The edge's end (its second with `far`) and the unit direction in which it leaves it.
@@ -515,19 +550,53 @@ impl Rail {
 
     /// Whether the blend ends before `on`, a point of `face` past an end of the edge
     /// ([`first_covered`]).
-    fn ends_before(&self, goes_on: &[GoesOn], face: FaceId, on: Point3, touch: f64) -> bool {
-        let here = |x: &&GoesOn| x.edge == self.edge;
-        goes_on
-            .iter()
-            .filter(here)
-            .filter(|x| x.face == face && (on - x.end).dot(x.leaving) < -touch)
-            .any(|x| {
-                let both_lean = goes_on
-                    .iter()
-                    .filter(here)
-                    .any(|y| y.face != face && !y.straight && y.end.distance(x.end) <= touch);
-                x.straight || (matches!(self.reach, Reach::Ball(_)) && !both_lean)
-            })
+    fn ends_before(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        goes_on: &[GoesOn],
+        (face, on): (FaceId, Point3),
+        touch: f64,
+    ) -> Result<bool> {
+        for x in goes_on {
+            let past = (on - x.end).dot(x.leaving) < -touch;
+            if x.edge == self.edge && x.face == face && past && !self.runs_out(k, b, x, touch)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the contact line on the face that goes on at `x` meets the face's side there: the
+    /// side, with the edges that carry it straight on, leads as far from the edge as the line
+    /// lies. True too where the blend has no contact there, which is no room.
+    fn runs_out(&self, k: &Kernel, b: &mut Brep, x: &GoesOn, touch: f64) -> Result<bool> {
+        if x.straight {
+            return Ok(false);
+        }
+        let far =
+            self.leaving(k, true)?.0.distance(x.end) < self.leaving(k, false)?.0.distance(x.end);
+        let t = self.interval.evaluate(if far { 1.0 } else { 0.0 });
+        let Some(there) = self.contact(k, b, t, touch)? else {
+            return Ok(true);
+        };
+        let strip = self.faces.iter().zip(there.into.iter().zip(&there.feet));
+        let Some((_, (into, foot))) = strip.into_iter().find(|(f, _)| **f == x.face) else {
+            return Ok(false);
+        };
+        let back = there.square(foot.point).dot(*into) - touch;
+        let mut rest = topology_traverser::face_edges(b, x.face)?;
+        rest.retain(|e| *e != self.edge);
+        let (mut from, mut heading) = (x.end, None);
+        while let Some((at, to, onward)) = next_side(k, b, &rest, from, heading, x.leaving, touch)?
+        {
+            if there.square(to).dot(*into) >= back {
+                return Ok(true);
+            }
+            rest.retain(|e| *e != at);
+            (from, heading) = (to, Some(onward));
+        }
+        Ok(false)
     }
 
     /// Whether the blend covers the point `on` of the face beside the edge where `pick` was
@@ -604,6 +673,46 @@ impl Rail {
     }
 }
 
+/// The point and unit direction of `curve` at `t`, and the length of the derivative.
+fn point_on(k: &Kernel, curve: &Curve, t: f64) -> Result<(Point3, Vec3, f64)> {
+    let at = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&p), Some(&d)) = (at.first(), at.get(1)) else {
+        return Err(invalid("an edge beside a blend has no direction"));
+    };
+    Ok((p, d.unitize()?, d.length()))
+}
+
+/// The edge of `edges` that leaves `from` straight on along `heading`, or with none the one that
+/// leans back the farthest from `leaving`: the edge, its other end and its direction there.
+fn next_side(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    from: Point3,
+    heading: Option<Vec3>,
+    leaving: Vec3,
+    touch: f64,
+) -> Result<Option<(EdgeId, Point3, Vec3)>> {
+    let mut best = None;
+    let mut most = if heading.is_some() { STRAIGHT_ON } else { 0.0 };
+    for &e in edges {
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let (p, d, _) = point_on(k, &curve, interval.evaluate(0.0))?;
+        let (q, f, _) = point_on(k, &curve, interval.evaluate(1.0))?;
+        for (start, out, to, onward) in [(p, d, q, f), (q, -f, p, -d)] {
+            let along = heading.map_or_else(|| -out.dot(leaving), |h| out.dot(h));
+            if start.distance(from) <= touch && along > most {
+                most = along;
+                best = Some((e, to, onward));
+            }
+        }
+    }
+    Ok(best)
+}
+
 /// The unit direction into the face of each of an edge's `uses`, square to the edge, at its
 /// parameter `t`.
 fn directions(k: &Kernel, b: &mut Brep, uses: [EdgeuseId; 2], t: f64) -> Result<[Vec3; 2]> {
@@ -615,9 +724,10 @@ fn directions(k: &Kernel, b: &mut Brep, uses: [EdgeuseId; 2], t: f64) -> Result<
     Ok([one(uses[0])?, one(uses[1])?])
 }
 
-/// The offsets off the faces (in the order of `uses`) of a chamfer of `size` at parameter `t`: on the faces' curves there, or where those take none of these sizes on the straight
-/// section, as the fillet executive measures them. Both ways round where `first` is not told;
-/// none where a way has no chamfer.
+/// The offsets off the faces (in the order of `uses`) of a chamfer of `size` at parameter `t`: on
+/// the faces' curves there, or where those take none of these sizes on the straight section, as
+/// the fillet executive measures them. Both ways round where `first` is not told; none where a
+/// way has no chamfer.
 fn offsets_at(
     k: &Kernel,
     b: &mut Brep,
@@ -650,7 +760,7 @@ fn offsets_at(
         };
         match section {
             Section::Fits(r) => out.push(along(r)),
-            Section::NoChamfer(_) => return Ok(None),
+            Section::NoChamfer(_) => return Ok(Vec::new()),
         }
     }
     Ok(out)
@@ -671,8 +781,8 @@ fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// Where a contact stands on its face.
 #[derive(Clone, Copy, PartialEq)]
 enum Stand {
-    /// On the face, off its outline, and this far outside the other chains' strips (infinite
-    /// where no other chain's blend touches the face).
+    /// On the face, off its outline, and this far outside the strips of the other blended edges
+    /// that count (infinite where none does).
     On(f64),
     /// Over or on a side that starts at an end of the edge, or past it.
     Past,
@@ -830,10 +940,10 @@ impl<'a> Follow<'a> {
         let mut stands = [Stand::Past; 2];
         for ((slot, foot), (face, outline)) in stands
             .iter_mut()
-            .zip(&there.feet)
+            .zip(there.into.into_iter().zip(&there.feet))
             .zip(self.rail.faces.iter().zip(&self.outlines))
         {
-            let Some(stand) = self.stand(k, b, *face, outline, foot)? else {
+            let Some(stand) = self.stand(k, b, *face, outline, (there.at, foot.0, foot.1))? else {
                 return Ok(None);
             };
             *slot = stand;
@@ -846,14 +956,15 @@ impl<'a> Follow<'a> {
         }))
     }
 
-    /// How `foot` stands on `face`; `None` where it has no room ([`Follow::station`]).
+    /// How `foot`, `into` the face from the edge's point `at`, stands on `face`; `None` where it
+    /// has no room ([`Follow::station`]).
     fn stand(
         &self,
         k: &mut Kernel,
         b: &mut Brep,
         face: FaceId,
         outline: &Outline,
-        foot: &Foot,
+        (at, into, foot): (Point3, Vec3, &Foot),
     ) -> Result<Option<Stand>> {
         let touch = self.touch;
         if off_edges(k, b, &outline.sides, foot.point)? <= touch {
@@ -866,27 +977,62 @@ impl<'a> Follow<'a> {
         if !on_the_surface || !holds(q::face_classify_uv(k, b, face, foot.on.uv)?) {
             return Ok(Some(Stand::Past));
         }
+        // Where the edge bends in over its own strip, the blend would run through itself.
+        let setback = foot.point.distance(at);
+        let own = q::edge_closest_point(k, b, self.rail.edge, foot.point)?;
+        if own.closest.distance < setback - touch {
+            return Ok(None);
+        }
         let mut clear = f64::INFINITY;
-        let others = self
-            .chains
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != self.own);
-        for rail in others
-            .flat_map(|(_, chain)| chain)
-            .filter(|r| r.beside(face))
-        {
-            let near = q::edge_closest_point(k, b, rail.edge, foot.point)?;
-            let Some(there) = rail.contact(k, b, near.parameter, touch)? else {
-                return Ok(None);
-            };
-            for (f, theirs) in rail.faces.iter().zip(&there.feet) {
-                if *f == face {
-                    clear = clear.min(near.closest.distance - theirs.point.distance(there.at));
+        let on_the_face = |r: &&Rail| r.beside(face) && r.edge != self.rail.edge;
+        for (j, chain) in self.chains.iter().enumerate() {
+            for rail in chain.iter().filter(on_the_face) {
+                let near = q::edge_closest_point(k, b, rail.edge, foot.point)?;
+                // Of its own chain, an edge counts that faces this one over the face. One that goes
+                // on from this one doesn't: their strips meet at the corner.
+                if j == self.own {
+                    if outline.sides.contains(&rail.edge) {
+                        continue;
+                    }
+                    let theirs = rail.into_faces(k, b, near.parameter)?;
+                    let mut beside = rail.faces.iter().zip(theirs);
+                    if !beside.any(|(f, d)| *f == face && d.dot(into) < -FLAT)
+                        || self.round_the_corner(k, b, outline, foot.point, setback)?
+                    {
+                        continue;
+                    }
+                }
+                let Some(there) = rail.contact(k, b, near.parameter, touch)? else {
+                    return Ok(None);
+                };
+                for (f, theirs) in rail.faces.iter().zip(&there.feet) {
+                    if *f == face {
+                        clear = clear.min(near.closest.distance - theirs.point.distance(there.at));
+                    }
                 }
             }
         }
         Ok((clear > touch).then_some(Stand::On(clear)))
+    }
+
+    /// Whether `p`, `setback` from the edge, lies nearer one that goes on from it: past the line
+    /// where the two edges' strips meet, the other's blend takes over.
+    fn round_the_corner(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        outline: &Outline,
+        p: Point3,
+        setback: f64,
+    ) -> Result<bool> {
+        let chain = self.chains.get(self.own).map_or(&[][..], Vec::as_slice);
+        let mut next = Vec::new();
+        for e in &outline.sides {
+            if chain.iter().any(|r| r.edge == *e) {
+                next.push(*e);
+            }
+        }
+        Ok(off_edges(k, b, &next, p)? < setback)
     }
 
     /// Whether the stretch from `a` to `b` is too short to tell its ends apart.
@@ -927,12 +1073,18 @@ impl<'a> Follow<'a> {
                 _ => return Ok(false),
             };
             let bow = off_segment(m, p, q);
-            if chord_off(k, b, self.id, &outline.all, p, q)? <= self.touch + 2.0 * bow {
+            if chord_off(k, b, self.id, &outline.all, (p, q), self.touch)? <= self.touch + 2.0 * bow
+            {
+                return Ok(false);
+            }
+            // Beside another strip over a part of the stretch: until that is told apart.
+            let beside = margins.iter().filter(|m| m.is_finite()).count();
+            if beside > 0 && beside < 3 && p.distance(q) > self.touch {
                 return Ok(false);
             }
             let [a, c, e] = margins;
             // The margin's own bow, twice: it is straight between straight edges.
-            if c.is_finite() && a.min(c).min(e) <= self.touch + 2.0 * (c - 0.5 * (a + e)).abs() {
+            if beside == 3 && a.min(c).min(e) <= self.touch + 2.0 * (c - 0.5 * (a + e)).abs() {
                 return Ok(false);
             }
         }
@@ -967,13 +1119,14 @@ fn chord_off(
     b: &mut Brep,
     id: BrepId,
     edges: &[EdgeId],
-    p: Point3,
-    r: Point3,
+    (p, r): (Point3, Point3),
+    touch: f64,
 ) -> Result<f64> {
     if edges.is_empty() {
         return Ok(f64::INFINITY);
     }
-    if p == r {
+    // One point but for the rounding: a line shrunk to the middle of a round face.
+    if p.distance(r) <= touch {
         return off_edges(k, b, edges, p);
     }
     let curve = Curve::from(create_line_segment(p, r)?);
@@ -1103,6 +1256,7 @@ mod tests {
         };
         let e = foot(&b, Point3::new(0.0, 10.0, 5.0));
         assert!(fits(&mut k, &mut b, e, BlendSize::Round(9.9)));
+        assert!(fits(&mut k, &mut b, e, BlendSize::Round(9.999)));
         assert!(!fits(&mut k, &mut b, e, BlendSize::Round(10.1)));
 
         let rim = foot(&b, Point3::new(0.0, 20.0, 5.0));
@@ -1119,5 +1273,30 @@ mod tests {
         let picks = [picked(13.1), picked(12.9)];
         let covered = first_covered(&mut k, &mut b, id, &chains, &[], &picks, TOUCH).unwrap();
         assert_eq!(covered, Some(1));
+    }
+
+    /// The mouth of a slot 2.5 wide and 5 deep in the side of a wall 8 high, on a floor: the seam of
+    /// slot and floor runs in, across and out again, so the floor between the two long edges takes
+    /// two strips of r: 1.2 each fits, 1.3 doesn't, though each contact line lies on the floor.
+    #[test]
+    fn a_seam_that_doubles_back_needs_room_for_both_its_strips() {
+        let mut k = Kernel::default();
+        let floor = create_box(&mut k, Point3::ZERO, 20.0, 15.0, 3.0).unwrap();
+        let wall = create_box(&mut k, Point3::ZERO, 10.0, 15.0, 8.0).unwrap();
+        let mut b = joined(&mut k, floor, wall, BooleanOperation::Union);
+        let slot = create_box(&mut k, Point3::new(5.0, 6.0, 3.0), 6.0, 2.5, 6.0).unwrap();
+        b = joined(&mut k, b, slot, BooleanOperation::Difference);
+        let middles = [[7.5, 6.0, 3.0], [5.0, 7.25, 3.0], [7.5, 8.5, 3.0]];
+        let seam = middles.map(|[x, y, z]| edge_at(&k, &b, Point3::new(x, y, z)).0);
+        for (radius, want) in [(1.2, true), (1.3, false)] {
+            let size = BlendSize::Round(radius);
+            let chains = [seam.map(|edge| BlendedEdge { edge, size }).to_vec()];
+            let id = BrepId::from_index(0);
+            assert_eq!(
+                edges_have_room(&mut k, &mut b, id, &chains, TOUCH).unwrap(),
+                want,
+                "{radius}"
+            );
+        }
     }
 }
