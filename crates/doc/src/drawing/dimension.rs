@@ -1024,7 +1024,7 @@ impl Document {
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
-        let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
+        let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
 
@@ -1147,7 +1147,10 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let plane = b.body.planar_face(face).ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` isn't flat: give a flat face", b.name)))?;
+        let plane = b
+            .body
+            .planar_face(face)
+            .ok_or_else(|| DocError::Invalid(format!("{} of `{}` isn't flat: give a flat face", crate::face_numbers::face(face), b.name)))?;
         let frame = self.body_frame_at(b, path)?;
         Ok((apply_point(&frame, plane.origin), apply_vector(&frame, plane.normal())))
     }
@@ -1572,10 +1575,14 @@ impl Document {
                 let (body, face) = picker.face(pick)?;
                 let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
                 if !matches!(face_surface(&b.body, face), Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })) {
-                    return Err(DocError::Invalid(format!("face {face} of `{}` has no axis: give a cylinder or cone face", b.name)));
+                    return Err(DocError::Invalid(format!(
+                        "{} of `{}` has no axis: give a cylinder or cone face",
+                        crate::face_numbers::face(face),
+                        b.name
+                    )));
                 }
                 let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
-                let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
+                let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
         }
@@ -3967,7 +3974,7 @@ impl<'a> Picker<'a> {
             EdgePick::Index { body, index } => {
                 let b = self.named(body, "face")?;
                 let count = self.state.bodies.get(b).map_or(0, |b| b.body.face_count());
-                require(*index < count, || format!("body `{body}` has no face {index}"))?;
+                require(*index < count, || format!("body `{body}` has no {}", crate::face_numbers::face(*index)))?;
                 vec![(b, *index)]
             }
             EdgePick::Point(p) => {

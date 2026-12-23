@@ -3003,7 +3003,10 @@ fn skinned_sheet(
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
             };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            let mut brep = skin.brep;
+            // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
+            solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
+            Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
         },
     )?;
     let (brep, traced) = made?;
@@ -4485,6 +4488,9 @@ mod tests {
     //! Tests for profile-segment placement and the loft it feeds.
 
     use super::*;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::ANG_TOL_DEG;
+    use solidcore::surface::surface::Surface as KSurface;
     use solidcore_record::profile::Seg2;
 
     #[test]
@@ -5127,5 +5133,124 @@ mod tests {
         });
         assert_eq!(checked, Ok(()));
         assert_eq!(decided, 1, "the proof asked for");
+    }
+
+    /// The single face of a loft sheet with its surface, its domain and its surface's natural
+    /// box.
+    fn only_face(sheet: &Body) -> (KSurface, Extent2d, Extent2d) {
+        let k = Kernel::default();
+        let b = sheet.lock();
+        let faces = solidcore::topology::brep::p1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        let face = b.face(faces[0]).unwrap();
+        let surface = face.surface.clone().unwrap();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        (surface, face.uv_domain, natural)
+    }
+
+    /// One patch of an oloid of radius 30 (#30146): its end rulings are tangent to both arcs,
+    /// so the ruled surface through the arcs has flat corners there, which the check refuses.
+    /// The loft continues the surface past its two end rulings (its v sides) and no further:
+    /// the face keeps its own domain, inside which its trims and spans lie, and over it the
+    /// surface is still the ruled surface between the arcs (straight in u, its u sides on the
+    /// arcs).
+    #[test]
+    fn an_oloid_patch_lofts_off_its_flat_corners() {
+        let r = 30.0;
+        let arc = |center: [f64; 3], axis: [f64; 3], start: f64, end: f64| Curve::Arc {
+            center,
+            axis,
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start,
+            end,
+        };
+        let one = arc([-r / 2.0, 0.0, 0.0], [0.0, -1.0, 0.0], PI / 3.0, PI);
+        let two = arc([r / 2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 2.0 * PI / 3.0);
+        let (sheet, _) = loft_sheet(&[vec![one], vec![two]], 1).expect("the patch lofts");
+        let k = Kernel::default();
+        let (surface, domain, natural) = only_face(&sheet);
+        assert_eq!(
+            surface.flat_corners(&k, ANG_TOL_DEG, false).unwrap().flags,
+            0
+        );
+        // over the face: its u sides on the arcs (the sections), each ruling straight in u
+        let at = |u: f64, v: f64| {
+            surface
+                .evaluate_point(&k, solidcore::math::Point2::new(u, v))
+                .unwrap()
+        };
+        for i in 0..=8 {
+            let v = domain.v_min() + (domain.v_max() - domain.v_min()) * f64::from(i) / 8.0;
+            let (p, q) = (at(domain.u_min(), v), at(domain.u_max(), v));
+            let (a, c) = (p.x + r / 2.0, p.z);
+            assert!(p.y.abs() < 1e-9 && (a * a + c * c - r * r).abs() < 1e-9 * r);
+            let (a, c) = (q.x - r / 2.0, q.y);
+            assert!(q.z.abs() < 1e-9 && (a * a + c * c - r * r).abs() < 1e-9 * r);
+            for j in 1..8 {
+                let t = f64::from(j) / 8.0;
+                let u = domain.u_min() + (domain.u_max() - domain.u_min()) * t;
+                let on = p + (q - p) * t;
+                let d = at(u, v) - on;
+                assert!(
+                    d.x.abs().max(d.y.abs()).max(d.z.abs()) < 1e-9,
+                    "u {u} v {v}"
+                );
+            }
+        }
+        // the surface runs on past both end rulings (v), not past the sections (u)
+        assert!(natural.v_min() < domain.v_min() && domain.v_max() < natural.v_max());
+        assert_eq!(
+            (natural.u_min(), natural.u_max()),
+            (domain.u_min(), domain.u_max())
+        );
+        // the face covers what its trims bound, not the continuation
+        let mut b = sheet.lock();
+        let f = solidcore::topology::brep::p1::faces(&b, None).unwrap()[0];
+        let fu = solidcore::topology::face::p2::upward_faceuse(&b, f)
+            .unwrap()
+            .unwrap();
+        let mut trimmed =
+            solidcore::topology::face::p4::TrimmedFace::new(&k, &mut b, f, fu).unwrap();
+        let [[u0, u1], [v0, v1]] = trimmed.uv_bounds();
+        assert_eq!(
+            [[u0, u1], [v0, v1]],
+            [
+                [domain.u_min(), domain.u_max()],
+                [domain.v_min(), domain.v_max()]
+            ]
+        );
+        assert_eq!(trimmed.v_spans(0.5 * (u0 + u1)).unwrap(), vec![[v0, v1]]);
+    }
+
+    /// A loft whose rulings meet its sections at an angle has no flat corner: its surface is
+    /// not continued, the face's domain is its surface's natural box.
+    #[test]
+    fn a_loft_without_a_flat_corner_keeps_its_surface() {
+        let arc = |z: f64, radius: f64| Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: PI / 2.0,
+        };
+        let (sheet, _) =
+            loft_sheet(&[vec![arc(0.0, 20.0)], vec![arc(10.0, 10.0)]], 1).expect("the loft");
+        let (_, domain, natural) = only_face(&sheet);
+        assert_eq!(
+            [
+                domain.u_min(),
+                domain.u_max(),
+                domain.v_min(),
+                domain.v_max()
+            ],
+            [
+                natural.u_min(),
+                natural.u_max(),
+                natural.v_min(),
+                natural.v_max()
+            ]
+        );
     }
 }
