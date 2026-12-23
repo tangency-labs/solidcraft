@@ -41,7 +41,7 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
 fn tapered(pts: serde_json::Value, extent: serde_json::Value) -> Result<Session, String> {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut s, "sketch.polyline", json!({"points": pts, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     let mut p = json!({"sketch": "S"});
     if let (Some(p), Some(extent)) = (p.as_object_mut(), extent.as_object()) {
