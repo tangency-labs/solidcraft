@@ -2245,10 +2245,8 @@ fn corner_edges(
 fn side_of_other(edges: &[CornerEdge], convex: &[Option<bool>], other: usize) -> Option<bool> {
     let count = |which: bool| convex.iter().filter(|&&c| c == Some(which)).count();
     let (most, odd) = match (count(true), count(false)) {
-        (_, 0) => (true, false),
-        (0, _) => (false, true),
-        (2.., 1) => (true, false),
-        (1, 2..) => (false, true),
+        (_, 0) | (2.., 1) => (true, false),
+        (0, _) | (1, 2..) => (false, true),
         _ => return None,
     };
     let at_odd = edges
