@@ -768,6 +768,71 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
     assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
 }
 
+/// #14741: a 100 × 100 × 30 box shelled 3 mm with its top open, a 25.5 × 25.5 pillar on its floor
+/// (z 3 to 28), and the pillar shelled 2 mm with its top open: its hollow is 21.5 × 21.5 from z 2,
+/// and what is left of its top is the ring round the mouth. A second shell, Both and 2 mm, was
+/// refused because "the walls would meet along a line", whatever was picked.
+///
+/// - A pick in the mouth is on no face, at any thickness and in every direction.
+/// - Opened at the ring, Both puts 1 mm inside, from each side of the pillar's 2 mm wall:
+///   2 − 2 · 1 = 0 is left between them, so an inside wall must be thinner than 1 mm.
+/// - Both and 1 mm fits, 0.5 mm each way. The body grown by 0.5 (the ring stays at z 28) is
+///   101² · 31 − 93² · 27 + 26.5² · 24.5 − 20.5² · 25.5 = 89196.75, and the hollow, the body
+///   drawn in by 0.5, is 99² · 29 − 95² · 27 + 24.5² · 25.5 − 22.5² · 26.5 = 42444.75:
+///   46752 mm³ of wall. The open ring parts the pillar's lining from the rest, so it is two
+///   bodies: the lining is 22.5² · 26.5 − 20.5² · 25.5 = 2699.25, the rest 44052.75.
+/// - Before its own shell the pillar takes the 2 mm: grown by 1 the body is
+///   102² · 32 − 92² · 27 + 27.5² · 24 = 122550, and the hollow is
+///   98² · 28 − 96² · 27 + 23.5² · 26 = 34438.5: 88111.5 mm³ of wall.
+#[test]
+fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
+    let part = |shelled: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 30, "body_name": "Part"}));
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3}));
+        let pillar = json!({"corner": [-12.75, -12.75, 3], "length": 25.5, "width": 25.5, "height": 25, "operation": "join", "targets": ["Part"]});
+        run(&mut s, "solid.box", pillar);
+        if shelled {
+            run(&mut s, "solid.shell", json!({"faces": [[3, -5, 28]], "thickness": 2}));
+        }
+        s
+    };
+    let shell = |at: [f64; 3], thickness: f64, direction: &str| json!({"body": "Part", "faces": [at], "thickness": thickness, "direction": direction, "tangent_chain": true});
+    let (mouth, ring) = ([7.42, -6.51, 28.0], [11.75, 0.0, 28.0]);
+
+    let mut s = part(true);
+    let before = s.doc.to_json();
+    for (direction, thickness) in [("both", 2.0), ("both", 1.0), ("outside", 2.0), ("inside", 0.5)] {
+        let error = s.execute("solid.shell", &shell(mouth, thickness, direction)).unwrap_err().to_string();
+        assert!(
+            error.contains("no face at [7.42, -6.51, 28]") && error.contains("pick a face the body still has"),
+            "{direction} {thickness}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+    }
+    let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
+    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
+    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
+    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+
+    for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {
+        let mut s = part(shelled);
+        run(&mut s, "solid.shell", shell(at, thickness, "both"));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = s.model.state();
+        for body in &state.bodies {
+            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+            assert!(body.body.is_manifold_solid().unwrap(), "closed");
+        }
+        let mut got: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        got.sort_by(f64::total_cmp);
+        assert_eq!(got.len(), want.len(), "thickness {thickness}: {got:?}, want {want:?}");
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "thickness {thickness}: shell volumes {got:?}, want {want:?}");
+    }
+}
+
 /// `shell-cavity-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the 40 × 40 × 20
 /// block with the 30 × 30 × 10 cavity, shelled 1 mm with no face open, when the shell filled the
 /// cavity (#32524): 18296 mm³. Opened now, the rebuild says the part came out differently and
