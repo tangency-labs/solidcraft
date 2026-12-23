@@ -4306,11 +4306,12 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
 /// Where the face's loops reach past a crease (by the rounding of the file's coordinates), the
 /// piece is the one on the side they reach least past ([`piece_at_edges`]), and the face's
 /// pcurves are put into it ([`into_box`]). The face keeps the piece when each use's move on the
-/// surface ([`move_bound`]) is within the kernel's zone of its edge's tolerance (or of the
-/// file's, `stated`, if larger): the zone is `zone_tolerance` of a tolerance, half of it. Each
-/// moved edge's tolerance is then raised so that its zone grows by the move, and the face keeps
-/// the piece only if that leaves the tolerance within [`MAX_TOLERANCE`], past which the record's
-/// consumer refuses the edge. A move the kernel gives no bound for keeps the whole surface. The
+/// surface ([`move_bound`]) is within its edge's tolerance (or the file's, `stated`, if larger).
+/// Each moved edge's tolerance is then raised so that the kernel's zone of it (`zone_tolerance`,
+/// half of it, the margin the kernel's own pcurves are held to) grows by the move, so a pcurve
+/// the old zone held, moved, lies in the new one; and the face keeps the piece only if that
+/// leaves the tolerance within [`MAX_TOLERANCE`], past which the record's consumer refuses the
+/// edge. A move the kernel gives no bound for keeps the whole surface. The
 /// raises are judged face by face and made at the end, each edge raised by the most any of its
 /// faces needs. A face with a NURBS form, a vertex loop or no pcurve keeps its surface.
 /// Cancellation, a fuel stop and an unported kernel path are passed on.
@@ -4358,7 +4359,7 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
             let shift = into_box(&mut c, piece);
             if shift != [0.0, 0.0] {
                 let bound = before.zip(points_box(&c)).and_then(|(b, a)| move_bound(&eval, b, a, shift));
-                let fits = |m: f64| tolerances.get(e).is_some_and(|own| m <= zone_tolerance(own.max(stated)));
+                let fits = |m: f64| tolerances.get(e).is_some_and(|own| m <= own.max(stated));
                 let Some(m) = bound.filter(|m| fits(*m)) else { break };
                 needs.push((e, widen(m)));
             }

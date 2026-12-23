@@ -11627,11 +11627,11 @@ fn move_onto_one(whole: &BSurface, before: &Curve2) -> f64 {
 }
 
 /// The face on the middle span of a creased spline, given the whole spline and the use on its
-/// line at u = 1 moved back to start `over` times the kernel's zone of its edge's tolerance
-/// (half its 1e-6) before the crease in 3D by the surface's speed along u there, every other
-/// edge's tolerance loose (1e-3): within it (0.75), the face is kept to the span [1, 2], the
-/// use's points put on u = 1 and its edge's tolerance raised so that its zone grows by exactly
-/// the bound on that move, which holds the move of its curve on the surface; at twice it, the
+/// line at u = 1 moved back to start `over` times its edge's tolerance (1e-6) before the crease
+/// in 3D by the surface's speed along u there, every other edge's tolerance loose (1e-3): within
+/// it (0.75), the face is kept to the span [1, 2], the use's points put on u = 1 and its edge's
+/// tolerance raised so that the kernel's zone of it (half of it) grows by exactly the bound on
+/// that move, which holds the move of its curve on the surface; at twice it, the
 /// crease is the face's own: the face keeps the whole spline and the edge its tolerance, the
 /// other edges' looser tolerances notwithstanding, and the check fails the surface's tangent
 /// continuity as before. The same on the spline with weights 1.5 inside its spans: the kernel's
@@ -11647,7 +11647,7 @@ fn a_spline_face_is_kept_to_its_piece_only_where_each_edge_past_the_crease_is_wi
         // the speed along u just before the crease
         let speed = eval.piece_shift_bound(0, [1.0 - 1e-3, 1.0], [0.0, 1.0], 1.0).unwrap();
         for (over, cut) in [(0.75, true), (2.0, false)] {
-            let back = over * zone_tolerance(tolerance) / speed;
+            let back = over * tolerance / speed;
             let (kept, b, edge, before) = moved_back(&ctrl, weight, back, tolerance);
             assert_eq!(kept, usize::from(cut), "{weight} {over}");
             let (u_knots, raised) = match &b.faces[0].surface {
@@ -11670,7 +11670,7 @@ fn a_spline_face_is_kept_to_its_piece_only_where_each_edge_past_the_crease_is_wi
                 assert!(points.iter().all(|p| (1.0..=2.0).contains(&p[0])), "{points:?}");
             }
             let move_bound = move_onto_one(&whole, &before);
-            assert!(move_bound <= zone_tolerance(tolerance), "{move_bound}");
+            assert!(move_bound <= tolerance, "{move_bound}");
             assert_eq!(zone_tolerance(raised), zone_tolerance(tolerance) + move_bound);
             let [t0, t1] = before.interval().unwrap();
             for i in 0..=16 {
