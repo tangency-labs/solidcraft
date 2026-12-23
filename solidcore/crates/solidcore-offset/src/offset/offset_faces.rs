@@ -1868,15 +1868,18 @@ fn passed_features(
     tol: f64,
 ) -> Result<Vec<Vec<FaceId>>> {
     use crate::offset::offset_executive::reach;
+    use std::collections::BTreeSet;
     let all = crate::topology::brep::p1::faces(b, None)?;
+    let mut skip: BTreeSet<FaceId> = faces.iter().chain(excluded).copied().collect();
     let mut found: Vec<Vec<FaceId>> = Vec::new();
     for (&moved, surface) in faces.iter().zip(surfaces) {
         let Some((at, outward)) = outward_normal(k, b, moved)? else {
             continue;
         };
         let mut beyond = Vec::new();
+        let mut beyond_set = BTreeSet::new();
         for &f in &all {
-            if faces.contains(&f) || excluded.contains(&f) || found.iter().any(|c| c.contains(&f)) {
+            if skip.contains(&f) {
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
@@ -1884,27 +1887,32 @@ fn passed_features(
                 || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
             {
                 beyond.push(f);
+                beyond_set.insert(f);
             }
         }
+        if beyond.is_empty() {
+            continue;
+        }
+        let moved_neighbours: BTreeSet<FaceId> = neighbours(b, moved)?.into_iter().collect();
         // joined through their edges, from those beside the moved face
-        let mut seen: Vec<FaceId> = Vec::new();
+        let mut seen: BTreeSet<FaceId> = BTreeSet::new();
         for &start in &beyond {
-            if seen.contains(&start) || !neighbours(b, start)?.contains(&moved) {
+            if seen.contains(&start) || !moved_neighbours.contains(&start) {
                 continue;
             }
             let mut feature = vec![start];
-            seen.push(start);
+            seen.insert(start);
             let mut next = 0;
             while let Some(&f) = feature.get(next) {
                 next += 1;
                 for g in neighbours(b, f)? {
-                    if beyond.contains(&g) && !seen.contains(&g) {
-                        seen.push(g);
+                    if beyond_set.contains(&g) && seen.insert(g) {
                         feature.push(g);
                     }
                 }
             }
             if cut_into(k, b, moved, &feature, convex_on_moved)? {
+                skip.extend(feature.iter().copied());
                 found.push(feature);
             }
         }
@@ -2604,9 +2612,10 @@ fn loops_crossed(e: &SolidError) -> bool {
 /// The faces of `b` that share an edge with face `f` (not `f`).
 fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
         for g in edge::faces(b, e, None)? {
-            if g != f && !out.contains(&g) {
+            if g != f && seen.insert(g) {
                 out.push(g);
             }
         }

@@ -823,6 +823,7 @@ fn state() -> FilletExecutive<Handle> {
         passed_end_rim: false,
         keep_edges: true,
         split_ends_at_notches: false,
+        tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
