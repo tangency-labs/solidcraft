@@ -2357,6 +2357,225 @@ fn cap_section_closes(
     }
 }
 
+/// How far past the blended edge's end [`end_in_the_open`] looks for a section in the open,
+/// as fractions of the distance from the edge's end to the blend.
+const IN_THE_OPEN: [f64; 2] = [0.05, 0.25];
+
+/// The steps in which [`end_in_the_open`] leans a section from square to the edge towards the
+/// end face's own plane, where no square one lies in the open.
+const LEANS: u32 = 32;
+
+/// The least part of an end face's normal along the edge at which [`end_in_the_open`] leans a
+/// section towards it: under it the end face runs along the edge.
+const LEAST_ALONG: f64 = 1e-3;
+
+/// How many points of an end's section [`end_in_the_open`] tests against the body.
+const SECTION_POINTS: u32 = 16;
+
+/// Whether end face `g` runs on smoothly past the far end of one of its edges with the faces
+/// of the blended edge `fil_edge` at `v` (a slot's flat wall going on into the half cylinder
+/// at the slot's end): the one other edge of `g` at that far end is tangent.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+fn end_face_runs_on_smoothly(
+    k: &Kernel,
+    target: &mut Brep,
+    fil_edge: EdgeId,
+    v: crate::topology::VertexId,
+    g: FaceId,
+    tangency_tol: f64,
+) -> Result<bool> {
+    let fil_faces = edge::faces(target, fil_edge, None)?;
+    for side in vertex::edges(target, v, None)? {
+        let faces = edge::faces(target, side, None)?;
+        if side == fil_edge
+            || !faces.contains(&g)
+            || !faces.iter().any(|f| *f != g && fil_faces.contains(f))
+        {
+            continue;
+        }
+        let Some(far) = edge::other_vertex(target, side, Some(v))? else {
+            continue;
+        };
+        let mut on_end_face = Vec::new();
+        for e in vertex::edges(target, far, None)? {
+            if e != side && edge::faces(target, e, None)?.contains(&g) {
+                on_end_face.push(e);
+            }
+        }
+        let [on] = on_end_face[..] else {
+            continue;
+        };
+        if edge::faces(target, on, None)?.len() == 2
+            && test_manifold_tangent_rollover(k, target, on, tangency_tol)?.0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// For a convex blend's open end at `v` whose `end_face` runs on smoothly into a face beyond
+/// ([`end_face_runs_on_smoothly`]): a section plane a little past the edge's end, where the
+/// blend's sheet lies wholly in the open. Square to the edge where that is in the open, else
+/// leaning towards the end face: across a slot narrower than the blend is deep, a square
+/// section reaches the slot's far wall. `None` where there is none.
+///
+/// The end face's own plane goes on past the smooth edge while the body follows the face
+/// beyond (#38235: a chamfer in the thin edge over a slanted slot). The blend cut off there
+/// stopped inside the material, short of the face beyond, and left the wedge between them
+/// standing. A blend cut off in the open runs on to the face beyond, and the trim ends it
+/// where it meets that face.
+///
+/// # Errors
+/// A cancellation only: an end this cannot tell is cut by its end face.
+#[allow(clippy::too_many_arguments)]
+fn end_in_the_open(
+    k: &mut Kernel,
+    target: &mut Brep,
+    fil_edge: EdgeId,
+    v: crate::topology::VertexId,
+    end_face: FaceId,
+    sheet: &Brep,
+    faces: &[(FilletGeomId, Option<FaceId>)],
+    several: bool,
+    edge_mid: Point3,
+    tol: f64,
+    fit_tol: f64,
+    on_tol: f64,
+    tangency_tol: f64,
+) -> Result<Option<SectionEnd>> {
+    let mut attempt = || -> Result<Option<SectionEnd>> {
+        if is_concave_edge(k, target, fil_edge)?
+            || !end_face_runs_on_smoothly(k, target, fil_edge, v, end_face, tangency_tol)?
+        {
+            return Ok(None);
+        }
+        let Some(mut end) = section_end(k, target, fil_edge, v)? else {
+            return Ok(None);
+        };
+        // out of the edge at `v`: its derivative runs from the edge's start to its end
+        if edge::start_vertex(target, fil_edge)? == Some(v) {
+            end.normal *= -1.0;
+        }
+        let mut reach = BIG_DOUBLE;
+        for f in faces.iter().filter_map(|&(_, f)| f) {
+            let surface = face::p2::surface(sheet, f)?
+                .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+            let on = surface.drop_point::<NoObject>(
+                k,
+                end.at,
+                &face::p2::uv_domain(sheet, f)?,
+                &DropPointOptions::default(),
+            )?;
+            if on.success {
+                reach = smos_min(reach, on.gap);
+            }
+        }
+        if reach >= BIG_DOUBLE {
+            return Ok(None);
+        }
+        let mut sections: Vec<(f64, Vec3)> = IN_THE_OPEN.iter().map(|&f| (f, end.normal)).collect();
+        // the end face's plane at the edge's end, its normal scaled to run 1 along the edge, so
+        // a lean moves the section's far end in proportion
+        let surface = face::p2::surface(target, end_face)?
+            .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+        let on = surface.drop_point::<NoObject>(
+            k,
+            end.at,
+            &face::p2::uv_domain(target, end_face)?,
+            &DropPointOptions::default(),
+        )?;
+        if on.success {
+            let normal = surface.evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?;
+            let along = normal.dot(end.normal);
+            if along.abs() > LEAST_ALONG {
+                let tilt = normal * (1.0 / along) - end.normal;
+                for lean in 1..LEANS {
+                    let normal = end.normal + tilt * (f64::from(lean) / f64::from(LEANS));
+                    let length = normal.length();
+                    sections.push((IN_THE_OPEN[0], normal * (1.0 / length)));
+                }
+            }
+        }
+        for (fraction, normal) in sections {
+            let past = fraction * reach;
+            if past <= 10.0 * on_tol {
+                continue;
+            }
+            let cap = SectionEnd {
+                at: end.at + end.normal * past,
+                normal,
+                ..end
+            };
+            match section_in_the_open(
+                k, target, sheet, faces, &cap, several, edge_mid, tol, fit_tol, on_tol,
+            ) {
+                Ok(true) => return Ok(Some(cap)),
+                Err(e) if e.is_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(None)
+    };
+    match attempt() {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        tried => tried,
+    }
+}
+
+/// Whether the sheet, cut at the plane of `cap`, ends there on one section that lies outside
+/// the body's material along its length.
+///
+/// # Errors
+/// Those of the cut, the section and the classifications.
+#[allow(clippy::too_many_arguments)]
+fn section_in_the_open(
+    k: &mut Kernel,
+    target: &mut Brep,
+    sheet: &Brep,
+    faces: &[(FilletGeomId, Option<FaceId>)],
+    cap: &SectionEnd,
+    several: bool,
+    edge_mid: Point3,
+    tol: f64,
+    fit_tol: f64,
+    on_tol: f64,
+) -> Result<bool> {
+    let mut trial = sheet.clone_for_trial_keeping_definitions()?;
+    let mut faces: Vec<Option<FaceId>> = faces.iter().map(|&(_, f)| f).collect();
+    cut_fillet_at_open_end(
+        k,
+        &mut trial,
+        &mut faces,
+        &Surface::from(Plane::from_normal(cap.at, cap.normal)),
+        false,
+        several,
+        cap.at,
+        edge_mid,
+        tol,
+        fit_tol,
+        &mut None,
+    )?;
+    let faces: Vec<FaceId> = faces.into_iter().flatten().collect();
+    let Some(section) = section_edge(k, &trial, cap, &faces, on_tol)? else {
+        return Ok(false);
+    };
+    let curve =
+        edge::curve(&trial, section)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let along = edge::interval(&trial, section)?;
+    for i in 0..=SECTION_POINTS {
+        let at =
+            curve.evaluate_point(k, along.evaluate(f64::from(i) / f64::from(SECTION_POINTS)))?;
+        let (inside, on_boundary) = in_material(k, target, at)?;
+        if inside || on_boundary {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl SessionObjects<'_> {
     /// Whether the intermediate sheet has an open G1 setback hole.
     fn has_open_setback(&self, executive: &FilletExecutive<FilletObject>) -> bool {
@@ -2502,6 +2721,23 @@ impl SessionObjects<'_> {
                         section_solvers.push(end.solver);
                         cut_vertex_point = cap.at;
                         Surface::from(Plane::from_normal(cap.at, cap.normal))
+                    } else if let Some(open) = end_in_the_open(
+                        k,
+                        &mut *self.target,
+                        fil_edge,
+                        v,
+                        end_face,
+                        &sheet,
+                        faces_of.get(&end.solver).map_or(&[][..], Vec::as_slice),
+                        several,
+                        edge_mid,
+                        solver_tol,
+                        fit_tol,
+                        on_tol,
+                        tangency_tol,
+                    )? {
+                        cut_vertex_point = open.at;
+                        Surface::from(Plane::from_normal(open.at, open.normal))
                     } else {
                         let target = &*self.target;
                         let surface = face::p2::surface(target, end_face)?

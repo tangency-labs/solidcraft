@@ -750,3 +750,57 @@ fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
         );
     }
 }
+
+/// tangency-labs/solidcraft#38235: the edge pieces a leaning slot leaves, chamfered. The left piece
+/// ends in a thin edge over the slot's upper flat wall, and the chamfer reaches below that wall's
+/// lower end, where the wall runs on into the slot's round end. The chamfer was cut off along the
+/// flat wall carried on past there, inside the material, and a wedge under it stayed standing.
+///
+/// Each case is the slot's width, its lean in degrees, the chamfer, the height of the slot's middle
+/// (at x = 30) and the length between the centres of its round ends. The volumes are the block's
+/// with the slot, `30 (60 - (b - a))` over z, less `(d - (10 - z)) a` for the left piece and
+/// `(d - (10 - z)) (60 - b)` for the right one over the chamfer's height, with `a(z)` and `b(z)`
+/// where the slot begins and ends: the midpoint rule with 2,000,000 steps.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn an_edge_a_leaning_slot_cuts_is_chamfered_down_to_the_slot_s_round_end() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let left = [2.0, 0.0, 10.0];
+    let right = [58.0, 0.0, 10.0];
+    for (w, deg, d, z, l, alone, both) in [
+        (4.0, 15.0, 2.0, 9.0, 10.0, 16_798.819_221, 16_751.756_954),
+        (4.0, 25.0, 2.0, 10.0, 10.0, 17_162.988_324, 17_109.593_788),
+        (6.0, 15.0, 2.0, 8.0, 10.0, 15_774.389_588, 15_729.973_183),
+        (4.0, 40.0, 2.0, 10.0, 6.0, 17_399.003_016, 17_343.636_907),
+        (6.0, 40.0, 2.0, 9.0, 6.0, 16_714.962_619, 16_664.508_438),
+        (
+            3.41,
+            -18.2,
+            3.28,
+            10.16,
+            13.31,
+            17_082.091_187,
+            16_960.947_269,
+        ),
+        (2.25, 10.1, 3.08, 9.1, 13.24, 17_075.521_358, 16_956.114_852),
+        (2.87, 18.8, 3.34, 8.54, 6.63, 17_170.689_484, 17_024.967_107),
+    ] {
+        let (sin, cos) = f64::to_radians(deg).sin_cos();
+        let end = |s: f64| [30.0 + s * 0.5 * l * cos, z + s * 0.5 * l * sin];
+        for (picks, want) in [(&[left][..], alone), (&[left, right][..], both)] {
+            let b = block_with_a_leaning_slot([end(-1.0), end(1.0)], [sin, cos], deg, w);
+            let edges = edges_at(&b.to_smb(false).unwrap(), picks);
+            let made = blend(&b, Blend::Chamfer, &edges, &[d], &[], Corners::Filled);
+            made.unwrap_or_else(|e| panic!("{w} wide, {deg} degrees, {d}, {picks:?}: {e}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{w} wide, {deg} degrees, {d}, {picks:?}"
+            );
+            let v = b.volume(1e-8).unwrap();
+            assert!(
+                (v - want).abs() <= 1e-7 * want,
+                "{w} wide, {deg} degrees, {d}, {picks:?}: {v}, want {want}"
+            );
+        }
+    }
+}
