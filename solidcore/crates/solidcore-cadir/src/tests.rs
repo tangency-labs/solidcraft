@@ -1856,6 +1856,128 @@ fn a_solid_refused_for_several_faces_leaves_them_all_out_in_one_read() {
     );
 }
 
+/// A block with ten round holes whose walls each have their top rim alone (a producer that lost
+/// the bottom ones): a wall with one rim round a cylinder has nowhere to end, so the solid is
+/// refused. The refusal names every such wall, so one read again leaves them all out and the
+/// block's six faces come in, though there are more walls than reads.
+#[test]
+fn walls_with_one_rim_are_all_left_out_in_one_read_and_the_rest_comes_in() {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, CylinderSurface};
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, Surface};
+    use cadmpeg_ir::topology::{Coedge, EdgeCarrier, EdgeEnds, LoopRing, Point, Vertex};
+    let mut ir = cube();
+    let (z, x) = (Vector3::new(0.0, 0.0, 1.0), Vector3::new(1.0, 0.0, 0.0));
+    // The face on top, z = 10, facing up.
+    let top = ir
+        .geometry
+        .faces
+        .iter()
+        .position(|f| {
+            let s = ir.geometry.surfaces.iter().find(|s| s.id == f.surface);
+            matches!(s.map(|s| &s.geometry), Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(p)))
+                if p.frame().axis().as_raw().z > 0.5 && p.origin().get().z > 5.0)
+        })
+        .unwrap();
+    let (top_id, shell) = (
+        ir.geometry.faces[top].id.clone(),
+        ir.geometry.faces[top].shell.clone(),
+    );
+    let mut loops: Vec<cadmpeg_ir::ids::LoopId> =
+        ir.geometry.faces[top].loops.stated().cloned().collect();
+    let r = 0.3;
+    for k in 0..10_u32 {
+        let i = k as usize;
+        let c = Point3::new(0.95 + 0.9 * f64::from(k), 5.0, 10.0);
+        let at = cadmpeg_ir::units::FinitePoint3::new(Point3::new(c.x + r, c.y, c.z)).unwrap();
+        ir.geometry
+            .points
+            .push(Point::new(tid("point", i), at, None));
+        ir.geometry.vertices.push(Vertex {
+            id: tid("vertex", i),
+            point: tid("point", i),
+            tolerance: None,
+        });
+        ir.geometry.curves.push(Curve {
+            id: tid("curve", i),
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(c, z, x, r).unwrap(),
+            )),
+            parameter_range: None,
+            source_object: None,
+        });
+        ir.geometry.edges.push(cadmpeg_ir::topology::Edge {
+            id: tid("edge", i),
+            carrier: EdgeCarrier::new(Some(tid("curve", i)), Some([0.0, std::f64::consts::TAU]))
+                .unwrap(),
+            ends: Some(EdgeEnds {
+                start: tid("vertex", i),
+                end: tid("vertex", i),
+            }),
+            tolerance: None,
+        });
+        ir.geometry.surfaces.push(Surface {
+            id: tid("surface", i),
+            geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(
+                CylinderSurface::try_new(c, z, x, r).unwrap(),
+            )),
+            source_object: None,
+        });
+        // The rim's two uses: clockwise as a hole of the top, and the other way as the wall's
+        // one bound (the wall's outward normal points to the hole's axis).
+        for (n, face, sense) in [
+            (2 * i, top_id.clone(), Sense::Reversed),
+            (2 * i + 1, tid("face", i), Sense::Forward),
+        ] {
+            ir.geometry.coedges.push(Coedge {
+                id: tid("coedge", n),
+                owner_loop: tid("loop", n),
+                edge: tid("edge", i),
+                radial_next: tid("coedge", n ^ 1),
+                sense,
+                pcurves: Vec::new(),
+                use_curve: None,
+            });
+            ir.geometry.loops.push(cadmpeg_ir::topology::Loop {
+                id: tid("loop", n),
+                face,
+                boundary: cadmpeg_ir::topology::LoopBoundary::Ring(
+                    LoopRing::new(vec![tid("coedge", n)], Vec::new()).unwrap(),
+                ),
+            });
+        }
+        loops.push(tid("loop", 2 * i));
+        ir.geometry.faces.push(Face {
+            id: tid("face", i),
+            shell: shell.clone(),
+            surface: tid("surface", i),
+            sense: Sense::Reversed,
+            loops: FaceLoops::unspecified(vec![tid("loop", 2 * i + 1)]),
+            name: None,
+            color: None,
+            tolerance: None,
+        });
+    }
+    ir.geometry.faces[top].loops = FaceLoops::unspecified(loops);
+    let bodies = read_bodies(&ir, None);
+    assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
+    let s = &bodies.read[0].solid;
+    assert!(s.sheet, "an open surface");
+    let mut origins = s.face_origin.clone();
+    origins.sort_unstable();
+    assert_eq!(origins, [0, 1, 2, 3, 4, 5], "the block's faces alone");
+    let left: Vec<&String> = s
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("left out: "))
+        .collect();
+    assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
+    assert!(
+        left[0].contains("with one bound")
+            && (6..16).all(|f| left[0].contains(&format!("face #{f}"))),
+        "{left:?}"
+    );
+}
+
 /// A refusal that names its face by the face's id in the model (as this reader names a face it
 /// cannot read: here its surface is missing) leaves that face out as one naming it by index does.
 #[test]

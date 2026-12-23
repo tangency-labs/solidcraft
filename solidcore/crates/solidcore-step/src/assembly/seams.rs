@@ -613,11 +613,14 @@ impl Assembly<'_> {
     /// Give every face that winds around its surface without a seam one. A face whose winding
     /// loops bound several disjoint bands (or bands and pole caps) on the same periodic surface
     /// is split into one face per band in `self.faces` and `shells` before each piece gets its
-    /// seam. Returns `(seams_added, faces_split)`.
+    /// seam. Returns `(seams_added, faces_split)`. A face with one bound round a surface that has no
+    /// pole to close on is refused, and the refusal names every such face of the body (up to
+    /// [`super::MAX_NAMED_FAILURES`]), so a reader can leave them all out of one read again.
     pub(crate) fn add_seams(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<(usize, usize)> {
         let mut added = 0;
         let mut split_faces = 0;
         let mut splits = 0;
+        let mut open_ended = Vec::new();
         let mut fi = 0;
         while fi < self.faces.len() {
             let Some(face) = self.faces.get(fi) else {
@@ -722,6 +725,8 @@ impl Assembly<'_> {
             // the side of lower u of a loop running +v.
             let (left_of_up, left_of_down) = if ax.kind.winds_in() == 1 { (ax.poles[0], ax.poles[1]) } else { (ax.poles[1], ax.poles[0]) };
             match (up.as_slice(), down.as_slice()) {
+                ([_], []) if left_of_up.is_none() => open_ended.push(step),
+                ([], [_]) if left_of_down.is_none() => open_ended.push(step),
                 ([l], []) => self.pole_seam(fi, *l, &ax, left_of_up, &eval)?,
                 ([], [l]) => self.pole_seam(fi, *l, &ax, left_of_down, &eval)?,
                 ([a], [b]) => self.band_seam(fi, *a, *b, &ax, &eval, &mut splits)?,
@@ -734,6 +739,14 @@ impl Assembly<'_> {
             }
             added += 1;
             fi += 1;
+        }
+        if let Some((first, rest)) = open_ended.split_first() {
+            let mut why = format!("face #{first}: a face around an open surface of revolution with one bound");
+            if !rest.is_empty() {
+                let named: Vec<String> = rest.iter().take(super::MAX_NAMED_FAILURES - 1).map(|f| format!("face #{f}")).collect();
+                why += &format!(", as are {} more ({})", rest.len(), named.join(", "));
+            }
+            return Err(why);
         }
         Ok((added, split_faces))
     }
