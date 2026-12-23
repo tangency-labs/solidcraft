@@ -3199,7 +3199,7 @@ impl Surface {
         // One solve per gap between the coincident ranges, each into its own array
         // (the solver inserts in its own order and would compare with the ranges).
         let mut found: Vec<Solution<O>> = sols.as_slice().to_vec();
-        for gap in &gaps {
+        let solve_over = |part: &Extent1d| -> Result<SolutionArray<O>> {
             // instance the Solver (not coincident: a coincident part is a range already)
             let mut gs = super::p1::CsiGlobalSolver::new(
                 k,
@@ -3207,7 +3207,7 @@ impl Surface {
                 surface_tree,
                 Some(surface_cache.surface()),
                 false,
-                *gap,
+                *part,
                 *uv_domain,
             );
             gs.curve = Some(curve);
@@ -3230,6 +3230,12 @@ impl Surface {
                 },
                 &mut gap_sols,
             )?;
+            Ok(gap_sols)
+        };
+        let nurb = b_spline_part(curve).and_then(BSplineCurve::gw_nurb);
+        let mut added = false;
+        for gap in &gaps {
+            let gap_sols = solve_over(gap)?;
 
             // A point at a range's end parameter is that end, where the curve leaves
             // the surface. (A point elsewhere on the curve stays, even where the curve
@@ -3243,11 +3249,53 @@ impl Surface {
                 }
                 found.push(*sol);
             }
+
+            // Not upstream (#36862): the crossings of a plane the solve left out, where it
+            // reached another answer in the same leaf (module docs of `plane_crossings`),
+            // each solved for again on its own part of the curve
+            if let (SurfaceKind::Plane(plane), Some(nurb)) = (self.kind(), nurb) {
+                let (origin, normal, _) = plane.is_planar();
+                let answers = gap_sols.as_slice();
+                let left_out = super::plane_crossings::crossings_left_out(
+                    k,
+                    curve,
+                    nurb,
+                    gap,
+                    (origin, normal),
+                    distance_tolerance,
+                    |crossing| {
+                        answers.iter().any(|sol| {
+                            let [start, ..] = sol.start.parameters;
+                            let end = match sol.solution_type {
+                                SolutionType::RangeOfValues => sol.end.parameters[0],
+                                _ => start,
+                            };
+                            let near = 0.5 * crossing.alone;
+                            crossing.t >= start.min(end) - near
+                                && crossing.t <= start.max(end) + near
+                        })
+                    },
+                )?;
+                for crossing in left_out {
+                    let at = plane.project_point_to_uv_domain(curve.evaluate_point(k, crossing.t)?);
+                    if !uv_domain.contains_point(at, distance_tolerance) {
+                        continue;
+                    }
+                    let reach = 0.25 * crossing.alone;
+                    let part = Extent1d::from_min_max(crossing.t - reach, crossing.t + reach);
+                    for sol in solve_over(&part)?.as_slice() {
+                        if sol.solution_type == SolutionType::SingleValue {
+                            found.push(*sol);
+                            added = true;
+                        }
+                    }
+                }
+            }
         }
 
-        // the combining below wants the solutions in curve parameter order (one gap
-        // and no range is the solver's own order, kept as it was)
-        if gaps.len() != 1 || !sols.is_empty() {
+        // the combining below wants the solutions in curve parameter order (one gap,
+        // no range and no crossing added is the solver's own order, kept as it was)
+        if gaps.len() != 1 || !sols.is_empty() || added {
             found.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
         }
         sols.reset();
