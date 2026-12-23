@@ -790,6 +790,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadmpeg-codec-creo"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee742ad82b1b968ef15273bd31f1a86f42ad74f0e83f6a98dc672b7cb843584f"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cadmpeg-codec-freecad"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -940,6 +953,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f55c1e041681790a62c83ae97116d628592324a3a552f1827db9bf22c39d974"
 dependencies = [
+ "cadmpeg-codec-creo",
  "cadmpeg-codec-freecad",
  "cadmpeg-codec-iges",
  "cadmpeg-codec-rhino",
@@ -6764,9 +6778,11 @@ dependencies = [
  "cad-values",
  "image",
  "log",
+ "png",
  "serde",
  "serde_json",
  "signal-hook",
+ "solidcraft-design-preview",
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-exchange",
