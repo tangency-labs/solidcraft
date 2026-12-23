@@ -1058,3 +1058,47 @@ fn a_batch_made_one_step_undoes_a_hidden_weld_with_its_bead() {
     session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(crate::tests::welds_shown(&session), [(true, true); 2]);
 }
+
+/// A weld hidden in the window while a copy's command runs is not that command's change: undoing
+/// the command leaves the weld hidden, bead and symbol. One the copy hides itself keeps its own
+/// step (#36094).
+#[test]
+fn undoing_a_copys_command_keeps_a_weld_hidden_while_it_ran() {
+    // The window's session, which the command below reaches from another thread, as the window does.
+    static LIVE: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+    let command = crate::cmd::CommandSpec::new("plugin.run", "Run Plugin", |copy, _| {
+        let made = copy.execute("solid.box", &json!({"length":5,"width":5,"height":5,"corner":[200,0,0],"operation":"new","body_name":"Late"}))?;
+        let window = std::thread::spawn(|| {
+            let mut live = LIVE.lock().unwrap();
+            let live = live.as_mut().unwrap();
+            let first = live.doc.welds[0].id;
+            live.execute("weld.symbol.visibility", &json!({"ids":[first],"visible":false,"beads":true})).unwrap();
+        });
+        window.join().unwrap();
+        Ok(made)
+    })
+    .icon("play");
+    let (both, none) = ((true, true), (false, false));
+    for copy_hides in [false, true] {
+        let (session, _, second) = crate::tests::two_welds();
+        let features = session.doc.features.len();
+        let mut copy = session.scratch();
+        *LIVE.lock().unwrap() = Some(session);
+        copy.execute_spec(&command, &json!({})).unwrap();
+        if copy_hides {
+            copy.execute("weld.symbol.visibility", &json!({"ids":[second],"visible":false,"beads":true})).unwrap();
+        }
+        let mut session = LIVE.lock().unwrap().take().unwrap();
+        session.accept_computed(copy).unwrap();
+        assert_eq!(session.doc.features.len(), features + 1);
+        if copy_hides {
+            assert_eq!(crate::tests::welds_shown(&session), [none, none]);
+            session.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(session.doc.features.len(), features + 1, "the copy's hide is a step of its own");
+        }
+        assert_eq!(crate::tests::welds_shown(&session), [none, both], "copy_hides={copy_hides}");
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc.features.len(), features, "the box is undone");
+        assert_eq!(crate::tests::welds_shown(&session), [none, both], "copy_hides={copy_hides}: the weld stays hidden");
+    }
+}

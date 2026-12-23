@@ -6144,7 +6144,10 @@ impl Session {
             before.section = Some(section_before);
         }
         // So is whether a weld's beads show, beside its symbol's in `visibility`.
-        let beads_shown = self.replacements == replacements && self.hidden_weld_beads() != weld_beads_before;
+        // A copy with no set of its own changed none: it reads the live session's, which may change
+        // while the command runs here.
+        let own_beads = !self.is_copy || self.copy_hidden_weld_beads().is_some();
+        let beads_shown = own_beads && self.replacements == replacements && self.hidden_weld_beads() != weld_beads_before;
         if beads_shown {
             before.hidden_weld_beads = Some(weld_beads_before);
         }
