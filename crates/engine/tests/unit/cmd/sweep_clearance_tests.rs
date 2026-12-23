@@ -1,3 +1,5 @@
+use std::f64::consts::SQRT_2;
+
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -141,6 +143,43 @@ fn against_limits_the_pairs_to_bodies_and_occurrences() {
     let _ = pair(&by_occurrence, "BB", "BA");
 }
 
+/// `bodies` limits the moving side to some bodies of the occurrence: the others still move with it,
+/// but are neither checked nor taken as what it is checked against.
+#[test]
+fn bodies_limits_the_moving_side_to_some_bodies_of_the_occurrence() {
+    let mut s = two_blocks();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0], "body_name": "BX"}));
+    let b = occurrence(&s, "B");
+    let call = |bodies: Option<Value>| {
+        let mut p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "clearance": 15});
+        if let Some(bodies) = bodies {
+            p["bodies"] = bodies;
+        }
+        p
+    };
+    let moving = |r: &Value| -> Vec<String> {
+        let mut names: Vec<String> = r["pairs"].as_array().unwrap().iter().map(|p| p["a"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let all = run(&mut s, SWEEP, call(None));
+    assert_eq!(moving(&all), ["BB", "BX"], "{all}");
+    let some = run(&mut s, SWEEP, call(Some(json!(["BB"]))));
+    assert_eq!(moving(&some), ["BB"], "{some}");
+    assert_eq!(some["not_checked"], json!(["BX"]), "the body left out is named: {some}");
+    assert!(all.get("not_checked").is_none(), "nothing left out: {all}");
+    assert_eq!(some["pairs"].as_array().map(Vec::len), Some(1), "BX is not a body BB is checked against: {some}");
+    assert_eq!(f(&pair(&some, "BB", "BA")["min_clearance"]), f(&pair(&all, "BB", "BA")["min_clearance"]), "{some}");
+    let by_occurrence = run(&mut s, SWEEP, call(Some(json!("B"))));
+    assert_eq!(moving(&by_occurrence), ["BB", "BX"], "{by_occurrence}");
+    // A body of another occurrence, or none at all, is refused.
+    for bodies in [json!(["BA"]), json!(["Nope"]), json!([1]), json!([])] {
+        assert!(s.execute(SWEEP, &call(Some(bodies.clone()))).is_err(), "{bodies}");
+    }
+}
+
 /// A pair in `ignore_after_contact` is not followed after its first contact.
 #[test]
 fn ignore_after_contact_stops_following_a_pair() {
@@ -232,6 +271,7 @@ fn bad_calls_are_refused() {
         ("a direction that is not a vector", with("direction", json!("x"))),
         ("an unknown against", with("against", json!(["Nope"]))),
         ("an against that is not names", with("against", json!([1]))),
+        ("a bodies list with a body that is not the occurrence's", with("bodies", json!(["BA"]))),
         ("a negative clearance", with("clearance", json!(-1))),
         ("a clearance past the largest", with("clearance", json!(2e6))),
         ("a contact tolerance of 0", with("contact_tolerance", json!(0))),
@@ -247,4 +287,59 @@ fn bad_calls_are_refused() {
     let mut unknown = joint.clone();
     unknown["joint"] = json!("Nope");
     assert!(s.execute(SWEEP, &unknown).is_err(), "an unknown joint");
+}
+
+/// The two blocks, `BB` turning on a revolute `Hinge` about the vertical line `x = 15, y = 5`
+/// midway between them; `BA` stays put.
+fn hinge() -> Session {
+    let mut s = two_blocks();
+    let (a, b) = (occurrence(&s, "A"), occurrence(&s, "B"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    s
+}
+
+fn point(p: &Value, k: &str) -> [f64; 3] {
+    [f(&p[k][0]), f(&p[k][1]), f(&p[k][2])]
+}
+
+/// Each pair says where it comes nearest, as `inspect.clearance` does. `BB` slid 15 mm along
+/// (-1, 1, 0) ends at x 9.393 to 19.393, y 10.607 to 20.607 (15 / sqrt 2 = 10.607 each way): its
+/// bottom face is 0.607 mm above `BA`'s top face at y = 10 where they overlap in x (9.393 to 10).
+/// The swept boxes cross, so the pair is tested, though the cubes never touch. `from` is on
+/// `BB` (a), `to` on `BA` (b). A pair that overlaps where it is nearest has no such points.
+#[test]
+fn a_pair_says_where_it_comes_nearest() {
+    let mut s = two_blocks();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 1, 0], "from": 0, "to": 15, "step": 15}));
+    let p = pair(&r, "BB", "BA");
+    assert_eq!(f(&p["at"]), 15.0, "{p}");
+    let want = 15.0 / SQRT_2 - 10.0;
+    assert!((f(&p["min_clearance"]) - want).abs() < 1e-6, "{p}");
+    let (from, to) = (point(p, "from"), point(p, "to"));
+    assert!((from[1] - 15.0 / SQRT_2).abs() < 1e-6 && (to[1] - 10.0).abs() < 1e-6, "from is on BB's bottom face and to on BA's top face: {p}");
+    let shared_x = (20.0 - 15.0 / SQRT_2 - 1e-6)..=(10.0 + 1e-6);
+    assert!(shared_x.contains(&from[0]) && (from[0] - to[0]).abs() < 1e-6, "{p}");
+    assert!((-1e-6..=10.0 + 1e-6).contains(&from[2]) && (from[2] - to[2]).abs() < 1e-6, "{p}");
+    // Overlapping at 15, where the least distance (0) is first reached: no points.
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 15}));
+    let p = pair(&r, "BB", "BA");
+    assert_eq!(f(&p["at"]), 15.0, "{p}");
+    assert!(p["from"].is_null() && p["to"].is_null(), "{p}");
+}
+
+/// The reply says what was measured: only the positions tried, in the unit of the sweep.
+#[test]
+fn the_reply_says_only_the_positions_tried_were_measured() {
+    let mut s = hinge();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 20}));
+    let text = r["sampling"].as_str().unwrap_or_default();
+    assert!(text.contains("3 positions") && text.contains("20 degrees") && text.contains("not ruled out"), "{r}");
+    let mut s = two_blocks();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5}));
+    assert!(r["sampling"].as_str().unwrap_or_default().contains("5 mm"), "{r}");
 }

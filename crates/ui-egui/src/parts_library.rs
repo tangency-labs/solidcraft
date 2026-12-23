@@ -137,7 +137,7 @@ impl Kind {
         Some(match ext.as_str() {
             e if solidcraft_engine::io::DESIGN_EXTS.contains(&e) => Kind::Design,
             "step" | "stp" => Kind::Step,
-            "stl" | "3mf" | "obj" | "glb" | "gltf" => Kind::Mesh,
+            "stl" | "3mf" | "obj" | "osd" | "glb" | "gltf" => Kind::Mesh,
             _ => return None,
         })
     }
@@ -213,6 +213,9 @@ pub struct LibraryState {
 /// come back in name order with the folders first; the panel orders them again by the sort
 /// preference (#23334).
 pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
+    if dir.ancestors().any(|p| p.join("generator.toml").is_file()) {
+        return Ok(Vec::new());
+    }
     let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for item in read.flatten().take(MAX_ENTRIES * 4) {
@@ -223,6 +226,9 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         }
         // A linked folder (a symlink, a junction) is listed as the folder it points to.
         let is_dir = item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false);
+        if is_dir && path.join("generator.toml").is_file() {
+            continue;
+        }
         let kind = if is_dir { Some(Kind::Folder) } else { Kind::of(&path) };
         if let Some(kind) = kind {
             let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
@@ -276,6 +282,9 @@ const COUNT_FOLDERS: usize = MAX_ENTRIES;
 /// of depth and folders opened cut the walk short, the parts beyond them are not counted.
 fn parts_in(dir: &Path) -> usize {
     fn walk(dir: &Path, depth: usize, reads: &mut usize, seen: &mut std::collections::HashSet<PathBuf>) -> usize {
+        if dir.join("generator.toml").is_file() {
+            return 0;
+        }
         // The same folder reached again, through a link: its parts are already counted.
         if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
             return 0;
@@ -1360,6 +1369,11 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
 mod tests {
     use super::*;
 
+    #[test]
+    fn sprutcam_drawings_are_mesh_parts() {
+        assert_eq!(Kind::of(Path::new("Quill.OSD")), Some(Kind::Mesh));
+    }
+
     /// A folder of parts: two designs, a STEP file, a subfolder, and files the library leaves out.
     fn parts(dir: &Path) {
         let mut s = solidcraft_engine::Session::default();
@@ -1413,6 +1427,20 @@ mod tests {
             std::os::unix::fs::symlink(&top, top.join("back")).unwrap();
             assert_eq!(parts_in(&top), 3, "a link back to the folder adds nothing");
         }
+    }
+
+    #[test]
+    fn generator_packages_and_their_contents_are_not_static_parts() {
+        let h = crate::scenario::Harness::new();
+        let package = h.dir.join("Catalog parts/Generators/tiny");
+        std::fs::create_dir_all(package.join("nested")).unwrap();
+        std::fs::write(package.join("generator.toml"), "format = \"solidcraft-generator/2\"").unwrap();
+        std::fs::write(package.join("tiny.sc"), "model").unwrap();
+        std::fs::write(package.join("nested/other.sc"), "model").unwrap();
+        assert!(list(package.parent().unwrap()).unwrap().is_empty());
+        assert!(list(&package).unwrap().is_empty());
+        assert!(list(&package.join("nested")).unwrap().is_empty());
+        assert_eq!(parts_in(&h.dir), 0);
     }
 
     #[test]

@@ -3882,30 +3882,69 @@ fn a_ball_side_is_met_only_within_the_bisections_stop() {
         &across(goal * (1.0 + 1e-13), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(!solved_length_met(
         &across(goal * (1.0 - 1e-6), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(
-        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, false),
+        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, 0.0, false),
         "measure too coarse"
     );
     assert!(solved_length_met(
         &across(goal * 1.01, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
     assert!(!solved_length_met(
         &across(goal * 0.99, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
+    // solidcraft#32235: far from the origin (a centre near (100000, -200000, 50000), its
+    // distance and the radius about 2.29e5) a middle 6.5e-12 short of a goal of 3 pi / 4, as
+    // measured on a 60 mm part's corner ball, is within one rounding of the points' coordinates
+    // (5.1e-11) and met; with the points at the origin it is past `MEET` of the goal (2.4e-12)
+    let far_goal = 3.0 * std::f64::consts::FRAC_PI_4;
+    let far = across(far_goal - 6.483702463810914e-12, 6.2e-9);
+    assert!(solved_length_met(&far, 3.36e-10, far_goal, 2.29e5, false));
+    assert!(!solved_length_met(&far, 3.36e-10, far_goal, 0.0, false));
+}
+
+/// A parameter solved on one measure of a length is settled on another that differs from it a
+/// little: the root of `2 e + d` near `e = 1` for the length 2, worked by hand as `1 - d / 2`,
+/// from either side; none where the other measure is past the length at the least step already,
+/// where it stops growing short of it, or where an ask cannot be made.
+#[test]
+fn a_solved_parameter_is_settled_on_the_measured_length() {
+    use super::ball::{settle, Probe};
+    for d in [1.2e-10, -1.2e-10, 3e-7] {
+        let f = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + d)) };
+        let e = settle(&f, 2.0, 1.0, 1e-8).unwrap().unwrap();
+        assert!((2.0 * e + d - 2.0).abs() <= 2.1e-12, "{d}: {e}");
+        assert!((e - (1.0 - 0.5 * d)).abs() <= 1.1e-12, "{d}: {e}");
+    }
+    let past = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + 1.2e-10)) };
+    assert_eq!(settle(&past, 2.0, 1.0, 1.0).unwrap(), None);
+    let flat = |_: f64| -> Result<Probe> { Ok(Probe::Value(1.5)) };
+    assert_eq!(settle(&flat, 2.0, 1.0, 1e-8).unwrap(), None);
+    let ends = |e: f64| -> Result<Probe> {
+        Ok(if e > 1.0 {
+            Probe::WeightVanishes
+        } else {
+            Probe::Value(1.9 * e)
+        })
+    };
+    assert_eq!(settle(&ends, 2.0, 1.0, 1e-8).unwrap(), None);
 }
 
 /// The bilinear sheet of the goldens case `extend_bilinear_huge_scale`, its corners 1e9
