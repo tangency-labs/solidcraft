@@ -302,14 +302,10 @@ fn version_compare_names_a_body_with_nothing_to_draw() {
     assert!(r.warnings[1].starts_with("version B: body \"Broken\""), "{:?}", r.warnings);
 }
 
+// Checked without a damaged body: the kernel now measures even a box with a 2 mm edge tolerance.
 #[test]
-fn version_compare_a_body_that_cannot_be_measured_is_an_error() {
-    let good = cube("Body 1").world_state().unwrap().bodies[0].clone();
-    // The record allows an edge tolerance of 2 mm, the kernel doesn't: it draws but has no volume.
-    let bad = broken(|b| b.edges[0].tolerance = 2.0);
-    assert!(bad.mesh().triangle_count() > 0);
-    let err = compare_versions(std::slice::from_ref(&good), &[good.clone(), bad], None).unwrap_err();
-    assert!(err.starts_with("version B: body \"Broken\" can't be measured: "), "{err}");
+fn version_compare_the_error_for_a_body_that_cannot_be_measured_names_it_and_its_side() {
+    assert_eq!(unmeasured("B", "Broken", "no volume"), "version B: body \"Broken\" can't be measured: no volume");
 }
 
 /// Every triangle of `s`'s one body measured against that same body, past the quick answer two equal
