@@ -724,11 +724,7 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     };
     // Only a refusal asks the heals below, so no selection healed above changes. A refusal
     // for the cone's overlap, or for one that could not be checked, has had the cone run already.
-    let cone_ran = match &refused {
-        KernelError::Invalid(m) => m.ends_with(CONE_OVERLAP),
-        KernelError::Failed(m) => m.ends_with(CONE_UNCHECKED),
-        _ => false,
-    };
+    let cone_ran = is_cone_unchecked(&refused) || matches!(&refused, KernelError::Invalid(m) if m.ends_with(CONE_OVERLAP));
     if !cone_ran {
         match guard("delete face", || heal_by_cone(body, faces)) {
             Ok(Some(healed)) => return Ok(healed.inherit_split_lines(&[body])),
@@ -1014,9 +1010,9 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
                 Ok(ConeRun::Healed(healed)) => Some(*healed),
                 Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
                 // a failure, not a wrong pick: certified proofs may still make the booleans
-                Ok(ConeRun::Unchecked) => return Err(KernelError::Failed(format!("Delete Face: {CONE_UNCHECKED}"))),
+                Ok(ConeRun::Unchecked) => return Err(cone_unchecked()),
                 Ok(ConeRun::Not) => None,
-                Err(e) if stopped() => return Err(e),
+                Err(e) if stopped() || is_cone_unchecked(&e) => return Err(e),
                 Err(e) => {
                     log::debug!("delete_faces: the cone run failed: {e}");
                     None
@@ -1398,6 +1394,29 @@ const CONE_OVERLAP: &str = "the chamfer's cone would run on into other material 
 /// Why a cone run on is refused where nothing can tell whether it would overlap the part.
 const CONE_UNCHECKED: &str = "it could not be checked whether the chamfer's cone would run on into other material of the part";
 
+/// The refusal where a step of that check failed. A failure, not a wrong pick.
+fn cone_unchecked() -> KernelError {
+    KernelError::Failed(format!("Delete Face: {CONE_UNCHECKED}"))
+}
+
+fn is_cone_unchecked(e: &KernelError) -> bool {
+    matches!(e, KernelError::Failed(m) if m.ends_with(CONE_UNCHECKED))
+}
+
+/// Where `p`, a point of the cone's plug, lies in the part. Without an answer the way cannot be
+/// checked ([`cone_unchecked`]); a stop is passed on.
+fn plug_point(body: &Body, p: impl Into<Vec3>) -> Result<crate::PointClass> {
+    let p = p.into();
+    let class = || {
+        #[cfg(test)]
+        if tests::plug_points_fail() {
+            return Err(KernelError::Failed("the point could not be classified".into()));
+        }
+        body.classify_point(p)
+    };
+    guard("delete face", class).map_err(|e| if stopped() { e } else { cone_unchecked() })
+}
+
 /// What [`cone_run`] makes of a selection.
 enum ConeRun {
     /// Not a wall (and its floor) or a pin's top under a chamfer's cone, or the plug cannot be made.
@@ -1405,8 +1424,7 @@ enum ConeRun {
     /// That shape, but the plug is not all air: the cone would run on into other material of the
     /// part. Main's extension of the neighbours would overlap it.
     Blocked,
-    /// That shape, but neither the plug's union nor its intersection with the part could be made,
-    /// so nothing says whether the plug is all air.
+    /// That shape, but the booleans or measures that say whether the plug is all air failed.
     Unchecked,
     Healed(Box<Body>),
 }
@@ -1475,7 +1493,8 @@ impl ConeRunOn {
         let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(None) };
         let outline: Vec<Vec2> = profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
         let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
-        match crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) {
+        let made = guard("delete face", || crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU));
+        match made.map(|mut b| b.pop()) {
             Err(e) if stopped() => Err(e),
             Ok(tool) => Ok(tool),
             Err(_) => Ok(None),
@@ -1565,34 +1584,25 @@ fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
     if walls.is_empty() && p.profile.iter().any(|&[_, h]| h.abs() > body.size()) {
         return Ok(None);
     }
-    if body.classify_point(Vec3::from(p.middle))? != crate::PointClass::OnBoundary {
+    if plug_point(body, p.middle)? != crate::PointClass::OnBoundary {
         return Ok(None);
     }
     let end_face = end_faces.first().copied().filter(|_| p.beyond_air);
     let run = |plug, blocked| Ok(Some(ConeRunOn { cone_face: cone_faces.first().copied(), end_face, plug, blocked }));
     // The shape is known now: something in the plug's way is an overlap, not another shape. A
-    // point that cannot be classified says nothing: the plug's union then finds the overlap.
-    match body.classify_point(Vec3::from(p.inside)) {
-        Ok(crate::PointClass::Outside) => {}
-        Ok(_) => return run(p, true),
-        Err(e) if stopped() => return Err(e),
-        Err(e) => log::debug!("delete_faces: the point in the cone's plug could not be classified: {e}"),
-    }
-    // A pin's tip that only just reaches other material shares too little with it for a volume to
+    // pin's tip that only just reaches other material shares too little with it for a volume to
     // show (the last hundredth of its height is a millionth of it): its point says so.
-    if walls.is_empty() {
-        match body.classify_point(Vec3::from(p.origin)) {
-            Ok(crate::PointClass::Inside) => return run(p, true),
-            Ok(_) => {}
-            Err(e) if stopped() => return Err(e),
-            Err(e) => log::debug!("delete_faces: the cone's point could not be classified: {e}"),
-        }
+    if plug_point(body, p.inside)? != crate::PointClass::Outside {
+        return run(p, true);
+    }
+    if walls.is_empty() && plug_point(body, p.origin)? == crate::PointClass::Inside {
+        return run(p, true);
     }
     let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
     // Past a deleted floor the cone runs through, missing material says that the cone needs
     // trimming there (a thin floor, a bore under it), not that the shape is another.
     for q in p.beyond.iter().filter(|_| p.cut.is_none()) {
-        if body.classify_point(Vec3::from(*q))? != past {
+        if plug_point(body, *q)? != past {
             return Ok(None);
         }
     }
@@ -1601,7 +1611,7 @@ fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
 
 /// The volume of `b`, `None` where it cannot be measured; a stop is passed on.
 fn volume_unless_stopped(b: &Body) -> Result<Option<f64>> {
-    match b.measured_volume() {
+    match guard("delete face", || b.measured_volume()) {
         Ok(v) => Ok(Some(v)),
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),
@@ -1683,9 +1693,12 @@ fn cone_run(body: &Body, faces: &[usize], past_floor: bool) -> Result<ConeRun> {
         return plug_way(body, &tool);
     }
     // On a large part the slack for measuring the part twice can hide a small tip's overlap: what
-    // the two share is measured on its own then. Where that fails, the union's answer stands.
-    if 1e-9 * before > 1e-6 * plug_volume && matches!(plug_way(body, &tool)?, ConeRun::Blocked) {
-        return Ok(ConeRun::Blocked);
+    // the two share is measured on its own then.
+    if 1e-9 * before > 1e-6 * plug_volume {
+        let way = plug_way(body, &tool)?;
+        if !matches!(way, ConeRun::Not) {
+            return Ok(way);
+        }
     }
     // The tool's cone lies on the chamfer's, the plug's end on the face the wall ended on.
     let own_faces = |tool: &Body, result: Body| -> Result<Option<Body>> {
@@ -3824,6 +3837,25 @@ mod tests {
     thread_local! {
         /// The booleans of the cone's plug that fail on this thread ([`super::plug_boolean`]).
         static PLUG_FAILS: std::cell::RefCell<Vec<BoolOp>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether classifying a point of the plug fails on this thread ([`super::plug_point`]).
+        static PLUG_POINTS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn plug_points_fail() -> bool {
+        PLUG_POINTS_FAIL.with(std::cell::Cell::get)
+    }
+
+    /// `run` with every classification of a point of the plug failing.
+    fn with_plug_points_failing<R>(run: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PLUG_POINTS_FAIL.with(|f| f.set(false));
+            }
+        }
+        PLUG_POINTS_FAIL.with(|f| f.set(true));
+        let _reset = Reset;
+        run()
     }
 
     /// The forced error of the plug's boolean `op`, where a test set one.
@@ -4368,6 +4400,32 @@ mod tests {
         };
         assert_eq!(counts(&healed), (8, 16, 11));
         assert_eq!(counts(&healed), counts(&extended(&pin)));
+    }
+
+    /// A step of the check for other material in the tip's way that fails is no clear way: where a
+    /// point of the plug cannot be classified, and where a large part (the slack for measuring it
+    /// hides a small overlap) needs the intersection and that fails, the pick is refused in words
+    /// and the neighbours are not extended.
+    #[test]
+    fn a_pin_whose_way_cannot_be_checked_is_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(200.0, 200.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(100.0, 100.0, 5.0), Vec3::Z, 2.0, 10.0).unwrap();
+        let large = chamfer(&boolean(&plate, &pin, BoolOp::Union).unwrap().unwrap(), &[Vec3::new(102.0, 100.0, 15.0)], 1.0).unwrap();
+        let small = chamfered_pin();
+        let delete_top = |b: &crate::Body| {
+            let top = faces_where(b, |p| (p.z - 15.0).abs() < 1e-6);
+            assert_eq!(top.len(), 1, "{top:?}");
+            delete_faces(b, &top)
+        };
+        let unchecked = |r: crate::Result<crate::Body>| {
+            let e = r.map(|_| ()).unwrap_err();
+            assert!(matches!(&e, crate::KernelError::Failed(m) if m.ends_with(super::CONE_UNCHECKED)), "{e:?}");
+        };
+        unchecked(with_plug_points_failing(|| delete_top(&small)));
+        unchecked(with_plug_failing(&[BoolOp::Intersect], || delete_top(&large)));
+        // with nothing failing both heal; the small part does not need the intersection
+        assert!(delete_top(&small).is_ok() && delete_top(&large).is_ok());
+        assert!(with_plug_failing(&[BoolOp::Intersect], || delete_top(&small)).is_ok());
     }
 
     /// The cone run's result is taken only where the neighbours' extension does not heal: it finds
