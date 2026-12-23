@@ -5256,6 +5256,91 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
     }
 }
 
+/// A bore of radius 8 through a 40 x 40 x 7 plate, and a boss of radius 8 and height 7 on it,
+/// with holes of radius 1.75 centred on the rim, so the wall is left in arcs. All arcs moved
+/// together by less than 1.75 still cross the holes. Moved further they pass them: the holes
+/// stand whole in the plate, or are gone where the bore swallows them. The general move keeps
+/// every edge and was refused there. The volume follows from the area two circles share. A move
+/// of 1.75, where the wall only touches the holes, gives that volume or leaves the body as it was.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angles, not ops geometry
+fn a_wall_cut_by_holes_on_its_rim_moves_past_them() {
+    all_fixes();
+    let (big, small) = (8.0_f64, 1.75_f64);
+    // what a circle of radius `r` shares with a hole's, its centre 8 away
+    let shared = |r: f64| {
+        if r >= big + small {
+            return PI * small * small;
+        }
+        if r <= big - small {
+            return 0.0;
+        }
+        let a = det::acos((big * big + r * r - small * small) / (2.0 * big * r));
+        let c = det::acos((big * big + small * small - r * r) / (2.0 * big * small));
+        r * r * (a - 0.5 * det::sin(2.0 * a)) + small * small * (c - 0.5 * det::sin(2.0 * c))
+    };
+    let spot = |r: f64, turn: f64| {
+        let (sin, cos) = det::sin_cos(turn);
+        [r * cos, r * sin]
+    };
+    for boss in [false, true] {
+        for holes in [1_u32, 2, 4] {
+            let n = f64::from(holes);
+            let step = 2.0 * PI / n;
+            let part = || {
+                let (lump, op) = if boss {
+                    (0.0, crate::BooleanOp::Union)
+                } else {
+                    (-1.0, crate::BooleanOp::Subtract)
+                };
+                let plate = if boss {
+                    make_box([-20.0, -20.0, -5.0], [40.0, 40.0, 5.0]).unwrap()
+                } else {
+                    make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 7.0]).unwrap()
+                };
+                let round = make_cylinder([0.0, 0.0, lump], big, 7.0 - 2.0 * lump).unwrap();
+                let mut b = crate::boolean::boolean(plate, round, op).unwrap().unwrap();
+                for i in 0..holes {
+                    let [x, y] = spot(big, 0.3 + f64::from(i) * step);
+                    let hole = make_cylinder([x, y, lump], small, 9.0).unwrap();
+                    b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                        .unwrap()
+                        .unwrap();
+                }
+                b
+            };
+            let volume_at = |r: f64| {
+                if boss {
+                    8000.0 + 7.0 * (PI * r * r - n * shared(r))
+                } else {
+                    7.0 * (1600.0 - PI * r * r - n * (PI * small * small - shared(r)))
+                }
+            };
+            for d in [0.5, 1.76, 2.5, 5.0, -0.5, -1.76, -2.5, 1.75, -1.75] {
+                let what = format!("boss {boss}, {holes} holes, moved {d}");
+                let b = part();
+                let o = order(&b);
+                let arcs: Vec<usize> = (0..holes)
+                    .map(|i| {
+                        let [x, y] = spot(big, 0.3 + (f64::from(i) + 0.5) * step);
+                        through(&b, &o, [x, y, 3.5])
+                    })
+                    .collect();
+                let moved = offset_faces(&b, &o, &arcs, d);
+                let r = if boss { big + d } else { big - d };
+                let touching = (d.abs() - small).abs() < 1e-12;
+                assert!(moved.is_ok() || touching, "{what}: {moved:?}");
+                let want = volume_at(if moved.is_ok() { r } else { big });
+                let got = volume(&b);
+                assert!(rel(got, want) < 1e-9, "{what}: V {got} vs {want}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{what}: {}", report.text);
+            }
+        }
+    }
+}
+
 /// A blind hole, its floor a plane square to its axis: the ring runs from the floor to the top,
 /// and the floor shrinks with the wall. A boss, its outward normal away from its axis, turned
 /// from a block 20 high (so its top is the block's own plane): moved out it grows by a ring
