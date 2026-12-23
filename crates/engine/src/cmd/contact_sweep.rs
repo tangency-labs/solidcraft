@@ -139,6 +139,9 @@ pub(crate) struct ContactMesh {
 #[derive(Default)]
 pub(crate) struct ContactMeshes(HashMap<u64, ContactMesh>);
 
+/// Most members listed in a "too many bodies" refusal; any further ones are summarised.
+const MAX_COUNTED_MEMBERS: usize = 5;
+
 /// The callers of shared body setup give its refusals different command contexts and advice.
 #[derive(Clone, Copy)]
 enum BodySetup {
@@ -151,6 +154,30 @@ impl BodySetup {
         match self {
             Self::Sweep => limit(sweep),
             Self::Route => bad("route.check", route),
+        }
+    }
+
+    fn too_many_bodies(self, total: usize, mut counts: Vec<(String, usize)>) -> crate::EngineError {
+        let prefix = match self {
+            Self::Sweep => "too many bodies for a contact sweep",
+            Self::Route => "too many bodies for a route check",
+        };
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let msg = if counts.is_empty() {
+            format!("{prefix}: {total}, at most {MAX_BODIES}")
+        } else {
+            let mut parts: Vec<String> = counts.iter().take(MAX_COUNTED_MEMBERS).map(|(name, n)| format!("{name}: {n}")).collect();
+            if counts.len() > MAX_COUNTED_MEMBERS {
+                parts.push(format!("... (+{} more)", counts.len() - MAX_COUNTED_MEMBERS));
+            }
+            format!("{prefix}: {total} ({}), at most {MAX_BODIES}", parts.join(", "))
+        };
+        match self {
+            Self::Sweep => limit(&msg),
+            Self::Route => bad(
+                "route.check",
+                format!("{msg}, everything under the parts listed counted: list the parts near the cable, not the assemblies holding them"),
+            ),
         }
     }
 
@@ -444,8 +471,13 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
     // The budget counts only the placements walked: the members, everything under them and the
     // way down to them. Parts the design places elsewhere do not use it up (#27045).
     let toward = components_toward(&doc, members);
-    let mut bodies = Vec::new();
-    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
+    let mut bodies_by_component: HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = HashMap::new();
+    for body in &state.bodies {
+        bodies_by_component.entry(s.doc.model_body_component(body)).or_default().push(body);
+    }
+    let mut kept_placements: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut per_member: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut total_bodies: usize = 0;
     let mut stack = vec![(0, Vec::<u64>::new())];
     let mut count = 0;
     while let Some((component, path)) = stack.pop() {
@@ -453,7 +485,8 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
         if count > MAX_PLACEMENTS || path.len() > 64 {
             return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
-        let kept = path.iter().any(|id| *id != 0 && members.contains(id));
+        let owner = path.iter().copied().find(|id| *id != 0 && members.contains(id));
+        let kept = owner.is_some();
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
             if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
                 continue;
@@ -465,20 +498,38 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
-        if !kept && !(component == 0 && members.contains(&0)) {
-            continue;
+        let member = match owner {
+            Some(id) => id,
+            None if component == 0 && members.contains(&0) => 0,
+            None => continue,
+        };
+        let n = bodies_by_component.get(&component).map_or(0, Vec::len);
+        if n > 0 {
+            total_bodies = total_bodies.saturating_add(n);
+            *per_member.entry(member).or_insert(0) += n;
+            kept_placements.push((component, path));
         }
-        for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
+    }
+    if total_bodies > MAX_BODIES {
+        let member_name = |id: u64| {
+            if id == 0 {
+                "root".to_string()
+            } else {
+                doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| format!("#{id}"), |o| o.name.clone())
+            }
+        };
+        let counts: Vec<(String, usize)> = per_member.into_iter().map(|(id, n)| (member_name(id), n)).collect();
+        return Err(setup.too_many_bodies(total_bodies, counts));
+    }
+    let mut bodies = Vec::with_capacity(total_bodies);
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
+    for (component, path) in kept_placements {
+        let Some(component_bodies) = bodies_by_component.get(&component) else {
+            continue;
+        };
+        for body in component_bodies {
             if body.body.is_mesh() {
                 return Err(setup.mesh_refused(&body.name));
-            }
-            if bodies.len() >= MAX_BODIES {
-                return Err(setup.refused(
-                    "too many bodies for a contact sweep",
-                    &format!(
-                        "the parts listed hold more than {MAX_BODIES} bodies, everything under them counted; a route check measures at most {MAX_BODIES}: list the parts near the cable, not the assemblies holding them"
-                    ),
-                ));
             }
             let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
@@ -856,8 +907,19 @@ impl ContactGeometry {
     /// move against the other takes nothing.
     pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64, spacings: f64) -> f64 {
         let Some(from) = path.first() else { return 0.0 };
+        #[cfg(test)]
+        counts::stretch();
+        // Two bodies that each stand where `from` has them all the way (a's frame there invertible) do not
+        // move against each other: their travel is nought without measuring it. Of a set of many bodies
+        // only a few of which move, only the pairs those few are in are measured.
+        let still: Vec<bool> = (0..self.bodies.len())
+            .map(|i| from.get(i).is_some_and(|f| path.iter().all(|p| p.get(i) == Some(f)) && mat_inverse(f).is_some()))
+            .collect();
+        let still = |i: &usize| still.get(*i).copied().unwrap_or(false);
         let mut most = 0.0_f64;
-        for (a, b, ..) in &self.pairs {
+        for (a, b, ..) in self.pairs.iter().filter(|(a, b, ..)| !(still(a) && still(b))) {
+            #[cfg(test)]
+            counts::travelled();
             let mut travel = 0.0;
             for leg in path.windows(2) {
                 let Some(t) = self.relative_travel((*a, *b), leg[0], leg[1]) else { return f64::INFINITY };
@@ -1442,6 +1504,8 @@ impl ContactGeometry {
     /// Whether `hits` are at rest at `frames`, as near their contact as closing in toward `to` brings them:
     /// closing in from there does not advance. The gap is taken as closing in takes it at its start.
     pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap]) -> Result<bool> {
+        #[cfg(test)]
+        counts::rest();
         let (stand_off, near) = self.rest_band(hits);
         let kept = self.keeps_levels(frames, to, hits);
         Ok(self.gap(frames, hits, kept)? - stand_off <= near)
@@ -1757,6 +1821,33 @@ pub(crate) mod counts {
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
         /// Positions drives checked between a clear position and one found passing in.
         static NARROWED: Cell<usize> = const { Cell::new(0) };
+        /// Stretches of drives judged by how far their pairs move, and the pairs whose travel was measured
+        /// for them.
+        static STRETCHES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// Gaps measured to tell whether pairs are at rest.
+        static RESTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn stretch() {
+        STRETCHES.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    pub(crate) fn travelled() {
+        STRETCHES.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// Stretches judged, and the pairs measured for them, since the last call.
+    pub(crate) fn take_stretches() -> (usize, usize) {
+        STRETCHES.with(|c| c.replace((0, 0)))
+    }
+
+    pub(crate) fn rest() {
+        RESTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Gaps measured to tell whether pairs are at rest since the last call.
+    pub(crate) fn take_rests() -> usize {
+        RESTS.with(|c| c.replace(0))
     }
 
     pub(crate) fn checked() {

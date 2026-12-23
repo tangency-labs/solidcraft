@@ -24,6 +24,14 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::Metadata;
 
 use super::{LinkRead, LinkReadKey, READS_SIZE, SourceImages, SourceProperties, StepImportMode};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slicer_files::make_private;
+
+/// The web build keeps no files: nothing is written there.
+#[cfg(target_arch = "wasm32")]
+fn make_private(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(not(test))]
 const CACHE_SUBDIR: &str = "link-reads";
@@ -237,7 +245,7 @@ pub(super) fn store(key: &LinkReadKey, read: &LinkRead) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    if !dir_is_safe(&dir) || crate::slicer_files::make_private(&dir).is_err() || !dir_is_safe(&dir) {
+    if !dir_is_safe(&dir) || make_private(&dir).is_err() || !dir_is_safe(&dir) {
         return;
     }
     let disk_key = DiskReadKey::from_key(key);
