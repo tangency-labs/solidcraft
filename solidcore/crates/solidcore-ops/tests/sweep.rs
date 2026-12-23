@@ -7360,3 +7360,53 @@ fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
     breaks.dedup();
     assert_eq!(breaks.len(), 4, "{knots:?}");
 }
+
+/// #36318: a side of a closed profile that is a cubic spline of 200 control points along a
+/// straight line, one of them raised `h`: extruded, the wall follows the narrow bump. It came
+/// out as a plane, the bump lost, with nothing said. A control point raised `h` adds the area
+/// `h` times its basis function's integral, the span of its knots over 4 (`4 s / 4 = s` for
+/// knots `s` apart), so the volume grows by `h s` times the height.
+#[test]
+fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
+    rig_fixes();
+    let (n, length, height) = (200_usize, 8.0, 10.0);
+    let last = n - 3;
+    let step = length / last as f64;
+    let mut knots = vec![0.0; 3];
+    // (`length * i / last`, not `step * i`, whose last is not `length` to the bit)
+    knots.extend((0..=last).map(|i| length * i as f64 / last as f64));
+    knots.extend([length; 3]);
+    for h in [0.0, 0.3, 0.03] {
+        let points = (0..n)
+            .map(|i| {
+                let x = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                [x, if i == 71 { h } else { 0.0 }, 0.0, 1.0]
+            })
+            .collect();
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: knots.clone(),
+            },
+            line([length, 0.0, 0.0], [length, -4.0, 0.0]),
+            line([length, -4.0, 0.0], [0.0, -4.0, 0.0]),
+            line([0.0, -4.0, 0.0], [0.0; 3]),
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{h}");
+        assert_eq!(b.counts().unwrap()[0], 6, "{h}");
+        let want = (length * 4.0 + h * step) * height;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
+    }
+}
