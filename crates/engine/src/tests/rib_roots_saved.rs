@@ -53,3 +53,11 @@ fn a_round_reduced_by_0_69_0_keeps_its_size() {
 fn a_shell_after_one_rounded_root_keeps_the_shape_0_70_0_saved() {
     stays("rib-one-root-shell-0.70.0.sc", "F", 665.525487571, 19);
 }
+
+/// A pad on a block with a 1 mm hole down through the block's top beside it: the pad's root there is
+/// rounded by 1 mm, and Delete Face takes the round off again. That leaves the block and the pad as
+/// they were before the round, 6000.547451810 mm³ and 10 faces.
+#[test]
+fn deleting_a_root_round_beside_a_hole_keeps_the_shape_0_69_0_saved() {
+    stays("rib-round-over-a-hole-delete-face-0.69.0.sc", "F", 6000.547451810, 10);
+}
