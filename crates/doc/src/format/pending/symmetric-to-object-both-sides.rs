@@ -5,6 +5,8 @@
 //! format and builds a symmetric extrude To Object on one side, as it always did.
 use serde_json::Value;
 
+pub const EACH_FEATURE: &[&str] = &["symmetric"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(features) = v.get_mut("features").and_then(Value::as_array_mut) else { return Ok(()) };
     for feature in features {
