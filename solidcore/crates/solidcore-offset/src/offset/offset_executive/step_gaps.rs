@@ -1249,6 +1249,19 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Some(c) => (c.clone(), Some(c)),
+                None if crate::query::curve_surface_gap::offset_surface_points_cover_curve(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &chord,
+                    tol,
+                )? =>
+                {
+                    // the straight segment once more, by points of the surface along it
+                    // (#37063): the face carried past its own edge beside a corner where it
+                    // runs to a point, where the bound above encloses nothing
+                    (chord, None)
+                }
                 None => {
                     // The bridge could not be established within tolerance. Refuse here,
                     // before the result is judged.
