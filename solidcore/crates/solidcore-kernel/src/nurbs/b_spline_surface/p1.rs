@@ -129,6 +129,7 @@
 use crate::error::nurbs::BSplineFailure;
 use crate::surface::surface_point_solve::cell_index::CellIndex;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{Result, SolidError, SM_ERR_NULL_POINTER};
@@ -846,6 +847,9 @@ fn is_closed(
     Ok(crate::surface::surface::p7::base_is_closed(k, srf, domain, dir, None, false)?.0)
 }
 
+/// A control net read in place: its counts in u and v, and one row of points per `u`.
+type ControlRows<'a> = (usize, usize, Cow<'a, [Vec<CPoint>]>);
+
 impl BSplineSurface {
     /// `SmBSplineSurface_TYPE` (`SURF_BASE_TYPE + 2`).
     pub const TYPE: i64 = SURF_BASE_TYPE + 2;
@@ -1390,6 +1394,18 @@ impl BSplineSurface {
         let sur = self.nurb_or_err(OP_NET)?;
         let pts = sur.rows().flat_map(|row| row.iter().copied()).collect();
         Ok((sur.n() + 1, sur.m() + 1, pts))
+    }
+
+    /// The control point counts in u and v and the control points as stored, one row per
+    /// `u`, as [`BSplineSurface::control_points`] gives them but read in place: nothing is
+    /// copied unless a stored row holds more points than are in use.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without NURB.
+    pub(crate) fn control_rows(&self) -> Result<ControlRows<'_>> {
+        let sur = self.nurb_or_err(OP_NET)?;
+        Ok((sur.n() + 1, sur.m() + 1, sur.cpts_borrowed()))
     }
 
     /// Whether the surface degenerates to a curve (`IsDegenerateCurve`): passed to

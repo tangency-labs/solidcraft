@@ -2685,6 +2685,9 @@ pub(crate) fn handle_background_slot(
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
+    // Links an app-only model brings into a background tab are read again later within its folders.
+    let brought_in =
+        req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
         let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
@@ -2695,6 +2698,9 @@ pub(crate) fn handle_background_slot(
     } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     };
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before, &session.doc.links, &scope);
+    }
     session.set_background_checks(background);
     reply
 }
@@ -2844,7 +2850,6 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.revert_saved"
                 | "file.save_all"
                 | "file.send_to_slicer"
-                | "component.insert_design"
                 | "doc.recover"
                 | "view.pick"
                 | "timeline.play"
