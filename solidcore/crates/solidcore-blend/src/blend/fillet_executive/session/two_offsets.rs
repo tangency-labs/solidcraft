@@ -604,6 +604,39 @@ fn unfolded_wedge(narrowest: f64, setbacks: [f64; 2], widest: f64, margin: f64) 
     narrowest.max(least.min(widest))
 }
 
+/// Whether each of the chain's edges `on_chain` has the wedge `wedge` all along it: the section
+/// across it is the same circle or line on each face at every station ([`section_is_exact`]), and
+/// its wedge is `wedge` to rounding. No station of such a chain is wider than the one the sizes
+/// are measured at. A wider bound from the faces' control nets ([`widest_wedge_bound`]) is only
+/// slack, and moving the wedge towards it lengthens a short setback: a cone's rim chamfered 1
+/// at 0.1 degrees came out at 0.24.
+fn one_wedge_all_along(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    wedges: &[f64],
+    wedge: f64,
+) -> Result<bool> {
+    // the rounding of an angle measured from two unit vectors, as `chain_wedge`'s
+    let room = 64.0 * f64::EPSILON / det::sin(wedge);
+    for &other in on_chain {
+        let (Some(&id), Some(&w)) = (edges.get(other), wedges.get(other)) else {
+            return Err(defect(OP_ALONG, ONE_PER_EDGE));
+        };
+        if (w - wedge).abs() > room {
+            return Ok(false);
+        }
+        let u0 = edge::blend_edgeuse(k, b, id)?
+            .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+        let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+        if !section_is_exact(k, b, id, u0, u1)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The wedge between the faces of edge `id` where it is narrowest along the edge
 /// ([`narrowest_wedge_station`]), to within about one edge tolerance of a chamfer of `size`'s
 /// offsets: the search's gap on the normals' cosine is the edge's tolerance over twice the
@@ -1713,7 +1746,8 @@ impl FilletSession<'_> {
             let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);
             let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
             if let (false, Ok([d1, d2])) = (on_chain.iter().any(planes), setbacks) {
-                if d1 != d2 {
+                // a chain of one wedge all along has no station to fold at
+                if d1 != d2 && !one_wedge_all_along(k, target, edges, &on_chain, &wedges, wedge)? {
                     let mut tolerance = 0.0_f64;
                     for &other in &on_chain {
                         let id = edges.get(other).copied().ok_or_else(|| {
