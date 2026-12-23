@@ -590,3 +590,29 @@ fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     let (_, d_end) = single.nearest_with_distance(q_end);
     assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
 }
+
+#[test]
+fn support_station_does_not_permanently_shrink_walk_step() {
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let f = face_at(&cyl, Vec3::new(10.0, 0.0, 10.0));
+    let mut support = Support::of(cyl.record(), f, 100.0).unwrap();
+    let orig_range = support.range;
+    let mut walk = Walk::new(100.0);
+    let initial_step = walk.step;
+    assert!((initial_step - 0.1).abs() < 1e-12, "{initial_step}");
+
+    // Narrow v-range forces pick(h) to shrink `h` several times for this station.
+    support.range[1] = (0.0, 0.01);
+    let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, &mut walk, true).unwrap();
+    assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
+    assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
+
+    // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
+    support.range = orig_range;
+    let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, &mut walk, true).unwrap();
+    assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
+    assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
+    assert_eq!(walk.step, initial_step);
+}

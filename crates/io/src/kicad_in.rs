@@ -2403,7 +2403,6 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
         body_names,
         warnings,
-        looks: Vec::new(),
     };
     Ok(KicadImport { feature, plan, component_steps, board_step, corner })
 }

@@ -1333,6 +1333,19 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(!text.contains("largest radius that fits"), "{text}");
 }
 
+/// #34272: a blend whose face building finds no radial sector of an edge for a new face's edge
+/// use reaches the caller with ops' words for it, not as SMLib's bare "SMLib failed (status
+/// 1001)", and its status is still 1001 for the readers of the number (`generic_status`).
+#[test]
+fn a_blend_whose_new_edge_use_finds_no_radial_sector_keeps_ops_words() {
+    let refused = super::blend::refused("fillet", solidcore_ops::Error::NoSectorForNewEdgeuse, None);
+    assert_eq!(refused, Error::Refused(solidcore_ops::Error::NoSectorForNewEdgeuse));
+    let text = refused.to_string();
+    assert!(text.starts_with("solidcore failed (status 1001): ") && text.contains("no radial sector"), "{text}");
+    let Error::Refused(ops) = &refused else { panic!("{refused:?}") };
+    assert_eq!(ops.generic_status(), Some(1001));
+}
+
 /// [`timed`] with the chamfers on its worker thread made by the ball
 /// (`solidcore_ops::chamfers_as_before`), as designs saved before a knife edge's distances
 /// were measured along its faces were built.
