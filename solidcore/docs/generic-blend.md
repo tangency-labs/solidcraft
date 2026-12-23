@@ -948,8 +948,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   last thousandth down to the corner's tolerance. That search assumes
   a spring curve on its face stays on it at every smaller setback; this too is checked on
   cases, not proved. The size it names is always one the check itself found clear, so a
-  failure of the assumption can only make it smaller than need be. No uncertified fill is ever
-  returned.
+  failure of the assumption can only make it smaller than need be. Where the growth
+  certifies no setback, or only one that does not fit on its edges, or no setback keeps the
+  springs on, the refusal carries the corner's vertex and the test that failed, and names no
+  size (`BlendRefusal::SetbackUncertified`); where a far corner's cut of a rail held the
+  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). No uncertified fill is ever returned.
 
   **Mixed convexity** (convex and concave edges at one vertex, every edge rounded with the
   curvature section between planes): the same 2n-sided hole and the same order-2 fill, with a
