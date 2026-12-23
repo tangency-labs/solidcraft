@@ -501,10 +501,11 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
-/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
+/// last failure, so `e` would lose its code), and with its call the last of a traced run
+/// ([`solidcraft_smlib::trace::attempt`]). A failure of `instead` itself is its own.
 fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
-    match instead()? {
+    match solidcraft_smlib::trace::attempt(|made| !matches!(made, Ok(None)), instead)? {
         Some(built) => Ok(built),
         None if cancelled() => Err(crate::watch::cancelled_error("blend")),
         None => Err(crate::failure::remember(e, code)),
