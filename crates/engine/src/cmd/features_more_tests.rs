@@ -11421,6 +11421,42 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
 
+/// #31189: a triangular tool of the plate's height against its slanted wall, its side along that
+/// wall 8e-6 outside the plate's and its other side 9° off, leaving the corner the two share
+/// 8e-6 below it. The caps of the two are flush.
+///
+/// The plate's polygon has the shoelace terms 0, 0, 40, 252, 218.176 and 6.336, so its area is
+/// 516.512 / 2 = 258.256. The tool's slanted side rises 1.584 in 10, as the wall does
+/// (`y = 0.1584 x`), 8e-6 lower, so what the two share is the triangle under the tool's top,
+/// `y = -8e-6`, above the wall and right of `x = -10`: its upright side is
+/// `h = 1.584 - 8e-6 = 1.583992`, its level side `h / 0.1584`, and its area
+/// `h² / 0.3168 = 7.9199200002`. Times the height, 5: the intersection is 39.599600001 and the
+/// cut 1291.28 - 39.599600001 = 1251.680399999. The strip between the two walls, 8e-6 wide, is
+/// 4e-4 mm³, so the tolerance here, 1e-4 mm³, tells the two walls apart.
+#[test]
+fn a_cut_and_an_intersection_with_flush_caps_beside_a_shared_corner_are_exact() {
+    let common = 1.583992 * 1.583992 / 0.3168 * 5.0;
+    for (operation, want) in [("cut", 258.256 * 5.0 - common), ("intersect", common)] {
+        let mut s = Session::default();
+        let plate = json!([[-10, -1.584], [0, 0], [4, 4], [4, 14], [-14, 14], [-14, -1.584]]);
+        let tool = json!([[-10, -1.584008], [0, -8e-06], [-10, -8e-06]]);
+        for (name, points) in [("A", plate), ("B", tool)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "connect": false}));
+            let params = if name == "A" {
+                json!({"sketch": name, "distance": 5, "operation": "new"})
+            } else {
+                json!({"sketch": name, "distance": 5, "operation": operation, "targets": ["Body1"]})
+            };
+            run(&mut s, "solid.extrude", params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{operation}: {errors:?}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "{operation}: volume {got} against {want}");
+    }
+}
+
 /// The bodies of #28150: `post` (radius 8, z -3..9) shown, with `bottom_plate` (60 x 60 x 5, z
 /// -8..-3) under it and `top_plate` (z 30..35) above it, both hidden. The sketch `Pin`, a circle
 /// of radius 3, lies on XY inside `post`.
@@ -11517,4 +11553,48 @@ fn a_combine_join_of_a_shown_tool_into_a_hidden_target_shows_the_result() {
     let mut s = a_post_between_hidden_plates();
     run(&mut s, "solid.combine", json!({"target": "bottom_plate", "tools": ["post"], "operation": "join"}));
     assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
+}
+
+/// Issue #37609: a chamfer at the foot of a wall 3.55 thick whose top dips to 8.036 in the
+/// middle, the wall 7e-5 wider at the top than the plate it stands on. The chamfer is higher
+/// than the dip, so its line on the wall leaves the wall and comes back. It was refused ("larger
+/// than the faces beside its edges allow") from about 8 mm: the line of the sheet's end past the
+/// sheet's corner was taken for a crossing of the sheet.
+///
+/// With h(y) the wall's height (the arc's), a chamfer c adds (c² - max(c - h, 0)²) / 2 over each
+/// y of the plate's width; plate and wall add their boxes. The wall's slant sides, left out here,
+/// add at most 7.4e-5 · 12.733 · 3.55 = 3.3e-3 to the wall and 7.4e-5 · c² / 2 = 5e-3 to the
+/// chamfer, 1.3e-6 of the whole.
+#[test]
+fn a_chamfer_at_the_foot_of_a_wall_builds_past_the_dip_of_its_top() {
+    let (width, thick, length) = (52.033853178689526_f64, 3.5543585027941282_f64, 24.318358502794126_f64);
+    let (half, end, dip) = (26.017_f64, 12.733_f64, 8.036_f64);
+    let rise = end - dip;
+    let radius = (half * half + rise * rise) / (2.0 * rise);
+    let height = |y: f64| dip + radius - (radius * radius - y * y).sqrt();
+    // Simpson's rule over the plate's width
+    let across = |f: &dyn Fn(f64) -> f64| {
+        let steps = 20_000;
+        let h = width / f64::from(steps);
+        let at = |i: i32| f(-0.5 * width + f64::from(i) * h);
+        let inner: f64 = (1..steps).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i)).sum();
+        (at(0) + inner + at(steps)) * h / 3.0
+    };
+    for c in [7.712, 9.158, 9.64, 11.568] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": 2, "corner": [-thick, -0.5 * width, -2], "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "T", "offset": -thick}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-half, end], "end": [half, end], "through": [0, dip]}));
+        run(&mut s, "sketch.line", json!({"points": [[half, end], [0.5 * width, -1], [-0.5 * width, -1], [-half, end]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": thick, "operation": "join", "targets": ["A"]}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 0, 0]], "distance": c}));
+        let chamfer = across(&|y| {
+            let above = (c - height(y)).max(0.0);
+            0.5 * (c * c - above * above)
+        });
+        let expected = length * width * 2.0 + thick * across(&height) + chamfer;
+        let v = body_volume(&s, "A");
+        assert!((v - expected).abs() < 1.3e-6 * expected, "chamfer {c}: {v}, expected {expected}");
+    }
 }
