@@ -40,5 +40,12 @@
     "ui.weld.pick.face": "{body} · 面 {index}",
     "ui.weld.pick_in_view": "在视图中单击面、边或顶点；它们按单击顺序显示在这里",
     "ui.welds": "焊缝"
+  },
+  "de": {
+    "ui.weld.edit": "Schweißnaht bearbeiten",
+    "ui.welds": "Schweißnähte",
+    "ui.weld.pick.edge": "{body} · Kante {index}",
+    "ui.weld.pick.face": "{body} · Fläche {index}",
+    "ui.weld.pick_in_view": "Klicken Sie in der Ansicht auf Flächen, Kanten oder Eckpunkte; sie erscheinen hier in der Reihenfolge des Anklickens."
   }
 }
