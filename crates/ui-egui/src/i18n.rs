@@ -1876,6 +1876,89 @@ mod tests {
         }
     }
 
+    /// The figures in a text, as digit strings: `1,048,576`, `1 048 576` and `1.048.576` all read
+    /// `1048576`, and a number below two digits is left out (it is mostly a count word).
+    fn figures(text: &str) -> BTreeSet<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut result = BTreeSet::new();
+        let mut current = String::new();
+        let mut i = 0;
+        let mut in_name = false;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '{' => in_name = true,
+                '}' => in_name = false,
+                _ if in_name => {}
+                _ if c.is_ascii_digit() => current.push(c),
+                ',' | '.' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\u{2019}' | '\'' if !current.is_empty() => {
+                    let group = &chars[(i + 1).min(chars.len())..];
+                    let digits = group.iter().take_while(|d| d.is_ascii_digit()).count();
+                    if digits != 3 {
+                        if current.len() >= 2 {
+                            result.insert(std::mem::take(&mut current));
+                        }
+                        current.clear();
+                    }
+                }
+                _ => {
+                    if current.len() >= 2 {
+                        result.insert(std::mem::take(&mut current));
+                    }
+                    current.clear();
+                }
+            }
+            i += 1;
+        }
+        if current.len() >= 2 {
+            result.insert(current);
+        }
+        result
+    }
+
+    /// A message that states a limit (a depth, a byte count, a port, a pixel count) must state the
+    /// same figures in every language. A translation written for an older limit kept saying 16 path
+    /// bounces and a 128-byte name after the app moved to 64 and 512, and an example command with
+    /// port 7878 while the default is 27878; nothing checked the numbers. These messages are read
+    /// against English, and English against the constants the app enforces.
+    #[test]
+    fn translations_of_limit_messages_state_the_figures_english_states() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let ids = [
+            "ai.prefs.control_port_note",
+            "prefs.plugin_resource_limits_note",
+            "prefs.sketch.max_points_note",
+            "render.cpu_body_missing",
+            "render.cpu_environment_bounds",
+            "render.cpu_path_help",
+            "render.cpu_progressive_limits",
+            "render.image_too_large",
+            "render.output_presentation_limits",
+            "render.studio_environment_bounds",
+            "view_gizmo.too_detailed",
+        ];
+        let path_depth = solidcraft_engine::render::job::MAX_PATH_DEPTH.to_string();
+        assert!(figures(&english["render.cpu_path_help"]).contains(&path_depth), "render.cpu_path_help must name the path depth limit {path_depth}");
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for id in ids {
+                let (Some(text), Some(original)) = (messages.get(id), english.get(id)) else { continue };
+                let stated = figures(text);
+                let missing: Vec<String> = figures(original).into_iter().filter(|number| !stated.contains(number)).collect();
+                if !missing.is_empty() {
+                    wrong.push(format!("{} {id}: does not state {}", catalog.id, missing.join(", ")));
+                }
+                // The example command carries the default port too, and a digit-set check cannot see a port typed as 7878.
+                if id == "ai.prefs.control_port_note" && !text.contains("127.0.0.1:27878") {
+                    wrong.push(format!("{} {id}: the example command does not use 127.0.0.1:27878", catalog.id));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that disagree with English on a limit:\n{}", wrong.join("\n"));
+    }
+
     /// A toolbar tab or panel reaches the UI as a bare source string (`toolbar::TABS`,
     /// `CommandSpec::tab` / `.panel`) and is resolved only by `label()`'s English-text lookup, so
     /// a heading missing from `en.json` can never translate in any locale. There are a dozen of
