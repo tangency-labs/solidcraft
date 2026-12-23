@@ -176,7 +176,7 @@ pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
-pub(crate) use drawing_sketch::follow_view_links;
+pub(crate) use drawing_sketch::{ViewSketchNote, follow_view_links};
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::pick_mode;

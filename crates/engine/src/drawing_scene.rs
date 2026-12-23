@@ -3826,6 +3826,9 @@ pub struct Cache {
     /// Worlds [`sketch_world`] built, for tests: an unchanged sketch builds none.
     #[cfg(test)]
     sketch_worlds: AtomicU64,
+    /// View sketches' links read to follow the model (`cmd::follow_view_links`), for tests.
+    #[cfg(test)]
+    pub(crate) links_followed: AtomicU64,
     #[cfg(test)]
     fill_solves: usize,
     #[cfg(test)]

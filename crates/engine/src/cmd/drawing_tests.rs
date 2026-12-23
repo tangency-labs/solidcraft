@@ -6251,6 +6251,32 @@ fn linked_line(s: &Session, sketch: u64, link: &str) -> ([[f64; 2]; 2], bool) {
     (ends, sk.link(link).unwrap().lost)
 }
 
+/// What a change costs a drawing's view sketches: a model change reads each link once, a change that
+/// leaves the sketch and its view alone reads none, and a sketch with no links is never read.
+#[test]
+fn a_model_change_reads_each_view_sketchs_link_once() {
+    use std::sync::atomic::Ordering;
+    let (mut s, _, view, _) = view_sketch_of_a_box();
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}, {"edge": [0, 0, 15]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(view)}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [15, 5]]}));
+    let read = |s: &Session| s.drawing_scenes.links_followed.load(Ordering::Relaxed);
+
+    let before = read(&s);
+    run(&mut s, "sketch.line", json!({"points": [[5, 9], [15, 9]]}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Second"}));
+    assert_eq!(read(&s) - before, 0, "nothing the linked sketch reads has changed");
+
+    let mut cost = 0;
+    with_the_model(&mut s, |s| {
+        let before = read(s);
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+        cost = read(s) - before;
+    });
+    assert_eq!(cost, 2, "two links, one read each");
+}
+
 /// `change` run on the model, with the drawing open closed first and opened again after; a sketch
 /// being edited is finished first.
 fn with_the_model(s: &mut Session, change: impl FnOnce(&mut Session)) {
@@ -6471,12 +6497,14 @@ fn a_constraint_a_rebuilt_link_drops_is_said_and_comes_back_with_undo() {
     s.doc_mut().put_drawing(Arc::new(d));
     let held = |s: &Session| open_one(s).sheet_sketch(sketch).unwrap().sketch.constraints.len();
     assert_eq!(held(&s), 1);
+    let name = open_one(&s).sheet_sketch(sketch).unwrap().name.clone();
 
     let mut reply = Value::Null;
     with_the_model(&mut s, |s| reply = run(s, "timeline.suppress", json!({"feature": notch, "suppressed": true})));
     let notes = reply["view_sketch_notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
     assert_eq!(notes.len(), 1, "{reply}");
-    assert!(notes[0].as_str().unwrap().contains("removed 1 constraint on geometry that is gone"), "{reply}");
+    assert_eq!((&notes[0]["kind"], &notes[0]["sketch"]), (&json!("constraints_removed"), &json!(name)), "{reply}");
+    assert!(notes[0]["why"].as_str().unwrap().contains("removed 1 constraint on geometry that is gone"), "{reply}");
     assert_eq!(held(&s), 0);
 
     with_the_model(&mut s, |s| reply = run(s, "edit.undo", json!({})));
@@ -6511,7 +6539,8 @@ fn a_view_sketch_that_cant_be_solved_on_its_moved_edges_says_so() {
 
     let mut reply = Value::Null;
     with_the_model(&mut s, |s| reply = run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"})));
-    assert!(reply["view_sketch_notes"][0].as_str().is_some_and(|note| note.contains("can't be solved where the model has its edges now")), "{reply}");
+    assert_eq!(reply["view_sketch_notes"][0]["kind"], "not_solved", "{reply}");
+    assert!(reply["view_sketch_notes"][0]["why"].as_str().is_some_and(|why| !why.is_empty()), "{reply}");
     assert_eq!(linked_line(&s, sketch, &link), at, "as it last solved");
     let read = first_link(&mut s, sketch);
     assert_eq!(read["status"], "unmeasurable", "{read}");

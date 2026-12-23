@@ -230,15 +230,38 @@ pub(super) fn link_states(s: &Session, sessions: &mut ViewSessions<'_>, d: &Draw
     })
 }
 
+/// What following the model took from the user's own work in one view sketch ([`follow_view_links`]).
+/// The kind is for a window to say in its own language; `why` is the detail, in English.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct ViewSketchNote {
+    sketch: String,
+    kind: ViewSketchNoteKind,
+    why: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ViewSketchNoteKind {
+    /// An edge changed shape, and constraints were on geometry it no longer has.
+    ConstraintsRemoved,
+    /// The sketch can't be solved where its edges are now: it stays as it last solved.
+    NotSolved,
+}
+
+impl ViewSketchNote {
+    fn new(record: &SheetSketch, kind: ViewSketchNoteKind, why: String) -> ViewSketchNote {
+        ViewSketchNote { sketch: record.name.clone(), kind, why }
+    }
+}
+
 /// The drawings of `s` whose view sketches' links follow a change from `before`: each link moved to its
 /// edge where its view draws it now ([`link_source`]) and its sketch solved again from where it was, or
 /// marked lost and kept where it was when its edge can't be read. A model change (`model`) reaches every
 /// drawing's view sketches; otherwise only those whose record or view changed. Nothing is read for a
 /// sketch with no links. The caller puts the drawings into the design in the same step: a change is
 /// never a step of its own (`Session::refresh_sheet_fill_sources` does the same for fills). With them,
-/// what following took from the user's own work, a sentence each: the constraints on an edge that
-/// changed shape, or that a sketch can't be solved where its edges are now and stays as it last solved.
-pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> (Vec<Arc<Drawing>>, Vec<String>) {
+/// what following took from the user's own work ([`ViewSketchNote`]).
+pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> (Vec<Arc<Drawing>>, Vec<ViewSketchNote>) {
     let (mut changed, mut notes) = (Vec::new(), Vec::new());
     for d in &s.doc.drawings {
         // Without a model change, a drawing as it was, and a sketch whose record and view are, read the same.
@@ -259,6 +282,8 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
             let mut moved = record.sketch.clone();
             match link_source(s, &mut sessions, d, view) {
                 Ok(from) => {
+                    #[cfg(test)]
+                    s.drawing_scenes.links_followed.fetch_add(moved.links.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     let Ok(states) = from.doc.refresh_view_links(&from.model, d, view, &mut moved) else { continue };
                     // Only links that moved or were lost cost a solve.
                     if moved == record.sketch {
@@ -268,12 +293,9 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
                     match target.edit_sheet_sketch(&from.doc, Some(&from.model), record.id, |_| Ok(())) {
                         Ok(_) => {
                             let warnings = states.into_iter().filter_map(|state| state.warning);
-                            notes.extend(warnings.map(|warning| format!("sketch `{}`: {warning}", record.name)));
+                            notes.extend(warnings.map(|why| ViewSketchNote::new(record, ViewSketchNoteKind::ConstraintsRemoved, why)));
                         }
-                        Err(why) => notes.push(format!(
-                            "sketch `{}` can't be solved where the model has its edges now, so it stays as it was: {why}",
-                            record.name
-                        )),
+                        Err(why) => notes.push(ViewSketchNote::new(record, ViewSketchNoteKind::NotSolved, why.to_string())),
                     }
                 }
                 Err(_) => {

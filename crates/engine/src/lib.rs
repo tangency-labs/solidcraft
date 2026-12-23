@@ -1047,13 +1047,13 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
 /// reply says it (`view_sketch_notes`): a model that catches up between commands is told by the next.
 #[derive(Clone, Default)]
 struct ViewLinkNotes {
-    untold: Vec<String>,
+    untold: Vec<cmd::ViewSketchNote>,
     /// The last model change's: a sketch that still can't be solved isn't said again by each command.
-    last: Vec<String>,
+    last: Vec<cmd::ViewSketchNote>,
 }
 
 impl ViewLinkNotes {
-    fn add(&mut self, notes: Vec<String>, model: bool) {
+    fn add(&mut self, notes: Vec<cmd::ViewSketchNote>, model: bool) {
         self.untold.extend(notes.iter().filter(|note| !self.last.contains(note)).cloned());
         if model {
             self.last = notes;

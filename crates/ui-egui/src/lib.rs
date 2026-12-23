@@ -2744,8 +2744,8 @@ impl SolveApp {
         };
         if let Ok(v) = &r {
             // What the change took from a drawing's view sketches, which aren't on screen to show it.
-            for note in v.get("view_sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                self.set_status(note.to_string(), false);
+            for note in v.get("view_sketch_notes").and_then(Value::as_array).into_iter().flatten() {
+                self.set_status(view_sketch_note(note), false);
             }
             if id == "drawing.close" {
                 sheet_views::command_closed(self, v);
@@ -7639,6 +7639,17 @@ impl SolveApp {
             review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);
         }
+    }
+}
+
+/// What a model change took from a sketch on a drawing's view (a `view_sketch_notes` entry), in the
+/// window's language.
+fn view_sketch_note(note: &Value) -> String {
+    let sketch = note["sketch"].as_str().unwrap_or_default();
+    match note["kind"].as_str() {
+        Some("constraints_removed") => tr!("ui.view_sketch.constraints_removed", sketch = sketch),
+        Some("not_solved") => tr!("ui.view_sketch.not_solved", sketch = sketch),
+        _ => note["why"].as_str().unwrap_or_default().to_string(),
     }
 }
 
