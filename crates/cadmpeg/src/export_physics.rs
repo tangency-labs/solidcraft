@@ -845,6 +845,12 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         if limited {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
         }
+        if j.dynamics.iter().flatten().any(|d| *d != JointDynamics::default()) {
+            warnings.push(format!(
+                "joint `{}`: OpenUSD writes a {kind} joint without dynamics: its saved drive, armature, damping, friction, effort and speed are left out",
+                j.name
+            ));
+        }
     };
     Some(match j.kind {
         JointKind::Rigid => motion(JointMotion::Rigid, Vec::new()),
@@ -1047,7 +1053,7 @@ mod tests {
         }
 
         fn link(a: u64, b: u64, ratio: f64, coupling: Coupling) -> MotionLink {
-            MotionLink { a, ia: 0, b, ib: 0, ratio, offset: 0.0, coupling: Some(coupling), lift: Vec::new(), carried_cam: false }
+            MotionLink { a, ia: 0, b, ib: 0, ratio, offset: 0.0, coupling: Some(coupling), lift: Vec::new(), carried_cam: false, offset_expr: None }
         }
 
         fn gear() -> Coupling {
