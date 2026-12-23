@@ -21,7 +21,7 @@
     "ui.loft_section_edges_other": "{source}, {count} ertz",
     "ui.loft_section_face": "{body}, aurpegia",
     "ui.loft_section_move_up": "Mugitu gora",
-    "ui.loft_section_move_up_joins": "Gora mugituta, sekzio hau eta ondoko bat boceto berean daude, ondoz ondo, eta sekzio bakar bihurtzen dira",
+    "ui.loft_section_move_up_joins": "Gora mugituta, sekzio hau eta ondoko bat bozeto berean daude, ondoz ondo, eta sekzio bakar bihurtzen dira",
     "ui.loft_section_point": "{sketch}, puntua",
     "ui.loft_section_profiles_one": "{source}, profil {count}",
     "ui.loft_section_profiles_other": "{source}, {count} profil",
