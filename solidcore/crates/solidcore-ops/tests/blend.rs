@@ -5096,7 +5096,7 @@ fn a_variable_round_of_a_rim_narrowing_to_a_point_is_refused_without_a_stalled_t
     eprintln!("polled {:?}", token.polls());
     let e = r.unwrap_err();
     assert!(
-        matches!(e, Error::FaceClosesToPoint { at: Some(_) }),
+        matches!(e, Error::FaceClosesToPoint { at: Some(_), .. }),
         "{e:?}"
     );
     assert!(
@@ -20723,7 +20723,7 @@ fn a_round_of_a_rim_touching_another_edge_is_refused_on_every_side() {
             for &size in rounds {
                 let case = format!("{name} at ({dx}, {dy}), round {size}");
                 match blend(&body, Blend::Round, &chain, &[size], &[], Corners::Filled) {
-                    Err(Error::FaceClosesToPoint { at: Some(p) }) => {
+                    Err(Error::FaceClosesToPoint { at: Some(p), .. }) => {
                         let off = p.iter().zip(touch).map(|(a, b)| (a - b).abs());
                         if off.fold(0.0, f64::max) > 0.05 {
                             wrong.push(format!("{case}: refused at {p:?}"));
@@ -33454,6 +33454,162 @@ fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
         "after {} blends: {found} vs {size}",
         search.tried
     );
+}
+
+/// T-5710: a rib whose end face (y = 30) is tangent to a boss's cylinder (radius 30 about z),
+/// both standing on a plate, so the two walls touch along the boss's ruling x = 0 and the plate's
+/// top between them is a crevice that narrows to nothing there: at the rib's corners (x = ±3) it
+/// is `sqrt(3^2 + 30^2) - 30 = 0.14963` wide. A round of the plate's edges along the rib's end and
+/// the boss has no ball that fits near the touch at any size (the crevice is narrower than any
+/// ball there), so it stays refused as on main, and the refusal says why and what changes the
+/// model: the walls touch along a line through (0, 30, 16), the face is at most 0.1496 wide beside
+/// the edge, make them overlap or move them apart. The crevice's own edges alone, at 2 and at
+/// 0.05, are refused too.
+#[test]
+fn a_round_beside_two_walls_crossing_at_a_sharp_edge_never_gets_the_walls_wording() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // as the touching walls' test, but the rib's end leans into the boss: on the plate top its
+    // end is still the line y = 30, tangent to the boss at (0, 30, 16), so the plate top still
+    // closes to a point there; above it the walls cross along a sharp edge (the plane's ellipse
+    // on the boss), so they do not touch along a line and the walls' wording (overlap them, or
+    // move them apart) would be untrue. At 20 degrees these edges build; at 5 and 1 they are
+    // refused as too large (the bands overlap, or a rail leaves the face) before any face is
+    // found closing to a point
+    for lean in [-20.0f64, -5.0, -1.0] {
+        let (s, c) = det::sin_cos(lean.to_radians());
+        // the rib's end plane, turned about x: n . p = d with n = (0, c, -s) through (0, 30, 16)
+        let d = c * 30.0 - s * 16.0;
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        let rib = make_box([-3.0, d, -5.0], [6.0, 74.0, 65.0]).unwrap();
+        rib.transform(&turn_about(0, lean)).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+        let order = b.own_order();
+        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let edges: Vec<usize> = (0..samples.len())
+            .filter(|&i| {
+                let s = &samples[i];
+                s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                    && s[1][0].abs() < 35.0
+                    && s[1][1] > -35.0
+                    && s[1][1] < 105.0
+            })
+            .collect();
+        let before = volume(&b);
+        let sizes = vec![2.0; edges.len()];
+        match blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled) {
+            Ok(_) => {
+                assert!(lean == -20.0, "{lean}: built");
+                assert!(volume(&b) > before, "{lean}: built, yet nothing added");
+            }
+            Err(e) => {
+                assert!(
+                    !matches!(
+                        e,
+                        Error::FaceClosesToPoint {
+                            walls_gap: Some(_),
+                            ..
+                        }
+                    ),
+                    "{lean}: {e:?}"
+                );
+                assert!(
+                    !e.to_string().contains("touch only along a line"),
+                    "{lean}: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_round_beside_two_walls_touching_along_a_line_names_the_touch_and_the_gap() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // the boss's seam at +x, or turned to the touch (x = 0, y = 30) as the app's is, where the
+    // touch is left as the seam and a coincident edge of the rib's end, not one shared edge
+    let made = |seam_at_touch: bool| {
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        if seam_at_touch {
+            boss.transform(&turn_about(2, 90.0)).unwrap();
+        }
+        let rib = make_box([-3.0, 30.0, 0.0], [6.0, 74.0, 46.0]).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        boolean(b, rib, BooleanOp::Union).unwrap().unwrap()
+    };
+    for seam_at_touch in [true, false] {
+        let part = || made(seam_at_touch);
+        // the plate top's edges along the boss and the rib
+        let picks = |b: &Body| -> Vec<usize> {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            (0..samples.len())
+                .filter(|&i| {
+                    let s = &samples[i];
+                    s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                        && s[1][0].abs() < 35.0
+                        && s[1][1] > -35.0
+                        && s[1][1] < 105.0
+                })
+                .collect()
+        };
+        let gap = (909f64).sqrt() - 30.0;
+        let b = part();
+        let before = volume(&b);
+        let edges = picks(&b);
+        let sizes = vec![2.0; edges.len()];
+        let e = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
+        let Error::FaceClosesToPoint {
+            at: Some(at),
+            walls_gap: Some(g),
+        } = e
+        else {
+            panic!("not the walls' touch: {e:?}");
+        };
+        assert!(
+            (at[0]).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6 && (at[2] - 16.0).abs() < 1e-6,
+            "{at:?}"
+        );
+        assert!((g - gap).abs() < 1e-6, "{g} vs {gap}");
+        let text = e.to_string();
+        assert!(
+            text.contains("touch only along a line through (0.000, 30.000, 16.000)"),
+            "{text}"
+        );
+        assert!(text.contains("at most 0.149627 wide"), "{text}");
+        assert!(
+            text.contains("make the walls overlap there, or move them apart"),
+            "{text}"
+        );
+        assert_eq!(volume(&b), before, "refused, yet changed");
+        // the crevice's own edges (the plate top along the rib's end, either side of the touch)
+        let crevice: Vec<usize> = {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            edges
+                .iter()
+                .copied()
+                .filter(|&i| samples[i].iter().all(|p| (p[1] - 30.0).abs() < 1e-6))
+                .collect()
+        };
+        assert_eq!(crevice.len(), 2, "{crevice:?}");
+        for r in [2.0, 0.05] {
+            for &e in &crevice {
+                let b = part();
+                assert!(
+                    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).is_err(),
+                    "the crevice edge {e} at {r} built"
+                );
+            }
+        }
+    }
 }
 
 /// tangency-labs/solidcore#3466 (T-7053): a round of a boss's foot where the boss's side

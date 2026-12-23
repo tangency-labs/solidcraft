@@ -953,6 +953,7 @@ fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
         {
             Error::FaceClosesToPoint {
                 at: Some([p.x, p.y, p.z]),
+                walls_gap: s.narrowing_walls_gap(),
             }
         }
         _ => error,
