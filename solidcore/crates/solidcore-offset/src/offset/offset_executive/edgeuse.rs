@@ -1484,6 +1484,14 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn exact_blunt_ends(&self) -> bool {
+        self.inner.exact_blunt_ends()
+    }
+
+    fn note_blunt_end(&mut self) {
+        self.inner.note_blunt_end();
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),

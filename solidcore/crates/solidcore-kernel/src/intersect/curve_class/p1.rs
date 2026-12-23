@@ -1668,6 +1668,25 @@ impl<O: ClassObject> CurveClassification<O> {
         })
     }
 
+    /// Every non-null object referenced by any interval start, mid, or end point
+    /// classification, collected once so repeated membership queries avoid scanning `data`.
+    #[must_use]
+    pub fn referenced_objects(&self) -> std::collections::BTreeSet<O>
+    where
+        O: Ord,
+    {
+        let mut out = std::collections::BTreeSet::new();
+        for ivl in &self.data {
+            for obj in [ivl.start.object(), ivl.mid.object(), ivl.end.object()]
+                .into_iter()
+                .flatten()
+            {
+                out.insert(obj);
+            }
+        }
+        out
+    }
+
     /// The curve geometry, or an error for no curve.
     pub(super) fn curve_geometry<'g>(
         &self,

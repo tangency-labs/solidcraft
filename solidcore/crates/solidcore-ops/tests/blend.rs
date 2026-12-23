@@ -6212,16 +6212,18 @@ fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
 
 /// A tangent chain chamfered 1 and 2 is one chamfer: the tilted cylinder's elliptical rim, in
 /// two arcs whose middles have different wedges (the kernel case
-/// `2893-chamfer-two-distances-elliptical-rim`), measured at the narrowest wedge at which no
-/// station folds: the wedge opens to 90 degrees plus the tilt at the rim's far tip, inside an
-/// arc, and the smallest setback there keeps 1000 edge tolerances. Its one pair of offsets
-/// puts the ball's centre on the cylinder of radius 5 less the wall's offset, at the
-/// top's offset under the plane z = 10, so the top's rail is that cylinder's ellipse there,
-/// lifted to the plane: semi-axes `R` along y and `R sqrt(5) / 2` along x, centred at
-/// x = 10 less half the top's offset (the axis runs 1 along x to 2 along z).
+/// `2893-chamfer-two-distances-elliptical-rim`), held at every station (#36151: the arcs are
+/// each other's mirror image, so their narrowest wedges agree though the wedge runs from 63.4
+/// to 116.6 degrees along each). The rim is the ellipse in z = 10 centred at x = 10, with
+/// semi-axes `5 sqrt(5) / 2` along x and 5 along y (radius 5, the axis running 1 along x to 2
+/// along z). The top's contact line is 1 inside it, to second order. At the rim's two ends on x
+/// the plane square to the rim holds the cylinder's axis, so the cylinder's section there is a
+/// line and the setback is exact: the top spans `10 -+ (5 sqrt(5) / 2 - 1)`. Elsewhere the
+/// cylinder leaves its tangent plane by at most `2^2 / (2 * 5)` over the setback of 2, and the
+/// line the tangent planes meet in moves off the rim by as much: along y the top reaches 4 to
+/// within that.
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
+fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     const SQRT_5: f64 = 2.236_067_977_499_79;
     all_fixes();
     let case = concat!(
@@ -6256,27 +6258,6 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
         assert!(rel(t.1, 1.0) < 1e-12);
         top = t.0;
     }
-    let (_k, before) = kernel_copy(&b);
-    let tolerance = rim
-        .iter()
-        .map(|&e| edge::tolerance(&before, before.edge_list()[e]).unwrap())
-        .fold(0.0, f64::max);
-    // At the widest wedge cos w = -1 / sqrt 5, sin w = 2 / sqrt 5. The kernel encloses it from
-    // above, its normals' cosine within a gap of `tolerance / (1 + 2)`, so the cos w it uses lies
-    // in [cos w - gap, cos w]; `unfolded_wedge`'s bound at each end of that range gives the rail's
-    // ellipse at each end, and the built one lies between.
-    let gap = tolerance / 3.0;
-    let ellipse = |cos_w: f64| {
-        let sin_w = (1.0 - cos_w * cos_w).sqrt();
-        let c = (1.0 + 2.0 * cos_w - 1000.0 * tolerance * sin_w) / (2.0 + cos_w);
-        let s = det::sin(det::acos(c));
-        let (r_top, r_wall) = ((2.0 - c) / s, (1.0 - 2.0 * c) / s);
-        let radius = 5.0 - r_wall;
-        let half_x = radius * SQRT_5 / 2.0;
-        let middle = 10.0 - r_top / 2.0;
-        [radius, middle + half_x, middle - half_x]
-    };
-    let ends = [ellipse(-1.0 / SQRT_5), ellipse(-1.0 / SQRT_5 - gap)];
     chamfer_sides(&b, &rim, &[top, top], 1.0, ChamferSecond::Distance(2.0)).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report:?}");
@@ -6289,15 +6270,25 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
             ((bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9).then_some(bx)
         })
         .unwrap();
-    // each measure between its values at the two ends, to 1e-8 of it
-    let between = |got: f64, i: usize| {
-        let (a, b) = (ends[0][i], ends[1][i]);
-        got >= a.min(b) - 1e-8 * a.abs() && got <= a.max(b) + 1e-8 * a.abs()
-    };
-    assert!(between(bx.max().y, 0), "{} {ends:?}", bx.max().y);
-    assert!(between(-bx.min().y, 0), "{} {ends:?}", bx.min().y);
-    assert!(between(bx.max().x, 1), "{} {ends:?}", bx.max().x);
-    assert!(between(bx.min().x, 2), "{} {ends:?}", bx.min().x);
+    let half_x = 5.0 * SQRT_5 / 2.0 - 1.0;
+    let bend = 2.0 * 2.0 / (2.0 * 5.0);
+    // the rail lies within the made body's edge tolerance of its curve
+    let fitted = made
+        .edge_list()
+        .iter()
+        .map(|&e| edge::tolerance(&made, e).unwrap())
+        .fold(0.0, f64::max);
+    for (got, want, within) in [
+        (bx.max().x, 10.0 + half_x, fitted),
+        (bx.min().x, 10.0 - half_x, fitted),
+        (bx.max().y, 4.0, bend),
+        (-bx.min().y, 4.0, bend),
+    ] {
+        assert!(
+            (got - want).abs() <= within,
+            "{got}, not {want} to {within}"
+        );
+    }
 }
 
 #[test]
@@ -34486,20 +34477,22 @@ fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
 }
 
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
-/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
-/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
-fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+/// its hole's axis through (0, `middle`, 0) (20: on the side face, the rim open; 0: inside the
+/// block, the rim one closed edge), its rim chamfered by `chamfer`, and the setbacks measured
+/// from 19 stations along the rim (clear of its ends) to the contact lines: `(low, high)` on
+/// the top, then on the cylinder.
+fn leaning_rim_setbacks(middle: f64, chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
 
     all_fixes();
     let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
-    let cutter = make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    let cutter = make_cylinder([0.0, middle, -30.0], 8.0, 60.0).unwrap();
     cutter.transform(&turn_about(1, 30.0)).unwrap();
     let body = boolean(block, cutter, BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let rim = edge_at(&body, [0.0, 12.0, 0.0]);
+    let rim = edge_at(&body, [0.0, middle - 8.0, 0.0]);
     // the rim before the chamfer: stations along it, clear of its ends
     let (k0, before) = kernel_copy(&body);
     let rim_id = before.edge_list()[rim];
@@ -34517,10 +34510,10 @@ fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) 
     let (k, after) = kernel_copy(&body);
     let order = body.own_order();
     let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
-    // the cylinder's axis: through (0, 20, 0) along (sin 30, 0, cos 30)
+    // the cylinder's axis: through (0, middle, 0) along (sin 30, 0, cos 30)
     let axis = Vec3::new(0.5, 0.0, 3f64.sqrt() / 2.0);
     let off_axis = |p: [f64; 3]| {
-        let v = Vec3::new(p[0], p[1] - 20.0, p[2]);
+        let v = Vec3::new(p[0], p[1] - middle, p[2]);
         (v - axis * v.dot(axis)).length()
     };
     // the contact lines: edges on the top (z = 0) and on the cylinder below it, not on the
@@ -34572,7 +34565,7 @@ fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) 
 /// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
 #[test]
 fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
-    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+    let (top, wall) = leaning_rim_setbacks(20.0, |body, rim| {
         blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
     });
@@ -34595,7 +34588,7 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
 /// degrees, where both offsets are positive (`0.75 > cos 60`).
 #[test]
 fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
-    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+    let (top, wall) = leaning_rim_setbacks(20.0, |body, rim| {
         chamfer_sides_facing(
             body,
             &[rim],
@@ -34615,6 +34608,35 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
             (low - want).abs() < bend && (high - want).abs() < bend,
             "setback on the {what} {low} to {high}, {want} asked"
         );
+    }
+}
+
+/// #36151: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`] and its
+/// two-distance twin, on a closed rim of one edge: the hole leans through the block's middle,
+/// its rim a whole ellipse whose wedge runs from 60 to 120 degrees and back. A closed chain was
+/// judged by one wedge an edge, so this rim's wedge looked constant and the chamfer kept the
+/// offset of its narrowest: the setback ran from 0.333 (`tan 30 / tan 60`) to 1 for 1 asked.
+#[test]
+fn a_closed_rim_of_one_edge_keeps_its_chamfer_setbacks_everywhere() {
+    for wall_setback in [1.0, 0.75] {
+        let (top, wall) = leaning_rim_setbacks(0.0, |body, rim| {
+            chamfer_sides_facing(
+                body,
+                &[rim],
+                1.0,
+                ChamferSecond::Distance(wall_setback),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+        });
+        // the cylinder's second-order bend over the wall's setback, as for the open rim
+        let bend = wall_setback * wall_setback / (2.0 * 8.0);
+        for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, wall_setback)] {
+            assert!(
+                (low - want).abs() < bend && (high - want).abs() < bend,
+                "setback on the {what} {low} to {high}, {want} asked"
+            );
+        }
     }
 }
 
@@ -34657,4 +34679,261 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+/// Asserts that `members` form a single connected closed cycle of at least two edges on `part`.
+fn assert_closed_edge_loop(part: &Body, members: &[usize], ctx: &str) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    assert!(
+        members.len() >= 2,
+        "{ctx}: expected a closed chain of at least 2 edges, got {members:?}"
+    );
+    let (_k, brep) = kernel_copy(part);
+    let edges = brep.edge_list();
+    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &idx in members {
+        let e = edges[idx];
+        let v0 = edge::start_vertex(&brep, e).unwrap().unwrap().index();
+        let v1 = edge::end_vertex(&brep, e).unwrap().unwrap().index();
+        assert_ne!(v0, v1, "{ctx}: edge {idx} is a self-loop");
+        adj.entry(v0).or_default().push(v1);
+        adj.entry(v1).or_default().push(v0);
+    }
+    assert!(
+        adj.values().all(|nbrs| nbrs.len() == 2),
+        "{ctx}: expected every vertex in {members:?} to have degree 2, got {adj:?}"
+    );
+    let start = *adj.keys().next().unwrap();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if visited.insert(v) {
+            for &nxt in &adj[&v] {
+                if !visited.contains(&nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        visited.len(),
+        adj.len(),
+        "{ctx}: chain {members:?} is not a single connected cycle ({adj:?})"
+    );
+}
+
+/// A concave R40 vertical wall meeting an R70 horizontal cylinder dome, rounded at R6, forms a
+/// double-curved NURBS blend tangent to the dome along x = 0, z = 30. A horizontal R13 cylinder
+/// boss along -Y whose top generatrix meets that NURBS blend within B-rep tolerance (perturbed by
+/// -1e-7 mm, 100x tighter than the 1e-5 mm model tolerance, matching typical NURBS fitting or
+/// sketch-solver residuals) opens a `sqrt(2 R gap)` hyperbola gap between the offset surfaces
+/// wider than `c6_compute_point_values`'s `1e-3` probe step. Rounding the boss's closed concave
+/// tangent chain at r = 1 and r = 2 must step past the gap onto the true branch, matching the
+/// exact-tangency body's volume.
+#[test]
+fn a_closed_tangent_chain_pinching_on_a_nurbs_blend_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let build_base = |boss_z: f64| -> Body {
+        let block = make_box([-24.0, -22.0, 0.0], [48.0, 27.0, 40.0]).unwrap();
+        let wall_cut = make_cylinder([0.0, -52.0, -1.0], 40.0, 42.0).unwrap();
+        let walled = boolean(block, wall_cut, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+
+        let dome_circle = Curve::Arc {
+            center: [0.0, -25.0, -40.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 70.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let dome = extrude(
+            &[dome_circle],
+            [0.0, 1.0, 0.0],
+            35.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        let body = boolean(walled, dome, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let rim = nearest_edge(&body, [0.0, -12.0, 30.0]);
+        blend(&body, Blend::Round, &[rim], &[6.0], &[], Corners::Filled).unwrap();
+
+        let boss_circle = Curve::Arc {
+            center: [0.0, -2.0, boss_z],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 13.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let boss = extrude(
+            &[boss_circle],
+            [0.0, -1.0, 0.0],
+            26.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        boolean(body, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let exact_base = build_base(17.0);
+    let exact_base_vol = volume(&exact_base);
+    let mut exact_added = Vec::new();
+    for r in [1.0_f64, 2.0] {
+        let part = exact_base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("exact r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        exact_added.push(volume(&part) - exact_base_vol);
+    }
+
+    let base = build_base(17.0 - 1.0e-7);
+    let base_vol = volume(&base);
+    for (idx, r) in [1.0_f64, 2.0].into_iter().enumerate() {
+        let part = base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("perturbed r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        let made = blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {r}: {e:?}"));
+        assert!(
+            made.dropped.iter().all(|&d| !d),
+            "r = {r}: dropped {:?}",
+            made.dropped
+        );
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {}", report.text);
+        assert!(part.is_manifold_solid().unwrap(), "r = {r}");
+        part.check_solid().unwrap();
+        let added = volume(&part) - base_vol;
+        let want = exact_added[idx];
+        assert!(
+            (added - want).abs() < 1.0e-3,
+            "r = {r}: added {added} vs exact {want}"
+        );
+    }
+}
+
+/// A horizontal R13 cylinder boss whose axis is tilted by 1e-5 deg (50,000x smaller than
+/// `ANG_TOL_DEG`, 10x larger than `EFF_ZERO_SQRT`) meets a flat-topped block's R6 top-front round
+/// at a 4-edge tangent pinch vertex at (0, -6, 30). Because the side normals differ by 1e-5 deg >
+/// 1e-6 deg, `pinched_across_smooth_edges` previously rejected the pinch and refused the fillet;
+/// with the kernel angular tolerance bound (`ANG_TOL_DEG`), the pinch classifies cleanly and
+/// rounds at r = 1, 2, 3 match the untilted tangent boss's volume.
+#[test]
+fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let build_base = |tilt_deg: f64| -> Body {
+        let block = make_box([-20.0, -12.0, 0.0], [40.0, 22.0, 30.0]).unwrap();
+        let rim = nearest_edge(&block, [0.0, -12.0, 30.0]);
+        blend(&block, Blend::Round, &[rim], &[6.0], &[], Corners::Filled).unwrap();
+
+        let alpha = tilt_deg.to_radians();
+        let (sa, ca) = (det::sin(alpha), det::cos(alpha));
+        // Point on the boss cylinder at angle +90 deg from +X is exactly (0, -6, 30); moving
+        // into +Y (back into the block) slopes downward below z = 30.
+        let axis = [0.0, -ca, sa];
+        let p_pinch_center = [0.0, -6.0 - 13.0 * sa, 30.0 - 13.0 * ca];
+        // Start 4 mm inside the block along -axis (+Y), extrude 22 mm along +axis (-Y).
+        let start_center = [
+            p_pinch_center[0] - 4.0 * axis[0],
+            p_pinch_center[1] - 4.0 * axis[1],
+            p_pinch_center[2] - 4.0 * axis[2],
+        ];
+        let boss_circle = Curve::Arc {
+            center: start_center,
+            axis,
+            reference: [1.0, 0.0, 0.0],
+            radius: 13.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let boss = extrude(&[boss_circle], axis, 22.0, 0.0, DraftCorner::Round, true).unwrap();
+        boolean(block, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let exact_base = build_base(0.0);
+    let exact_base_vol = volume(&exact_base);
+    let mut exact_added = Vec::new();
+    for r in [1.0_f64, 2.0, 3.0] {
+        let part = exact_base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("untilted r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        exact_added.push(volume(&part) - exact_base_vol);
+    }
+
+    let base = build_base(1.0e-5);
+    let base_vol = volume(&base);
+    for (idx, r) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
+        let part = base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("tilted r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        let made = blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {r}: {e:?}"));
+        assert!(
+            made.dropped.iter().all(|&d| !d),
+            "r = {r}: dropped {:?}",
+            made.dropped
+        );
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {}", report.text);
+        assert!(part.is_manifold_solid().unwrap(), "r = {r}");
+        part.check_solid().unwrap();
+        let added = volume(&part) - base_vol;
+        let want = exact_added[idx];
+        assert!(
+            (added - want).abs() < 1.0e-1,
+            "r = {r}: added {added} vs exact {want}"
+        );
+    }
 }

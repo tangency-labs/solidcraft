@@ -7218,6 +7218,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A Creo file with a version number (`plate.prt.3`) is a CAD file wherever it comes from:
+    /// dropped on the tab bar it opens in a tab of its own, dropped on the 3D view it goes into the
+    /// design shown, and it opens again from the recent files.
+    #[test]
+    fn a_versioned_creo_file_opens_when_dropped_and_from_the_recent_files() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-creo-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("plate.prt.3");
+        std::fs::write(&part, include_bytes!("../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt")).unwrap();
+
+        let mut h = crate::scenario::Harness::new();
+        // A Creo file has import options, asked for first unless the preference is off.
+        h.app.preferences.ask_import_options = false;
+        h.app.home.open = false;
+        h.app.custom_titlebar = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 720}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(3);
+        h.drop_files(egui::pos2(700.0, 400.0), dropped(&[&part]));
+        h.settle();
+        assert_eq!(h.app.docs.count(), 1, "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 2, "beside the box: {:?}", h.app.status);
+
+        h.frames(3);
+        let [x, y] = h.at(&json!({"handle": "tab:new"})).unwrap();
+        h.drop_files(egui::pos2(x as f32 - 14.0, y as f32), dropped(&[&part]));
+        h.settle();
+        assert_eq!(tab_names(&h.app), ["Untitled", "plate"], "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.ask_import_options = false;
+        let path = part.to_string_lossy().to_string();
+        h.app.home.add_recent(&path);
+        crate::home::open_recent(&mut h.app, &path);
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "plate", "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A tab bar that is no longer drawn takes no drops: its place is read only from the pass it
     /// was last drawn in or the next.
     #[test]
