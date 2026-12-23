@@ -713,7 +713,7 @@ mod tests {
             ("sketch.line", json!({"points":[[0,-3],[0,3]]})),
             ("sketch.finish", json!({})),
             ("solid.extrude", json!({"distance":-3,"operation":"cut","name":"Slot"})),
-            ("solid.pattern.rectangular", json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","name":"Slots"})),
+            ("solid.pattern.rectangular", json!({"features":["Slot"],"dir1":[0,1,0],"count1":3,"spacing1":"8 mm","skip":[2],"name":"Slots"})),
         ] {
             h.app.run(command, params).unwrap();
         }
