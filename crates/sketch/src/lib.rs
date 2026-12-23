@@ -51,6 +51,7 @@ mod sparse;
 mod spline_points;
 mod symmetry_seed;
 mod text;
+mod text_corners;
 mod thin;
 pub mod tolerance;
 mod union_find;

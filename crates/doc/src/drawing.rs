@@ -261,7 +261,8 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
-    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    /// ISO or ASME for its dimensions and GD&T, once chosen, or kept when its paper changed
+    /// ([`Drawing::gdt_standard_in_use`], [`Drawing::keep_standard`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
     /// Its feature control frames, by id ([`gdt`]).

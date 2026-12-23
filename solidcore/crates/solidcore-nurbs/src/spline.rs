@@ -627,6 +627,16 @@ impl NurbsSurface {
         self.ctrl.get(j * self.count[0] + i).copied().unwrap_or(HPoint::ZERO)
     }
 
+    /// The largest distance of a control point from the first: the size of the whole surface, also
+    /// where its corners coincide or lie along one line (a tube's all lie on its seam). Every point
+    /// of the surface is within it of the first control point, by the convex hull of the net.
+    pub fn reach(&self) -> f64 {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let mut points = self.ctrl.iter().filter_map(|h| h.project());
+        let Some(first) = points.next() else { return 0.0 };
+        points.map(|p| p.dist(first)).fold(0.0, f64::max)
+    }
+
     /// The parameter domain `[[u₀, u₁], [v₀, v₁]]`.
     pub fn domain(&self) -> [[f64; 2]; 2] {
         let d = |k: usize| {
@@ -835,6 +845,24 @@ pub(crate) mod tests {
 
     fn samples() -> Vec<f64> {
         (0..=200).map(|k| k as f64 / 200.0).collect()
+    }
+
+    /// A square tube 6 × 8 across and 24 long, closed on a seam along z: its four corners lie on
+    /// the seam and say only that it is 24 long, but the control point across the square's
+    /// diagonal at the far end is `√(6² + 8² + 24²) = 26` from the first. Weights move no control
+    /// point: with the homogeneous points scaled by them, the reach is the same. A surface shrunk
+    /// to a point reaches 0.
+    #[test]
+    fn a_surfaces_reach_is_the_farthest_control_point_from_its_first() {
+        let ring = [(1.0, 2.0), (7.0, 2.0), (7.0, 10.0), (1.0, 10.0), (1.0, 2.0)];
+        let points: Vec<Vec3> = [3.0, 27.0].iter().flat_map(|&z| ring.iter().map(move |&(x, y)| Vec3::new(x, y, z))).collect();
+        let knots = [vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], vec![0.0, 0.0, 1.0, 1.0]];
+        for weights in [[1.0; 10], [1.0, 2.0, 0.5, 4.0, 1.0, 0.25, 1.0, 2.0, 8.0, 1.0]] {
+            let tube = NurbsSurface::new([1, 1], knots.clone(), &points, &weights).unwrap();
+            assert!((tube.reach() - 26.0).abs() < 1e-12, "{}", tube.reach());
+        }
+        let point = NurbsSurface::new([1, 1], knots, &[Vec3::new(5.0, 5.0, 5.0); 10], &[1.0; 10]).unwrap();
+        assert_eq!(point.reach(), 0.0);
     }
 
     #[test]
