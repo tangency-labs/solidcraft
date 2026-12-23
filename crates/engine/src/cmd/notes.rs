@@ -1,17 +1,23 @@
 //! Note commands (#1631): personal notes anchored to points in model space, saved with the
 //! design and drawn in the viewport as screen-facing callouts. `note.add` anchors a note,
-//! `note.update` edits its text, anchor, or hidden flag, `note.delete` removes it, and
+//! `note.update` edits its text, anchor, link, or hidden flag, `note.delete` removes it, and
 //! `note.list` reads them back. Everything lives in the document, so notes are saved and
-//! undone like any other design change.
+//! undone like any other design change. A linked note follows a face, an edge, a corner, a body, a
+//! construction plane or a feature (#34414).
 
 use serde_json::{Value, json};
 
+use cad_values::Vec3;
 use solidcraft_doc::Note;
 use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::notes::{LinkPlace, LinkState, NoteLink};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, req_vec3, str_};
-use crate::schema::notes::{NoteAddParams, NoteDeleteParams, NoteDeleted, NoteId, NoteItem, NoteListParams, NoteUpdateParams, NotesList};
+use crate::schema::notes::{
+    NoteAddParams, NoteDeleteParams, NoteDeleted, NoteId, NoteItem, NoteLinkItem, NoteLinkParam, NoteListParams, NoteUpdateParams, NotesList,
+};
+use crate::schema::types::Point3;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -29,12 +35,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root); link?: true (follow the corner, edge or face the anchor lies on; a point on none of them stays a point) | {body: name, path?, offset?} | {feature: id, path?, offset?} (follow it; offset: [x,y,z] in its own frame, in place of anchor); default: a point in space → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<NoteId>)
-        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide) → note: id"),
+        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor; a linked note stays linked); link?: true | false | {body: name, path?, offset?} | {feature: id, path?, offset?} (what it follows, as note.add takes it; true links it where it is, false lets its link go); hidden?: bool (show or hide) → note: id"),
     CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete))
         .icon("delete")
         .contract(&DELETE)
@@ -46,16 +52,92 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<NotesList>)
         .noundo()
         .read_only()
-        .doc_only()
-        .params("→ notes: [{id, anchor: [x,y,z], text, hidden, component, plane?}] in creation order"),
+        .params("→ notes: [{id, anchor: [x,y,z] (where a linked note is now), text, hidden, component, plane?, link?: {kind: face|edge|corner|body|plane|feature, body?, name?, feature?, path?, status: ok|ambiguous|lost, why?}}] in creation order"),
 ];
+
+/// The `link` parameter of `cmd`, when it is given.
+fn link_param(cmd: &str, p: &Value) -> Result<Option<NoteLinkParam>> {
+    match p.get("link") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|_| bad(cmd, "`link` must be true, false, {body: name, path?, offset?} or {feature: id, path?, offset?}")),
+    }
+}
+
+/// Where a note is, and what it is linked to, for the link asked for. `given`: the anchor the
+/// command gave; `at`: where the note is without one.
+fn linked(s: &Session, cmd: &str, link: &NoteLinkParam, given: Option<Vec3>, at: Vec3) -> Result<(Vec3, Option<NoteLink>)> {
+    let anchor = given.unwrap_or(at);
+    let place = |offset: &Option<Point3>| match offset {
+        None => Ok(LinkPlace::At(anchor)),
+        Some(_) if given.is_some() => Err(bad(cmd, "give `anchor` or the link's `offset`, not both")),
+        Some(Point3(offset)) => Ok(LinkPlace::Offset(*offset)),
+    };
+    let refused = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
+    let link = match link {
+        NoteLinkParam::What(false) => None,
+        NoteLinkParam::What(true) => s.doc.note_link_at(&s.model, anchor),
+        NoteLinkParam::Body(b) => Some(s.doc.note_link_to_body(&s.model, &b.body, &b.path, place(&b.offset)?).map_err(refused)?),
+        NoteLinkParam::Feature(f) => Some(s.doc.note_link_to_feature(&s.model, f.feature, &f.path, place(&f.offset)?).map_err(refused)?),
+    };
+    found_at(s, cmd, anchor, link)
+}
+
+/// `link` with the note where it finds it: a link just made that isn't found is refused.
+fn found_at(s: &Session, cmd: &str, anchor: Vec3, link: Option<NoteLink>) -> Result<(Vec3, Option<NoteLink>)> {
+    let note = Note { id: ObjectId::numbered(0), anchor, text: String::new(), hidden: false, component: 0, plane: None, link };
+    let place = s.doc.note_place(&s.model, &note);
+    match place.state {
+        LinkState::Lost(why) => Err(bad(cmd, format!("the note can't be linked: {why}"))),
+        LinkState::Ok | LinkState::Split(_) => Ok((place.anchor, note.link)),
+    }
+}
+
+/// A linked note's link once its anchor is moved to `at`: the same body or feature, or whatever
+/// corner, edge or face is there.
+fn moved(s: &Session, cmd: &str, link: &NoteLink, at: Vec3) -> Result<(Vec3, Option<NoteLink>)> {
+    let refused = |e: solidcraft_doc::DocError| bad(cmd, format!("{e}: give `link: false` to let its link go"));
+    let link = match link {
+        NoteLink::Body { body, path, .. } => Some(s.doc.note_link_to_body(&s.model, body, path, LinkPlace::At(at)).map_err(refused)?),
+        NoteLink::Plane { feature, path, .. } | NoteLink::Feature { feature, path, .. } => {
+            Some(s.doc.note_link_to_feature(&s.model, *feature, path, LinkPlace::At(at)).map_err(refused)?)
+        }
+        NoteLink::Face { .. } | NoteLink::Edge { .. } | NoteLink::Corner { .. } => s.doc.note_link_at(&s.model, at),
+    };
+    found_at(s, cmd, at, link)
+}
+
+/// Save where each linked note is now, so that one whose link is lost later stays at its last good
+/// place. True when a note had moved.
+pub(crate) fn keep_places(s: &mut Session) -> bool {
+    if s.model.is_stale() || s.doc.notes.iter().all(|n| n.link.is_none()) {
+        return false;
+    }
+    let places = s.doc.moved_notes(&s.model);
+    if places.is_empty() {
+        return false;
+    }
+    let notes = &mut s.doc_mut().notes;
+    for (i, at) in places {
+        if let Some(note) = notes.get_mut(i) {
+            note.anchor = at;
+        }
+    }
+    true
+}
 
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "note.add";
     // Without an anchor the note lands where the selection points, or at the origin (#16015).
-    let anchor = match p.get("anchor") {
-        Some(_) => req_vec3(CMD, p, "anchor")?,
-        None => super::selection::anchor_from_selection(s),
+    let given = match p.get("anchor") {
+        Some(_) => Some(req_vec3(CMD, p, "anchor")?),
+        None => None,
+    };
+    let at = given.unwrap_or_else(|| super::selection::anchor_from_selection(s));
+    let (anchor, link) = match link_param(CMD, p)? {
+        Some(link) => linked(s, CMD, &link, given, at)?,
+        None => (at, None),
     };
     let text = str_(p, "text").ok_or_else(|| bad(CMD, "`text` is required"))?;
     if !Note::text_is_valid(text) {
@@ -87,7 +169,7 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.doc_mut().new_object_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
-    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane });
+    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, link });
     Ok(json!({ "note": id }))
 }
 
@@ -112,16 +194,26 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let hidden = bool_(p, "hidden");
-    if text.is_none() && anchor.is_none() && hidden.is_none() {
-        return Err(bad(CMD, "give at least one of `text`, `anchor`, `hidden`"));
+    let link = link_param(CMD, p)?;
+    if text.is_none() && anchor.is_none() && hidden.is_none() && link.is_none() {
+        return Err(bad(CMD, "give at least one of `text`, `anchor`, `link`, `hidden`"));
     }
+    let placed = match (link, anchor, s.doc.notes.get(i)) {
+        (Some(link), given, Some(note)) => {
+            let at = s.doc.note_place(&s.model, note).anchor;
+            Some(linked(s, CMD, &link, given, at)?)
+        }
+        (None, Some(at), Some(Note { link: Some(link), .. })) => Some(moved(s, CMD, link, at)?),
+        (None, Some(at), _) => Some((at, None)),
+        _ => None,
+    };
     let id = {
         let n = &mut s.doc_mut().notes[i];
         if let Some(t) = text {
             n.text = t;
         }
-        if let Some(a) = anchor {
-            n.anchor = a;
+        if let Some((at, link)) = placed {
+            (n.anchor, n.link) = (at, link);
         }
         if let Some(h) = hidden {
             n.hidden = h;
@@ -142,13 +234,30 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .doc
         .notes
         .iter()
-        .map(|n| NoteItem {
+        .map(|n| (n, s.doc.note_place(&s.model, n)))
+        .map(|(n, place)| NoteItem {
             id: n.id,
-            anchor: [n.anchor.x, n.anchor.y, n.anchor.z],
+            anchor: [place.anchor.x, place.anchor.y, place.anchor.z],
             text: n.text.clone(),
             hidden: n.hidden,
             component: n.component,
             plane: n.plane,
+            link: n.link.as_ref().map(|link| {
+                let (status, why) = match place.state {
+                    LinkState::Ok => ("ok", None),
+                    LinkState::Split(why) => ("ambiguous", Some(why)),
+                    LinkState::Lost(why) => ("lost", Some(why)),
+                };
+                NoteLinkItem {
+                    kind: link.kind().into(),
+                    body: link.body().map(str::to_owned),
+                    name: link.name(),
+                    feature: link.feature(),
+                    path: link.path().to_vec(),
+                    status: status.into(),
+                    why,
+                }
+            }),
         })
         .collect();
     Ok(json!({ "notes": notes }))

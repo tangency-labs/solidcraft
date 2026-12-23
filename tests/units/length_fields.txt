@@ -633,7 +633,11 @@ mesh.section_stack .spacing LengthExpr
 mesh.section_stack .to LengthExpr
 model.control_net .face Point3
 note.add .anchor Point3
+note.add .link<NoteLinkParam><NoteBodyParam>.offset Point3
+note.add .link<NoteLinkParam><NoteFeatureParam>.offset Point3
 note.update .anchor Point3
+note.update .link<NoteLinkParam><NoteBodyParam>.offset Point3
+note.update .link<NoteLinkParam><NoteFeatureParam>.offset Point3
 occurrence.align .from<AlignPick> Point3
 occurrence.align .from<AlignPick>.at Point3
 occurrence.align .from_face Point3

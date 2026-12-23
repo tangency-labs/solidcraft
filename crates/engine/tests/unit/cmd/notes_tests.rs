@@ -154,3 +154,195 @@ fn deleting_a_component_takes_its_notes_and_annotation_planes() {
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }
+
+/// The notes as `note.list` reads them.
+fn listed(s: &mut Session) -> Vec<Value> {
+    run(s, "note.list", json!({}))["notes"].as_array().unwrap().clone()
+}
+
+fn assert_at(note: &Value, want: [f64; 3]) {
+    let got: Vec<f64> = note["anchor"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?} is not {want:?}: {note}");
+}
+
+/// A stem 20 mm high (parameter `height`) and 10 mm in radius on the XY plane; its feature's id.
+fn stem(s: &mut Session) -> u64 {
+    run(s, "parameters.add", json!({"name": "height", "expression": "20 mm"}));
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(s, "solid.extrude", json!({"distance": "height", "name": "Stem"}))["feature"].as_u64().unwrap()
+}
+
+/// #34414: a note linked to the face, edge or corner its anchor lies on follows it through an edit.
+/// Its saved anchor follows too, in the edit's own undo step, so once the geometry is gone the note
+/// stays at its last good place, lost, and it is found again when the geometry comes back.
+#[test]
+fn a_linked_note_follows_its_geometry_and_stays_at_its_last_good_place_when_lost() {
+    // 45° round the rim, clear of the circle's seam, where its edge has a vertex.
+    const RIM: f64 = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+    let mut s = crate::session();
+    let stem = stem(&mut s);
+    for (at, text) in [([3.0, 4.0, 20.0], "Top"), ([RIM, RIM, 20.0], "Rim"), ([RIM, RIM, 10.0], "Side"), ([50.0, 50.0, 50.0], "Air")] {
+        run(&mut s, "note.add", json!({"anchor": at, "text": text, "link": true}));
+    }
+    run(&mut s, "note.add", json!({"anchor": [3.0, 4.0, 20.0], "text": "Point"}));
+    let kinds: Vec<Value> = listed(&mut s).iter().map(|n| n["link"]["kind"].clone()).collect();
+    assert_eq!(kinds, [json!("face"), json!("edge"), json!("face"), Value::Null, Value::Null], "a point on nothing, and one not linked, stay points");
+
+    let steps = s.undo.len();
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let notes = listed(&mut s);
+    assert_at(&notes[0], [3.0, 4.0, 30.0]);
+    assert_at(&notes[1], [RIM, RIM, 30.0]);
+    assert_at(&notes[2], [RIM, RIM, 10.0]);
+    assert_at(&notes[4], [3.0, 4.0, 20.0]);
+    assert!(notes[..3].iter().all(|n| n["link"]["status"] == "ok"), "{notes:?}");
+
+    run(&mut s, "timeline.suppress", json!({"feature": stem, "suppressed": true}));
+    let notes = listed(&mut s);
+    assert_eq!(notes[0]["link"]["status"], "lost");
+    assert!(notes[0]["link"]["why"].as_str().is_some_and(|why| why.contains("suppressed")), "{}", notes[0]);
+    assert_at(&notes[0], [3.0, 4.0, 30.0]);
+    assert_at(&notes[1], [RIM, RIM, 30.0]);
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_at(&listed(&mut reopened)[0], [3.0, 4.0, 30.0]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": stem, "suppressed": false}));
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "12 mm"}));
+    assert_at(&listed(&mut s)[0], [3.0, 4.0, 12.0]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_at(&listed(&mut s)[0], [3.0, 4.0, 30.0]);
+}
+
+/// A moved anchor keeps a linked note linked, `link: false` lets the link go where the note is, and
+/// `link: true` links it there.
+#[test]
+fn a_notes_link_is_changed_by_note_update() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let id = run(&mut s, "note.add", json!({"anchor": [0, 0, 20], "text": "x", "link": true}))["note"].clone();
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "corner");
+    run(&mut s, "note.update", json!({"note": id, "anchor": [10, 10, 20]}));
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "face");
+    run(&mut s, "note.update", json!({"note": id, "text": "y"}));
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "face", "other edits leave the link");
+    run(&mut s, "note.update", json!({"note": id, "link": false}));
+    assert!(listed(&mut s)[0].get("link").is_none());
+    run(&mut s, "note.update", json!({"note": id, "anchor": [12, 10, 20]}));
+    assert!(listed(&mut s)[0].get("link").is_none(), "a point stays a point");
+    run(&mut s, "note.update", json!({"note": id, "link": true}));
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "face");
+    for link in [json!("Block"), json!({"body": "Nope"}), json!({"feature": 999}), json!({"face": 3}), json!({"body": "Block", "path": [77]})] {
+        assert!(s.execute("note.update", &json!({"note": id, "link": link})).is_err(), "{link}");
+    }
+    let both = json!({"note": id, "anchor": [0, 0, 0], "link": {"body": "Block", "offset": [1, 2, 3]}});
+    assert!(s.execute("note.update", &both).is_err(), "one place, not two");
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "face", "a refusal changes nothing");
+}
+
+/// A note a little way off a face is not on it: it stays a point and is not moved onto the face.
+#[test]
+fn a_point_near_a_face_is_not_linked_to_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "note.add", json!({"anchor": [10, 10, 20.5], "text": "above", "link": true}));
+    let notes = listed(&mut s);
+    assert!(notes[0].get("link").is_none(), "{}", notes[0]);
+    assert_at(&notes[0], [10.0, 10.0, 20.5]);
+}
+
+/// A renamed body keeps its notes, and a deleted one loses them, whatever is named so later.
+#[test]
+fn a_link_follows_a_renamed_body() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "note.add", json!({"anchor": [10, 10, 20], "text": "face", "link": true}));
+    run(&mut s, "note.add", json!({"text": "body", "link": {"body": "Block", "offset": [1, 2, 3]}}));
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Base"}));
+    let notes = listed(&mut s);
+    assert!(notes.iter().all(|n| n["link"]["body"] == "Base" && n["link"]["status"] == "ok"), "{notes:?}");
+    assert_at(&notes[1], [1.0, 2.0, 3.0]);
+}
+
+/// A note follows the construction plane it is linked to, at its offset along the plane's x, y and
+/// normal, and any other feature until that feature is suppressed.
+#[test]
+fn a_note_follows_a_construction_plane_or_a_feature() {
+    let mut s = crate::session();
+    let stem = stem(&mut s);
+    let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "height"}))["feature"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"text": "plane", "link": {"feature": plane, "offset": [5, 6, 2]}}));
+    run(&mut s, "note.add", json!({"anchor": [1, 2, 3], "text": "feature", "link": {"feature": stem}}));
+    let notes = listed(&mut s);
+    assert_eq!((&notes[0]["link"]["kind"], &notes[1]["link"]["kind"]), (&json!("plane"), &json!("feature")));
+    assert_at(&notes[0], [5.0, 6.0, 22.0]);
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    assert_at(&listed(&mut s)[0], [5.0, 6.0, 32.0]);
+    let id = notes[0]["id"].clone();
+    run(&mut s, "note.update", json!({"note": id, "anchor": [0, 0, 30]}));
+    let notes = listed(&mut s);
+    assert_eq!(notes[0]["link"]["feature"], json!(plane), "a moved note stays on its plane");
+    assert_at(&notes[1], [1.0, 2.0, 3.0]);
+    run(&mut s, "timeline.suppress", json!({"feature": plane, "suppressed": true}));
+    run(&mut s, "timeline.suppress", json!({"feature": stem, "suppressed": true}));
+    let notes = listed(&mut s);
+    assert!(notes.iter().all(|n| n["link"]["status"] == "lost"), "{notes:?}");
+    assert_at(&notes[0], [0.0, 0.0, 30.0]);
+}
+
+/// A note on a part moves with the part, on the placement it was put on, and is lost with that
+/// placement: it never moves to another one.
+#[test]
+fn a_note_follows_the_placement_of_a_part_it_is_on() {
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let mut far = solidcraft_doc::IDENTITY;
+    far[3][0] = 100.0;
+    let second = s.doc_mut().add_occurrence(part, 0, far).unwrap();
+    s.refresh();
+    let first = s.doc.occurrences.iter().find(|o| o.id != second).unwrap().id;
+    run(&mut s, "note.add", json!({"anchor": [10, 10, 20], "text": "first", "link": true}));
+    run(&mut s, "note.add", json!({"anchor": [110, 10, 20], "text": "second", "link": true}));
+    run(&mut s, "note.add", json!({"text": "body", "link": {"body": "Block", "path": [second], "offset": [1, 2, 3]}}));
+    let notes = listed(&mut s);
+    assert_eq!((&notes[0]["link"]["path"], &notes[1]["link"]["path"]), (&json!([first]), &json!([second])));
+    assert_at(&notes[2], [101.0, 2.0, 3.0]);
+
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == second).unwrap().transform[3][1] = 500.0;
+    s.refresh();
+    let notes = listed(&mut s);
+    assert_at(&notes[0], [10.0, 10.0, 20.0]);
+    assert_at(&notes[1], [110.0, 510.0, 20.0]);
+    assert_at(&notes[2], [101.0, 502.0, 3.0]);
+
+    s.doc_mut().occurrences.retain(|o| o.id != first);
+    s.refresh();
+    let notes = listed(&mut s);
+    assert_eq!((&notes[0]["link"]["status"], &notes[1]["link"]["status"]), (&json!("lost"), &json!("ok")));
+    assert_at(&notes[0], [10.0, 10.0, 20.0]);
+}
+
+/// A split face keeps its note on the nearest piece and says it was split; an edge cut in two, the
+/// same.
+#[test]
+fn a_note_on_a_split_edge_takes_the_nearest_piece_and_says_so() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "note.add", json!({"anchor": [21, 0, 20], "text": "edge", "link": true}));
+    run(&mut s, "note.add", json!({"anchor": [20, 10, 20], "text": "face", "link": true}));
+    assert_eq!(listed(&mut s)[0]["link"]["kind"], "edge");
+    // A slot through the top, 18 to 26 along the block: its nearer side is at 18.
+    let slot = json!({"length": 8, "width": 40, "height": 10, "corner": [18, -5, 15], "operation": "cut"});
+    run(&mut s, "solid.box", slot);
+    let notes = listed(&mut s);
+    assert_eq!(notes[0]["link"]["status"], "ambiguous", "{}", notes[0]);
+    assert!(notes[0]["link"]["why"].as_str().is_some_and(|why| why.contains("split")), "{}", notes[0]);
+    assert_at(&notes[0], [18.0, 0.0, 20.0]);
+    assert_eq!(notes[1]["link"]["status"], "ok", "both pieces are still the one flat face: {}", notes[1]);
+    assert_at(&notes[1], [18.0, 10.0, 20.0]);
+}
