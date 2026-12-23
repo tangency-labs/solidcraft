@@ -1345,6 +1345,7 @@ fn add_link_unless_present(
         Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, author, &frame, &r.source)?,
         None => Vec::new(),
     };
+    let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
@@ -1357,6 +1358,7 @@ fn add_link_unless_present(
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
+        l.read_planes = read_planes;
     }
     Ok(Added::Link(link))
 }

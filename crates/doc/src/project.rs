@@ -2149,6 +2149,37 @@ fn history_turns_no_body(doc: &Document, sketch_id: Option<u64>) -> bool {
     })
 }
 
+/// What a numbered edge link of sketch `sketch_id` keeps to know that its source still lies as
+/// it did ([`solidcraft_sketch::Link::read_planes`]): a digest of the planes of that sketch and
+/// of the sketches extruded before it. Putting one of them on another plane turns a body, or the
+/// direction the link holds, without leaving anything that turns in the history. `None` when the
+/// history turns a body.
+pub fn unturned_planes(doc: &Document, sketch_id: Option<u64>) -> Option<String> {
+    if !history_turns_no_body(doc, sketch_id) {
+        return None;
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    let extruded: std::collections::BTreeSet<u64> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::SurfaceExtrude { sketch, .. } => Some(*sketch),
+            _ => None,
+        })
+        .collect();
+    let planes: Vec<&PlaneRef> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { plane, .. } if sketch_id == Some(f.id) || extruded.contains(&f.id) => Some(plane),
+            _ => None,
+        })
+        .collect();
+    serde_json::to_string(&planes).ok().map(|text| crate::config::payload_digest(&text))
+}
+
 /// The edge a numbered edge name meant when its number now finds edge `found`, which does not
 /// run the way the link's straight line does. Numbers follow the axis along which the pieces
 /// spread most, so a change of proportions renumbers them (#37144). It is the one edge with that
@@ -3748,7 +3779,8 @@ pub(crate) fn refresh_sketch_links_with(
                 };
                 if relative.is_none()
                     && !hit.on_point
-                    && history_turns_no_body(doc, sketch_id)
+                    && l.read_planes.is_some()
+                    && l.read_planes == unturned_planes(doc, sketch_id)
                     && let Some(edge) = edge_numbered_before_spread_turned(st, plane, sk, l, &body, name, hit.edge, *at)
                 {
                     hit.edge = edge;
@@ -3893,6 +3925,13 @@ pub(crate) fn refresh_sketch_links_with(
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
+                    }
+                    // What is stored from here on was read with the planes as they are now. A link
+                    // without the digest keeps reading by its number.
+                    if l.read_planes.is_some()
+                        && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                    {
+                        link.read_planes = unturned_planes(doc, sketch_id);
                     }
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
