@@ -1290,8 +1290,9 @@ const PAIRING_SAMPLES: usize = 2049;
 /// their stations square across a spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
 /// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one plane, and
-/// through a bend the cross-sections turn as a fan. A square pairing that fails to build falls
-/// back to even stations (`square_or_even`). Two closed chains blend station to
+/// through a bend the cross-sections turn as a fan. A square-paired blend that fails to build, or
+/// fails SMLib's check (a fan can fold its control net), gives way to even stations where those
+/// pass it (`square_or_even`). Two closed chains blend station to
 /// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
 /// that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
@@ -1380,48 +1381,52 @@ pub fn blend_between(
     };
     // Detail finer than the stations' spacing (a short step in a long chain) is cut across
     // between them: rebuilt on more stations while that brings the boundary nearer.
-    let mut count = samples;
-    let first = build(&even(count), &[], true);
-    let ((mut made, mut gap), square) = if pairing.is_some() { square_or_even(first, || build(&even(count), &[], false))? } else { (first?, false) };
-    if gap > BLEND_FIT {
-        // Between chains paired square: how far both chains and their faces turn in equal steps
-        // of the pairing, read at partner stations, and where a chain passes from one edge to the
-        // next, where its bend may change at once.
-        let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
-            (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
-                let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
-                let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
-                let joints = line_a
-                    .joints(backwards_a)
-                    .into_iter()
-                    .filter_map(|f| pairing.measure_at(0, f))
-                    .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
-                    .collect::<Vec<f64>>();
-                Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
+    let fit = |square: bool| -> Result<(Body, f64)> {
+        let mut count = samples;
+        let (mut made, mut gap) = build(&even(count), &[], square)?;
+        if gap > BLEND_FIT {
+            // Between chains paired square: how far both chains and their faces turn in equal steps
+            // of the pairing, read at partner stations, and where a chain passes from one edge to the
+            // next, where its bend may change at once.
+            let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
+                (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
+                    let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
+                    let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
+                    let joints = line_a
+                        .joints(backwards_a)
+                        .into_iter()
+                        .filter_map(|f| pairing.measure_at(0, f))
+                        .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
+                        .collect::<Vec<f64>>();
+                    Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
+                }
+                _ => None,
+            };
+            let spacing = |count: usize| {
+                placing.as_ref().map_or_else(|| (even(count), Vec::new()), |(turn, joints)| with_breaks(&station_fractions(turn, count), joints))
+            };
+            if placing.is_some() {
+                let (params, breaks) = spacing(count);
+                if let Ok((placed, placed_gap)) = build(&params, &breaks, square)
+                    && placed_gap < gap
+                {
+                    (made, gap) = (placed, placed_gap);
+                }
             }
-            _ => None,
-        };
-        let spacing = |count: usize| {
-            placing.as_ref().map_or_else(|| (even(count), Vec::new()), |(turn, joints)| with_breaks(&station_fractions(turn, count), joints))
-        };
-        if placing.is_some() {
-            let (params, breaks) = spacing(count);
-            if let Ok((placed, placed_gap)) = build(&params, &breaks, square)
-                && placed_gap < gap
-            {
-                (made, gap) = (placed, placed_gap);
+            while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
+                count = (2 * count - 1).min(MAX_REFINED_STATIONS);
+                let (params, breaks) = spacing(count);
+                let Ok((finer, finer_gap)) = build(&params, &breaks, square) else { break };
+                if finer_gap >= gap {
+                    break;
+                }
+                (made, gap) = (finer, finer_gap);
             }
         }
-        while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
-            count = (2 * count - 1).min(MAX_REFINED_STATIONS);
-            let (params, breaks) = spacing(count);
-            let Ok((finer, finer_gap)) = build(&params, &breaks, square) else { break };
-            if finer_gap >= gap {
-                break;
-            }
-            (made, gap) = (finer, finer_gap);
-        }
-    }
+        Ok((made, gap))
+    };
+    let fails_check = |(made, _): &(Body, f64)| -> Result<bool> { Ok(matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_))) };
+    let (made, gap) = if pairing.is_some() { square_or_even(fit(true), || fit(false), fails_check)? } else { fit(false)? };
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {
@@ -1432,13 +1437,23 @@ pub fn blend_between(
     Ok((out, gap))
 }
 
-/// The square-paired build, or, when it fails and nothing cancelled it, the even build blends
-/// had before the square pairing; with whether the square one is kept.
-fn square_or_even<T>(square: Result<T>, even: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
-    match square {
-        Ok(made) => Ok((made, true)),
+/// The fit a blend keeps: the square-paired one, unless it fails to build or fails SMLib's check
+/// (`fails`), which Stitch runs on what it sews. Then the even fit blends had before the square
+/// pairing, unless that one fails the check too, where the square fit stays. A cancelled build
+/// is not built again.
+fn square_or_even<T>(square: Result<T>, even: impl FnOnce() -> Result<T>, fails: impl Fn(&T) -> Result<bool>) -> Result<T> {
+    let square = match square {
+        Ok(made) => made,
+        Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
+        Err(_) => return even(),
+    };
+    if !fails(&square)? {
+        return Ok(square);
+    }
+    match even() {
+        Ok(made) if !fails(&made)? => Ok(made),
         Err(e) if solidcore_ops::cancel::is_cancelled() => Err(e),
-        Err(_) => Ok((even()?, false)),
+        _ => Ok(square),
     }
 }
 

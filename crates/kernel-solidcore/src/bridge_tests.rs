@@ -766,11 +766,11 @@ fn leans_along_x(made: &Body, x: f64) -> (f64, (f64, f64)) {
 }
 
 #[test]
-fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it() {
+fn a_blend_opposite_a_rounded_climb_lies_on_both_rims_and_stitches() {
     // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the front rim of
     // a block 6 out whose top climbs from z 14 to 24 at x = 40, both corners of the climb rounded
-    // (radius 4), leaving 2 of wall between them. 25 clear of the climb each cross-section meets
-    // both rims straight across, and the boundary lies on them.
+    // (radius 4), leaving 2 of wall between them (#35201). Paired square, its control net folds,
+    // so it is blended at even stations: it passes SMLib's check, lies on both rims and stitches.
     let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
     let block = box_solid(Vec3::new(0.0, 6.0, 0.0), Vec3::new(100.0, 26.0, 24.0)).unwrap();
     let notch = box_solid(Vec3::new(-1.0, 5.0, 14.0), Vec3::new(40.0, 27.0, 25.0)).unwrap();
@@ -783,23 +783,28 @@ fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it(
         Vec3::new(42.83, 6.0, 22.83),
         Vec3::new(70.0, 6.0, 24.0),
     ];
-    let (made, gap) =
-        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
-    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
-    assert!(clear < 0.05, "clear of the climb a cross-section leans {clear} along x at x = {at}");
-    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    let blend =
+        |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
+    let (made, gap) = blend(false).unwrap();
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
+    blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
 }
 
 #[test]
-fn a_square_pairing_that_fails_to_build_falls_back_to_even_stations() {
+fn a_square_fit_that_fails_to_build_or_its_check_gives_way_to_an_even_one_that_passes() {
+    // Fits of 10 and more fail SMLib's check.
+    let fails = |made: &u8| -> Result<bool> { Ok(*made >= 10) };
     let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
-    assert_eq!(square_or_even(Ok(1), || Ok(2)).unwrap(), (1, true));
-    assert_eq!(square_or_even(failed(), || Ok(2)).unwrap(), (2, false));
-    assert!(square_or_even(failed(), failed).is_err(), "neither builds");
+    assert_eq!(square_or_even(Ok(1), || Ok(2), fails).unwrap(), 1, "the square fit passes");
+    assert_eq!(square_or_even(failed(), || Ok(2), fails).unwrap(), 2, "the square fit fails to build");
+    assert_eq!(square_or_even(Ok(11), || Ok(2), fails).unwrap(), 2, "the square fit fails its check");
+    assert_eq!(square_or_even(Ok(11), || Ok(12), fails).unwrap(), 11, "both fail their check");
+    assert_eq!(square_or_even(Ok(11), failed, fails).unwrap(), 11, "the even fit fails to build");
+    assert!(square_or_even(failed(), failed, fails).is_err(), "neither builds");
     let stop = solidcore_ops::cancel::CancelToken::new();
     stop.cancel();
-    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2)));
+    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2), fails));
     assert!(cancelled.is_err(), "a cancelled build is not built again");
 }
 
