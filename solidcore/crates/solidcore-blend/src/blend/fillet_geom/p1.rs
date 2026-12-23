@@ -615,6 +615,11 @@ pub struct FilletVertexuse {
     pub uv_point: Point2,
     /// `m_vTsectPnt`: the computed result of the fillet solver.
     pub tsect_pnt: TsectPnt,
+    /// Not upstream (#36241): on a `RailXEdgeuse` vertex with two rails where the side
+    /// edge is split by a seam's vertex (`side_edgeuse_across_seam_vertex`), the side
+    /// edge use (and chain step from the corner's vertex) that this rail's
+    /// `tsect_pnt.curve_parameter` lies on; `None` otherwise.
+    pub side_edgeuse: Option<(EdgeuseId, usize)>,
 }
 
 impl Default for FilletVertexuse {
@@ -637,6 +642,7 @@ impl FilletVertexuse {
         Self {
             uv_point: Point2::UNDEF,
             tsect_pnt,
+            side_edgeuse: None,
         }
     }
 
@@ -665,6 +671,19 @@ impl FilletVertexuse {
     /// `SetTsectPnt`.
     pub fn set_tsect_pnt(&mut self, tsect_pnt: &TsectPnt) {
         self.tsect_pnt = tsect_pnt.clone();
+    }
+
+    /// Not upstream (#36241): the side edge use (and seam-chain step from the corner's
+    /// vertex) this rail's `tsect_pnt.curve_parameter` was solved on, if recorded.
+    #[must_use]
+    pub const fn side_edgeuse(&self) -> Option<(EdgeuseId, usize)> {
+        self.side_edgeuse
+    }
+
+    /// Not upstream (#36241): records the side edge use (and seam-chain step) this
+    /// rail's `tsect_pnt.curve_parameter` was solved on.
+    pub fn set_side_edgeuse(&mut self, side_edgeuse: Option<(EdgeuseId, usize)>) {
+        self.side_edgeuse = side_edgeuse;
     }
 }
 
