@@ -587,6 +587,32 @@ pub struct Followed {
     pub taken_off: bool,
 }
 
+impl Followed {
+    /// Every edge of its two contact lines.
+    fn all_rails(&self) -> Vec<EdgeId> {
+        let rails = self.rails.iter().flatten();
+        rails.chain(&self.rail_pieces).copied().collect()
+    }
+}
+
+/// The faces across the edges of `blend` that are none of its `rails`.
+fn end_faces(b: &Brep, blend: FaceId, rails: &[EdgeId]) -> Result<BTreeSet<FaceId>> {
+    let mut ends = BTreeSet::new();
+    for e in face_edges(b, blend)? {
+        if !rails.contains(&e) {
+            ends.extend(face_across(b, e, blend)?);
+        }
+    }
+    Ok(ends)
+}
+
+/// Whether a move was refused because the outlines of the faces it makes cross
+/// ([`OffsetFailure::LoopsCross`]), by the refusal itself or by what caused it.
+fn outlines_cross(refused: &SolidError) -> bool {
+    std::iter::successors(Some(refused), |e| e.cause())
+        .any(|e| matches!(e.offset_failure(), Some(OffsetFailure::LoopsCross { .. })))
+}
+
 // ---- SmOffsetFacesExecutive ------------------------------------------------------------
 
 /// The face move whose tangent blends follow (`SmOffsetFacesExecutive`, not upstream).
@@ -5086,13 +5112,7 @@ impl OffsetFacesExecutive {
             let Some(face) = round.blend else {
                 continue;
             };
-            let rails: Vec<EdgeId> = round
-                .rails
-                .iter()
-                .flatten()
-                .chain(&round.rail_pieces)
-                .copied()
-                .collect();
+            let rails = round.all_rails();
             for e in face_edges(b, face)? {
                 if rails.contains(&e) {
                     continue;
@@ -5137,6 +5157,9 @@ impl OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#36575) A move refused after the plain join of
     /// the faces extended over the mitred blends is made again from the body as it was with the
     /// wider join ([`Self::take_off`]); that failing too, the first refusal stands.
+    ///
+    /// (not in the fork) So is a move refused because the moved outlines cross, with the rounds
+    /// on the other side of the followed ones off as well ([`Self::rounds_behind`]).
     fn follow(
         &mut self,
         k: &mut Kernel,
@@ -5148,23 +5171,144 @@ impl OffsetFacesExecutive {
         self.joined_plainly = false;
         let again = blends.clone();
         let first = match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
-            Err(e) if self.joined_plainly && !e.is_unported_or_cancelled() => e,
+            Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         };
         let (refusal, reason) = (self.refusal, self.reason.clone());
-        self.refusal = OffsetFacesRefusal::None;
-        self.reason.clear();
-        self.join_splits = true;
-        let second = self.follow_once(k, b, again, how);
-        self.join_splits = false;
-        match second {
-            Err(e) if !e.is_unported_or_cancelled() => {
-                self.refusal = refusal;
-                self.reason = reason;
-                Err(first)
+        if self.joined_plainly {
+            self.refusal = OffsetFacesRefusal::None;
+            self.reason.clear();
+            self.join_splits = true;
+            let wider = again.clone();
+            let second = b.with_rollback(|b| self.follow_once(k, b, wider, how), Result::is_ok);
+            self.join_splits = false;
+            match second {
+                Err(e) if !e.is_unported_or_cancelled() => {}
+                r => return r,
             }
-            r => r,
         }
+        if outlines_cross(&first) {
+            // (a body whose rounds cannot be read is refused as it was)
+            let with_behind = match self.rounds_behind(k, b, again) {
+                Ok(found) => found,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            if let Some(blends) = with_behind {
+                self.refusal = OffsetFacesRefusal::None;
+                self.reason.clear();
+                match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
+                    Err(e) if !e.is_unported_or_cancelled() => {}
+                    r => return r,
+                }
+            }
+        }
+        self.refusal = refusal;
+        self.reason = reason;
+        Err(first)
+    }
+
+    /// Not in the fork: `blends` with the rounds behind them, or `None` where there are none. In
+    /// a bent sheet the bend's inside round follows the moved face and its outside round does not.
+    /// With the inside one off, its two faces meet at a sharp corner, which the move can carry
+    /// out through the outside round, though the inside round put back stays clear of it. With
+    /// both off, the sheet's corners are sharp on both sides and stay apart.
+    ///
+    /// A round is behind a followed blend where the two end on the same face, neither along a
+    /// rail, and one is on a convex edge and the other in a concave one. It rolls on no moved
+    /// face (it would follow), so it goes back as it was; the rounds mitred with it at its ends
+    /// come off with it ([`Self::with_rounds_at_their_ends`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, of `IdentifyFillet` and of
+    /// [`Self::with_rounds_at_their_ends`].
+    fn rounds_behind(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        mut blends: Vec<Followed>,
+    ) -> Result<Option<Vec<Followed>>> {
+        let tol = b.tolerance();
+        let moved = marked_moved(b)?;
+        let followed = blends.len();
+        let mut tried: BTreeSet<FaceId> = blends.iter().filter_map(|x| x.blend).collect();
+        tried.extend(moved.iter().copied());
+        for i in 0..followed {
+            let Some((blend, rails)) = blends.get(i).and_then(|x| Some((x.blend?, x.all_rails())))
+            else {
+                continue;
+            };
+            let Some((_, convex)) = Self::read_round(k, b, blend, tol)? else {
+                continue;
+            };
+            for end in end_faces(b, blend, &rails)? {
+                for e in face_edges(b, end)? {
+                    let Some(other) = face_across(b, e, end)? else {
+                        continue;
+                    };
+                    if tried.contains(&other) {
+                        continue;
+                    }
+                    let Some((round, other_convex)) = Self::read_round(k, b, other, tol)? else {
+                        tried.insert(other);
+                        continue;
+                    };
+                    if other_convex == convex || round.all_rails().contains(&e) {
+                        continue;
+                    }
+                    tried.insert(other);
+                    blends.push(round);
+                }
+            }
+        }
+        if blends.len() == followed {
+            return Ok(None);
+        }
+        self.with_rounds_at_their_ends(k, b, &mut blends, followed, &moved, tol)?;
+        Ok(Some(blends))
+    }
+
+    /// The face `f` as a round that can be taken off and put back, and whether it is on a convex
+    /// edge; `None` for any other face, one that cannot be read among them.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; [`OffsetFailure::FaceHasNoOuterFaceuse`].
+    fn read_round(
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        tol: f64,
+    ) -> Result<Option<(Followed, bool)>> {
+        let read = identify_fillet(
+            k,
+            b,
+            f,
+            &IdentifyFilletOptions {
+                tol_3d: tol,
+                tangency_tol_deg: TANGENCY_TOL_DEG,
+                require_tangent: true,
+                require_manifold: true,
+                want_min_max_radii: false,
+            },
+        )
+        .and_then(|id| {
+            if id.is_fillet {
+                Self::recognised(k, b, f, &id, tol).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        let (round, bulge) = match read {
+            Ok(Some(Recognised::Blend(round, bulge))) => (round, bulge),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let outer = crate::topology::face::p2::outer_faceuse(b, f)?
+            .ok_or_else(|| failed(OffsetFailure::FaceHasNoOuterFaceuse { face: f }))?;
+        let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+        Ok(Some((round, (bulge > 0.0) == with_surface)))
     }
 
     /// One pass of [`Self::follow`].
