@@ -3028,10 +3028,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                 }
                 #[cfg(test)]
                 REGION_TESTS.with(|c| c.set(c.get() + 1));
-                // A centre exactly on the outline counts as on the board: `contains` answers for
-                // one side of an edge only, which dropped the drills on the other two edges.
-                let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
-                if on_board && !region.holes.iter().any(|h| h.contains(center)) {
+                if region_takes_drill(region, center) {
                     let area = *areas[i].get_or_insert_with(|| region.outer.signed_area().abs());
                     if best.is_none_or(|(_, best_area)| area < best_area) {
                         best = Some((i, area));
@@ -3070,6 +3067,14 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
     regions.into_iter().map(|(_, r)| r).collect()
 }
 
+/// Is a drill centred at `center` cut from this region? A centre exactly on the outline counts as
+/// on the board: `contains` answers for one side of an edge only, which dropped the drills on the
+/// other two edges. A drill centred off the board or in a cutout is not cut.
+fn region_takes_drill(region: &Region2, center: Vec2) -> bool {
+    let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
+    on_board && !region.holes.iter().any(|h| h.contains(center))
+}
+
 /// A box around everything `contains` and `distance_to_loop` can answer for within 1e-6 of the
 /// loop; `None` (no filtering) when a point of either polyline is not finite (`min` and `max`
 /// would skip a NaN, which `contains` still counts), or when the box is empty or huge.
@@ -3106,14 +3111,9 @@ fn distance_to_loop(loop_: &Loop2, p: Vec2) -> Option<f64> {
 
 /// A closed polyline through the loop's points (curves drawn as lines).
 fn loop_to_pline(loop_: &Loop2) -> Option<cavalier_contours::polyline::Polyline<f64>> {
-    loop_to_pline_within(loop_, CURVE_TOLERANCE)
-}
-
-/// [`loop_to_pline`], its curves drawn within `tolerance` of the loop.
-fn loop_to_pline_within(loop_: &Loop2, tolerance: f64) -> Option<cavalier_contours::polyline::Polyline<f64>> {
     use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline};
     let mut pl = Polyline::<f64>::new_closed();
-    for point in loop_.polyline(tolerance) {
+    for point in loop_.polyline(CURVE_TOLERANCE) {
         pl.add(point.x, point.y, 0.0);
     }
     (pl.vertex_count() >= 3).then_some(pl)
@@ -4516,8 +4516,8 @@ fn copper_meshes(
             }
         }
     }
-    // The board's own regions, its half-holes notched in, read once for the first castellated pad.
-    let mut board_regions: Option<Vec<Region2>> = None;
+    // The board and its drills, for the pads and barrels cut along its edge.
+    let cutter = BoardCutter::new(board);
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in &footprint.pads {
@@ -4534,10 +4534,9 @@ fn copper_meshes(
             let loops = pad_loops(pad);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
+                // Its arcs stay arcs for the cut: a round pad is a few segments, not 128.
                 let on_board = if castellated {
-                    let regions = board_regions
-                        .get_or_insert_with(|| outline_loops(board).map(|loops| regions_from_loops(loops, Some(&board.drills))).unwrap_or_default());
-                    clip_to_board(&points, regions)
+                    mask_pad_loop(pad, &transform).or_else(|| clean_loop(&points)).and_then(|outer| cutter.pad(outer))
                 } else {
                     None
                 };
@@ -4631,24 +4630,17 @@ fn copper_meshes(
     // open on one side: its barrel is the part of the tube on the board, the half-barrel that
     // lines the notch.
     if mode == KicadCopper::Mesh && drilled {
-        let mut undrilled: Option<Vec<Region2>> = None;
         for footprint in &board.footprints {
             let transform = footprint_world(footprint);
             for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
-                if !reaches_an_outline(&board.outlines, &drill) {
-                    let Some(region) = barrel_region(&drill) else { continue };
-                    add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
-                    continue;
-                }
-                let regions = undrilled.get_or_insert_with(|| outline_loops(board).map(|loops| regions_from_loops(loops, None)).unwrap_or_default());
-                match edge_barrel_regions(regions, &drill) {
+                match cutter.barrel(&drill, reaches_an_outline(&board.outlines, &drill)) {
                     Some(pieces) => {
                         for piece in &pieces {
                             add(&mut pad_barrels, &|p| p.add_region(piece, 0.0, thickness));
                         }
                     }
                     None => warnings.push(format!(
-                        "the barrel of the plated hole at ({:.3}, {:.3}) mm, on the board's edge, could not be cut along it: it is left out",
+                        "the barrel of the plated hole at ({:.3}, {:.3}) mm could not be cut to the board: it is left out",
                         drill.center[0], -drill.center[1]
                     )),
                 }
@@ -4988,8 +4980,9 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, mask: bool, warnings: &
     out
 }
 
-/// Mask outlines retain circular arcs through placement, margins and booleans. Copper keeps
-/// its existing outline path; the plate samples mask curves only when making the final mesh.
+/// Mask outlines, and the outlines of pads cut along the board's edge, retain circular arcs
+/// through placement, margins and booleans. Other copper keeps its existing outline path; the
+/// plate samples these curves only when making the final mesh.
 fn mask_pad_loop(pad: &KicadPad, transform: &Mat) -> Option<Loop2> {
     use cad_geom::profile::ArcMap;
     use cad_geom::rigid::Rigid2;
@@ -5069,130 +5062,137 @@ fn via_region(center: [f64; 2], radius: f64, hole: f64) -> Option<Region2> {
     Some(Region2 { outer, holes })
 }
 
-/// The barrel of a plated hole in the board frame: the drill's own outline (a circle, or a stadium
-/// for a slot) around the opening the plating leaves, the same shape one wall in on every side.
-/// None for a drill that cannot be read, or one no wider than twice the wall, which the plating
-/// would fill.
-fn barrel_region(drill: &KicadDrill) -> Option<Region2> {
-    let (outer, opening) = barrel_loops(drill, 0.0)?;
-    Some(Region2 { outer, holes: vec![opening.reversed()] })
-}
-
-/// The two outlines of a plated hole's barrel, as in [`barrel_region`]: the drill's, and the
-/// opening one wall in. `turn` turns both about the drill's centre (radians), as [`notch_loop`]
-/// does when a cut along the board's edge fails.
-fn barrel_loops(drill: &KicadDrill, turn: f64) -> Option<(Loop2, Loop2)> {
-    let size = [drill.size[0].abs(), drill.size[1].abs()];
-    let walls = 2.0 * PLATING_THICKNESS;
+/// A drill's outline in the board frame, `inset` in from its wall: a circle, or a stadium for a
+/// slot. None for a drill that cannot be read, or that has nothing left inside the inset.
+fn drill_region(drill: &KicadDrill, inset: f64) -> Option<Region2> {
+    let size = drill.size.map(|side| side.abs() - 2.0 * inset);
     let readable = drill.center.iter().chain(&size).all(|value| value.is_finite()) && drill.angle.is_finite();
-    if !readable || size[0].min(size[1]) <= walls + 1e-6 || size[0].max(size[1]) > MAX_NUMBER {
+    if !readable || size[0].min(size[1]) <= 1e-6 || size[0].max(size[1]) > MAX_NUMBER {
         return None;
     }
     let center = Vec2::new(drill.center[0], drill.center[1]);
-    let outline = |size: [f64; 2]| {
-        if (size[0] - size[1]).abs() <= 1e-6 {
-            Loop2::circle_from(center, size[0] * 0.5, turn)
-        } else {
-            slot_loop(center, size[0], size[1], drill.angle + turn)
-        }
+    let outer = if (size[0] - size[1]).abs() <= 1e-6 {
+        Loop2::circle_from(center, size[0] * 0.5, 0.0)
+    } else {
+        slot_loop(center, size[0], size[1], drill.angle)
     };
-    Some((outline(size), outline([size[0] - walls, size[1] - walls])))
+    Some(Region2 { outer, holes: Vec::new() })
 }
 
-/// The loop as an anticlockwise polyline, its curves drawn within `tolerance`.
-fn ccw_pline(loop_: &Loop2, tolerance: f64) -> Option<cavalier_contours::polyline::Polyline<f64>> {
-    use cavalier_contours::polyline::{PlineSource, PlineSourceMut};
-    let mut pl = loop_to_pline_within(loop_, tolerance)?;
-    if pl.area() < 0.0 {
-        pl.invert_direction_mut();
+/// A box, its lower and upper corners.
+type Box2 = (Vec2, Vec2);
+
+fn boxes_meet(a: Box2, b: Box2) -> bool {
+    a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
+}
+
+/// The board as copper is cut to it: its regions with their cutouts, without the drills, and the
+/// drills by themselves, each with a box so that a cut only sees what is near it. The cuts are the
+/// kernel's exact planar booleans.
+struct BoardCutter {
+    /// A region, its outline's box and its cutouts' (None: a box that cannot be told, always near).
+    regions: Vec<(Region2, Option<Box2>, Vec<Option<Box2>>)>,
+    /// The drills in order of X, and the longest reach of any from its centre.
+    drills: Vec<KicadDrill>,
+    reach: f64,
+}
+
+impl BoardCutter {
+    fn new(board: &KicadBoard) -> Self {
+        let regions = outline_loops(board).map(|loops| regions_from_loops(loops, None)).unwrap_or_default();
+        Self::from_regions(regions, &board.drills)
     }
-    Some(pl)
-}
 
-/// A piece of a shape cut to the board, with the region's holes that fall wholly inside it.
-type CutPiece = (cavalier_contours::polyline::Polyline<f64>, Vec<cavalier_contours::polyline::Polyline<f64>>);
-
-/// The parts of `shape` (anticlockwise) on the board: inside a region's outer edge and outside its
-/// holes, the regions' curves drawn within `tolerance`. Empty when none of it is on the board, None
-/// when a cut fails.
-fn cut_to_regions(shape: &cavalier_contours::polyline::Polyline<f64>, regions: &[Region2], tolerance: f64) -> Option<Vec<CutPiece>> {
-    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource};
-    let mut out = Vec::new();
-    for region in regions {
-        let result = shape.boolean(&ccw_pline(&region.outer, tolerance)?, BooleanOp::And);
-        if matches!(result.result_info, BooleanResultInfo::InvalidInput) || !result.neg_plines.is_empty() {
-            return None;
-        }
-        let mut pieces: Vec<CutPiece> = result.pos_plines.into_iter().map(|r| (r.pline, Vec::new())).collect();
-        for hole in &region.holes {
-            if pieces.is_empty() {
-                break;
-            }
-            let hole = ccw_pline(hole, tolerance)?;
-            let mut next = Vec::new();
-            for (piece, inside) in pieces {
-                let result = piece.boolean(&hole, BooleanOp::Not);
-                match result.result_info {
-                    BooleanResultInfo::InvalidInput => return None,
-                    BooleanResultInfo::Disjoint => next.push((piece, inside)),
-                    BooleanResultInfo::Pline2InsidePline1 => next.push((piece, inside.into_iter().chain([hole.clone()]).collect())),
-                    _ if result.neg_plines.is_empty() => next.extend(result.pos_plines.into_iter().map(|r| (r.pline, inside.clone()))),
-                    _ => return None,
-                }
-            }
-            pieces = next;
-        }
-        out.extend(pieces);
+    fn from_regions(regions: Vec<Region2>, drills: &[KicadDrill]) -> Self {
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                let holes = region.holes.iter().map(loop_frame).collect();
+                (region.clone(), loop_frame(&region.outer), holes)
+            })
+            .collect();
+        let mut drills: Vec<KicadDrill> = drills.iter().filter(|drill| drill_region(drill, 0.0).is_some()).cloned().collect();
+        drills.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+        let reach = drills.iter().map(|drill| drill.size[0].abs().max(drill.size[1].abs()) * 0.5).fold(0.0, f64::max);
+        Self { regions, drills, reach }
     }
-    Some(out)
-}
 
-/// The part of a pad on the board: its outline kept inside each region's outer edge (notched with
-/// the board's half-holes) and outside the region's holes (its drills and cutouts). None when the
-/// cut fails, so the caller keeps the whole pad, as before.
-fn clip_to_board(points: &[[f64; 2]], regions: &[Region2]) -> Option<Vec<Region2>> {
-    let pad = ccw_pline(&clean_loop(points)?, CURVE_TOLERANCE)?;
-    cut_to_regions(&pad, regions, CURVE_TOLERANCE)?
-        .iter()
-        .map(|(piece, inside)| {
-            let holes = inside.iter().map(|h| pline_to_loop(h).map(|h| h.reversed())).collect::<Option<Vec<_>>>()?;
-            Some(Region2 { outer: pline_to_loop(piece)?, holes })
-        })
-        .collect()
-}
-
-/// The barrel of a plated hole that reaches the board's edge or a cutout (a castellated pad): the
-/// part of the tube on the board, which lines the notch the hole leaves in the edge. `regions` is
-/// the board with its cutouts and without its drills. The drill's outline is cut to them, and the
-/// plating's opening is taken out of what is left. Empty when none of the tube is on the board;
-/// None when the cut fails, after the turns [`notch_loop`] tries for a vertex lying exactly on an
-/// edge, or when it leaves a shape a region cannot hold.
-fn edge_barrel_regions(regions: &[Region2], drill: &KicadDrill) -> Option<Vec<Region2>> {
-    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource};
-    // The tube's sides are drawn well within its wall, which the board's usual curve tolerance
-    // (0.02 mm) would nearly close up.
-    let tolerance = PLATING_THICKNESS * 0.1;
-    'turns: for turn in [0.0_f64, 0.001, -0.0023, 0.0057] {
-        let (outer, opening) = barrel_loops(drill, turn)?;
-        let Some(pieces) = cut_to_regions(&ccw_pline(&outer, tolerance)?, regions, tolerance) else { continue };
-        let opening = ccw_pline(&opening, tolerance)?;
-        let mut barrel = Vec::new();
-        // A cutout wholly inside the drill is in its opening: there is no copper there to cut.
-        for (piece, _) in &pieces {
-            let result = piece.boolean(&opening, BooleanOp::Not);
-            if matches!(result.result_info, BooleanResultInfo::InvalidInput) {
-                continue 'turns;
-            }
-            let holes: Vec<Loop2> = result.neg_plines.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|h| h.reversed()).collect();
-            match (result.pos_plines.as_slice(), holes.is_empty()) {
-                ([only], false) => barrel.push(Region2 { outer: pline_to_loop(&only.pline)?, holes }),
-                (all, true) => barrel.extend(all.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|outer| Region2 { outer, holes: Vec::new() })),
-                _ => return None,
-            }
-        }
-        return Some(barrel);
+    /// The drills whose own box meets `near`.
+    fn drills_near(&self, near: Box2) -> impl Iterator<Item = &KicadDrill> {
+        let from = self.drills.partition_point(|drill| drill.center[0] < near.0.x - self.reach);
+        let last = near.1.x + self.reach;
+        self.drills.iter().skip(from).take_while(move |drill| drill.center[0] <= last).filter(move |drill| boxes_meet(near, drill_box(drill)))
     }
-    None
+
+    /// The part of `shape`, which lies in the box `near`, on the board. None when the cut fails.
+    fn on_board(&self, shape: &[Region2], near: Box2) -> Option<Vec<Region2>> {
+        let meets = |frame: &Option<Box2>| frame.is_none_or(|frame| boxes_meet(near, frame));
+        let mut out = Vec::new();
+        for (region, frame, holes) in &self.regions {
+            if shape.is_empty() || !meets(frame) {
+                continue;
+            }
+            let holes = region.holes.iter().zip(holes).filter(|(_, frame)| meets(frame)).map(|(hole, _)| hole.clone()).collect();
+            let region = Region2 { outer: region.outer.clone(), holes };
+            out.extend(planar_cut(shape, &[region], solidcraft_kernel::BoolOp::Intersect)?);
+        }
+        Some(out)
+    }
+
+    /// The copper of a pad on the board: its outline without the drills it covers, inside the
+    /// board's edge and outside its cutouts. None when a cut fails, so the caller keeps the whole
+    /// pad.
+    fn pad(&self, outer: Loop2) -> Option<Vec<Region2>> {
+        let outer = outer.ccw();
+        let near = loop_frame(&outer)?;
+        let mut copper = vec![Region2 { outer, holes: Vec::new() }];
+        for drill in self.drills_near(near) {
+            copper = planar_cut(&copper, &[drill_region(drill, 0.0)?], solidcraft_kernel::BoolOp::Cut)?;
+        }
+        self.on_board(&copper, near)
+    }
+
+    /// The barrel of a plated hole: the drill's outline around the opening its plating leaves, one
+    /// wall in on every side. Where other holes run into it, their openings are open there too.
+    /// At the board's `edge` or a cutout's (a castellated pad) it is the part of the tube on the
+    /// board, which lines the notch the hole leaves. Empty for a drill that is not cut from the
+    /// board (see [`region_takes_drill`]), that cannot be read, or that its plating would fill;
+    /// None when a cut fails.
+    fn barrel(&self, drill: &KicadDrill, edge: bool) -> Option<Vec<Region2>> {
+        let center = Vec2::new(drill.center[0], drill.center[1]);
+        let (Some(outer), Some(opening)) = (drill_region(drill, 0.0), drill_region(drill, PLATING_THICKNESS)) else { return Some(Vec::new()) };
+        if !self.regions.iter().any(|(region, _, _)| region_takes_drill(region, center)) {
+            return Some(Vec::new());
+        }
+        let near = drill_box(drill);
+        let mut tube = vec![Region2 { outer: outer.outer, holes: vec![opening.outer.reversed()] }];
+        for other in self.drills_near(near) {
+            // The drill itself, or another pad's just like it.
+            if other.center == drill.center && other.size == drill.size && other.angle == drill.angle && other.plated {
+                continue;
+            }
+            let inset = if other.plated { PLATING_THICKNESS } else { 0.0 };
+            let Some(open) = drill_region(other, inset) else { continue };
+            tube = planar_cut(&tube, &[open], solidcraft_kernel::BoolOp::Cut)?;
+        }
+        if edge { self.on_board(&tube, near) } else { Some(tube) }
+    }
+}
+
+/// The box a drill lies in, whichever way it is turned.
+fn drill_box(drill: &KicadDrill) -> Box2 {
+    let reach = drill.size[0].abs().max(drill.size[1].abs()) * 0.5;
+    let [x, y] = drill.center;
+    (Vec2::new(x - reach, y - reach), Vec2::new(x + reach, y + reach))
+}
+
+/// The kernel's planar boolean on outlines that close within the import's own weld; None when it
+/// refuses them.
+fn planar_cut(a: &[Region2], b: &[Region2], op: solidcraft_kernel::BoolOp) -> Option<Vec<Region2>> {
+    if a.is_empty() {
+        return Some(Vec::new());
+    }
+    solidcraft_kernel::planar_regions_boolean(a, b, op, 1e-6).ok()
 }
 
 /// The outline of a pad's drill in the footprint frame (a circle, or a slot for an oblong drill).

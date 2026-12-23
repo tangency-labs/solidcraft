@@ -2035,15 +2035,104 @@ fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
 fn a_barrel_across_a_cutouts_edge_keeps_the_boards_side() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
     let board = regions_from_loops(vec![rect(0.0, -10.0, 30.0, 0.0), rect(12.0, -7.0, 18.0, -3.0)], None);
-    let drill = KicadDrill { center: [12.0, -5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
-    let regions = edge_barrel_regions(&board, &drill).unwrap();
+    let drill = KicadDrill { center: [11.8, -5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = BoardCutter::from_regions(board, std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
     let xs: Vec<f64> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().map(|p| p.x).collect::<Vec<_>>()).collect();
     let (x0, x1) = xs.iter().fold((f64::MAX, f64::MIN), |(low, high), x| (low.min(*x), high.max(*x)));
-    assert!((x0 - 11.5).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "X {x0} to {x1}");
-    // Half the ring's area.
+    assert!((x0 - 11.3).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "X {x0} to {x1}");
+    // A disc of radius r cut 0.2 past its centre keeps r²(π − acos(0.2/r)) + 0.2·√(r² − 0.2²).
     let area: f64 = regions.iter().map(|region| region.outer.signed_area().abs()).sum();
-    let want = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) / 2.0;
+    let kept = |r: f64| r * r * (std::f64::consts::PI - (0.2 / r).det_acos()) + 0.2 * (r * r - 0.04).sqrt();
+    let want = kept(0.5) - kept(0.475);
     assert!((area - want).abs() < want * 0.01, "{area} vs {want}");
+}
+
+/// The board leaves a drill centred off it, or in a cutout, uncut: a barrel there would stand in the
+/// solid board, or in the air.
+#[test]
+fn a_hole_the_board_does_not_cut_has_no_barrel() {
+    for (what, x, y) in [("just past the edge", 5.0, 10.1), ("off the board", 5.0, 14.0), ("just inside the cutout", 12.2, 5.0)] {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at {x} {y})
+                (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#
+        );
+        let imported = import_copper(&source, KicadHoles::All, KicadCopper::Mesh);
+        assert!(pad_barrel_points(&imported).is_empty(), "{what}");
+    }
+}
+
+/// Holes that run into each other are one opening: no barrel crosses it. A narrow drill inside a
+/// wider one has none, and two overlapping drills keep only the walls of the hole they make.
+#[test]
+fn no_barrel_stands_in_another_hole() {
+    let board = |x: f64, drill: f64| {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at 10 5)
+                (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))
+                (pad "2" thru_hole circle (at {x} 0) (size 2 2) (drill {drill}) (layers "*.Cu" "*.Mask"))))"#
+        );
+        let options = KicadOptions {
+            holes: KicadHoles::All,
+            copper: KicadCopper::Mesh,
+            components: false,
+            silkscreen: false,
+            representation: KicadRepresentation::Mesh,
+            ..Default::default()
+        };
+        read_kicad(source.as_bytes(), "holes.kicad_pcb", &options, &mut |_: &str| Err("not used".to_string())).unwrap()
+    };
+    let ring = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) * 1.6;
+    let stacked = layer_area(&board(0.0, 0.6), "Copper pad barrels", 1.0);
+    assert!((stacked - ring).abs() < ring * 0.01, "{stacked} vs {ring}");
+    // Two 1 mm drills 0.6 mm apart: nothing nearer either centre than the plating's opening.
+    let points = pad_barrel_points(&board(0.6, 1.0));
+    assert!(!points.is_empty());
+    for x in [10.0, 10.6] {
+        let near = points.iter().map(|p| (p[0] - x).det_hypot(p[1] + 5.0)).fold(f64::MAX, f64::min);
+        assert!(near > 0.475 - 1e-3, "{near} from the drill at {x}");
+    }
+}
+
+/// A round pad centred on the board's edge has corners of its outline exactly on that edge, and a
+/// large one may cover drills that overlap: its copper is there, cut to the board, all the same.
+#[test]
+fn a_round_pad_on_the_edge_keeps_its_half() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 20 10)
+        (pad "1" thru_hole circle (at 0 0) (size 8 8) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" np_thru_hole circle (at 0 -2) (size 1 1) (drill 1))
+        (pad "3" np_thru_hole circle (at 0.5 -2) (size 1 1) (drill 1))))"#;
+    // Half of π(1² − 0.5²), and half of π(4² − 0.5²) less two 0.5 mm radius discs 0.5 mm apart,
+    // whose overlap is 2r²·acos(d/2r) − d/2·√(4r² − d²).
+    let overlap = 0.5 * 0.5_f64.det_acos() - 0.25 * 0.75_f64.sqrt();
+    let pi = std::f64::consts::PI;
+    let want = pi * 0.75 / 2.0 + pi * (16.0 - 0.25) / 2.0 - (2.0 * pi * 0.25 - overlap);
+    let flat = |mesh: &solidcraft_doc::MeshData| -> f64 {
+        let points = mesh.positions.as_chunks::<3>().0;
+        mesh.triangles
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| points[i as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum()
+    };
+    let overlay = import_copper(source, KicadHoles::All, KicadCopper::Overlay);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &overlay.feature.kind else { panic!("expected a mesh import") };
+    for name in ["Copper F.Cu pads", "Copper B.Cu pads"] {
+        let area: f64 = meshes.iter().filter(|mesh| mesh.name.starts_with(name)).map(flat).sum();
+        assert!((area - want).abs() < want * 0.01, "{name}: {area} vs {want}");
+    }
 }
 
 /// The pads' barrels are built after all the other copper, so a board that reaches the limit on
@@ -2078,7 +2167,7 @@ fn a_barrel_stays_on_the_board_where_only_its_arc_crosses_the_edge() {
     let wedge = [Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0)])];
     // The edges are y = ±x: 0.7/√2 = 0.495 from the centre, inside the drill's radius of 0.5.
     let drill = KicadDrill { center: [0.7, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
-    let regions = edge_barrel_regions(&regions_from_loops(wedge.to_vec(), None), &drill).unwrap();
+    let regions = BoardCutter::from_regions(regions_from_loops(wedge.to_vec(), None), std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
     let points: Vec<Vec2> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().copied().collect::<Vec<_>>()).collect();
     assert!(!points.is_empty(), "the hole has a barrel");
     for p in &points {
@@ -2142,15 +2231,21 @@ fn a_drill_too_small_for_its_plating_has_no_barrel() {
     let (x0, x1) = span(&pad_barrel_points(&imported), 0);
     assert!((x0 - 4.5).abs() < 5e-3 && (x1 - 5.5).abs() < 1e-6, "X {x0} to {x1}");
     let drill = |size: [f64; 2]| KicadDrill { center: [0.0, 0.0], size, angle: 0.0, plated: true };
-    assert!(barrel_region(&drill([1.0, 1.0])).is_some_and(|region| region.holes.len() == 1));
-    assert!(barrel_region(&drill([2.0, 0.8])).is_some_and(|region| region.holes.len() == 1));
+    let square = Loop2::polygon(&[Vec2::new(-9.0, -9.0), Vec2::new(9.0, -9.0), Vec2::new(9.0, 9.0), Vec2::new(-9.0, 9.0)]);
+    let barrel = |drill: &KicadDrill| {
+        BoardCutter::from_regions(vec![Region2 { outer: square.clone(), holes: Vec::new() }], std::slice::from_ref(drill))
+            .barrel(drill, false)
+            .unwrap()
+    };
+    let is_tube = |drill: &KicadDrill| matches!(barrel(drill).as_slice(), [region] if region.holes.len() == 1);
+    assert!(is_tube(&drill([1.0, 1.0])) && is_tube(&drill([2.0, 0.8])));
     for size in [[0.05, 0.05], [0.04, 2.0], [2.0, 0.05], [0.0, 0.0], [0.0, 1.0], [f64::NAN, 1.0], [1.0, f64::INFINITY], [1e300, 1e300]] {
-        assert!(barrel_region(&drill(size)).is_none(), "{size:?}");
+        assert!(barrel(&drill(size)).is_empty(), "{size:?}");
     }
     // Negative sizes read as their magnitude, as the hole cut through the board does.
-    assert!(barrel_region(&drill([-1.0, -1.0])).is_some());
-    assert!(barrel_region(&KicadDrill { center: [f64::NAN, 0.0], ..drill([1.0, 1.0]) }).is_none());
-    assert!(barrel_region(&KicadDrill { angle: f64::NAN, ..drill([2.0, 0.8]) }).is_none());
+    assert!(is_tube(&drill([-1.0, -1.0])));
+    assert!(barrel(&KicadDrill { center: [f64::NAN, 0.0], ..drill([1.0, 1.0]) }).is_empty());
+    assert!(barrel(&KicadDrill { angle: f64::NAN, ..drill([2.0, 0.8]) }).is_empty());
 }
 
 /// The copper of one layer as area, over every piece of it: copper that touches itself at a single
