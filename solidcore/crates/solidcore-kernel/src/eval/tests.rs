@@ -2720,7 +2720,8 @@ fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
         for u in [-5e-4, 5e-4] {
             assert_eq!(su(s, start + u, up), None, "{start} + {u}");
         }
-        for u in [-(2.0_f64.powi(-31)), 0.0, 2.0_f64.powi(-31)] {
+        let near = 1.0 / f64::from(1_u32 << 31);
+        for u in [-near, 0.0, near] {
             let at = if start == 0.0 { u * 1e-4 } else { start + u };
             for (run, speed) in [(up, 1.0), (-up, 2.0)] {
                 let d = su(s, at, run).unwrap();
