@@ -6019,9 +6019,17 @@ fn run_shell_offset(
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
-            .then_some((source, open, triangles))
+        // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
+        // point gives a wall that is too thin beside that point.
+        let triangles = chart_planar_triangles(kernel, &mut source, &open)?;
+        // Edges of the cavity may close on an opening's rim only; a closed shell has none,
+        // so its cavity is built as that of a body drawn with planes.
+        let rim_triangles = triangles && !open.is_empty();
+        (was_clipped || joined || sharpened || seams || triangles).then_some((
+            source,
+            open,
+            rim_triangles,
+        ))
     } else {
         None
     };
