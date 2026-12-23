@@ -2086,6 +2086,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
