@@ -1,1 +1,0 @@
-offset: align tangent end rib endpoints across closed-surface seams (#33623)
