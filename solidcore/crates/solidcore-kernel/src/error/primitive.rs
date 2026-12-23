@@ -187,6 +187,9 @@ pub enum PrimitiveFailure {
     /// other faces, so the faces rebuilt on it would carry edges far off their surface
     /// (not upstream: WR-536's fix refuses these, where upstream builds them).
     PlaneCannotCover,
+    /// A point body's coordinate is not finite (#30918). [`ErrorKind::InvalidInput`],
+    /// status `SM_ERR_INVALID_INPUT`.
+    PointNotFinite,
     /// A side of the polygon could not be made from its two corners (the line's error is
     /// the cause, and decides defect or refusal). Class `failed`, status `SM_ERR`.
     PolygonSideNotMade,
@@ -327,6 +330,22 @@ pub enum PrimitiveFailure {
         /// turn does: the edge's farther end is at most half the tolerance from the axis.
         builds: f64,
     },
+    /// A wire curve's start or end point is not finite (#30918). [`ErrorKind::InvalidInput`],
+    /// status `SM_ERR_INVALID_INPUT`.
+    WireCurveEndpointNotFinite,
+    /// A wire curve's arc length could not be proved strictly greater than the B-rep's
+    /// tolerance (#30918). [`ErrorKind::NotWithinTolerance`], status
+    /// `SM_ERR_NOT_WITHIN_TOLERANCE`.
+    WireCurveLengthNotProved,
+    /// A wire curve is shorter than the B-rep's tolerance (#30918).
+    /// [`ErrorKind::InvalidInput`], status `SM_ERR_INVALID_INPUT`.
+    WireCurveTooShort,
+    /// A wire body requires at least one curve (#30918). [`ErrorKind::InvalidInput`],
+    /// status `SM_ERR_INVALID_INPUT`.
+    WireHasNoCurves,
+    /// A wire body's curves do not meet end-to-start within the B-rep's tolerance (#30918).
+    /// [`ErrorKind::InvalidInput`], status `SM_ERR_INVALID_INPUT`.
+    WireNotConnected,
 }
 
 /// Why the caller's curve cannot be revolved about the axis into one analytic face
@@ -446,8 +465,15 @@ impl PrimitiveFailure {
             | Self::PlanarDifferenceEmpty
             | Self::SphereEdgeNotDropped { .. }
             | Self::TreeLeftNoBrep => SM_ERR_NULL_POINTER,
-            Self::HelixDeviates { .. } => SM_ERR_NOT_WITHIN_TOLERANCE,
-            Self::PlaneCannotCover => SM_ERR_INVALID_INPUT,
+            Self::HelixDeviates { .. } | Self::WireCurveLengthNotProved => {
+                SM_ERR_NOT_WITHIN_TOLERANCE
+            }
+            Self::PlaneCannotCover
+            | Self::PointNotFinite
+            | Self::WireCurveEndpointNotFinite
+            | Self::WireCurveTooShort
+            | Self::WireHasNoCurves
+            | Self::WireNotConnected => SM_ERR_INVALID_INPUT,
         }
     }
 
@@ -479,6 +505,7 @@ impl PrimitiveFailure {
             | Self::OffsetMapIndexOutOfRange { .. }
             | Self::OffsetMapMissing
             | Self::PlaneCannotCover
+            | Self::PointNotFinite
             | Self::ProfileFrameDegenerate
             | Self::ProfileMakesSeveralFaces { .. }
             | Self::ProfileNotOneComposite { .. }
@@ -491,7 +518,11 @@ impl PrimitiveFailure {
             | Self::TooFewProfiles { .. }
             | Self::TreeLeavesMoreBreps { .. }
             | Self::TurnClosesInsideTolerance { .. }
-            | Self::MergeOperandMissing { .. } => ErrorKind::InvalidInput,
+            | Self::MergeOperandMissing { .. }
+            | Self::WireCurveEndpointNotFinite
+            | Self::WireCurveTooShort
+            | Self::WireHasNoCurves
+            | Self::WireNotConnected => ErrorKind::InvalidInput,
             Self::Defect { .. } | Self::MergeGaveNoBrep => ErrorKind::StageFailed,
             Self::AxisInsideFace
             | Self::CircleNotMade
@@ -512,7 +543,9 @@ impl PrimitiveFailure {
             | Self::SweptFaceNotMade
             | Self::SweptSurfaceNotMade
             | Self::TreeLeftNoBrep => ErrorKind::Failed,
-            Self::HelixDeviates { .. } => ErrorKind::NotWithinTolerance,
+            Self::HelixDeviates { .. } | Self::WireCurveLengthNotProved => {
+                ErrorKind::NotWithinTolerance
+            }
             Self::Missing(_) => ErrorKind::Missing,
             Self::OffsetMakesNoSurface
             | Self::PlanarDifferenceEmpty
@@ -602,6 +635,7 @@ impl core::fmt::Display for PrimitiveFailure {
             Self::PlaneCannotCover => {
                 f.write_str("a face's plane cannot be grown to cover the other faces")
             }
+            Self::PointNotFinite => f.write_str("point coordinate is not finite"),
             Self::PolygonSideNotMade => f.write_str("a polygon side could not be made"),
             Self::ProfileFrameDegenerate => f.write_str("the profile's frame is degenerate"),
             Self::ProfileMakesNoWire => f.write_str("a profile curve makes no wire"),
@@ -683,6 +717,13 @@ impl core::fmt::Display for PrimitiveFailure {
                     write!(f, "turn at least {turn} degrees either way")
                 }
             }
+            Self::WireCurveEndpointNotFinite => f.write_str("wire curve endpoint is not finite"),
+            Self::WireCurveLengthNotProved => {
+                f.write_str("wire curve length could not be proved greater than tolerance")
+            }
+            Self::WireCurveTooShort => f.write_str("wire curve is shorter than tolerance"),
+            Self::WireHasNoCurves => f.write_str("a wire requires at least one curve"),
+            Self::WireNotConnected => f.write_str("wire curves do not form a connected chain"),
         }
     }
 }
