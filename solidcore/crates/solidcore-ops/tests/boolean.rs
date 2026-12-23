@@ -172,7 +172,9 @@ fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
 /// the plate and one wall. After hole `i`, counted from 0: six of the plate, two walls for each
 /// end hole and three for each between, `7 + 3i`. The ring's: the disc's wall, an outer and an
 /// inner wall for each hole, one more for each hole's seam, and a top and a bottom for each
-/// solid.
+/// solid. The row's gaps stop short of the intersection tolerance itself, 2e-5: there the
+/// rounding of the coordinates puts an overlap on either side of it, and a row this far off is
+/// not closed yet.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
@@ -180,7 +182,7 @@ fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
     let far = [100000.0, -200000.0, 50000.0];
     let mut wrong = Vec::new();
     for (r, height) in [(4.0, 10.0), (0.04, 0.1), (0.04, 10.0)] {
-        for gap in [1.1e-5, 1.3e-5, 1.5e-5, 1.8e-5, 2e-5] {
+        for gap in [1.1e-5, 1.3e-5, 1.5e-5, 1.8e-5] {
             let base = [far[0] - 11.0 * r, far[1] - 5.0 * r, far[2]];
             let mut plate = make_box(base, [30.0 * r, 10.0 * r, height]).unwrap();
             for i in 0..5_u8 {
