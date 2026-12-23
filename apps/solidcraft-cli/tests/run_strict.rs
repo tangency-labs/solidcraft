@@ -259,6 +259,80 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     }
 }
 
+/// Without the font next to the design, changing the text parameter changes the outlines.
+#[test]
+fn missing_sketch_font_warns_and_can_stop_an_export() {
+    let dir = Scratch::new();
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"rev","expression":"R0","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Label"}},
+        {"command":"sketch.text","params":{"text_expression":"rev","at":[0,0],"height":10,"font":"Label.ttf"}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"solid.extrude","params":{"sketch":"Label","distance":1}}
+    ]});
+    std::fs::write(dir.0.join("label.json"), script.to_string()).unwrap();
+    let saved = cli().current_dir(&dir.0).args(["run", "label.json", "--save", "label.sc"]).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let check = |mode: &str, extra: &[&str]| {
+        let mut cmd = cli();
+        cmd.current_dir(&dir.0).arg(mode).args(extra);
+        if mode == "run" {
+            cmd.args(["--in", "label.sc", "--param", "rev=R1"]);
+        } else {
+            cmd.arg("label.sc");
+        }
+        cmd.output().unwrap()
+    };
+    for mode in ["eval", "run"] {
+        let clean = check(mode, &["--fail-on-missing-fonts"]);
+        assert!(clean.status.success(), "{mode}: {}", String::from_utf8_lossy(&clean.stderr));
+        assert!(!String::from_utf8_lossy(&clean.stderr).contains("Label.ttf"));
+    }
+    std::fs::remove_file(font).unwrap();
+    for mode in ["eval", "run"] {
+        let normal = check(mode, if mode == "run" { &["--out", "normal.stl"] } else { &[] });
+        let stderr = String::from_utf8_lossy(&normal.stderr);
+        assert!(normal.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("built-in font"), "{mode}: {stderr}");
+        assert_eq!(stderr.matches("warning:").count(), 1, "{mode}: {stderr}");
+        if mode == "eval" {
+            let report: Value = serde_json::from_slice(&normal.stdout).unwrap();
+            let warning = report["timeline"][0]["warning"].as_str().unwrap();
+            assert!(stderr.contains(warning), "{stderr} omits {warning}");
+        }
+        let mut strict = vec!["--fail-on-missing-fonts", "--allow-errors", "--quiet"];
+        if mode == "run" {
+            strict.extend(["--out", "strict.stl", "--save", "strict.sc"]);
+        }
+        let stopped = check(mode, &strict);
+        let stderr = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("--fail-on-missing-fonts"), "{mode}: {stderr}");
+    }
+    assert!(dir.0.join("normal.stl").metadata().unwrap().len() > 0);
+    assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
+}
+
+#[test]
+fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
+    let dir = Scratch::new();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"label","expression":"AB","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY"}},
+        {"command":"sketch.text","params":{"text_expression":"label","at":[0,0],"height":10}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"parameters.change","params":{"name":"label","expression":"A Ⅱ B"}}
+    ]});
+    let path = dir.0.join("glyph.json");
+    std::fs::write(&path, script.to_string()).unwrap();
+    let out = cli().args(["eval", "--fail-on-missing-fonts"]).arg(path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["timeline"][0]["warning"].as_str().unwrap().contains("no glyph"), "{report}");
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();

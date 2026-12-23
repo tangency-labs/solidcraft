@@ -793,8 +793,9 @@ pub struct CreateJointParams {
     #[schemars(with = "JointValue")]
     pub offset_y: Option<JointValue>,
     /// The turn about that distance, in degrees or an expression; for an angle relation, its tilt
-    /// from mated. Default: none, or a half turn where that turns b less, so faces that already
-    /// meet stay as they are.
+    /// from mated. It is fixed: the joint's values start from there and don't include it.
+    /// Default: none, or a half turn where that turns b less, so faces that already meet stay as
+    /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub angle: Option<JointValue>,
@@ -979,6 +980,11 @@ pub struct CreateConstraintParams {
     /// is against, a flush along, the others as the parts face now.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together, so b moves
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
+    #[serde(default)]
+    pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -997,6 +1003,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             offset: given(&m, "offset", JointValue::read)?,
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
+            center_faces: flag(&m, "center_faces")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1023,6 +1030,11 @@ pub struct EditConstraintParams {
     /// True turns b over: from the new rule's way after a type change, else from how it faces now.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together (b moves
+    /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
+    /// it is. Any other rule or reference is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]
@@ -1556,6 +1568,9 @@ pub struct ListedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The fixed turn from a's frame to b's about z, in degrees, before the joint's motion: the
+    /// values turn b on from there. An angle relation's tilt from mated.
+    pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
