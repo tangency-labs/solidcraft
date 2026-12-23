@@ -1,0 +1,53 @@
+{
+  "en": {
+    "forms.bevel.bevel": "Bevel edge",
+    "forms.bevel.help": "Bevel edge lays a band of faces along the selected edges, with a new edge at the width on each side of them. The surface then turns there in a round that is tighter the narrower the band is. Every point stays where it is. A chain that ends inside the Form closes in a point, and one that reaches the open boundary ends square on it. A crease on a beveled edge is removed.",
+    "forms.bevel.width": "Width",
+    "forms.bevel.width_range": "The width must be at least 0.001 mm."
+  },
+  "en-GB": {
+    "forms.bevel.help": "Bevel edge lays a band of faces along the selected edges, with a new edge at the width on each side of them. The surface then turns there in a round that is tighter the narrower the band is. Every point stays where it is. A chain that ends inside the Form closes in a point, and one that reaches the open boundary ends square on it. A crease on a bevelled edge is removed."
+  },
+  "de": {
+    "forms.bevel.bevel": "Kantenband",
+    "forms.bevel.help": "Kantenband legt ein Band aus Flächen entlang der gewählten Kanten, mit einer neuen Kante im Abstand der Breite auf jeder Seite. Die Oberfläche läuft dort in einer Rundung um, die umso enger ist, je schmaler das Band ist. Jeder Punkt bleibt, wo er ist. Eine Kette, die innerhalb der Form endet, läuft dort spitz zu; eine, die den offenen Rand erreicht, endet gerade auf ihm. Ein Knick auf einer Kante, die ein Band bekommt, wird entfernt.",
+    "forms.bevel.width": "Breite",
+    "forms.bevel.width_range": "Die Breite muss mindestens 0,001 mm betragen."
+  },
+  "ar": {
+    "forms.bevel.bevel": "شريط على الحافة",
+    "forms.bevel.help": "يضع الأمر «شريط على الحافة» شريطًا من الأوجه على طول الحواف المحددة، مع حافة جديدة على بُعد العرض من كل جانب. عندها ينحني السطح هناك باستدارة تزداد إحكامًا كلما كان الشريط أضيق. تبقى كل نقطة في مكانها. السلسلة التي تنتهي داخل الشكل الحر تُغلق في نقطة، والتي تصل إلى الحد المفتوح تنتهي عليه بشكل مستقيم. تُزال الثنية الموجودة على حافة يوضع عليها الشريط.",
+    "forms.bevel.width": "العرض",
+    "forms.bevel.width_range": "يجب ألا يقل العرض عن 0.001 مم."
+  },
+  "he": {
+    "forms.bevel.bevel": "רצועת קצה",
+    "forms.bevel.help": "רצועת קצה מניחה רצועת פאות לאורך הקצוות שנבחרו, עם קצה חדש במרחק הרוחב מכל צד. המשטח מתעגל שם בעיגול הדוק יותר ככל שהרצועה צרה יותר. כל נקודה נשארת במקומה. שרשרת שמסתיימת בתוך הצורה החופשית נסגרת בנקודה, ושרשרת שמגיעה לשפה הפתוחה מסתיימת עליה בקו ישר. קפל על קצה שמקבל רצועה מוסר.",
+    "forms.bevel.width": "רוחב",
+    "forms.bevel.width_range": "הרוחב חייב להיות לפחות 0.001 מ\"מ."
+  },
+  "ja": {
+    "forms.bevel.bevel": "エッジをベベル",
+    "forms.bevel.help": "エッジをベベルは、選択したエッジに沿って面の帯を置き、その両側に幅の分だけ離れた新しいエッジを作ります。サーフェスはそこで丸く曲がり、帯が狭いほど丸みはきつくなります。どの点も元の位置のままです。フォームの内側で終わるチェーンは点で閉じ、開いた境界に届くチェーンは境界上でまっすぐ終わります。ベベルしたエッジの折り目は削除されます。",
+    "forms.bevel.width": "幅",
+    "forms.bevel.width_range": "幅は 0.001 mm 以上にしてください。"
+  },
+  "vi": {
+    "forms.bevel.bevel": "Dải dọc cạnh",
+    "forms.bevel.help": "Dải dọc cạnh đặt một dải mặt dọc theo các cạnh đã chọn, với một cạnh mới cách mỗi bên một khoảng bằng bề rộng. Bề mặt uốn tròn tại đó, và dải càng hẹp thì chỗ uốn càng gắt. Mọi điểm đều giữ nguyên vị trí. Chuỗi cạnh kết thúc bên trong hình sẽ khép lại tại một điểm, còn chuỗi chạm tới biên hở thì kết thúc vuông vức trên biên. Nếp gấp trên cạnh nhận dải sẽ bị xóa.",
+    "forms.bevel.width": "Bề rộng",
+    "forms.bevel.width_range": "Bề rộng phải ít nhất là 0,001 mm."
+  },
+  "zh": {
+    "forms.bevel.bevel": "沿边面带",
+    "forms.bevel.help": "沿边面带会沿所选的边铺设一条面带，并在两侧各按宽度生成一条新边。曲面在此处以圆角过渡，面带越窄，圆角越紧。所有点都保持原位。在形状内部结束的边链会收于一点，到达开放边界的边链则在边界上平齐结束。铺有面带的边上的折痕会被移除。",
+    "forms.bevel.width": "宽度",
+    "forms.bevel.width_range": "宽度不得小于 0.001 mm。"
+  },
+  "ko": {
+    "forms.bevel.bevel": "모서리 베벨",
+    "forms.bevel.help": "모서리 베벨은 선택한 모서리를 따라 면으로 된 띠를 놓고, 양쪽에 너비만큼 떨어진 새 모서리를 만듭니다. 그러면 곡면이 그 자리에서 둥글게 꺾이며, 띠가 좁을수록 둥근 정도가 더 팽팽해집니다. 모든 점은 제자리에 있습니다. 폼 안쪽에서 끝나는 체인은 한 점으로 닫히고, 열린 경계에 닿는 체인은 경계 위에서 반듯하게 끝납니다. 베벨한 모서리의 크리스는 제거됩니다.",
+    "forms.bevel.width": "너비",
+    "forms.bevel.width_range": "너비는 0.001 mm 이상이어야 합니다."
+  }
+}
