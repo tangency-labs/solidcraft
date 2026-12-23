@@ -539,6 +539,21 @@ pub fn session_new_params(cwd: &std::path::Path, bridge: Option<&McpBridge>, ini
     params
 }
 
+/// Whether the agent's `initialize` reply advertises ACP `session/load` support.
+pub fn supports_load_session(init: &Value) -> bool {
+    init.pointer("/agentCapabilities/loadSession").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Parameters for ACP `session/load`: reattaches an existing session id with SolidCraft's current
+/// MCP bridge and safety metadata.
+pub fn session_load_params(session_id: &str, cwd: &std::path::Path, bridge: Option<&McpBridge>, init: &Value, note: &str, claude: bool) -> Value {
+    let mut params = session_new_params(cwd, bridge, init, note, claude);
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("sessionId".into(), json!(session_id));
+    }
+    params
+}
+
 /// The agent is Claude Code's ACP adapter, the one agent whose own tools SolidCraft turns off or
 /// limits: its program (or the package `npx` starts) is `claude-agent-acp` or the older
 /// `claude-code-acp`.
@@ -1864,5 +1879,22 @@ mod tests {
             "params": {"sessionId": "s", "toolCall": {"toolCallId": "t", "title": format!("Read {f}"), "kind": "read", "rawInput": {"file_path": f}}, "options": []},
         });
         assert!(matches!(parse(&perm.to_string()), Some(Incoming::Permission { reads: Some(p), .. }) if p == file));
+    }
+
+    #[test]
+    fn load_session_capability_and_params_preserve_session_id_and_metadata() {
+        assert!(!supports_load_session(&json!({})));
+        assert!(!supports_load_session(&json!({"agentCapabilities": {"loadSession": false}})));
+        let init = json!({
+            "agentCapabilities": {
+                "loadSession": true,
+                "_meta": {"antigravity": {"systemPrompt": {"append": true}}}
+            }
+        });
+        assert!(supports_load_session(&init));
+        let params = session_load_params("sess-42", std::path::Path::new("/work"), None, &init, "note", false);
+        assert_eq!(params["sessionId"], "sess-42");
+        assert_eq!(params["cwd"], "/work");
+        assert_eq!(params["_meta"]["antigravity"]["systemPrompt"]["append"], "note");
     }
 }

@@ -254,6 +254,8 @@ impl Product {
             }
             Self::Assistant => vec![
                 ("follow-opened-tabs", "ui.agent_follow_opened_tabs_tip", "eye"),
+                #[cfg(not(target_arch = "wasm32"))]
+                ("chat-history", "ui.agent_chat_history", "restore"),
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
@@ -763,6 +765,8 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
                 "follow-opened-tabs" => {
                     app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                "chat-history" => crate::agent_chat::request_history(app),
                 "new-chat" => crate::agent_chat::request_new_chat(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),

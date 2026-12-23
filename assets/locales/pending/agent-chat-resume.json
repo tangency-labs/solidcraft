@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_chat_resumed_transcript": "Resumed from saved transcript (previous agent session could not be reloaded directly)."
+  },
+  "ar": {
+    "ui.agent_chat_resumed_transcript": "تم الاستئناف من النص المحفوظ (تعذر إعادة تحميل جلسة الوكيل السابقة مباشرة)."
+  },
+  "de": {
+    "ui.agent_chat_resumed_transcript": "Aus gespeichertem Verlauf fortgesetzt (die frühere Agent-Sitzung konnte nicht direkt neu geladen werden)."
+  },
+  "he": {
+    "ui.agent_chat_resumed_transcript": "חודש מהתמליל השמור (לא ניתן היה לטעון מחדש ישירות את סשן הסוכן הקודם)."
+  },
+  "ja": {
+    "ui.agent_chat_resumed_transcript": "保存済みの会話履歴から再開しました（前回のエージェントセッションは直接再読み込みできませんでした）。"
+  },
+  "ko": {
+    "ui.agent_chat_resumed_transcript": "저장된 대화 기록에서 재개했습니다(이전 에이전트 세션을 직접 다시 불러올 수 없었습니다)."
+  },
+  "vi": {
+    "ui.agent_chat_resumed_transcript": "Đã tiếp tục từ bản ghi đã lưu (không thể tải lại trực tiếp phiên tác nhân trước đó)."
+  },
+  "zh": {
+    "ui.agent_chat_resumed_transcript": "已从保存的对话记录恢复（无法直接重新加载先前的智能体会话）。"
+  }
+}

@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
-use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
+use super::backend::{
+    ChatBackend, Event, HistoryTurn, HttpFn, HttpRequest, HttpStreamFn, PromptPart, ResumeOutcome, StartContext, ToolStatus, Usage,
+};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
 
 /// Longest tool result handed back to the model.
@@ -972,6 +974,11 @@ pub struct ApiBackend {
 
 impl ApiBackend {
     pub fn start(cfg: ApiConfig, ctx: StartContext) -> Result<ApiBackend, String> {
+        Self::start_resuming(cfg, ctx, Vec::new())
+    }
+
+    /// Start an API conversation seeded with previously saved user/assistant text turns.
+    pub fn start_resuming(cfg: ApiConfig, ctx: StartContext, resume_history: Vec<HistoryTurn>) -> Result<ApiBackend, String> {
         if cfg.key.is_some() && !super::agents::key_allowed_for(&cfg.base_url, cfg.protocol == Protocol::OpenAi && cfg.allow_insecure_http) {
             return Err(tr!("ui.ai_key_needs_https").to_string());
         }
@@ -994,13 +1001,15 @@ impl ApiBackend {
         let worker_live_note = live_note.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let conversation = crate::worker::spawn("agent conversation", move || {
+            let resumed = !resume_history.is_empty();
+            let initial_history = build_restored_history(cfg.protocol, &resume_history);
             let mut w = Worker {
                 cfg,
                 mcp,
                 next: 0,
                 tools: Vec::new(),
                 tool_names: Vec::new(),
-                history: Vec::new(),
+                history: initial_history,
                 note: super::acp::SYSTEM_NOTE.to_string(),
                 live_note: worker_live_note,
                 session_id,
@@ -1013,6 +1022,10 @@ impl ApiBackend {
                 no_cache_control: Default::default(),
                 service_tier: ServiceTier::Default,
             };
+            w.trim_history();
+            if resumed && !w.history.is_empty() {
+                w.emit(Event::Resumed(ResumeOutcome::Native));
+            }
             w.run(cmd_rx);
         });
         // No thread for the conversation (#26214): the start fails with the system's reason. The
@@ -1020,6 +1033,45 @@ impl ApiBackend {
         conversation.map_err(|e| e.to_string())?;
         Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
     }
+}
+
+/// Convert persisted `(user, text)` turns into protocol-valid initial API history messages,
+/// merging adjacent same-role turns and starting on a user turn (as Anthropic requires).
+fn build_restored_history(protocol: Protocol, turns: &[HistoryTurn]) -> Vec<Value> {
+    let mut merged: Vec<(bool, String)> = Vec::new();
+    for turn in turns {
+        let trimmed = turn.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.0 == turn.user
+        {
+            last.1.push_str("\n\n");
+            last.1.push_str(trimmed);
+        } else {
+            merged.push((turn.user, trimmed.to_string()));
+        }
+    }
+    // Drop any leading assistant turn without a preceding user turn.
+    if let Some(first_user) = merged.iter().position(|(user, _)| *user) {
+        merged.drain(..first_user);
+    } else {
+        return Vec::new();
+    }
+    merged
+        .into_iter()
+        .map(|(user, text)| {
+            if user {
+                user_message(protocol, &[PromptPart::Text(text)])
+            } else {
+                match protocol {
+                    Protocol::OpenAi => json!({"role": "assistant", "content": text}),
+                    Protocol::Anthropic => json!({"role": "assistant", "content": [{"type": "text", "text": text}]}),
+                }
+            }
+        })
+        .collect()
 }
 
 impl ChatBackend for ApiBackend {
@@ -6032,5 +6084,29 @@ mod tests {
         assert_eq!(sent[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(sent[1].get("cache_control").is_none());
         assert!(sent[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn build_restored_history_merges_adjacent_roles_and_starts_with_user() {
+        let turns = vec![
+            HistoryTurn { user: false, text: "leading orphan assistant".into() },
+            HistoryTurn { user: true, text: "Make a bracket".into() },
+            HistoryTurn { user: true, text: "Use 4mm wall".into() },
+            HistoryTurn { user: false, text: "Extruded base.".into() },
+            HistoryTurn { user: false, text: "[Design changes: Added Extrude 1]".into() },
+        ];
+        let openai = build_restored_history(Protocol::OpenAi, &turns);
+        assert_eq!(openai.len(), 2);
+        assert_eq!(openai[0]["role"], "user");
+        assert_eq!(openai[0]["content"], "Make a bracket\n\nUse 4mm wall");
+        assert_eq!(openai[1]["role"], "assistant");
+        assert_eq!(openai[1]["content"], "Extruded base.\n\n[Design changes: Added Extrude 1]");
+
+        let anthropic = build_restored_history(Protocol::Anthropic, &turns);
+        assert_eq!(anthropic.len(), 2);
+        assert_eq!(anthropic[0]["role"], "user");
+        assert_eq!(anthropic[1]["role"], "assistant");
+        assert_eq!(anthropic[1]["content"][0]["type"], "text");
+        assert_eq!(anthropic[1]["content"][0]["text"], "Extruded base.\n\n[Design changes: Added Extrude 1]");
     }
 }

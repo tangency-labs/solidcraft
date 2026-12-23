@@ -238,9 +238,25 @@ A new tab starts with an empty chat and a session of its own; a sign-in the chat
 tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
 another tab keeps a running chat going in the background on its own design, and several tabs can
 run independent chats at the same time; each tab's edits and undo history stay isolated to its own
-design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
-the design tab, or replacing the design stops a running turn. Closing a design closes its
-conversation. Conversations are kept only while the tabs remain open.
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, opening a chat from **Chat history**, closing
+the design tab, or replacing the design stops a running turn.
+
+Each design's conversation (messages, tool calls, plan, pictures, and unsent draft) is saved
+automatically in SolidCraft's own app data folder (`agent-chat/designs/<key>/`, keyed by the
+design's path; unsaved designs under `agent-chat/unsaved/<recovery-id>/`; and the shared-tab chat
+under `agent-chat/shared/`). Nothing is written beside your `.sc` file or inside it, so sharing a
+design never shares its chat. Reopening a design (or restarting after an app update) restores its
+conversation and draft automatically, with file-read permissions cleared until you attach paths
+again. The agent stays disconnected until you send a message, press **Connect**, or enable
+**Connect the last-used agent when SolidCraft starts**. When it reconnects, an ACP agent that
+advertises `session/load` reloads the saved session directly; if the agent does not support
+`session/load`, the session expired, or you switched agents, SolidCraft starts a fresh session
+seeded with the saved plan and recent conversation and shows a notice. API endpoints reload the
+saved conversation history directly. If the design changed outside the chat since the last turn,
+SolidCraft reminds the resumed agent to inspect the current design before referencing entity IDs.
+**Save As** copies the active conversation to the new file while keeping the original file's
+chat and archived history intact. Starting a **New chat** archives the current conversation; open
+**Chat history** in the Assistant header to reopen or delete previous chats for that design.
 
 When the agent itself creates a new design or opens a file, its conversation follows the new
 design and the same turn continues. Its completed changes stay in each design's own undo

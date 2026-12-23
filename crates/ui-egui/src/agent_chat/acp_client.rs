@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::acp::{self, Incoming};
-use super::backend::{ChatBackend, Event, PromptPart, StartContext, TestError};
+use super::backend::{ChatBackend, Event, PromptPart, ResumeOutcome, StartContext, TestError};
 use super::process::{AgentProcess, FromAgent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
     Initialize,
     SessionNew,
+    SessionLoad,
     Prompt,
     Authenticate,
     SetMode,
@@ -98,11 +99,22 @@ pub struct AcpBackend {
     claude: bool,
     /// Its own tool calls in the running turn ([`acp::ClaudeCalls`]).
     calls: acp::ClaudeCalls,
+    /// Persisted ACP session id to try reloading via `session/load` once initialized.
+    resume_session: Option<String>,
+    /// True while a `session/load` request is in flight: suppresses replayed transcript chunks so
+    /// the already-restored conversation is not duplicated.
+    loading_session: bool,
 }
 
 impl AcpBackend {
     /// Start `argv` and say hello (`initialize`); the session follows when the agent answers.
     pub fn start(argv: &[String], ctx: StartContext) -> Result<AcpBackend, String> {
+        Self::start_resuming(argv, ctx, None)
+    }
+
+    /// Start `argv` and attempt to reload `resume_session` via ACP `session/load` when supported,
+    /// falling back automatically to `session/new` with [`ResumeOutcome::Fallback`] otherwise.
+    pub fn start_resuming(argv: &[String], ctx: StartContext, resume_session: Option<String>) -> Result<AcpBackend, String> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let process_wake = wake.clone();
         let proc = AgentProcess::spawn(argv, &ctx.cwd, ENV_REMOVE, move || process_wake())?;
@@ -110,6 +122,7 @@ impl AcpBackend {
         // An agent inside WSL is told the same folder and bridge as WSL shows them (#5546).
         let (cwd, bridge) =
             if acp::runs_in_wsl(argv) { (acp::wsl_path(&ctx.cwd), ctx.bridge.as_ref().map(acp::McpBridge::in_wsl)) } else { (ctx.cwd, ctx.bridge) };
+        let resume_session = resume_session.filter(|s| !s.trim().is_empty());
         let mut b = AcpBackend {
             proc: Some(proc),
             argv: argv.to_vec(),
@@ -139,6 +152,8 @@ impl AcpBackend {
             modern_config: false,
             claude: acp::is_claude_adapter(argv),
             calls: acp::ClaudeCalls::default(),
+            resume_session,
+            loading_session: false,
         };
         b.request(Pending::Initialize, "initialize", acp::initialize_params(env!("CARGO_PKG_VERSION")));
         Ok(b)
@@ -160,12 +175,61 @@ impl AcpBackend {
     }
 
     fn new_session(&mut self) {
+        self.loading_session = false;
         self.config_pending = None;
         self.pending.retain(|_, request| *request != Pending::SetConfig);
         let params = acp::session_new_params(&self.cwd, self.bridge.as_ref(), &self.init, &self.note, self.claude);
         self.session_note = Some(self.note.clone());
         self.pending_instructions_update = None;
         self.request(Pending::SessionNew, "session/new", params);
+    }
+
+    fn open_or_load_session(&mut self, out: &mut Vec<Event>) {
+        if let Some(sid) = self.resume_session.clone() {
+            if acp::supports_load_session(&self.init) {
+                self.loading_session = true;
+                self.config_pending = None;
+                self.pending.retain(|_, request| *request != Pending::SetConfig);
+                let params = acp::session_load_params(&sid, &self.cwd, self.bridge.as_ref(), &self.init, &self.note, self.claude);
+                self.session_note = Some(self.note.clone());
+                self.pending_instructions_update = None;
+                self.request(Pending::SessionLoad, "session/load", params);
+            } else {
+                self.resume_session = None;
+                out.push(Event::Resumed(ResumeOutcome::Fallback("agent does not advertise loadSession".into())));
+                self.new_session();
+            }
+        } else {
+            self.new_session();
+        }
+    }
+
+    fn finish_session_ready(&mut self, session_id: String, v: &Value, resumed: bool, out: &mut Vec<Event>) {
+        if std::mem::take(&mut self.retired_turn) {
+            out.push(Event::TurnEnded { reason: "cancelled".into() });
+        }
+        self.session = Some(session_id.clone());
+        out.push(Event::SessionId { id: session_id, cwd: self.cwd.to_string_lossy().into_owned() });
+        if resumed {
+            out.push(Event::Resumed(ResumeOutcome::Native));
+        }
+        match acp::config_options(v) {
+            acp::ConfigParse::Snapshot(options) => {
+                self.modern_config = true;
+                out.push(Event::ConfigOptions(options));
+            }
+            _ => {
+                self.modern_config = false;
+                if let Some((current, available)) = acp::modes(v) {
+                    out.push(Event::Modes { current, available });
+                }
+                if let Some((current, available)) = acp::models(v) {
+                    out.push(Event::Models { current, available });
+                }
+            }
+        }
+        out.push(Event::Documents(self.documents));
+        out.push(Event::Ready { agent: self.agent.clone(), images: self.images });
     }
 
     fn handle(&mut self, msg: Incoming, out: &mut Vec<Event>) {
@@ -182,42 +246,30 @@ impl AcpBackend {
                         self.documents = acp::takes_documents(&v);
                         self.auth = acp::auth_methods(&v);
                         self.init = v;
-                        self.new_session();
+                        self.open_or_load_session(out);
                     }
                     (Pending::SessionNew, Ok(v)) => match v.get("sessionId").and_then(Value::as_str) {
-                        Some(s) => {
-                            // New chat has opened successfully: retire the old turn before Ready.
-                            // Its late reply and cancellation deadline must not end the new turn.
-                            if std::mem::take(&mut self.retired_turn) {
-                                out.push(Event::TurnEnded { reason: "cancelled".into() });
-                            }
-                            self.session = Some(s.to_string());
-                            match acp::config_options(&v) {
-                                acp::ConfigParse::Snapshot(options) => {
-                                    self.modern_config = true;
-                                    out.push(Event::ConfigOptions(options));
-                                }
-                                _ => {
-                                    self.modern_config = false;
-                                    if let Some((current, available)) = acp::modes(&v) {
-                                        out.push(Event::Modes { current, available });
-                                    }
-                                    if let Some((current, available)) = acp::models(&v) {
-                                        out.push(Event::Models { current, available });
-                                    }
-                                }
-                            }
-                            out.push(Event::Documents(self.documents));
-                            out.push(Event::Ready { agent: self.agent.clone(), images: self.images });
-                        }
+                        Some(s) => self.finish_session_ready(s.to_string(), &v, false, out),
                         None => out.push(Event::Error("session/new: no sessionId".into())),
                     },
+                    (Pending::SessionLoad, Ok(v)) => {
+                        self.loading_session = false;
+                        let fallback_id = self.resume_session.take();
+                        let sid = v.get("sessionId").and_then(Value::as_str).map(str::to_string).or(fallback_id);
+                        match sid {
+                            Some(s) if !s.is_empty() => self.finish_session_ready(s, &v, true, out),
+                            _ => {
+                                out.push(Event::Resumed(ResumeOutcome::Fallback("session/load returned no sessionId".into())));
+                                self.new_session();
+                            }
+                        }
+                    }
                     (Pending::Prompt, Ok(v)) => {
                         let reason = v.get("stopReason").and_then(Value::as_str).unwrap_or("");
                         out.push(Event::TurnEnded { reason: if reason == "end_turn" { String::new() } else { reason.to_string() } });
                     }
-                    // Signed in: try the session again.
-                    (Pending::Authenticate, Ok(_)) => self.new_session(),
+                    // Signed in: try loading or creating the session again.
+                    (Pending::Authenticate, Ok(_)) => self.open_or_load_session(out),
                     (Pending::SetMode | Pending::SetModel, Ok(_)) => {}
                     (Pending::SetConfig, Ok(v)) => {
                         if let Some((request_id, config_id)) = self.config_pending.take()
@@ -244,6 +296,9 @@ impl AcpBackend {
                             out.push(Event::ConfigOptionFinished { id: config_id, result: Err(message.clone()) });
                         }
                         let auth = code == acp::AUTH_REQUIRED || message.to_ascii_lowercase().contains("auth");
+                        if what == Pending::SessionLoad {
+                            self.loading_session = false;
+                        }
                         if auth {
                             self.session = None;
                             self.modern_config = false;
@@ -253,6 +308,11 @@ impl AcpBackend {
                                 out.push(Event::TurnEnded { reason: "auth".into() });
                             }
                             out.push(Event::AuthRequired { methods: self.auth.clone() });
+                        } else if what == Pending::SessionLoad {
+                            // Native reload failed (expired/deleted/unsupported): fall back cleanly to a fresh session.
+                            self.resume_session = None;
+                            out.push(Event::Resumed(ResumeOutcome::Fallback(message)));
+                            self.new_session();
                         } else if what == Pending::SetModel {
                             out.push(Event::ModelRejected(message));
                         } else if !config_error {
@@ -264,12 +324,18 @@ impl AcpBackend {
                     }
                 }
             }
-            Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
+            Incoming::Text { thought, text } => {
+                if !self.loading_session {
+                    out.push(Event::Text { thought, text });
+                }
+            }
             Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
-                let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
-                out.push(Event::Tool { id, title, kind, status, input, output });
-                if let Some(tool) = unasked {
-                    out.push(Event::Unasked { tool });
+                if !self.loading_session {
+                    let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
+                    out.push(Event::Tool { id, title, kind, status, input, output });
+                    if let Some(tool) = unasked {
+                        out.push(Event::Unasked { tool });
+                    }
                 }
             }
             // Accept updates only during the matching session's prompt. A prompt reply earlier in
@@ -406,6 +472,8 @@ impl ChatBackend for AcpBackend {
         self.cancel();
         let Some(mut proc) = self.proc.take() else { return };
         self.session = None;
+        self.resume_session = None;
+        self.loading_session = false;
         self.session_note = None;
         self.pending_instructions_update = None;
         self.init = Value::Null;
@@ -936,5 +1004,57 @@ done
         assert_eq!(prompts[2], format!("{}\n\nthird", acp::instructions_update_note("Use M4 bolts.")));
         assert_eq!(prompts[3], "fourth");
         assert_eq!(prompts[4], format!("{}\n\nfifth", acp::instructions_update_note("")));
+    }
+
+    #[test]
+    fn resume_uses_session_load_suppresses_replay_and_falls_back_on_error_or_missing_capability() {
+        // 1. Native session/load suppresses replayed chunks and reports Native + SessionId + Ready.
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut backend = AcpBackend::start_resuming(&["sh".into(), "-c".into(), "cat >/dev/null".into()], ctx, Some("sess-old".into())).unwrap();
+        let mut events = Vec::new();
+        backend.handle(
+            Incoming::Reply { id: 1, result: Ok(json!({"agentInfo": {"name": "Antigravity"}, "agentCapabilities": {"loadSession": true}})) },
+            &mut events,
+        );
+        assert!(backend.loading_session, "should be waiting for session/load reply");
+        // Replayed historical chunks during session/load must not duplicate restored UI items.
+        backend.handle(Incoming::Text { thought: false, text: "replayed chunk".into() }, &mut events);
+        assert!(!events.iter().any(|e| matches!(e, Event::Text { .. })), "replay should be suppressed: {events:?}");
+        backend.handle(Incoming::Reply { id: 2, result: Ok(json!({"sessionId": "sess-old"})) }, &mut events);
+        assert!(!backend.loading_session);
+        assert!(events.iter().any(|e| matches!(e, Event::SessionId { id, .. } if id == "sess-old")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Resumed(ResumeOutcome::Native))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Ready { .. })), "{events:?}");
+        backend.shutdown(true);
+
+        // 2. Agent without loadSession falls back immediately to session/new with Fallback event.
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut backend = AcpBackend::start_resuming(&["sh".into(), "-c".into(), "cat >/dev/null".into()], ctx, Some("sess-old".into())).unwrap();
+        let mut events = Vec::new();
+        backend.handle(
+            Incoming::Reply { id: 1, result: Ok(json!({"agentInfo": {"name": "Legacy"}, "agentCapabilities": {"loadSession": false}})) },
+            &mut events,
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::Resumed(ResumeOutcome::Fallback(_)))), "{events:?}");
+        backend.handle(Incoming::Reply { id: 2, result: Ok(json!({"sessionId": "sess-fresh"})) }, &mut events);
+        assert!(events.iter().any(|e| matches!(e, Event::SessionId { id, .. } if id == "sess-fresh")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Ready { .. })), "{events:?}");
+        backend.shutdown(true);
+
+        // 3. session/load error (expired session) falls back automatically to session/new.
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut backend = AcpBackend::start_resuming(&["sh".into(), "-c".into(), "cat >/dev/null".into()], ctx, Some("sess-expired".into())).unwrap();
+        let mut events = Vec::new();
+        backend.handle(
+            Incoming::Reply { id: 1, result: Ok(json!({"agentInfo": {"name": "Antigravity"}, "agentCapabilities": {"loadSession": true}})) },
+            &mut events,
+        );
+        backend.handle(Incoming::Reply { id: 2, result: Err((-32004, "session not found".into())) }, &mut events);
+        assert!(!backend.loading_session);
+        assert!(events.iter().any(|e| matches!(e, Event::Resumed(ResumeOutcome::Fallback(m)) if m.contains("not found"))), "{events:?}");
+        backend.handle(Incoming::Reply { id: 3, result: Ok(json!({"sessionId": "sess-new"})) }, &mut events);
+        assert!(events.iter().any(|e| matches!(e, Event::SessionId { id, .. } if id == "sess-new")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Ready { .. })), "{events:?}");
+        backend.shutdown(true);
     }
 }
