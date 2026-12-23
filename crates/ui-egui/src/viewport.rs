@@ -5427,11 +5427,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             std::collections::HashMap::new()
         };
         // Closed profiles are shaded (lifted off a face they may lie on); a failed sketch has none.
-        let lift = if lies_on_section(app, ss.plane.origin, ss.plane.normal()) {
-            Vec3::ZERO
-        } else {
-            ss.plane.normal() * sketch_fill_lift(app.cam.half_height())
-        };
+        let on_section = lies_on_section(app, ss.plane.origin, ss.plane.normal());
         let hidden = failed || app.session.visibility.hidden_profiles.contains(&sid) || ss.sketch.view.hide_profile;
         let profiles = if hidden { &[][..] } else { &ss.profiles[..] };
         let profile_fill = sc.color(if faded { faded_colour(c4(tk.profile_fill)) } else { c4(tk.profile_fill) });
@@ -5447,7 +5443,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             for tri in display.as_ref().map_or_else(Vec::new, |region| crate::sketch_display::fill_triangles(region, &mut fill_budget)) {
                 for m in &frames {
                     for q in tri {
-                        sc.trans_tri(at(m, ss.plane.to_world(q) + lift), [0.0; 3], profile_fill);
+                        let p = ss.plane.to_world(q);
+                        // By the view's height where this corner is drawn, not at the target.
+                        let height = proj.cam.half_height_at(solidcraft_engine::doc::apply_point(m, p));
+                        let lift = if on_section { Vec3::ZERO } else { ss.plane.normal() * sketch_fill_lift(height) };
+                        sc.trans_tri(at(m, p + lift), [0.0; 3], profile_fill);
                     }
                 }
             }
