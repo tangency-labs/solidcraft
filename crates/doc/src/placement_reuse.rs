@@ -736,6 +736,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             leave: _,
             continuity: _,
             rails_leaning: _,
+            measured_spacing: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -763,7 +764,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             overflow: _,
             saved_radii: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _, overflow: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1304,6 +1305,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,
@@ -1392,6 +1394,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
+        weld_standard: _,
         weld_bodies: _,
         weld_symbol_look: _,
         weld_execution_class: _,
@@ -1474,6 +1477,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         edge_names,
         face_names,
         plain_face_names,
+        piece_face_names,
         participants,
         touching,
         keep_removed,
@@ -1505,6 +1509,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *edge_names == b.edge_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
+        && *piece_face_names == b.piece_face_names
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed
