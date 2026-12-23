@@ -549,6 +549,32 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
+/// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
+/// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
+/// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
+/// Nor does a box of 100 with walls of 0.1, 0.6 % of its box, though it does enclose volume: its
+/// fillet is measured and accepted.
+#[test]
+fn only_a_blend_that_does_not_clearly_enclose_volume_is_measured() {
+    let measured = |b: &Body| b.mass.lock().unwrap().values.is_some();
+    let block = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let fits = fillet(&block, &edges, 25.0).unwrap();
+    assert!(crate::blend::clearly_encloses_volume(&fits));
+    assert!(!measured(&fits));
+    let inverted = crate::blend_smlib::fillet(&block, &edges, 50.0, FilletTurn::Mitre).unwrap();
+    assert!(!crate::blend::clearly_encloses_volume(&inverted));
+
+    let outer = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+    let inner = box_solid(Vec3::new(0.1, 0.1, 0.1), Vec3::new(99.9, 99.9, 99.9)).unwrap();
+    let thin = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+    let round = fillet(&thin, &[Vec3::new(100.0, 0.0, 50.0)], 0.05).unwrap();
+    assert!(!crate::blend::clearly_encloses_volume(&round));
+    assert!(measured(&round));
+    let want = 1e6 - 99.8 * 99.8 * 99.8 - (1.0 - PI / 4.0) * 0.05 * 0.05 * 100.0;
+    assert!(rel(measure(&round).unwrap().volume, want) < 1e-6, "{}", measure(&round).unwrap().volume);
+}
+
 /// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
 /// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
 /// name the search builds it and refuses the next size up (0.501): two blends, where bisecting
@@ -5769,6 +5795,21 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
     assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");
     assert!(unresolved.to_string().contains("below the body's resolution"), "{unresolved}");
+    let too_far = [
+        OffsetRefusal::LoopGapUncertified,
+        OffsetRefusal::ReachUncertified,
+        OffsetRefusal::Unsound { what: solidcore_ops::Unsoundness::NotManifoldSolid },
+    ];
+    for why in too_far {
+        for op in ["offset faces", "transform face"] {
+            for e in [refusal(why.clone()), diagnostic(why.clone())] {
+                let error = crate::offset_backend::refused(op, None, e).to_string();
+                assert!(error.contains("can't be moved by this amount; another distance may work, or one move in place of several"), "{error}");
+            }
+        }
+        let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(why)).to_string();
+        assert!(!shell.contains("by this amount"), "{shell}");
+    }
     // Only local face moves receive the new guidance; shell and draft retain their wording.
     let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
@@ -5791,9 +5832,10 @@ struct Before {
     moved: Cell<usize>,
 }
 
-/// [`crate::body::edge_points`] before #28211, word for word but for the two counters. It reads
-/// the curve with the same evaluator (`ExactCurve` since #28560): another one may round a rational
-/// curve's points differently.
+/// [`crate::body::edge_points`] before #28211, word for word but for the two counters and the
+/// test that a spline stays within the chord between the three points (#37225). It reads the curve
+/// with the same evaluator (`ExactCurve` since #28560): another one may round a rational curve's
+/// points differently.
 fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
@@ -5806,6 +5848,7 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         return Ok(vec![at(t0)?, at(t1)?]);
     }
     let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
+    let spline = crate::body::edge_spline(e.parameters());
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
@@ -5815,7 +5858,8 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
             count.moved.set(count.moved.get() + ts.len() - (k + 1));
             ts.insert(k + 1, m);
         } else {
@@ -5987,6 +6031,69 @@ fn edge_points_evaluates_each_point_once_and_each_rejected_midpoint_once() {
     // New: both ends, then one midpoint a step (n - 2 kept, n - 1 rejected).
     assert_eq!(new, 2 * n - 1);
     assert!(old >= 3 * new, "{old} vs {new}");
+}
+
+/// The farthest the curve of `e` gets from `polyline`, over a dense grid of its interval.
+fn farthest_from(e: &brep::Edge, polyline: &[Vec3]) -> f64 {
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+    let [t0, t1] = e.interval;
+    let off = |p: Vec3| {
+        let to_segment = |w: &[Vec3]| {
+            let along = w[1] - w[0];
+            let length = along.dot(along);
+            let t = if length > 0.0 { ((p - w[0]).dot(along) / length).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(w[0].lerp(w[1], t))
+        };
+        polyline.windows(2).map(to_segment).fold(f64::INFINITY, f64::min)
+    };
+    (0..=4000).map(|i| off(curve.point(t0 + (t1 - t0) * f64::from(i) / 4000.0).unwrap())).fold(0.0, f64::max)
+}
+
+#[test]
+fn edge_points_follow_an_s_shaped_spline_whose_middle_lies_on_its_chord() {
+    // y = 3h·t(1-t)(1-2t): zero at the middle, 0.289h off at t = 0.21 and 0.79.
+    let s = edge(spline(3, vec![[0.0; 3], [1.3, 0.043, 0.0], [2.6, -0.043, 0.0], [3.9, 0.0, 0.0]]), [0.0, 1.0]);
+    // Two such spans end to end: the whole curve and each half of it cross their chords there.
+    let two = edge(
+        Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [0.13, 0.043, 0.0],
+                [0.26, -0.043, 0.0],
+                [0.39, 0.0, 0.0],
+                [0.52, 0.043, 0.0],
+                [0.65, -0.043, 0.0],
+                [0.78, 0.0, 0.0],
+            ],
+        },
+        [0.0, 1.0],
+    );
+    for (what, e) in [("one span", &s), ("two spans", &two)] {
+        for chord in [0.002, 0.001] {
+            let points = crate::body::edge_points(e, chord).unwrap();
+            let off = farthest_from(e, &points);
+            assert!(off <= chord, "{what}: {off} at chord {chord}, {} points", points.len());
+        }
+    }
+    // What was already within the chord keeps its points: a straight line, a straight spline, a
+    // flat arch, one whose control points (0.0025 off) are outside the chord while the curve
+    // (0.0019 off) is inside it, and a quarter circle of radius 20, whose sagitta at 1/32 of it
+    // is 0.006 and at 1/16 is 0.024.
+    let arch = |h: f64| spline(3, vec![[0.0; 3], [1.3, h, 0.0], [2.6, h, 0.0], [3.9, 0.0, 0.0]]);
+    let kept = [
+        ("line", Curve::Line { start: [0.0; 3], end: [3.9, 0.0, 0.0] }, 0.002, 2),
+        ("straight spline", arch(0.0), 0.002, 2),
+        ("flat arch", arch(0.0011), 0.002, 2),
+        ("arch inside, hull outside", arch(0.0025), 0.002, 2),
+        ("quarter circle", quarter_circle(), 0.01, 33),
+    ];
+    for (what, curve, chord, count) in kept {
+        let e = edge(curve, [0.0, 1.0]);
+        let points = crate::body::edge_points(&e, chord).unwrap();
+        assert_eq!(points.len(), count, "{what}");
+        assert!(farthest_from(&e, &points) <= chord, "{what}");
+    }
 }
 
 #[test]
