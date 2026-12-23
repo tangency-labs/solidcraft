@@ -2972,6 +2972,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     *a = false;
                 }
             }
+            // A side of a sliver can be several chords, where the two curves are sampled at other
+            // points. With one gone the others lead nowhere, and the walk round the region
+            // beside them would end there and lose it (#38165): they go too.
+            prune_dangling_edges(n, &edges, &mut alive);
             pass = 1;
             continue;
         }
