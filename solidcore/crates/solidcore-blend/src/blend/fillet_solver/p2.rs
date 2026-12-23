@@ -2085,13 +2085,50 @@ impl FilletSolver {
         }
 
         // allocate the arc from the points [centerPoint, sP0, sP1] (a linear section: the
-        // line from rail to rail)
+        // line from rail to rail). When the trace solver's start section has a residual slightly
+        // above `create_arc_from_points`'s `EFF_ZERO` check while still within `center_tol`,
+        // project onto the exact `class_section` when available (keeping the revolved net on its
+        // torus) or recenter `arc_center` to be `radius` from both rail points (#31946).
         let mut arc = if section == FilletSurfaceGeneratorType::Conic {
             Self::tangent_conic(arc_center, p0, p1)?
         } else if linear_section {
             BSplineCurve::create_line_segment(3, p0, p1)?
         } else {
-            BSplineCurve::create_arc_from_points(arc_center, p0, p1, NurbCircleParam::Quadratic)?
+            match BSplineCurve::create_arc_from_points(
+                arc_center,
+                p0,
+                p1,
+                NurbCircleParam::Quadratic,
+            ) {
+                Ok(arc) => arc,
+                Err(err)
+                    if matches!(
+                        err.nurbs_failure(),
+                        Some(&crate::error::nurbs::NurbsFailure::BSpline(
+                            crate::error::nurbs::BSplineFailure::ArcRadiiDiffer {
+                                radius: r0,
+                                other: r1,
+                                ..
+                            }
+                        )) if (r0 - r1).abs() <= center_tol
+                            && (r0 - radius).abs() <= center_tol
+                            && (r1 - radius).abs() <= center_tol
+                    ) =>
+                {
+                    if let Some(class) = class.filter(|_| !center_on_axis && !moved) {
+                        (arc_center, p0, p1) = class_section(class, arc_center)?;
+                    } else {
+                        arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
+                    }
+                    BSplineCurve::create_arc_from_points(
+                        arc_center,
+                        p0,
+                        p1,
+                        NurbCircleParam::Quadratic,
+                    )?
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         // Determine if we need to reverse the axis of revolution
