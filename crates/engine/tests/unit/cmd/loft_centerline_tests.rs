@@ -495,3 +495,30 @@ fn a_surface_loft_follows_a_3d_spline() {
     assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
     surface_loft(&mut s, ["Start", "End"], "Back", json!({"centerline": {"sketch": "Space", "curves": [bent_back]}})).unwrap();
 }
+
+/// `loft-hairpins-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: a tube of radius
+/// 0.038592 mm lofted along five straights of 66.217 mm joined by four half circles of radius
+/// 0.12864 mm. It fits in the bends, so its volume is its section times the centerline's length,
+/// 1.5567 mm3. That release turned it inside out at each bend and made 0.30982 mm3. Opened now, the
+/// user is told that the loft came out differently and the saved body is kept; Undo shows the loft
+/// as it is made now.
+#[test]
+fn a_loft_along_hairpins_saved_by_0_70_0_says_it_came_out_differently_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-hairpins-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let only = |s: &Session| {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [name] = names.as_slice() else { panic!("one body: {names:?}") };
+        volume(s, name)
+    };
+    let kept = only(&opened);
+    assert!((kept - 0.30982).abs() < 1e-4, "as 0.70.0 made it: {kept}");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    let want = PI * 0.038592 * 0.038592 * (5.0 * 66.217 + 4.0 * PI * 0.12864);
+    let made = only(&opened);
+    assert!((made - want).abs() < 1e-4 * want, "{made} vs {want}");
+}
