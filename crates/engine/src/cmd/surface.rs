@@ -522,7 +522,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let symmetric = bool_(p, "symmetric").unwrap_or(false) || str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let symmetric = super::features::revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
@@ -700,6 +700,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rail_fit,
         faced,
         rails_leaning: false,
+        measured_spacing: true,
         stays_surface,
         connectors,
         leave,
@@ -1796,6 +1797,27 @@ mod tests {
     }
 
     #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_cylinders_seam_meets_it() {
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 10, "body_name": "Tube"}));
+            // [5, 0, z] is both a rim's end and the seam's.
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[5, 0, 10]], "distance": 3, "mode": mode}));
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[5, 0, 0]], "distance": 2, "mode": mode}));
+            let want = std::f64::consts::TAU * 5.0 * 15.0;
+            assert!((area(&s, "Tube") - want).abs() < 1e-6, "{mode}: {} != {want}", area(&s, "Tube"));
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&reopened, "Tube") - want).abs() < 1e-6, "{mode} reopened: {}", area(&reopened, "Tube"));
+            // A point along the seam, away from both rims, is still on no edge that can be extended.
+            let e = s.execute("surface.extend", &json!({"body": "Tube", "edges": [[5, 0, 5]], "distance": 1, "mode": mode}));
+            assert!(e.is_err_and(|e| e.to_string().contains("between two faces")), "{mode}");
+        }
+    }
+
+    #[test]
     fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Can"}));
@@ -2863,6 +2885,8 @@ mod tests {
         };
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2.0 * r2, "type": "chord"}));
+        let params = run(&mut s, "parameters.list", json!({"filter": "feature"}));
+        assert!(params["parameters"].as_array().unwrap().iter().any(|row| row["input"] == "Chord length"));
         let want = 80.0 + 10.0 * std::f64::consts::PI;
         for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
             assert!((area(s, "S") - want).abs() < 1e-3, "chord: {} vs {want}", area(s, "S"));
@@ -7827,6 +7851,40 @@ mod tests {
         assert!((area(&s, "Sheet") - 17105.511247615).abs() < 1e-6, "side edge at 30 mm: {}", area(&s, "Sheet"));
     }
 
+    /// A sheet lofted from the line (10, 0, 0) to (20, 0, 0) to the quarter circle of radius 10
+    /// about (10, 30, 5) from (10, 20, 5) to (20, 30, 5), its arc edge (picked at its middle,
+    /// (10 + 5 sqrt 2, 30 - 5 sqrt 2, 5)) extended 20 mm all along: the edge's offset runs
+    /// towards the arc's centre, 10 mm away, so it can't be built that far and the edge is
+    /// extended at its middle only, said with the offset's own reason. 0.68.0 said it in the
+    /// kernel's text ("the offset leaves the surface: a geodesic runs out of its parameter
+    /// box"); #32982 typed that refusal as too far, and the warning said only "the edge's offset
+    /// across the surface does not reach that far". The reason names no distance, so the
+    /// warning names none it builds all along to.
+    #[test]
+    fn extend_at_the_middle_only_says_why_the_offset_is_too_far() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"}));
+        let h = 5.0 * std::f64::consts::SQRT_2;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 20], "through": [10.0 + h, 30.0 - h], "end": [20, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["a1"]}], "name": "Loft", "body_name": "Sheet"}),
+        );
+        let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10.0 + h, 30.0 - h, 5.0]], "distance": 20}));
+        assert_eq!(
+            reply["warning"].as_str(),
+            Some(
+                "the edge at [17.071, 22.929, 5] is extended 20 mm at its middle only (the moved edge's offset leaves the surface): the surface can't be extended 20 mm all along that edge"
+            ),
+            "{reply}"
+        );
+    }
+
     /// #32920's sheet, Sheet: lofted (Loft) through fit-point splines on the planes y = 0, 40, 80
     /// and 120, each through x = 0, 30, 60 and 100.
     fn fit_point_loft() -> Session {
@@ -8121,6 +8179,39 @@ mod tests {
         }
     }
 
+    /// #35351's script, the hook extended 10 mm in Tangent mode, saved by the 0.68.0 release CLI
+    /// (`solidcraft-cli run --save`). 0.68.0 had no self-crossing check, and its Tangent was
+    /// still the mirrored run-off (the flat one, #31971, came after it): it built the extension
+    /// curled back up the way the span came, over the hook's top (y = 7.68, at t = 0.8) and never
+    /// below its start (y = 0), with no warning. The offset family's result version went up since
+    /// (the flat run-off, then the check reading its crossing), so it opens shown as saved, then
+    /// rebuilds once beside the window, where the flat run-off, down to y = −4 through the face,
+    /// is refused with the reason. `H` without its
+    /// extension is not the body saved, so that body is kept as saved and said (a base feature
+    /// after it, as for any result another build made). Undo shows the rebuild: the extension
+    /// refused, `H` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_saved_by_0_68_0_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-tangent-10-0.68.0.sc");
+        let saved = bbox(&s, "H");
+        assert!(saved.min.y > -1e-6 && saved.max.y > 7.68 + 1.0, "shown as saved, curled up over the top: {saved:?}");
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.68.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("H came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("H Saved Model").is_some(), "{said}");
+        let kept = bbox(&s, "H");
+        let corners = |b: &solidcraft_geom::Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+        assert!(corners(&kept).iter().zip(corners(&saved)).all(|(a, b)| (a - b).abs() < 1e-6), "kept as saved: {kept:?} vs {saved:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
+    }
+
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
     /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
     /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has
@@ -8381,6 +8472,33 @@ mod tests {
             let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
             let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
             assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A distance past the offset's limit is refused naming the limit, and the design is left as
+    /// it was. Before, Offset Face and an outward Shell said only "offset distance".
+    #[test]
+    fn offset_refuses_a_distance_past_its_limit_naming_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]}));
+        let before = s.doc.features.len();
+        let top = json!([[20, 15, 20]]);
+        let opened = "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick";
+        for (command, params, want) in [
+            ("solid.offset_face", json!({"faces": top, "distance": 2e6}), "the offset distance must be at most 1000000 mm either way"),
+            (
+                "solid.shell",
+                json!({"faces": [], "thickness": 2e6, "direction": "outside"}),
+                "the offset distance must be at most 1000000 mm either way",
+            ),
+            ("solid.shell", json!({"faces": top, "thickness": 600000, "direction": "outside"}), opened),
+            // Past the general limit too: the opened shell's own limit is the one that applies.
+            ("solid.shell", json!({"faces": top, "thickness": 1000001, "direction": "outside"}), opened),
+            ("solid.shell", json!({"faces": top, "thickness": 3e6, "direction": "both"}), opened),
+        ] {
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains(want), "{command} {params}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
     }

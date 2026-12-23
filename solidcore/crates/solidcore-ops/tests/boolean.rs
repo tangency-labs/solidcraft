@@ -12233,6 +12233,51 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
     }
 }
 
+/// The issue's two half-space intersections must partition the block, including
+/// a slab at either end. Volumes follow length * width * retained height.
+#[test]
+fn near_face_plane_partitions_small_and_large_blocks() {
+    all_fixes();
+    for scale in [1.0, 10.0, 100.0] {
+        let [l, w, h] = [0.6 * scale, 0.4 * scale, 0.25 * scale];
+        for z in [0.00002, h - 0.00002] {
+            let mut volumes = Vec::new();
+            for positive in [true, false] {
+                let reach = 10.0 * (l + w + h);
+                let block = make_box([0.0; 3], [l, w, h]).unwrap();
+                let plane = Plane {
+                    origin: solidcore_record::Vec3::new(0.0, 0.0, z),
+                    ..Plane::XY
+                };
+                let region = Region2 {
+                    outer: Loop2::polygon(&[
+                        Vec2::new(-reach, -reach),
+                        Vec2::new(reach, -reach),
+                        Vec2::new(reach, reach),
+                        Vec2::new(-reach, reach),
+                    ]),
+                    holes: vec![],
+                };
+                let (start, end) = if positive {
+                    (0.0, reach)
+                } else {
+                    (-reach, 0.0)
+                };
+                let tool = extrude_planar_regions(&plane, &[region], start, end).unwrap();
+                let piece = boolean(block, tool, BooleanOp::Intersect)
+                    .unwrap()
+                    .expect("an interior plane keeps a solid on both sides");
+                let actual = volume(&piece);
+                let expected = l * w * if positive { h - z } else { z };
+                println!("scale={scale} z={z} positive={positive} volume={actual:.17} expected={expected:.17}");
+                assert!((actual - expected).abs() <= expected * 1e-9);
+                volumes.push(actual);
+            }
+            assert!((volumes.iter().sum::<f64>() - l * w * h).abs() <= l * w * h * 1e-9);
+        }
+    }
+}
+
 /// The boss touches the block only at z = 25: their volumes add exactly.
 #[test]
 fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
@@ -16931,4 +16976,130 @@ fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
         matches!(err, Error::LoopLeftOpen(_)),
         "clean body failure must keep main's LoopLeftOpen error unchanged, got: {err:?}"
     );
+}
+
+/// #33617: cutting a `31 x 29 x 10` block with a cylinder of radius `25`, height `12`,
+/// centered at `(18.5, 4, -1)` whose axis is tilted about `x` by `-t` (`(0, sin t, cos t)`):
+/// untilted (`t = 0`), the cylinder grazes the `y = 29` wall along `x = 18.5`. Tilted by
+/// `t = 1e-7` or `1e-6` rad into the `y = 29` wall, `main` returned an invalid body failing
+/// `CheckLevel::All` (`SmBrep::Test #82` vertex tolerance offset `~0.029 > 0.02` and
+/// `ValidatePointers`). Every tilt must return a valid closed solid matching the exact
+/// analytical volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytical volume oracle in test
+fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
+    all_fixes();
+
+    let slice_area = |z: f64, t: f64| -> f64 {
+        let r = 25.0_f64;
+        let cs = det::cos(t);
+        let sn = det::sin(t);
+        let yc = 4.0 + (z + 1.0) * (sn / cs);
+        let b = r / cs;
+        let h = 29.0 - yc;
+        // Antiderivative of `sqrt(r^2 - u^2)` over `[u0, u1]`.
+        let circ_int = |u: f64| -> f64 {
+            let s = (r * r - u * u).max(0.0).sqrt();
+            0.5 * (u * s + r * r * det::asin((u / r).clamp(-1.0, 1.0)))
+        };
+        let post_area = |u0: f64, u1: f64| -> f64 {
+            if u1 <= u0 {
+                return 0.0;
+            }
+            h * (u1 - u0) - (b / r) * (circ_int(u1) - circ_int(u0))
+        };
+        if h >= b {
+            post_area(-18.5, 12.5)
+        } else {
+            let ratio = (h / b).clamp(0.0, 1.0);
+            let u_cut = r * (1.0 - ratio * ratio).max(0.0).sqrt();
+            post_area(-18.5, -u_cut) + post_area(u_cut, 12.5)
+        }
+    };
+    let exact_volume = |t: f64| -> f64 {
+        let n = 200_u32;
+        let dz = 10.0 / f64::from(n);
+        let mut sum = slice_area(0.0, t) + slice_area(10.0, t);
+        for i in 1..n {
+            let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += w * slice_area(f64::from(i) * dz, t);
+        }
+        sum * dz / 3.0
+    };
+
+    for t in [
+        0.0_f64, -1e-7, 1e-10, 1e-9, 1e-8, 3e-8, 4e-8, 5e-8, 7e-8, 1e-7, 2e-7, 5e-7, 1e-6, 2e-6,
+        5e-6, 1e-5,
+    ] {
+        let block = make_box([0.0, 0.0, 0.0], [31.0, 29.0, 10.0]).unwrap();
+        let cyl = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 25.0, 12.0).unwrap();
+        let (sn, cs) = (det::sin(t), det::cos(t));
+        // Row-vector convention: image of z = (0, 0, 1) is (0, sin t, cos t), shifted to (18.5, 4, -1).
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, cs, -sn, 0.0],
+            [0.0, sn, cs, 0.0],
+            [18.5, 4.0, -1.0, 1.0],
+        ])
+        .unwrap();
+        let res = boolean(block, cyl, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("t={t:e}: subtract failed: {e:?}"))
+            .unwrap_or_else(|| panic!("t={t:e}: subtract returned empty"));
+        let report = res.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t:e}: invalid body:\n{}", report.text);
+        let vol = res.volume(1e-8).unwrap();
+        let want = exact_volume(t);
+        assert!(
+            (vol - want).abs() <= 1e-3,
+            "t={t:e}: vol={vol:.9} want={want:.9} diff={:.9}",
+            vol - want
+        );
+    }
+}
+
+/// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
+/// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
+/// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
+/// `solidcore/tests/issue_1036_coincident_skin_sides.rs`, and
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall` once the curve coincidence trim
+/// finds its crossing). `typed()` fell through to its wildcard for topology reasons, so ops gave
+/// only `Status(1001)`, displayed as the bare "solidcore failed (status 1001)". The refusal now
+/// names the cause. It stays a generic kernel failure standing for 1001, so every caller that
+/// tries another construction after a bare status (a blend run on past its ends, a face closing
+/// to a point, a draft with its blends taken off, a law's corner) still does, and its words
+/// still start with the status the application reads.
+#[test]
+fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
+    use solidcore::error::{topology::TopologyFailure, Failure, Reason};
+    let between = Failure::new(
+        "topology::edge",
+        Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+    )
+    .into_error();
+    let kernel = Failure::new(
+        "topology::brep::p6",
+        Reason::Topology(TopologyFailure::NoSectorForNewEdgeuse),
+    )
+    .caused_by(between)
+    .into_error();
+    let refused = solidcore_ops::error::status(kernel);
+    let words = refused.to_string();
+    assert!(
+        words.starts_with("solidcore failed (status 1001): ") && words.contains("no radial sector"),
+        "the refusal names its cause: {words}"
+    );
+    assert_eq!(refused.name(), "NoSectorForNewEdgeuse", "{refused:?}");
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(refused.remedy(), None, "{refused:?}");
+
+    // another topology reason still passes on as the bare status
+    let other = solidcore_ops::error::status(
+        Failure::new(
+            "topology::edge",
+            Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+        )
+        .into_error(),
+    );
+    assert_eq!(other.name(), "Status", "{other:?}");
+    assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }

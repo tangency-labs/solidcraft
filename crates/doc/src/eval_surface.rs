@@ -613,9 +613,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
                     // Never silent: an edge whose distance is met at its side's middle only, an
                     // extension that could not be checked for running back through its face.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
-                        super::append_warning(warning, said);
-                    }
+                    say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
                 Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
@@ -1188,7 +1186,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             sampled_ends,
             sampled_sections,
             rails_leaning,
+            measured_spacing,
         } => {
+            // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
+            let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -1235,7 +1236,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     sketches.push(ss);
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
-                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown)?;
+                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced =
                         crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
@@ -1280,9 +1281,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
-                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
+                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing)?
                     } else {
-                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
+                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit, homogeneous_spacing)?
                     })
                 })();
                 let body = match made {
@@ -1347,7 +1348,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
-                let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                let shape = kernel::LoftShape { homogeneous_spacing, ..super::loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
@@ -3110,15 +3111,38 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
 
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
-/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
-/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
+/// built as asked, and the user is told it was not checked and what to do. The kernel's reason
+/// (an SMLib check's text) is not the user's: it goes to the log ([`say_distance_notes`],
+/// #35352, #35483). Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
-        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
-            log::debug!("Surface Extend: self-crossing check not made: {why}");
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
-        }
+        kernel::ExtendNote::SelfCrossingUnchecked { .. } => Some(
+            "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+             look it over, and if it does run back through the face, extend it a shorter distance, or in another mode"
+                .to_string(),
+        ),
         _ => None,
+    }
+}
+
+/// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
+/// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
+/// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
+/// The kernel's reason for each check not made goes to the log, under the feature's name.
+fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warning: &mut Option<String>) {
+    let mut unchecked_said = false;
+    for n in notes {
+        if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
+            log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
+        }
+        let said = match middle_only(n, d) {
+            Some(said) => Some(said),
+            None if unchecked_said => None,
+            None => self_crossing_unchecked(n).inspect(|_| unchecked_said = true),
+        };
+        if let Some(said) = said {
+            super::append_warning(warning, said);
+        }
     }
 }
 
@@ -3126,23 +3150,28 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// #34464: an extension the self-crossing check could not be made on is built and said,
-    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
+    /// #34464, #35352: an extension the self-crossing check could not be made on is built and
+    /// said after a warning already said, in a plain sentence with none of the kernel's reason
+    /// (SMLib's check output, here with its `SmTrimmingTools` test name), which goes to the log;
+    /// said once however many faces it was missed on; the other note is not taken for it.
     #[test]
     fn an_extension_not_checked_against_its_own_face_says_so() {
-        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
-        assert_eq!(
-            self_crossing_unchecked(&n).as_deref(),
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
-        );
+        let why = "SMLib split face: SMLib's check refuses the result: 2 failed tests: SmTrimmingTools::Test #1 UVEdge/UVEdge Gap";
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: why.into() };
+        let mut warning = Some("earlier".to_string());
+        say_distance_notes(&[n.clone(), n.clone()], 20.0, "Extend1", &mut warning);
+        let said = warning.unwrap_or_default();
+        assert!(!said.contains("SmTrimmingTools") && !said.contains("SMLib"), "the kernel's reason is shown: {said}");
+        let sentence = "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+                        look it over, and if it does run back through the face, extend it a shorter distance, or in another mode";
+        assert_eq!(self_crossing_unchecked(&n).as_deref(), Some(sentence));
+        assert_eq!(said, format!("earlier; {sentence}"));
         assert_eq!(middle_only(&n, 20.0), None);
         let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
         assert_eq!(self_crossing_unchecked(&other), None);
-        let mut warning = Some("earlier".to_string());
-        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
-            super::super::append_warning(&mut warning, said);
-        }
-        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+        let mut alone = None;
+        say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
+        assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
@@ -3255,7 +3284,7 @@ mod tests {
         // A failed call of the kernel's wrapper (the blend failed in SMLib) is a blend that does
         // not build too, and naming its seam keeps the wrapper's words.
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
             DocError::Kernel(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() })
         };
         assert!(does_not_fit(&wrapper()));
@@ -3286,7 +3315,7 @@ mod tests {
         // Refused as too large, or failed in the kernel's wrapper (reworded as a failure).
         let refused = || coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 1.2 mm".into()), all.clone());
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
             coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
         };
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();

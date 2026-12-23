@@ -27,7 +27,7 @@ use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
-use crate::offset::thin_features::shell_brep;
+use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
 use crate::topology::brep::p3::brep_copy_mapped;
 
 /// The bounded regions of `b` that are empty space.
@@ -162,18 +162,18 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
 /// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
 /// empty. `None` for a wall outward, a sheet's shell, a body without cavities or with cavities
 /// this does not take ([`cavities`]), and an open face that is a cavity's wall: those shell as
-/// before.
+/// before. With it, the walls the outer solid's shell left thicker than asked.
 ///
 /// # Errors
 ///
-/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep`]), the
-/// cavities' offsets and the booleans.
+/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep_with_walls`]),
+/// the cavities' offsets and the booleans.
 pub fn shell_by_shell(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<Brep>> {
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
     let wall = -options.offset.distance;
     if wall <= 0.0 || !options.create_offset_solid {
         return Ok(None);
@@ -210,7 +210,7 @@ pub fn shell_by_shell(
     if open_in_outer.len() != open.len() {
         return Ok(None);
     }
-    let mut made = shell_brep(k, &outer, options, &open_in_outer)?;
+    let (mut made, walls) = shell_brep_with_walls(k, &outer, options, &open_in_outer)?;
     let mut emptied = Vec::new();
     for i in 0..voids.len() {
         // the cavity as a solid: every face but its walls deleted
@@ -237,5 +237,5 @@ pub fn shell_by_shell(
     for cavity in emptied {
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
-    Ok(Some(made))
+    Ok(Some((made, walls)))
 }
