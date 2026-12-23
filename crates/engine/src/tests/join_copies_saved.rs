@@ -58,3 +58,22 @@ fn a_spoke_pattern_on_a_split_wheel_saved_by_0_69_0_says_it_came_out_differently
     run(&mut opened, "edit.undo", json!({}));
     near(volumes(&mut opened), &rebuilt, "rebuilt as built here");
 }
+
+/// `ring-bored-shell-0.69.0.sc`, saved by SolidCraft 0.69.0: a ring of one full turn (radius 10 to
+/// 20, 5 high) with a bore of radius 1 through its side, shelled 0.5 with the bottom open. It
+/// rebuilds as it was saved. With a wall of 1, which 0.69.0 refused, the tube round the bore runs
+/// out through the cavity's roof and the shell builds (#36844): the volume the same ring made of
+/// two halves has.
+#[test]
+fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-bored-shell-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 927.623_349_815_4) < 1e-9, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), 927.623_349_815_4) < 1e-9, "rebuilt: {}", volume(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": 1.0}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), 1_758.538_541_355) < 1e-9, "thicker: {}", volume(&mut s));
+}
