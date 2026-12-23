@@ -2874,7 +2874,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Some(exprs) => {
                 let mut v = [0.0; 3];
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
-                    *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                    *slot = super::features::built_length(s, e).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
                 v.into()
             }

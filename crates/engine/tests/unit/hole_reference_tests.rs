@@ -1864,3 +1864,32 @@ fn resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_i
     let inside = |x: f64| b.classify_point(Vec3::new(x, 20.0, 8.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
     assert!(!inside(30.0) && !inside(28.0) && !inside(32.0) && inside(27.0) && inside(33.0), "the bore still goes down into B at (30, 20)");
 }
+
+/// A hole's direction reset reads the position as the hole is built from it: in an inch design with `w` a quarter
+/// inch, `["1 - w", "3/8", "1/2"]` is (19.05, 9.525, 12.7) mm, on the top of a 2 x 1 x 0.5 in plate, so the hole
+/// drills down again and stays where it was. Read in millimetres it lies at (-5.35, 0.375, 0.5), off the plate, and
+/// the edit was refused (left over from #34482, noted in the review of #34641).
+#[test]
+fn resetting_the_direction_of_a_hole_in_an_inch_design_reads_its_position_in_inches() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.25 in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": ["1 - w", "3/8", "1/2"], "direction": [0, 0, -1], "diameter": "0.25 in", "depth": "0.25 in", "name": "Bore"}),
+    );
+    let bored = |s: &Session, at: [f64; 3]| {
+        let plate = s.model.state().body("Plate").unwrap().body.clone();
+        plate.classify_point(Vec3::new(at[0], at[1], at[2])).unwrap() == solidcraft_kernel::PointClass::Outside
+    };
+    assert!(bored(&s, [19.05, 9.525, 12.0]) && !bored(&s, [19.05, 9.525, 3.0]), "the bore stops above the plate's bottom at (0.75, 0.375) in");
+    run(&mut s, "timeline.edit", json!({"feature": "Bore", "set": {"direction": [0.0, 0.6, -0.8]}}));
+    let reset = s.execute("timeline.edit", &json!({"feature": "Bore", "set": {"direction": null}}));
+    assert!(reset.is_ok(), "the position is on the plate's top: {reset:?}");
+    let solidcraft_doc::FeatureKind::Hole { direction, .. } = &s.doc.find_feature("Bore").unwrap().kind else { panic!("a hole") };
+    let d = solidcraft_doc::literal_dir(direction).unwrap();
+    assert!((d - Vec3::new(0.0, 0.0, -1.0)).len() < 1e-9, "{d:?}");
+    assert!(bored(&s, [19.05, 9.525, 12.0]) && bored(&s, [19.05 + 3.0, 9.525, 7.0]) && !bored(&s, [19.05, 9.525, 3.0]), "straight down again");
+}
