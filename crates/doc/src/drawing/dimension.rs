@@ -1145,8 +1145,9 @@ impl Document {
             return Vec::new();
         }
         let Ok(frame) = self.body_frame_at(b, path) else { return Vec::new() };
+        let query = solidcraft_kernel::query::Query::of(&b.body);
         let points = |edge| {
-            let along = b.body.edge_points(edge, OUTLINE_EDGE_SAG_MM)?;
+            let along = query.edge_points(edge, OUTLINE_EDGE_SAG_MM)?;
             Some((edge, along.into_iter().map(|(_, p)| apply_point(&frame, p)).collect()))
         };
         solidcraft_kernel::face_edge_indices(&b.body, face).into_iter().filter_map(points).collect()
