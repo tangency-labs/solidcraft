@@ -6818,6 +6818,33 @@ impl Session {
         Ok(restored_form)
     }
 
+    /// Live-model evaluations performed on this session so far (never incremented by adopting an
+    /// already-evaluated worker model).
+    pub fn eval_count(&self) -> usize {
+        self.evaluations
+    }
+
+    /// Whether checkpoint `id` can be restored on a worker thread without touching Form state or
+    /// motion traces (which are skipped on scratch copies).
+    pub fn can_restore_checkpoint_off_thread(&self, id: u64) -> bool {
+        self.forms_prototype.is_none()
+            && self
+                .checkpoints
+                .iter()
+                .find(|c| c.id == id)
+                .is_some_and(|c| c.form.as_ref().is_none_or(|form| form.is_none()) && c.doc.assembly.traces.is_empty())
+    }
+
+    /// Current checkpoint ids in order, used to detect checkpoint mutations across a worker run.
+    pub fn checkpoint_ids(&self) -> Vec<u64> {
+        self.checkpoints.iter().map(|c| c.id).collect()
+    }
+
+    /// The next checkpoint id that [`Session::checkpoint`] would assign.
+    pub fn next_checkpoint_id(&self) -> u64 {
+        self.next_checkpoint
+    }
+
     /// Forget checkpoint `id` without going back. Later checkpoints stay: a batch forgets the
     /// checkpoint it took before its first step, and one a step of it took outlives the batch.
     pub fn drop_checkpoint(&mut self, id: u64) {
@@ -7059,6 +7086,30 @@ impl Session {
             crash::compute_done(self, active, result.is_ok());
         }
         result
+    }
+
+    /// [`Session::scratch`] carrying checkpoints, section, analysis, and control nets so
+    /// `edit.restore_checkpoint` can evaluate off the window thread and be adopted via
+    /// [`Session::accept_restore_checkpoint`] without re-running `refresh()`.
+    pub fn scratch_for_restore_checkpoint(&self) -> Session {
+        let mut copy = self.scratch();
+        copy.path.clone_from(&self.path);
+        copy.checkpoints = self.checkpoints.clone();
+        copy.next_checkpoint = self.next_checkpoint;
+        copy.section = self.section.clone();
+        copy.section_hidden = self.section_hidden.clone();
+        copy.section_folder = self.section_folder.clone();
+        copy.section_slices = self.section_slices.clone();
+        copy.section_hatch = self.section_hatch;
+        copy.status_order = self.status_order.clone();
+        copy.status_activation = self.status_activation.clone();
+        copy.latest_analysis = self.latest_analysis;
+        copy.control_nets = self.control_nets.clone();
+        copy.analysis = self.analysis;
+        copy.thickness_limits = self.thickness_limits.clone();
+        copy.set_command_check(self.command_check());
+        copy.plugin_state.defer_user_settings();
+        copy
     }
 
     /// [`Session::scratch`] for a motion trace that may be wanted no more before its end: once
@@ -8188,6 +8239,123 @@ impl Session {
         self.edit_start_sequence = self.edit_start_sequence.saturating_add(computed.edit_start_sequence);
         for event in computed.sketch_finish_events {
             self.publish_sketch_finish(event);
+        }
+        for message in computed.log {
+            self.echo(message);
+        }
+        Ok(())
+    }
+
+    /// Adopt a session produced by running `edit.restore_checkpoint` on
+    /// [`Session::scratch_for_restore_checkpoint`] off the window thread, preserving exact
+    /// checkpoint, history, visibility, section, and evaluated-model state without re-running
+    /// `refresh()` on the window thread.
+    pub fn accept_restore_checkpoint(&mut self, computed: Session) -> Result<()> {
+        if self.forms_prototype.is_some() || computed.forms_prototype.is_some() {
+            return Err(EngineError::Other("a Form editor became active while restoring the checkpoint; nothing was applied".into()));
+        }
+        let owner = self.historical_sketch_owner(computed.active_sketch, computed.sketching_view);
+        if computed.active_sketch.is_some() && owner.is_none() {
+            return Err(EngineError::Other("the sketch's view closed while restoring the checkpoint; nothing was applied".into()));
+        }
+        let active_sheet_sketch =
+            computed.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &computed.doc).is_ok());
+
+        self.doc_generation = computed.doc_generation;
+        self.doc = computed.doc;
+        self.document_id = computed.document_id;
+        self.design_revision = computed.design_revision;
+        self.follow_design_token();
+        self.issued_ids = self.issued_ids.max(computed.issued_ids);
+        self.config_baseline = computed.config_baseline;
+        self.study_model_baseline = computed.study_model_baseline;
+        self.row_models = computed.row_models;
+        self.row_failures = computed.row_failures;
+        self.sketching_view = owner;
+        self.active_sketch = computed.active_sketch;
+        self.sketch_entry = computed.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
+        self.mode = computed.mode;
+        self.active_sheet_sketch = active_sheet_sketch;
+        self.open_drawing = computed.open_drawing;
+        self.body_name_change = computed.body_name_change;
+        self.active_component = computed.active_component;
+        self.active_occurrence_path = computed.active_occurrence_path;
+        self.pending_moves = computed.pending_moves;
+        self.exploded = computed.exploded;
+        self.pending_move_records = computed.pending_move_records;
+        self.pending_joint_bases = computed.pending_joint_bases;
+        self.last_capture_state = computed.last_capture_state;
+        self.visibility = computed.visibility;
+        self.undo = computed.undo;
+        self.redo = computed.redo;
+        self.redo_watch = computed.redo_watch;
+        self.checkpoints = computed.checkpoints;
+        self.section = computed.section;
+        self.section_hidden = computed.section_hidden;
+        self.section_hatch = computed.section_hatch;
+        self.section_folder = computed.section_folder;
+        self.section_slices = computed.section_slices;
+        self.status_order = computed.status_order;
+        self.status_activation = computed.status_activation;
+        self.latest_analysis = computed.latest_analysis;
+        self.analysis = computed.analysis;
+        self.selection = computed.selection;
+        self.selection_all_bodies = computed.selection_all_bodies;
+        self.control_nets = computed.control_nets;
+        self.model = computed.model;
+        if computed.recheck.is_some() && self.recheck.is_none() {
+            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        }
+        let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
+        self.joints_settled = computed.joints_settled;
+        self.joint_issues = computed.joint_issues;
+        self.hold_after_body_move = computed.hold_after_body_move;
+        self.sketch_finish_pending = computed.sketch_finish_pending;
+        self.deferred_dirty = false;
+        self.deferred_edits.clear();
+        self.live_links = None;
+        self.live_drag = false;
+        self.browser_stamp = computed.browser_stamp;
+        let previous_revision = self.revision;
+        let previous_visibility_revision = self.visibility_revision;
+        self.revision = computed.revision;
+        self.visibility_revision = computed.visibility_revision;
+        if self.revision <= previous_revision || self.visibility_revision < previous_visibility_revision {
+            self.invalidate_view(previous_revision);
+            if self.visibility_revision < previous_visibility_revision {
+                let bump = previous_visibility_revision - self.visibility_revision;
+                self.revision = self.revision.saturating_add(bump);
+                self.visibility_revision = previous_visibility_revision;
+            }
+        }
+        self.motion_traces.clear();
+        self.prune_sheet_sketch_edit();
+        drawing_scene::forget_closed(self);
+        self.prune_drawing_selection();
+        self.plugin_state.prune_link_changes(&self.doc);
+        self.release_left();
+        if !self.is_copy
+            && let Ok(Some(prev)) = prev_world_cache.into_inner()
+        {
+            let mut keep_ids = self.model.held_solid_ids();
+            if let Ok(current) = self.world_cache.lock()
+                && let Some(active) = current.as_ref()
+                && let Ok(world) = &active.world
+            {
+                for b in &world.bodies {
+                    keep_ids.insert(b.body.solid_id());
+                }
+            }
+            if let Ok(world) = &prev.world {
+                for b in &world.bodies {
+                    if !keep_ids.contains(&b.body.solid_id()) {
+                        b.body.release_kernel_form();
+                    }
+                }
+            }
+            if let Ok(placed) = prev.placed.lock() {
+                placed.release_superseded(&keep_ids);
+            }
         }
         for message in computed.log {
             self.echo(message);

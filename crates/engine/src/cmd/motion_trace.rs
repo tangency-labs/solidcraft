@@ -24,6 +24,13 @@ pub(crate) struct Cache {
     pub(crate) recomputations: usize,
 }
 
+impl Cache {
+    pub(crate) fn clear(&mut self) {
+        self.entries = Default::default();
+        self.history = Default::default();
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CacheEntry {
     inputs: std::result::Result<Value, String>,
