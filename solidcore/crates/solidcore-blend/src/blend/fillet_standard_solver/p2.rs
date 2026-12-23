@@ -4199,7 +4199,7 @@ impl super::p1::LinearCrossSectionFsg {
     ) -> Result<Option<Surface>> {
         use crate::blend::fillet_section::section::{rolled_on, GnSectionFsg};
         use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
+            corner_angle, fillet_curve_corners, rails_fold,
         };
         use crate::surface::procedural_blend::chamfer::{
             ChamferDefinition, ChamferSize, StationSize,
@@ -4360,6 +4360,21 @@ impl super::p1::LinearCrossSectionFsg {
                     *w = on_face;
                 }
                 return Ok(Some(made.surface));
+            }
+        }
+        // too large for a held angle: a foot turns back on the round. The certificate cannot prove
+        // that strip, and takes seconds to find so at each size tried
+        if on_angle {
+            let normal_at = |face: &Surface, w: &BSplineCurve, t: f64| -> Result<Vec3> {
+                let p = w.evaluate_point(t)?;
+                face.evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left)
+            };
+            let [b1, b2] = bases;
+            let [w1, w2] = [&*uv[0], &*uv[1]];
+            // a held section lies in the plane of the two faces' normals at its feet
+            let across = |t| Ok(normal_at(b1, w1, t)?.cross(normal_at(b2, w2, t)?));
+            if rails_fold([&*rail1, &*rail2], approx_tol_3d, across)? {
+                return Ok(None);
             }
         }
         let mut gn = GnSectionFsg::chord();
