@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, UpstreamFixes,
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -236,124 +236,171 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// An answer [`settle`] gave.
-struct Settled<T> {
-    answer: T,
-    /// Whether it stands; `None` where that was not asked, nothing having been in doubt.
-    stands: Option<bool>,
-    /// Whether an edge was split at a vertex exactly the tolerance off it on the way
-    /// ([`ContactReadings::split_at_tolerance`]).
-    split: bool,
-}
-
-/// [`settling_contacts`] with every edge split as `strict` says ([`ContactReadings::strict`]):
-/// the contacts in doubt settled, and the splits only told of.
-fn settle<T>(
-    strict: bool,
-    attempt: &mut impl FnMut() -> T,
-    stands: &impl Fn(&T) -> bool,
-) -> Settled<T> {
-    let mut split = false;
-    let mut run = |reading| {
-        let mut readings = ContactReadings::by(reading);
-        if strict {
-            readings = readings.strict();
-        }
-        let answer = reading_contacts(readings.clone(), &mut *attempt);
-        split |= readings.split_at_tolerance();
-        (answer, readings, split)
-    };
-    let stood = |answer, split| Settled {
-        answer,
-        stands: Some(true),
-        split,
-    };
-    let (mut first, mut readings, mut splits) = run(ContactReading::Exact);
+/// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
+/// where two surfaces coincide for a line along which they touch, or the other way round
+/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
+/// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
+/// some contact was in doubt, the operation runs again with every such contact read the other
+/// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
+/// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
+/// the operation runs again as if that had not been given, and what it answers then is settled as
+/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
+/// where none does, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let mut readings = ContactReadings::by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut attempt);
     if readings.gave_exact() {
         if stands(&first) {
-            return stood(first, splits);
+            return first;
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
-        (first, readings, splits) = run(ContactReading::Measured);
+        readings = ContactReadings::default();
+        first = reading_contacts(readings.clone(), &mut attempt);
     }
-    let mut others = readings.others().peekable();
-    if others.peek().is_none() && !splits {
-        return Settled {
-            answer: first,
-            stands: None,
-            split: false,
-        };
-    }
-    if stands(&first) {
-        return stood(first, splits);
+    let others = readings.others().map(ContactReadings::by).collect();
+    settling(first, others, attempt, stands)
+}
+
+/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
+/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
+/// away from the curve it runs on into there: then with such ends as traced
+/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
+/// and what `stands` is to be, are as for [`settling_contacts`].
+pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = ContactReadings::default();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let paired = readings
+        .turned_a_pair()
+        .then(|| ContactReadings::drawing(NodeEnds::Paired));
+    settling(first, paired.into_iter().collect(), attempt, stands)
+}
+
+/// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
+/// that does ([`settling_contacts`]).
+fn settling<T>(
+    first: T,
+    others: Vec<ContactReadings>,
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    if others.is_empty() || stands(&first) {
+        return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
-        let answer;
-        (answer, _, splits) = run(other);
+        let answer = reading_contacts(other, &mut attempt);
         if stands(&answer) {
-            return stood(answer, splits);
+            return answer;
         }
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
-    Settled {
-        answer: first,
-        stands: Some(false),
-        split: splits,
+    first
+}
+
+/// `attempt`, an operation on bodies with spherical faces, which may fail because of a rounding in
+/// how a point's latitude on a sphere is found (tangency-labs/solidcraft#37283): where edges of
+/// ball parts run on each other, a boolean may build with the latitude taken one way
+/// ([`solidcore::surface::sphere::Sphere::step_inversion`]) and not with the other. Where the
+/// first answer does not stand (`stands`), the booleans of the operation run once more with
+/// every latitude taken from the distance to the sphere's axis. The second answer is returned
+/// only where it stands, and else the first, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LATITUDE_FROM_AXIS.with(|l| l.set(self.0));
+        }
     }
+    let first = attempt();
+    if latitude_from_axis() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = {
+        let _restore = Restore(LATITUDE_FROM_AXIS.with(|l| l.replace(true)));
+        attempt()
+    };
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
-/// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
-/// where two surfaces coincide for a line along which they touch, or the other way round
-/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480), or because an edge
-/// was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
-/// tangency-labs/solidcraft#27209). Near the tolerance neither can always be decided from the
-/// place alone, so where the first answer does not stand (`stands`) and some contact was in
-/// doubt, the operation runs again with every such contact read the other way. A coil's wall that
-/// only touches a cylinder is first given the exact helix they meet along
-/// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
-/// the operation runs again as if that had not been given, and what it answers then is settled as
-/// above. Where none of these stands and one of them split an edge so, all of it is done once more
-/// without such splits. The first answer that stands is returned, and the first of all (not the
-/// exact helix's) where none does, with its failure's words and code for [`take_failure_detail`]
-/// and [`take_failure_code`].
-///
-/// `stands` is asked of an answer only where a contact was in doubt or an edge was split so.
-/// It is to be `true` for stopped work, which is then passed on and not tried again.
-pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    settling_splits(attempt, stands, |_| true)
+/// Whether this thread's booleans take every latitude on a sphere from the distance to its axis
+/// ([`settling_latitudes`]).
+pub(crate) fn latitude_from_axis() -> bool {
+    LATITUDE_FROM_AXIS.with(Cell::get)
 }
 
-/// [`settling_contacts`], where an answer with an edge split at a vertex exactly the tolerance
-/// off it can stand and still have come apart (`whole` is `false`): the thin wall such a split
-/// leaves can end as a solid of its own beside the one it belongs to. The operation then runs
-/// once more without such splits, and that answer is taken where it stands and is whole; the
-/// first is kept otherwise, as where the operation parts the body either way.
+/// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an
+/// edge was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
+/// tangency-labs/solidcraft#27209). An answer with such a split can stand and still have come
+/// apart (`whole` is `false`): the thin wall the split leaves can end as a solid of its own
+/// beside the one it belongs to. Where an edge was split so and the answer does not stand or is
+/// not whole, all of it is done once more without such splits. That answer is taken where it
+/// stands, and is whole if the first stood; the first is kept otherwise, as where the operation
+/// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
 ///
-/// `whole` is asked only of an answer that stands and had an edge split so, and of the one
-/// without. It is to be `true` for stopped work, as `stands` is.
+/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     whole: impl Fn(&T) -> bool,
 ) -> T {
-    let first = settle(false, &mut attempt, &stands);
-    let stood = first.stands != Some(false);
-    if !first.split || (stood && whole(&first.answer)) {
-        return first.answer;
+    let split = Cell::new(false);
+    // whether the last attempt's answer stands, where that was asked
+    let asked = Cell::new(None);
+    let ask = |answer: &T| {
+        let stood = stands(answer);
+        asked.set(Some(stood));
+        stood
+    };
+    let first = settling_contacts(
+        || {
+            asked.set(None);
+            let answer = attempt();
+            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
+                split.set(true);
+            }
+            answer
+        },
+        ask,
+    );
+    if !split.get() {
+        return first;
+    }
+    let stood = asked.get().unwrap_or_else(|| stands(&first));
+    if stood && whole(&first) {
+        return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let unsplit = settle(true, &mut attempt, &stands);
-    if unsplit.stands.unwrap_or_else(|| stands(&unsplit.answer))
-        && (!stood || whole(&unsplit.answer))
-    {
-        return unsplit.answer;
+    let unsplit = settling_contacts(
+        || {
+            asked.set(None);
+            let strict = CONTACTS.with(|c| c.borrow().strict());
+            reading_contacts(strict, &mut attempt)
+        },
+        ask,
+    );
+    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
+        return unsplit;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
-    first.answer
+    first
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -768,6 +815,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
+    static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

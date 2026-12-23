@@ -90,7 +90,7 @@ impl Values {
     /// an untouched dialog imports exactly as the file did before it existed.
     pub fn params(&self) -> Map<String, Value> {
         let mut out = Map::new();
-        for f in &self.fields {
+        for f in self.fields.iter().filter(|f| self.applies(f.param)) {
             if f.value != f.initial
                 && let Some(spec) = self.spec(f.param)
                 && let Some(v) = to_json(spec, &f.value)
@@ -108,7 +108,7 @@ impl Values {
     /// untouched board still sends nothing.
     pub fn params_now(&self, path: &str, preferred: &Map<String, Value>) -> Map<String, Value> {
         let mut out = self.params();
-        for f in &self.fields {
+        for f in self.fields.iter().filter(|f| self.applies(f.param)) {
             if let Some(spec) = self.spec(f.param)
                 && start(spec, path, preferred) != f.value
                 && let Some(v) = to_json(spec, &f.value)
@@ -117,6 +117,17 @@ impl Values {
             }
         }
         out
+    }
+
+    /// Whether the option is ticked.
+    fn on(&self, param: &str) -> bool {
+        self.fields.iter().any(|f| f.param == param && f.value == Choice::Bool(true))
+    }
+
+    /// Whether the row for `param` can be changed: GD&T goes onto the bodies of the design the file
+    /// is read into, and a file saved as separate files has none there.
+    fn applies(&self, param: &str) -> bool {
+        param != "pmi" || !self.on("split_to_files")
     }
 
     fn spec(&self, param: &str) -> Option<&'static OptionSpec> {
@@ -180,6 +191,7 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
 fn option_hover_help(param: &str) -> Option<&'static str> {
     Some(match param {
         "names" => tr!("import_options.names_help"),
+        "pmi" => tr!("import_options.pmi_help"),
         "split_to_files" => tr!("import_options.split_to_files_help"),
         "structure" => tr!("import_options.structure_help"),
         _ => return None,
@@ -203,6 +215,7 @@ fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
 /// items are the dropdown's `dialog:<label>:<choice>`.
 pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
     let format = values.format;
+    let pmi_applies = values.applies("pmi");
     for field in &mut values.fields {
         let Some(spec) = formats::find(format).and_then(|f| f.import.as_ref()).and_then(|i| i.options.iter().find(|o| o.param == field.param)) else {
             continue;
@@ -210,6 +223,13 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
         let handle = format!("import_options:{}", field.param);
         let help = option_hover_help(field.param);
         let mut response = match (&spec.kind, &mut field.value) {
+            (OptionKind::Bool { .. }, Choice::Bool(_)) if field.param == "pmi" && !pmi_applies => {
+                use ui_kit::BackingTooltipExt as _;
+                let mut off = false;
+                ui.add_enabled_ui(false, |ui| ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), &mut off))
+                    .inner
+                    .backing_on_disabled_hover_text(tr!("import_options.pmi_split"))
+            }
             (OptionKind::Bool { .. }, Choice::Bool(on)) => ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), on),
             (OptionKind::Choice { choices, .. }, Choice::Choice(index)) => {
                 let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
@@ -439,6 +459,10 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let kind = if ask.insert { file_load::Kind::Insert } else { file_load::Kind::Open };
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
+    // Only SolidCraft's own reader reads the GD&T, whichever reader the preferences name.
+    if request.options.get("pmi") == Some(&json!(true)) {
+        request.options.insert("reader".into(), json!("solidcraft"));
+    }
     request.tab = ask.tab;
     // Insert PCB takes a board as it takes a board's fabrication files: one command, with the
     // picked file as its `set`.
@@ -516,7 +540,7 @@ mod tests {
         let none = Map::new();
         let step = Values::for_path("part.STEP", &[], &none).expect("STEP imports");
         let params: Vec<&str> = step.fields.iter().map(|f| f.param).collect();
-        assert_eq!(params, ["names", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
+        assert_eq!(params, ["names", "pmi", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
         assert!(step.params().is_empty(), "untouched, the import is as before");
 
         let mut solids = Map::new();
@@ -580,11 +604,29 @@ mod tests {
         solidcraft_ui_text::each_english_message(|_, text| {
             english.insert(text.to_string());
         });
-        for param in ["names", "split_to_files", "structure"] {
+        for param in ["names", "pmi", "split_to_files", "structure"] {
             let help = super::option_hover_help(param);
             assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
         }
         assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
+    }
+
+    /// The GD&T tick is off, reads with SolidCraft's own reader whichever the preferences name, and
+    /// is not sent for a file saved as separate files.
+    #[test]
+    fn the_gdt_tick_is_sent_with_the_reader_that_reads_it() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.cadmpeg_import = true;
+        assert!(ask(&mut app, "part.step", false));
+        let mut held = app.import_options.take().expect("asked");
+        assert!(request(&app, &held).options.is_empty(), "off by default");
+        let tick = |held: &mut Ask, param: &str| {
+            held.values.fields.iter_mut().find(|f| f.param == param).expect("asked").value = Choice::Bool(true);
+        };
+        tick(&mut held, "pmi");
+        assert_eq!(Value::Object(request(&app, &held).options), json!({"pmi": true, "reader": "solidcraft"}));
+        tick(&mut held, "split_to_files");
+        assert_eq!(Value::Object(request(&app, &held).options), json!({"split_to_files": true}));
     }
 
     #[test]
