@@ -30,7 +30,8 @@
 //! tangency-labs/solidcore#423).
 //! `do_filleting` ends with the fork's `SplitFilletFacesAtRadiusCorners`, which the fork
 //! runs in `DoFillet` only, so a session driven step by step splits a round at its radius
-//! law's corners too.
+//! law's corners too. Then (not upstream) the end ribs noted with a knee are cut there
+//! (`end_rib_knees`).
 //! A failing `CreateFilletBrep` (or one that makes no faces) that noted no error notes
 //! `SM_FILERR_EDGE_PROBLEM` with what failed, and the caller's error info gets it (not
 //! upstream, #11360: upstream leaves code 0 and the default comment there).
@@ -1093,6 +1094,12 @@ impl FilletSession<'_> {
         } else {
             Ok(())
         };
+        // (not upstream) an end rib that leaves its tangent end through a knee too sharp
+        // for one edge is cut at the knee's end, exactly (`end_rib_knees`)
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
+            (_, split) => split,
+        };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished
         let status = match (status, &split) {
@@ -1306,6 +1313,42 @@ impl FilletSession<'_> {
         mut error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::filleting");
+        if let Some(event) = self.consumed_riser.take() {
+            // Installation shares the session's attribute ownership and face ledger.
+            let attrs = super::body_attributes(
+                &self.objects.attributes,
+                self.objects.target,
+                self.objects.target_serial,
+            )?;
+            self.objects.target.set_attributes(attrs);
+            let result = event.install(k, self.objects.target);
+            super::seed_body_attributes(
+                &mut self.objects.attributes,
+                self.objects.target,
+                self.objects.target_serial,
+            )?;
+            self.objects.target.take_attributes();
+            let faces = match result {
+                Ok(faces) => faces,
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(_) => {
+                    // install rolls back its body edits. With the cached event consumed,
+                    // corners now follow the ordinary executive, including turns.
+                    return self
+                        .create_corners(k, None)
+                        .and_then(|()| self.do_filleting_steps(k, error_out.as_deref_mut()));
+                }
+            };
+            for face in faces {
+                self.mark_target_blend_face(
+                    k,
+                    face,
+                    crate::blend::definition_check::BlendFaceKind::ExactRound,
+                )?;
+            }
+            self.consumed_riser_installed = true;
+            return Ok(());
+        }
         self.sync_self_intersection_handler();
         // solidcore-native (WR-697 addendum; the fork refuses this only in its capi): a
         // setback set on a made corner (SetSetBackDist) that builds none (neither the
