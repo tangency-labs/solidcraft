@@ -214,7 +214,7 @@ fn looped_spline(s: &mut Session, origin: [f64; 3]) -> [f64; 3] {
     run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
     run(s, "sketch.spline.control_point", json!({"points": [[-90, 45], [30, 15], [0, -15], [-30, 15], [90, 45]]}));
     run(s, "sketch.finish", json!({}));
-    let lp = 120.0 * 3.0_f64.det_sqrt();
+    let lp = 120.0 * 3.0_f64.sqrt();
     let below = 2960.9375 - 2.0 * lp;
     [lp, below, 81.25 * 60.0 - below - lp]
 }
