@@ -2331,9 +2331,9 @@ fn sweep_fixture(placed: &str) -> Harness {
     h.app.run("solid.cylinder", json!({"base": [10, 5, 0], "axis": [0, 0, 1], "radius": 2, "height": 6, "body_name": "Post"})).unwrap();
     h
 }
-/// A sweep is saved in its component's frame; its rows and what OK sends are the world's. Edited
-/// again and again by another row only, it keeps its axis and point to the letter, expressions
-/// included, and its Axis row stands still. X or Z picked there is the world's.
+/// A sweep is saved, and sent by OK, in its component's coordinates; its Axis row is the world's.
+/// Edited again and again by another row only, it keeps its axis and point to the letter,
+/// expressions included, and its Axis row stands still. X or Z picked there is the world's.
 #[test]
 fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
     use crate::dialogs::SAVED_AXIS;

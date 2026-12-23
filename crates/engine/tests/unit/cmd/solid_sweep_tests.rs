@@ -243,12 +243,12 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
     assert_eq!(s.model.state().bodies.len(), bodies + 1, "the slot's material is kept as a body");
 }
 
-/// A sweep in a component turned a quarter turn about Z and moved is given in the world, new and
-/// edited alike: redefined with the same direction or axis it is saved the same to the letter, and
-/// one slid along -X stands on that side of its tool, whichever component is active. A redefine
-/// given the saved numbers, which are the component's, is a sweep along those in the world.
+/// `timeline.redefine` takes a sweep's direction, axis and point in its component's coordinates,
+/// the ones `timeline.inspect` returns: in a component turned a quarter turn about Z and moved,
+/// what is read and sent back keeps the sweep to the letter and where it stands, whichever
+/// component is active.
 #[test]
-fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
+fn a_sweep_in_a_turned_component_keeps_its_axis_when_read_and_sent_back() {
     for active in [None, Some(0)] {
         let mut s = crate::session();
         run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
@@ -266,63 +266,23 @@ fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
             solidcraft_kernel::measure(&b.body).unwrap().centroid
         };
         let before = (middle(&s, "Slid"), middle(&s, "Turned"));
-        // The ball's middle half way along: 15 back along x.
+        // A new sweep is given in the world: the ball's middle half way along is 15 back along x.
         assert!((before.0.x + 5.0).abs() < 1e-6 && (before.0.y - 5.0).abs() < 1e-6, "{:?}", before.0);
-        let saved = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
-            solidcraft_doc::FeatureKind::SolidSweep { axis, origin, .. } => (axis.clone(), origin.clone()),
-            _ => panic!("no solid sweep"),
-        };
-        for (id, params) in &made {
-            let was = saved(&s, *id);
-            for _ in 0..3 {
-                run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
-                assert_eq!(saved(&s, *id), was, "{active:?}: {params}");
+        for (id, mut params) in made {
+            let read = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+            let was = read(&mut s);
+            assert!(was["axis"].is_array() && was["origin"].is_array(), "{was}");
+            if params["motion"] == json!("slide") {
+                params["direction"] = was["axis"].clone();
+            } else {
+                params["axis"] = was["axis"].clone();
+                params["origin"] = was["origin"].clone();
             }
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+            let now = read(&mut s);
+            assert_eq!((&now["axis"], &now["origin"]), (&was["axis"], &was["origin"]), "{active:?}: {params}");
         }
         let after = (middle(&s, "Slid"), middle(&s, "Turned"));
         assert!(apart(after.0, before.0) < 1e-6 && apart(after.1, before.1) < 1e-6, "{active:?}: {before:?} {after:?}");
-        // The component's x is the world's y: -X is saved as (0, 1, 0), which in the world is +Y.
-        let (id, mut params) = made.into_iter().next().unwrap();
-        params["direction"] = json!([0, 1, 0]);
-        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
-        let along = middle(&s, "Slid");
-        assert!((along.x - 10.0).abs() < 1e-6 && (along.y - 20.0).abs() < 1e-6, "{active:?}: {along:?}");
-    }
-}
-
-/// Numbers that match the saved ones are still the world's: in a turned and moved component, a
-/// slide saved along the component's x and redefined along (1, 0, 0) turns to the world's x, and a
-/// turn saved about the component's (10, 0, 0) and redefined about (10, 0, 0) moves there. Each is
-/// then the sweep a new one with those numbers makes.
-#[test]
-fn a_redefine_with_the_saved_numbers_is_read_in_the_world() {
-    let mut s = crate::session();
-    run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "Fixture:1", "translate": [100, 20, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
-    run(&mut s, "solid.sphere", json!({"center": [40, 5, 5], "radius": 2, "body_name": "Ball"}));
-    let frame = s.active_component_frame();
-    let x = solidcraft_doc::apply_vector(&frame, cad_values::Vec3::X);
-    let at = solidcraft_doc::apply_point(&frame, cad_values::Vec3::X * 10.0);
-    let slide = |d: Value, name: &str| json!({"tool": "Ball", "motion": "slide", "direction": d, "distance": 30, "body_name": name});
-    let turn = |o: Value, name: &str| json!({"tool": "Ball", "motion": "turn", "axis": [0, 0, 1], "origin": o, "angle": "30 deg", "body_name": name});
-    let cases = [
-        (slide(json!([x.x, x.y, x.z]), "Slid"), slide(json!([1, 0, 0]), "Slid"), slide(json!([1, 0, 0]), "Slid new"), "Slid"),
-        (turn(json!([at.x, at.y, at.z]), "Turned"), turn(json!([10, 0, 0]), "Turned"), turn(json!([10, 0, 0]), "Turned new"), "Turned"),
-    ];
-    for (first, edit, new, name) in cases {
-        let id = run(&mut s, "solid.solid_sweep", first)["feature"].as_u64().unwrap();
-        let solidcraft_doc::FeatureKind::SolidSweep { axis, origin, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no solid sweep") };
-        let saved = if name == "Slid" { solidcraft_doc::literal_dir(axis).unwrap() } else { cad_values::Vec3::X * origin[0].trim().parse().unwrap() };
-        let want = cad_values::Vec3::X * if name == "Slid" { 1.0 } else { 10.0 };
-        assert!(apart(saved, want) < 1e-9, "{name}: saved {axis:?} {origin:?}");
-        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": edit}));
-        run(&mut s, "solid.solid_sweep", new);
-        let world = s.world_state().unwrap();
-        let middle = |name: &str| {
-            let b = world.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
-            solidcraft_kernel::measure(&b.body).unwrap().centroid
-        };
-        let (edited, made) = (middle(name), middle(&format!("{name} new")));
-        assert!(apart(edited, made) < 1e-6, "{name}: {edited:?}, a new one {made:?}");
     }
 }

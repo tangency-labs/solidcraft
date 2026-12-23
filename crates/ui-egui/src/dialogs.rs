@@ -230,13 +230,53 @@ fn world_axis_index(motion: usize, d: &solidcraft_engine::doc::DirExpr, origin: 
 /// Whether the dialog `d` edits a Solid Sweep whose saved direction or axis is not one of the
 /// world's: its Axis row then offers that one as well.
 pub(crate) fn solid_sweep_has_saved_axis(d: &Dialog) -> bool {
-    d.extra.contains_key(SOLID_SWEEP_SAVED_AXIS)
+    d.extra.get(SOLID_SWEEP_SAVED_AXIS).and_then(|v| v.get("row")).is_some_and(|row| *row == json!(SAVED_AXIS))
 }
 
-/// An edited Solid Sweep's saved direction or axis and its point, kept where X, Y and Z do not
-/// say it ([`world_axis_index`]). While the row stands on "Saved direction", OK sends these, so
-/// editing another row does not change a slide along -X or a turn about an axis off the origin.
+/// An edited Solid Sweep's direction or axis and its point as saved, in its component's
+/// coordinates as `timeline.redefine` takes them, and the Axis row they are shown on. While the
+/// row stands there OK sends them as they are, so editing another row changes neither.
 const SOLID_SWEEP_SAVED_AXIS: &str = "solid_sweep_saved_axis";
+
+/// The Axis row an edited Solid Sweep opens on, and what [`SOLID_SWEEP_SAVED_AXIS`] keeps of it.
+/// A path has no axis; the point saved with a slide means nothing, so a slide made a turn turns
+/// about the world's origin.
+fn solid_sweep_saved_axis(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<(usize, Value)> {
+    use solidcraft_engine::doc;
+    let FeatureKind::SolidSweep { motion, axis, origin, .. } = &f.kind else { return None };
+    let motion = solid_sweep_motion_index(*motion);
+    if motion == 0 {
+        return None;
+    }
+    let frame = feature_frame(s, f.component);
+    let mut world = f.kind.clone();
+    if !doc::is_identity(&frame) {
+        world.transform_geometry(&frame);
+    }
+    let FeatureKind::SolidSweep { axis: shown, origin: shown_origin, .. } = &world else { return None };
+    let row = world_axis_index(motion, shown, shown_origin);
+    let origin = if motion == 1 { doc::point_expr(doc::apply_point(&doc::mat_inverse(&frame)?, Vec3::ZERO)) } else { origin.clone() };
+    Some((row, json!({"row": row, "axis": expr_triple_json(axis), "origin": expr_triple_json(&origin)})))
+}
+
+/// World axis `row` (X, Y or Z) through the origin as an edited Solid Sweep is sent it: in the
+/// coordinates of the component the sweep `d` edits is in, or in the world for a new one, whose
+/// point is then the default.
+fn solid_sweep_world_axis(s: &Session, d: &Dialog, row: usize) -> Result<(Value, Option<Value>), String> {
+    use solidcraft_engine::doc;
+    let (axis, world) = match row {
+        0 => (Vec3::X, json!([1, 0, 0])),
+        1 => (Vec3::Y, json!([0, 1, 0])),
+        _ => (Vec3::Z, json!([0, 0, 1])),
+    };
+    let component = d.editing.and_then(|(id, _)| s.doc.feature(id)).map(|f| f.component);
+    let Some(frame) = component.map(|c| feature_frame(s, c)).filter(|m| !doc::is_identity(m)) else {
+        return Ok((world, None));
+    };
+    let inverse = doc::mat_inverse(&frame).ok_or("the component's placement cannot be inverted")?;
+    let triple = |v: Vec3| json!([v.x, v.y, v.z]);
+    Ok((triple(doc::apply_vector(&inverse, axis)), Some(triple(doc::apply_point(&inverse, Vec3::ZERO)))))
+}
 
 /// Three expressions as a command takes them: numbers where they are plain numbers.
 fn expr_triple_json(e: &[solidcraft_engine::doc::Expr; 3]) -> Value {
@@ -11098,19 +11138,11 @@ pub(crate) fn feature_frame(s: &Session, component: u64) -> solidcraft_engine::d
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
-/// The dialog and command receive world geometry, while a saved rectangular or circular pattern,
-/// or a solid sweep's direction and axis, is in its component's frame.
-fn geometry_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
-    let in_component = matches!(
-        f.kind,
-        FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. } | FeatureKind::SolidSweep { .. }
-    );
-    if f.component != 0 && in_component {
-        let frame = feature_frame(s, f.component);
-        // A component that isn't moved leaves a sweep's expressions as they are written.
-        if !solidcraft_engine::doc::is_identity(&frame) {
-            f.kind.transform_geometry(&frame);
-        }
+/// The dialog and command receive world geometry, while a saved rectangular or circular pattern
+/// is in its component's frame.
+fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
+    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
+        f.kind.transform_geometry(&feature_frame(s, f.component));
     }
 }
 
@@ -12493,15 +12525,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "the tool body")?;
             let tool = sels(d, 0).body_names().into_iter().next().ok_or("pick the tool body")?;
             let named = SOLID_SWEEP_MOTIONS.get(*motion).copied().unwrap_or("path");
-            let dir = match axis {
-                0 => json!([1, 0, 0]),
-                1 => json!([0, 1, 0]),
-                // Z, and Saved direction, which the saved axis below replaces.
-                _ => json!([0, 0, 1]),
+            let (dir, origin) = match d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|v| v.get("row") == Some(&json!(axis))) {
+                Some(saved) => (saved.get("axis").cloned().unwrap_or_default(), saved.get("origin").cloned()),
+                None => solid_sweep_world_axis(s, d, *axis)?,
             };
-            // On Saved direction: the edited feature's own direction and point, as saved.
-            let saved = d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|_| *axis == SAVED_AXIS);
-            let dir = saved.and_then(|v| v.get("axis")).cloned().unwrap_or(dir);
             let mut p = json!({"tool": tool, "motion": named});
             match named {
                 "path" => {
@@ -12513,8 +12540,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     put(&mut p, &[("distance", distance)]);
                 }
                 _ => {
-                    if let Some(origin) = saved.and_then(|v| v.get("origin")) {
-                        p["origin"] = origin.clone();
+                    if let Some(origin) = origin {
+                        p["origin"] = origin;
                     }
                     p["axis"] = dir;
                     put(&mut p, &[("angle", angle)]);
@@ -13938,7 +13965,7 @@ fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Valu
     let (id, _) = d.editing?;
     // In the world, as the form was filled: the pick is compared with where the form found it.
     let mut f = app.session.doc.feature(id)?.clone();
-    geometry_to_world(&app.session, &mut f);
+    pattern_to_world(&app.session, &mut f);
     let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
         return None;
     };
@@ -15025,7 +15052,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
-    geometry_to_world(s, &mut f);
+    pattern_to_world(s, &mut f);
     // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
     let reverse = match &mut f.kind {
         FeatureKind::ConstructionPlane { plane } => {
@@ -16318,7 +16345,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.label = objects_label(inp.accept);
                     let on = faces_body.as_ref().map(|b| b.0.as_str());
                     // The picks are in the frame of the body they were picked on, whichever component
-                    // made the pattern, and the refill places them with that body. `geometry_to_world`
+                    // made the pattern, and the refill places them with that body. `pattern_to_world`
                     // moved them by the pattern's own component, so the saved ones are read.
                     let saved = match s.doc.feature(id).map(|saved| &saved.kind) {
                         Some(FeatureKind::Pattern { faces: saved, .. }) => saved.as_slice(),
@@ -16880,11 +16907,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::SolidSweep { tool, path_sketch, path, motion, axis, origin, .. } => {
+        FeatureKind::SolidSweep { tool, path_sketch, path, .. } => {
             let mut d = start("solid.solid_sweep")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            if world_axis_index(solid_sweep_motion_index(*motion), axis, origin) == SAVED_AXIS {
-                d.extra.insert(SOLID_SWEEP_SAVED_AXIS.into(), json!({"axis": expr_triple_json(axis), "origin": expr_triple_json(origin)}));
+            if let (Some((row, saved)), Kind::SolidSweep { axis, .. }) = (solid_sweep_saved_axis(s, &f), &mut d.kind) {
+                *axis = row;
+                d.extra.insert(SOLID_SWEEP_SAVED_AXIS.into(), saved);
             }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: tool.0.clone() }];
