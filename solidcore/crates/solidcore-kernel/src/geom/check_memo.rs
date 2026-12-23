@@ -1134,6 +1134,16 @@ pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> 
     Some(body_salt(b, d.finish()))
 }
 
+/// [`update_salt`] with the rounding `room` the update leaves over each vertex gap (#36333): the
+/// pairs' tests compare their gaps with it too, and it comes from the whole body.
+pub(crate) fn update_salt_with_room(salt: ContentId, room: f64) -> ContentId {
+    let mut d = Digest::new();
+    d.tag(0x0BD8);
+    d.hashed(&salt);
+    d.f64(room);
+    d.finish()
+}
+
 /// The digest of everything the tolerance update reads for edge use `eu` and its mate on face
 /// `f` as it comes to them ([`crate::topology::brep::validation::update_tolerances_after_boolean`]):
 /// the face's surface, tolerance and domain; the two uses' sense, the trim they share and their

@@ -476,12 +476,10 @@ fn section_touching_a_rim(
     // no point of its section lies farther than that from this cone, but for rounding: a point
     // is some 16 rounded steps from the cone's and the plane's frames, and what reads its
     // distance back takes as many again, on numbers up to the coordinates' size and the far
-    // rim's radius; and where the boolean moved its operands to the origin, the result's own
-    // place rounds them once more (`shifted_origin_rounding`). Without that room a vertex given
-    // `lens` as its tolerance failed the check of its own gap by the last digit, 1000 from the
-    // origin. The exact section lies on both.
+    // rim's radius (docs/ssi.md, invariant 4: a curve lies within the deviation it is reported
+    // with). The exact section lies on both.
     let deviation = if on_a_side {
-        lens + crate::nurbs::math::gamma(32) * (size + far) + shifted_origin_rounding(k)
+        lens + crate::nurbs::math::gamma(32) * (size + far)
     } else {
         0.0
     };

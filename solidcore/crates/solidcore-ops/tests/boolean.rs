@@ -17515,12 +17515,13 @@ fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
 
 /// The review's part on tangency-labs/solidcraft#36376: a hexagonal prism, its corners typed to
 /// three decimals so that its slanted flats lie 7e-6 inside the circle of radius 20, joined with
-/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. The
-/// section of a flat with the cone reported a deviation without room for rounding, and the
-/// vertex with that tolerance failed the check of its own gap by the last digit at (1000, 250)
-/// ("Bad Gap: Vertex/Face gap across Edgeuse end larger than tol"). The volume is the prism's
-/// and, over the cone's height, the disc's part outside the hexagon, integrated from these
-/// numbers: 12958.145587897.
+/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. The vertex
+/// at a flat's touch lies 7e-6 off the cone, past half the body's tolerance, so the boolean's
+/// tolerance update raises it to twice that gap; the check of the body read back from its
+/// record, as the app keeps it, measured the gap a last digit larger and refused it ("Bad Gap:
+/// Vertex/Face gap across Edgeuse end larger than tol"). So the joined body is checked as it is
+/// and read back. The volume is the prism's and, over the cone's height, the disc's part outside
+/// the hexagon, integrated from these numbers: 12958.145587897.
 #[test]
 fn a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin() {
     all_fixes();
@@ -17568,6 +17569,12 @@ fn a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin
             Ok(Some(joined)) => {
                 let report = joined.check(CheckLevel::All).unwrap();
                 let v = joined.volume(1e-12).unwrap();
+                let (record, _) = joined.to_record().unwrap();
+                let (again, _) = Body::from_record(&record, true).unwrap();
+                let read_back = again.check(CheckLevel::All).unwrap();
+                if !read_back.is_valid() {
+                    failed.push(format!("at {x}, {y}, read back: {}", read_back.text));
+                }
                 if !report.is_valid()
                     || joined.solid_count().unwrap() != 1
                     || (v - 12_958.145_587_897).abs() > 1e-3
