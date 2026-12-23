@@ -52,7 +52,13 @@ fn added(t: f64, r: f64, d: f64) -> Result<f64, String> {
 #[test]
 fn a_bent_sheet_s_face_moves_in_past_where_its_sharp_corner_leaves_the_outside_round() {
     let mut past = 0;
-    for (t, r) in [(1.0, 1.0), (2.5, 2.5), (3.0, 3.0), (2.0, 6.0), (4.0, 1.0)] {
+    for (t, r) in [
+        (1.0_f64, 1.0_f64),
+        (2.5, 2.5),
+        (3.0, 3.0),
+        (2.0, 6.0),
+        (4.0, 1.0),
+    ] {
         for share in [-0.9, -0.8, -0.5, 0.4] {
             let d: f64 = share * t;
             past += usize::from(r.hypot(r - d) > r + t);
