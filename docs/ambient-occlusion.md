@@ -4,7 +4,10 @@
 opaque surfaces. It is on by default; turn it off in the viewport's **View settings**
 menu or in **Preferences → Graphics**. The setting applies immediately and is saved
 between runs. While the view moves, a design whose frames take longer than 50 ms several times in a
-row is drawn without it until the view rests; that stays decided while the design is open. It also shades contacts with the viewport's virtual ground, independently
+row is drawn without it until the view rests; that stays decided while the design is open. The same
+goes for a still view that is slow to draw again while the pointer moves over it or drags a part: the
+shading comes back once the pointer has rested for 0.25 s. Only the time frames take decides, not
+the kind of graphics hardware. It also shades contacts with the viewport's virtual ground, independently
 of the Ground shadow setting. Turning Ground shadow off leaves AO contacts enabled.
 The shared **Graphics Preset** selector in both settings surfaces
 combines AO with the display-quality and supersampling controls from #1319 and #1321:
