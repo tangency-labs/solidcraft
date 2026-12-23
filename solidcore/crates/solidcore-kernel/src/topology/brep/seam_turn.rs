@@ -101,7 +101,7 @@ pub(crate) fn store_exact_iso_edges(
         let old = b.edge(e)?.curve.clone();
         let form = match face1::exact_iso_form(k, b, e, tolerance, true) {
             Ok(Some(form)) => form,
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(err) if err.is_cancelled() => return Err(err),
             Ok(None) | Err(_) => continue,
         };
         let trims = form.trims.clone();
@@ -154,7 +154,7 @@ fn trims_come_back(
         let made = match crate::topology::edgeuse::p3::create_uv_trim_curve(k, b, *eu, false, None)
         {
             Ok(made) => made.curve,
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(err) if err.is_cancelled() => return Err(err),
             Err(_) => return Ok(false),
         };
         // (inside the edge: at a pole, its end, any u is the pole's)
