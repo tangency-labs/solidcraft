@@ -4948,11 +4948,11 @@ impl OffsetFacesExecutive {
                 if crate::offset::offset_executive::breakthrough::faces_break_through(
                     k, b, &reaching,
                 )? {
-                    // nothing followed: the body is refused as it came in
+                    // nothing followed: the move is refused, and the caller drops this copy
                     self.followed = 0;
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
-                        "the moved face or the faces that grow to meet it would pass through another face of the body",
+                        "the moved face or the faces that grow to meet it would pass through another face of the body or lie on it",
                         None,
                     ));
                 }
@@ -9141,8 +9141,27 @@ mod tests {
         radius: f64,
         d: f64,
     ) -> (Result<()>, f64, f64) {
+        use crate::topology::brep::local_operation::FaceMotion;
+        let at = |p: Point3, (axis, x): (usize, f64)| ([p.x, p.y, p.z][axis] - x).abs() < 1e-6;
+        let (mut k, mut b) = rounded_pocket(cuts, (axis, height), sides, radius);
+        let v0 = volume(&k, &mut b);
+        let floor = face_where(&b, |p| at(p, (axis, height)));
+        let mut by = [0.0; 3];
+        by[axis] = d;
+        let motion = FaceMotion::new(Vec3::from(by), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let r = move_following(&mut k, &mut b, floor, &motion);
+        let v = volume(&k, &mut b);
+        (r, v0, v)
+    }
+
+    /// The body of [`pocket_moved`] before the move.
+    fn rounded_pocket(
+        cuts: &[([f64; 3], [f64; 3])],
+        (axis, height): (usize, f64),
+        sides: [(usize, f64); 2],
+        radius: f64,
+    ) -> (Kernel, Brep) {
         use crate::boolean::api_brep::boolean_difference;
-        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
         let at = |p: Point3, (axis, x): (usize, f64)| ([p.x, p.y, p.z][axis] - x).abs() < 1e-6;
         let mut k = Kernel::default();
         let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 50.0, 20.0).unwrap();
@@ -9152,18 +9171,21 @@ mod tests {
         }
         let edges = sides.map(|s| edge_where(&b, |p| at(p, (axis, height)) && at(p, s)));
         fillet_edges(&mut k, &mut b, &edges, radius, 1, 1, 1.0).unwrap();
-        let v0 = volume(&k, &mut b);
-        let floor = face_where(&b, |p| at(p, (axis, height)));
-        let mut by = [0.0; 3];
-        by[axis] = d;
-        let motion = FaceMotion::new(Vec3::from(by), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        let surface = transformed_face_surface(&k, &b, floor, &motion)
-            .unwrap()
-            .unwrap();
-        let r = OffsetFacesExecutive::new()
-            .transform_following(&mut k, &mut b, floor, &motion, surface);
-        let v = volume(&k, &mut b);
-        (r, v0, v)
+        (k, b)
+    }
+
+    /// Transform Face of `face` by `motion`, its rounds following.
+    fn move_following(
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        motion: &crate::topology::brep::local_operation::FaceMotion,
+    ) -> Result<()> {
+        let surface =
+            crate::topology::brep::local_operation::transformed_face_surface(k, b, face, motion)
+                .unwrap()
+                .unwrap();
+        OffsetFacesExecutive::new().transform_following(k, b, face, motion, surface)
     }
 
     /// Not in the fork: a pocket floor with two rounds that meet, moved exactly onto a face it
@@ -9172,7 +9194,8 @@ mod tests {
     /// the box, onto the roof of a slot under it (wider than the pocket, then narrower, so that
     /// the two overlap in part), and, cut in from a side, onto the far side. Stopped 0.01 short
     /// it builds: V = V0 + 140 d, the pocket's section over the walls and rounds that move with
-    /// the floor (reported on #34093).
+    /// the floor (reported on #34093). V0 is the box less the cuts, plus what the rounds fill:
+    /// (1 - pi/4) r^2 over the two edges, 24 long together, less (5/3 - pi/2) r^3 where they meet.
     #[test]
     fn a_pocket_floor_moved_onto_another_face_is_refused() {
         let down = ([17.0, 20.0, 5.0], [14.0, 10.0, 30.0]);
@@ -9181,16 +9204,36 @@ mod tests {
         let across = ([10.0, 20.0, 3.0], [60.0, 10.0, 14.0]);
         let (floor, end) = ((2, 5.0), (0, 10.0));
         let (on_floor, on_end) = ([(1, 20.0), (0, 31.0)], [(1, 20.0), (2, 3.0)]);
-        for (what, cuts, face, sides, onto) in [
-            ("bottom", vec![down], floor, on_floor, -5.0),
-            ("wide slot", vec![down, wide], floor, on_floor, -3.0),
-            ("narrow slot", vec![down, narrow], floor, on_floor, -3.0),
-            ("far side", vec![across], end, on_end, -10.0),
+        // box 60000; pocket 140 * 15; slots 30 * 50 * 2 and 8 * 50 * 2; across 140 * 50
+        for (what, cuts, face, sides, onto, sharp) in [
+            ("bottom", vec![down], floor, on_floor, -5.0, 57900.0),
+            (
+                "wide slot",
+                vec![down, wide],
+                floor,
+                on_floor,
+                -3.0,
+                54900.0,
+            ),
+            (
+                "narrow slot",
+                vec![down, narrow],
+                floor,
+                on_floor,
+                -3.0,
+                57100.0,
+            ),
+            ("far side", vec![across], end, on_end, -10.0, 53000.0),
         ] {
             for radius in [0.5, 1.5, 3.0] {
                 for (d, builds) in [(onto + 0.01, true), (onto, false)] {
                     let (r, v0, got) = pocket_moved(&cuts, face, sides, radius, d);
                     let what = format!("{what}, radius {radius}, d {d}");
+                    let start = sharp + rounds_fill(radius);
+                    assert!(
+                        (v0 - start).abs() <= 1e-9 * start,
+                        "{what}: volume {v0} before, expected {start}"
+                    );
                     assert_eq!(
                         r.is_ok(),
                         builds,
@@ -9202,6 +9245,69 @@ mod tests {
                         "{what}: volume {got}, expected {want}"
                     );
                 }
+            }
+        }
+    }
+
+    /// What two rounds of radius `r` along edges 24 long together fill where they meet at a
+    /// corner.
+    fn rounds_fill(r: f64) -> f64 {
+        use std::f64::consts::PI;
+        24.0 * (1.0 - PI / 4.0) * r * r - (5.0 / 3.0 - PI / 2.0) * r.powi(3)
+    }
+
+    /// Not in the fork: the pocket floor of
+    /// [`a_pocket_floor_moved_onto_another_face_is_refused`], rounded 3, moved level with the
+    /// roof of a slot that starts where the flat floor ends (x = 28), is refused: the two meet
+    /// along that line, 7 long, with no thickness there. Stopped 0.01 short it builds.
+    #[test]
+    fn a_pocket_floor_moved_against_the_edge_of_another_face_is_refused() {
+        let cuts = [
+            ([17.0, 20.0, 5.0], [14.0, 10.0, 30.0]),
+            ([28.0, -5.0, -5.0], [2.0, 60.0, 7.0]),
+        ];
+        // box 60000 less the pocket 140 * 15 and the slot 2 * 50 * 2
+        let start = 57700.0 + rounds_fill(3.0);
+        for (d, builds) in [(-2.99, true), (-3.0, false)] {
+            let (r, _, got) = pocket_moved(&cuts, (2, 5.0), [(1, 20.0), (0, 31.0)], 3.0, d);
+            assert_eq!(r.is_ok(), builds, "d {d}: {r:?}, volume {got}");
+            let want = if builds { start + 140.0 * d } else { start };
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "d {d}: volume {got}, expected {want}"
+            );
+        }
+    }
+
+    /// Not in the fork: the pocket floor of
+    /// [`a_pocket_floor_moved_onto_another_face_is_refused`] turned by 2 degrees about the y
+    /// axis through (24, 25, 5), then turned back and moved down in one move: its rounds come
+    /// off and go back on, as no turn is a stretch. Onto the bottom it is refused, 0.01 short it
+    /// builds with the volume of the floor moved straight there.
+    #[test]
+    fn a_pocket_floor_turned_flat_onto_the_bottom_is_refused() {
+        use crate::topology::brep::local_operation::FaceMotion;
+        let cuts = [([17.0, 20.0, 5.0], [14.0, 10.0, 30.0])];
+        let (pivot, angle) = (Vec3::new(24.0, 25.0, 5.0), 2.0_f64.to_radians());
+        for (d, builds) in [(-4.99, true), (-5.0, false)] {
+            let (mut k, mut b) = rounded_pocket(&cuts, (2, 5.0), [(1, 20.0), (0, 31.0)], 1.5);
+            let floor = face_where(&b, |p| (p.z - 5.0).abs() < 1e-6);
+            let turn = FaceMotion::new(Vec3::ZERO, pivot, Vec3::Y, angle).unwrap();
+            move_following(&mut k, &mut b, floor, &turn).unwrap();
+            let (sin, cos) = angle.sin_cos();
+            let floor = face_where(&b, |p| {
+                ((p.x - 24.0) * sin + (p.z - 5.0) * cos).abs() < 1e-6
+            });
+            let back = FaceMotion::new(Vec3::new(0.0, 0.0, d), pivot, Vec3::Y, -angle).unwrap();
+            let r = move_following(&mut k, &mut b, floor, &back);
+            let got = volume(&k, &mut b);
+            assert_eq!(r.is_ok(), builds, "d {d}: {r:?}, volume {got}");
+            if builds {
+                let want = 57900.0 + rounds_fill(1.5) + 140.0 * d;
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "d {d}: volume {got}, expected {want}"
+                );
             }
         }
     }
