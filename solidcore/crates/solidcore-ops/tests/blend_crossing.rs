@@ -1733,3 +1733,84 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     }
     assert_eq!(corner_faces, 2);
 }
+
+/// SolidCraft #37449: a 20 cube with one upright corner cut to (2, 0), (0.75, 0.75), (0, 2),
+/// leaving two narrow faces, the edge between them not picked. The part's volume is
+/// 20 (400 - 1.5) = 7970, the cut corner's section being 1.5.
+fn notched_cube() -> Body {
+    let corners = [
+        [2.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+        [0.0, 2.0],
+        [0.75, 0.75],
+    ];
+    let sides: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The volume of [`notched_cube`] with its two outer edges at (2, 0) and (0, 2) blended.
+fn notched_blended(kind: Blend, size: f64) -> f64 {
+    let body = notched_cube();
+    let edges = [[2.0, 0.0, 10.0], [0.0, 2.0, 10.0]].map(|p| edge_at(&body, p));
+    blend(&body, kind, &edges, &[size], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    volume(&body)
+}
+
+/// Each chamfer's flat at distance `d` runs from (2 + d, 0) through (2 - d c, d s), with
+/// (c, s) = (1.25, 0.75) / sqrt(2.125) the direction of the narrow face, past the edge between
+/// the narrow faces. By symmetry the two flats meet on x = y, at x = (2 + d) s / (1 + s + c).
+/// The section left out of the square is then the quadrilateral (0, 0), (2 + d, 0), (x, x),
+/// (0, 2 + d), of area (2 + d) x, so the volume is 8000 - 20 (2 + d) x.
+#[test]
+fn chamfers_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
+    all_fixes();
+    let len = det::sqrt(2.125);
+    let (c, s) = (1.25 / len, 0.75 / len);
+    for d in [1.6, 1.8] {
+        let x = (2.0 + d) * s / (1.0 + s + c);
+        let want = 8000.0 - 20.0 * (2.0 + d) * x;
+        let v = notched_blended(Blend::Chamfer, d);
+        assert!((v - want).abs() < 1e-6, "{d}: {v} against {want}");
+    }
+}
+
+/// Each round of radius `r` touches the square's side at T = 2 + t from the corner,
+/// t = r sqrt((1 - c) / (1 + c)) with c as above, its centre (T, r). The two arcs cross on
+/// x = y, at the smaller root of 2 x^2 - 2 (T + r) x + T^2 = 0. Left out of the square is the
+/// triangle (0, 0), (T, 0), (x, x) less the arc's segment on its chord, r^2 (p - sin p) / 2
+/// for the angle p the chord subtends, and the mirror image of both.
+#[test]
+fn rounds_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
+    all_fixes();
+    let c = 1.25 / det::sqrt(2.125);
+    for r in [7.0, 8.0] {
+        let t = 2.0 + r * det::sqrt((1.0 - c) / (1.0 + c));
+        let x = 0.5 * (t + r - det::sqrt((t + r) * (t + r) - 2.0 * t * t));
+        let half = 0.5 * det::sqrt((t - x) * (t - x) + x * x);
+        let p = 2.0 * det::atan2(half, det::sqrt(r * r - half * half));
+        let want = 8000.0 - 20.0 * (t * x - r * r * (p - det::sin(p)));
+        let v = notched_blended(Blend::Round, r);
+        assert!((v - want).abs() < 1e-6, "{r}: {v} against {want}");
+    }
+}

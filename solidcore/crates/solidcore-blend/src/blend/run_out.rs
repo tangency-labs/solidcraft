@@ -422,8 +422,188 @@ pub fn plan_past_narrow_ends(
     plan_ending(k, b, edges, kind, each, true)
 }
 
-/// The run-outs of convex `edges` whose mitred bands swallow one of them, cut together
-/// ([`RunOut::cut_together`]); `None` where that is not the case.
+/// Whether the chamfers or rounds of two of `edges` cross each other over an edge that was not
+/// picked: two parallel convex edges between flat faces that share no face and no vertex, a face
+/// of one meeting a face of the other along a convex edge parallel to both that is not picked,
+/// and the two blend faces (the chamfer's flats, the round's cylinders, each carried on past its
+/// own face) crossing each other. Each blend built on its own would pass through the other, and
+/// the overlap be taken off twice; the right shape is what their prisms take off together
+/// ([`plan_past_swallowed_edges`]). `each` holds the distance or radius of each edge; edges
+/// that are not straight and convex between flat faces are not judged.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn cross_over_unpicked_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<bool> {
+    if edges.len() < 2 || edges.len() != each.len() {
+        return Ok(false);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(false);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let (mut wedges, mut plans) = (Vec::new(), Vec::new());
+    for (&e, &d) in edges.iter().zip(each) {
+        let Some(w) = straight_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+            continue;
+        };
+        if let Some(p) = one(&w, kind, d, size, tolerance) {
+            wedges.push(w);
+            plans.push(p);
+        }
+    }
+    Ok(!crossed_pairs(k, b, edges, &wedges, &plans, tolerance)?.is_empty())
+}
+
+/// The pairs of `wedges` (planned as `plans`) whose blends cross over an edge not among `picked`
+/// ([`cross_over_unpicked_edge`]): the two wedges' indices (the lower first) and the face of
+/// each that meets the other's along that edge.
+fn crossed_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    wedges: &[StraightWedge],
+    plans: &[RunOut],
+    tolerance: f64,
+) -> Result<Vec<(usize, usize, [FaceId; 2])>> {
+    let mut crossed = Vec::new();
+    for (i, (a, pa)) in wedges.iter().zip(plans).enumerate() {
+        for (j, (c, pc)) in wedges.iter().zip(plans).enumerate().skip(i + 1) {
+            if a.along.cross(c.along).length() > ONE_PRISM_ANGLE
+                || a.faces.iter().any(|f| c.faces.contains(f))
+                || a.vertices.iter().any(|v| c.vertices.contains(v))
+            {
+                continue;
+            }
+            // the spans along the edges' direction overlap
+            let length = (a.end - a.start).length();
+            let (u, v) = (
+                (c.start - a.start).dot(a.along),
+                (c.end - a.start).dot(a.along),
+            );
+            if u.max(v).min(length) - u.min(v).max(0.0) <= tolerance {
+                continue;
+            }
+            if !blend_faces_cross([a, c], [pa, pc], tolerance) {
+                continue;
+            }
+            if let Some(faces) = joined_faces(k, b, picked, [a, c], tolerance)? {
+                crossed.push((i, j, faces));
+            }
+        }
+    }
+    Ok(crossed)
+}
+
+/// A face of `a` and a face of `c` that meet along a convex straight edge parallel to them that
+/// is not among `picked`.
+fn joined_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    [a, c]: [&StraightWedge; 2],
+    tolerance: f64,
+) -> Result<Option<[FaceId; 2]>> {
+    for fa in a.faces {
+        let beside = face_edges(b, fa)?;
+        for fc in c.faces {
+            for e in face_edges(b, fc)? {
+                if !beside.contains(&e) || picked.contains(&e) {
+                    continue;
+                }
+                if let Some(w) = straight_wedge(k, b, e, tolerance)? {
+                    if !w.concave && w.along.cross(a.along).length() <= ONE_PRISM_ANGLE {
+                        return Ok(Some([fa, fc]));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A blend's face in the plane square to its edge: its two contact points, and for a round the
+/// centre and radius of its arc.
+struct Trace {
+    ends: [Vec2; 2],
+    arc: Option<(Vec2, f64)>,
+}
+
+/// Whether the blend faces of the parallel wedges `a` and `c` (planned as `plans`) pass through
+/// each other, read in the plane square to the edges at `a`'s start. Faces that only touch, at
+/// an end or tangentially, do not cross.
+fn blend_faces_cross([a, c]: [&StraightWedge; 2], [pa, pc]: [&RunOut; 2], tolerance: f64) -> bool {
+    let x = a.into[0];
+    let y = a.along.cross(x);
+    let flat = |p: Point3| Vec2::new((p - a.start).dot(x), (p - a.start).dot(y));
+    let trace = |w: &StraightWedge, p: &RunOut| Trace {
+        ends: [
+            flat(w.start + w.into[0] * p.reach),
+            flat(w.start + w.into[1] * p.reach),
+        ],
+        arc: match p.section {
+            RunOutSection::Round { centre, radius, .. } => {
+                Some((flat(p.origin + p.x * centre[0] + p.y * centre[1]), radius))
+            }
+            _ => None,
+        },
+    };
+    let (s, t) = (trace(a, pa), trace(c, pc));
+    // which side of the chord `from`..`to` the point `p` lies, as a distance from it
+    let side = |[from, to]: [Vec2; 2], p: Vec2| {
+        let (u, v) = (to - from, p - from);
+        let len = (u.x * u.x + u.y * u.y).sqrt();
+        if len > tolerance {
+            (u.x * v.y - u.y * v.x) / len
+        } else {
+            0.0
+        }
+    };
+    let apart =
+        |u: f64, v: f64| (u > tolerance && v < -tolerance) || (u < -tolerance && v > tolerance);
+    match (s.arc, t.arc) {
+        (None, None) => {
+            let [p, q] = s.ends;
+            let [r, z] = t.ends;
+            apart(side(s.ends, r), side(s.ends, z)) && apart(side(t.ends, p), side(t.ends, q))
+        }
+        (Some((m, r)), Some((n, q))) => {
+            let between = n - m;
+            let gap = (between.x * between.x + between.y * between.y).sqrt();
+            if !(gap > tolerance && gap < r + q - tolerance && gap > (r - q).abs() + tolerance) {
+                return false;
+            }
+            let unit = between * (1.0 / gap);
+            let along = (r * r - q * q + gap * gap) / (2.0 * gap);
+            let across = (r * r - along * along).max(0.0).sqrt();
+            let foot = m + unit * along;
+            let square = Vec2::new(-unit.y, unit.x) * across;
+            // a point of both circles is on both arcs where it lies beyond each arc's chord,
+            // on the other side from its centre
+            [foot + square, foot - square].into_iter().any(|p| {
+                [(&s, m), (&t, n)]
+                    .into_iter()
+                    .all(|(tr, centre)| apart(side(tr.ends, p), side(tr.ends, centre)))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The run-outs of convex `edges` whose mitred bands swallow one of them, or cross over an edge
+/// not picked, cut together ([`RunOut::cut_together`]); `None` where that is not the case.
+///
+/// Two chamfers or rounds that cross over an edge that was not picked
+/// ([`cross_over_unpicked_edge`]) are what their prisms take off together too; their bands run
+/// past the faces that meet along that edge.
 ///
 /// Where two rounds or chamfers meet at a sharp side edge, the Mitre runs each on until they
 /// cross: what each takes off is its wedge's prism, and the corner is where the prisms overlap.
@@ -483,17 +663,24 @@ pub fn plan_past_swallowed_edges(
         plans.push(p);
     }
     let strips = swallowed_strips(&wedges, &plans, tolerance);
-    if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
+    let crossed = crossed_pairs(k, b, edges, &wedges, &plans, tolerance)?;
+    if !swallows(&wedges, &plans, tolerance) && strips.is_empty() && crossed.is_empty() {
         return Ok(None);
     }
     for (i, (w, p)) in wedges.iter().zip(&plans).enumerate() {
         // a strip the band shares with a parallel neighbour's is the neighbour's too: the band
         // need not end on it
-        let skip: Vec<FaceId> = strips
+        let mut skip: Vec<FaceId> = strips
             .iter()
             .filter(|&&(a, c, _)| a == i || c == i)
             .map(|&(_, _, f)| f)
             .collect();
+        // a band that crosses another over an unpicked edge runs past both faces at that edge
+        for &(a, c, faces) in &crossed {
+            if a == i || c == i {
+                skip.extend(faces);
+            }
+        }
         if !band_on_its_faces(k, b, w, p.reach, tolerance, &skip)? {
             return Ok(None);
         }
@@ -524,6 +711,7 @@ pub fn plan_past_swallowed_edges(
                 && !one_prism([a, c], [da, dc], apart, tolerance)
                 && chain.get(i) != chain.get(j)
                 && !strips.iter().any(|&(x, y, _)| (x, y) == (i, j))
+                && !crossed.iter().any(|&(x, y, _)| (x, y) == (i, j))
             {
                 return Ok(None);
             }

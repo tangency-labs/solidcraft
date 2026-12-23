@@ -1,0 +1,1 @@
+blend: chamfers or rounds that cross over an edge not picked are trimmed where they cross, not each taken off whole (#37449)
