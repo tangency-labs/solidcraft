@@ -191,6 +191,7 @@ pub use model::TwoCircles;
 pub use nurbs::Nurbs;
 pub use offset::OffsetChain;
 pub use offset_copy::CopiedOffsets;
+pub use offset_topology::ConvexOffsetFit;
 pub use offset_topology::OffsetCreated;
 pub use offset_topology::OffsetRole;
 pub use offset_topology::OffsetRoleFlags;
