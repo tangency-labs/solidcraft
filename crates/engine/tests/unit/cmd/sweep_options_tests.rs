@@ -396,6 +396,36 @@ fn a_notched_end_face_past_the_middle_of_the_plate_is_refused_in_words() {
     assert!(!e.contains("status"), "{e}");
 }
 
+/// #38042: a plate with a slanted right side, its outline the path (`e0`…`e3`, `e0` the front),
+/// and a 10 x 5 profile in the front's plane, outside the 116.57 degree corner at (60, 0). The
+/// path is given from each curve in turn. The body is 5 high on the outline grown by
+/// d = 10 sin 116.57 = 4 sqrt 5, less the outline: with the outline's length P and the tangents of
+/// half the four turns adding to 2 + sqrt 5, V = 5 (d P + d^2 (2 + sqrt 5)). For 40 deep,
+/// P = 180 + 20 sqrt 5 and V = 2800 + 4000 sqrt 5; for 30 deep, P = 165 + 15 sqrt 5 and
+/// V = 2300 + 3700 sqrt 5.
+#[test]
+fn a_profile_outside_a_wide_corner_sweeps_alike_from_every_curve_of_the_path() {
+    let root5 = 2.236_067_977_499_79;
+    for (deep, right, want) in [(40, 80, 2800.0 + 4000.0 * root5), (30, 75, 2300.0 + 3700.0 * root5)] {
+        for first in 0..4 {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pl"}));
+            let points = json!([[0, 0], [60, 0], [right, deep], [0, deep]]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ["e0", "e1", "e2", "e3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 5], [60, 5]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut path = ["e0", "e1", "e2", "e3"];
+            path.rotate_left(first);
+            run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Pl", "path": path, "operation": "new", "body_name": "S"}));
+            let m = measure(&s, "S");
+            assert!((m.volume - want).abs() < want * 1e-6, "{deep} deep from e{first}: {} vs {want}", m.volume);
+            assert!((m.bbox.min.y + 4.0 * root5).abs() < 1e-3, "{deep} deep from e{first}: {:?}", m.bbox);
+        }
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
 /// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's

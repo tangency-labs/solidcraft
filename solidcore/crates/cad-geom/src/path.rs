@@ -499,6 +499,20 @@ impl PathSpan {
             .collect()
     }
 
+    /// Whether the segment lies in `plane`: each of `samples + 1` points evenly spaced along it
+    /// within `tol` of the plane.
+    #[must_use]
+    pub fn lies_in(&self, plane: &Plane, samples: usize, tol: f64) -> bool {
+        let Some(n) = unit3(plane_normal(plane)) else {
+            return false;
+        };
+        let samples = samples.max(1);
+        (0..=samples).all(|i| {
+            self.along(i as f64 / samples as f64)
+                .is_some_and(|(p, _)| dot3(p - plane.origin, n).abs() <= tol)
+        })
+    }
+
     /// Points along the segment (an arc within `tol` of its chords), without its start.
     #[must_use]
     pub fn points_after_start(&self, tol: f64) -> Vec<Vec3> {
@@ -550,15 +564,16 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
         })
 }
 
-/// The closed `path`, which starts on spans lying in `plane`, begun instead at the joint where it
+/// The closed `path`, some of whose spans lie in `plane`, begun instead at a joint where it
 /// leaves the plane: a profile on the plane, carried along a span lying in it, sweeps no volume,
-/// so its sweep starts where the path crosses the plane. The spans in the plane have two such
-/// joints, one at each end. The path starts at the one all of `points` (the profile's) are
-/// nearest to, by the farthest of them, and runs away from the plane there, the other way round
-/// than given when that joint is where it comes back. Lines that carry straight on are joined.
+/// so its sweep starts where the path crosses the plane. Each run of spans in the plane has two
+/// such joints, one at each end, whichever span the path is given from. The path starts at the
+/// one all of `points` (the profile's) are nearest to, by the farthest of them, and runs away
+/// from the plane there, the other way round than given when that joint is where it comes back.
+/// Lines that carry straight on are joined.
 ///
-/// `None` for a path that is open, starts on a span not in the plane (all of `samples + 1`
-/// stations within `tol` of it), never leaves the plane, or leaves it there along the plane.
+/// `None` for a path that is open, has no span in the plane (all of `samples + 1` stations within
+/// `tol` of it) or none off it, or leaves it there along the plane.
 #[must_use]
 pub fn closed_path_leaving_plane(
     path: &[PathSpan],
@@ -573,36 +588,42 @@ pub fn closed_path_leaving_plane(
         return None;
     }
     let samples = samples.max(1);
-    let in_plane = |s: &PathSpan| {
-        (0..=samples).all(|i| {
-            s.along(i as f64 / samples as f64)
-                .is_some_and(|(p, _)| dot3(p - plane.origin, n).abs() <= tol)
-        })
+    let inside: Vec<bool> = path
+        .iter()
+        .map(|s| s.lies_in(plane, samples, tol))
+        .collect();
+    let before = || inside.iter().cycle().skip(inside.len() - 1);
+    // the joints where the path goes into or out of the plane, as the span after each
+    let joints = |into: bool| {
+        before()
+            .zip(&inside)
+            .enumerate()
+            .filter(move |(_, (p, s))| **p != into && **s == into)
+            .map(|(i, _)| i)
     };
-    if !in_plane(first) {
-        return None;
-    }
-    let leaves = path.iter().position(|s| !in_plane(s))?;
-    let returns = path.iter().rposition(|s| !in_plane(s))?;
     // the path from its span `k` on, all the way round
     let from = |k: usize| path.iter().cycle().skip(k).take(path.len()).copied();
-    let on: Vec<PathSpan> = from(leaves).collect();
-    let mut back: Vec<PathSpan> = from(returns + 1).map(|s| s.reversed()).collect();
-    back.reverse();
+    let on = joints(false).map(|k| from(k).collect::<Vec<_>>());
+    let back = joints(true).map(|k| {
+        let mut back: Vec<PathSpan> = from(k).map(|s| s.reversed()).collect();
+        back.reverse();
+        back
+    });
     let farthest = |path: &[PathSpan]| {
         let at = path.first().map(PathSpan::start)?;
         Some(points.iter().map(|p| len3(*p - at)).fold(0.0, f64::max))
     };
-    let chosen = if farthest(&back)? < farthest(&on)? {
-        back
-    } else {
-        on
-    };
+    // (of joints equally near, one the path leaves the given way round)
+    let chosen = on
+        .chain(back)
+        .filter_map(|c| Some((farthest(&c)?, c)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?
+        .1;
     let (t, _) = chosen.first()?.tangents()?;
     if dot3(t, n).abs() < 1e-6 {
         return None;
     }
-    let mut out: Vec<PathSpan> = Vec::with_capacity(chosen.len());
+    let mut out: Vec<PathSpan> = Vec::new();
     for s in chosen {
         match (out.last_mut(), s) {
             (Some(PathSpan::Line { a, b }), PathSpan::Line { a: c, b: d })
@@ -1286,7 +1307,8 @@ mod tests {
 
     /// A profile in the plane x = -30 on the left side of a 60 x 40 rectangle: the path is begun
     /// at the left side's end nearest it, along the side that leaves the plane, the left side
-    /// whole and last. A path that starts off the plane, or stays in it, or is open, is left.
+    /// whole and last, whichever span the path is given from. A path that stays in the plane, or
+    /// is open, is left.
     #[test]
     fn a_closed_path_starts_where_it_leaves_the_profiles_plane() {
         let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
@@ -1319,7 +1341,12 @@ mod tests {
         ];
         assert_eq!(corners(high), want);
         assert_eq!(begun(&path[..4], [-18.0, -8.0]), None);
-        assert_eq!(begun(&low_side_first(&path), [-18.0, -8.0]), None);
+        for k in 1..path.len() {
+            let mut turned = path.clone();
+            turned.rotate_left(k);
+            let got = corners(begun(&turned, [-18.0, -8.0]).unwrap());
+            assert_eq!(got, low, "from span {k}");
+        }
         let flat = plane_new(
             v(0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
@@ -1332,14 +1359,38 @@ mod tests {
         );
     }
 
-    /// `path` begun at its second span.
-    fn low_side_first(path: &[PathSpan]) -> Vec<PathSpan> {
-        path.iter()
-            .cycle()
-            .skip(1)
-            .take(path.len())
-            .copied()
-            .collect()
+    /// A rectangle notched in from its left side has two runs of spans in the plane x = -30: the
+    /// path is begun at the outer end of the run the profile stands at, and not of the other.
+    #[test]
+    fn of_two_runs_in_the_plane_the_profiles_own_is_left() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let c = [
+            v(-30.0, -20.0),
+            v(30.0, -20.0),
+            v(30.0, 20.0),
+            v(-30.0, 20.0),
+            v(-30.0, 5.0),
+            v(-20.0, 5.0),
+            v(-20.0, -5.0),
+            v(-30.0, -5.0),
+        ];
+        let path: Vec<PathSpan> = (0..8)
+            .map(|i| PathSpan::Line {
+                a: c[i],
+                b: c[(i + 1) % 8],
+            })
+            .collect();
+        let plane = plane_new(
+            v(-30.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        for (y, at) in [([18.0, 8.0], c[3]), ([-18.0, -8.0], c[0])] {
+            let points = y.map(|y| v(-30.0, y));
+            let got = closed_path_leaving_plane(&path, &plane, &points, 8, 1e-6).unwrap();
+            assert_eq!(got.first().map(PathSpan::start), Some(at), "{y:?}");
+        }
     }
 
     /// Round the inside of a 60 x 40 rectangle each corner's mitre takes a profile `w` wide `w`
