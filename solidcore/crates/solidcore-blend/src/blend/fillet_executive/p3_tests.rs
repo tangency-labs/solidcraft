@@ -795,6 +795,7 @@ fn state() -> FilletExecutive<Handle> {
             global_merge: false,
             trimming: false,
             classification: false,
+            keep_in_fills: false,
         },
         error: ErrorInfo::default(),
         intersector: TopologyIntersector::new(None, None, 1e-5, 0.5),
