@@ -4256,6 +4256,31 @@ fn edge_flanges_on_either_side_of_a_notch_span_the_side_they_were_picked_on() {
     assert!(e.contains("no free edge of the sheet lies at (100.000, 0.000, 2.000)"), "{e}");
 }
 
+/// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
+/// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
+/// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
+/// thickness, folded as flat.
+#[test]
+fn a_hole_that_only_just_crosses_a_bend_line_folds() {
+    for (radius, past) in [2.0, 4.0, 8.0].into_iter().flat_map(|r| [0.02, 0.04, 0.06, 0.1, 0.12, 0.2, 0.3].map(|d| (r, d))) {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "K half", "thickness": 2, "k_factor": 0.5, "bend_radius": 4, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        // Bent outside, the bend starts on the edge, x = 100.
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 40, "position": "outside"}));
+        let whole = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        let tool = json!({"radius": radius, "height": 20, "base": [100.0 - radius + past, 30, -10], "axis": "Z", "operation": "cut"});
+        run(&mut s, "solid.cylinder", tool);
+        run(&mut s, "sheet.refold", json!({}));
+        let left = whole - PI * radius * radius * 2.0;
+        assert!((volume(&mut s) - left).abs() < 1e-3, "Ø{} {past} past: {} for {left}", radius * 2.0, volume(&mut s));
+    }
+}
+
 #[test]
 fn an_edge_flange_beside_a_ledge_as_tall_as_its_setback_or_a_little_taller_folds() {
     // A 100 x 60 plate (2 mm, K 0.5) with a ledge 3 wide beside the right end of its bottom edge,

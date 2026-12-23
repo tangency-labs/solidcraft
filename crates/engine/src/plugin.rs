@@ -1558,6 +1558,9 @@ impl PluginHost for SolidCraftHost {
             None => Ok(false),
         }
     }
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        solidcraft_io::vfs::hidden_beneath(folder, relative)
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
     }
@@ -1642,10 +1645,7 @@ fn grant_covers_or(grants: &[FileGrant], path: &Path, write: bool, missing: impl
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, relative)| relative)
         .ok_or_else(|| HostError::PermissionDenied { permission: missing() })?;
-    if relative.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData"))
-    }) {
+    if relative.components().any(|c| solidcraft_io::vfs::hidden(c.as_os_str())) {
         return Err(HostError::PermissionDenied { permission: "hidden file path requires an explicit caller scope grant".into() });
     }
     Ok(())

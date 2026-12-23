@@ -2326,7 +2326,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
 ///
 /// [`SolidError::NotFound`] for a dangling `v`; those of evaluating a curve. An edge at
 /// `v` whose start and end vertices cannot be resolved is skipped, not an error.
-fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
+pub fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
     let p = vertex::point(b, v)?;
     let mut worst: f64 = 0.0;
     for e in vertex::edges(b, v, None)? {

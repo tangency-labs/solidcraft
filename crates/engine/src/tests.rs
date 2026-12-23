@@ -2283,6 +2283,7 @@ mod gltf_import;
 mod graze_side_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
+mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
 mod kernel_pool;
@@ -2298,7 +2299,9 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2310,12 +2313,14 @@ mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
 mod primitive_points;
+mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
@@ -2329,6 +2334,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod window_round_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
