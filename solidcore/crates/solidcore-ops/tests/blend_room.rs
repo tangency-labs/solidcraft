@@ -3629,3 +3629,68 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
         }
     }
 }
+
+/// A slab stands on part of a block's top and reaches less past the block's upright edge than the
+/// edge's round is wide, so the round ends partly under the slab and partly on the block's top.
+/// The round takes `(1 - pi / 4) r^2` per length of its edge and no more. The same solid made with
+/// the round first has the same volume and faces. A slab that covers the whole end, and a round no
+/// wider than the slab reaches, built before and still do.
+#[test]
+fn a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = || make_box([0.0; 3], [16.0, 19.0, 20.0]).unwrap();
+    let slab = |x: f64| make_box([x, -6.0, 20.0], [20.0, 30.0, 2.0]).unwrap();
+    let round = |b: &Body, at: &[[f64; 3]], r: f64| {
+        let picked: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        let each = vec![r; picked.len()];
+        blend(b, Blend::Round, &picked, &each, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+    };
+    let faces = |b: &Body| kernel_copy(b).1.face_list().len();
+    let upright = [16.0, 0.0, 10.0];
+    for (x, r) in [
+        (15.0, 0.9),
+        (15.0, 1.1),
+        (15.0, 2.5),
+        (13.6, 2.5),
+        (15.99, 2.5),
+        (12.0, 2.5),
+    ] {
+        let b = union(block(), slab(x));
+        round(&b, &[upright], r);
+        let first = block();
+        round(&first, &[upright], r);
+        let first = union(first, slab(x));
+        let want = 16.0 * 19.0 * 20.0 + 20.0 * 30.0 * 2.0 - (1.0 - PI / 4.0) * r * r * 20.0;
+        for (what, made) in [("round last", &b), ("round first", &first)] {
+            let got = volume(made);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{what}, slab from {x}, r {r}: {got} vs {want}"
+            );
+        }
+        assert_eq!(faces(&b), faces(&first), "slab from {x}, r {r}");
+    }
+    // a plate with an opening over the middle of a block: all four uprights end so
+    let plate = less(
+        make_box([-5.0, -5.0, 20.0], [50.0, 40.0, 2.0]).unwrap(),
+        make_box([2.0, -1.0, 19.0], [36.0, 32.0, 4.0]).unwrap(),
+    );
+    let b = union(make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(), plate);
+    let uprights = [
+        [0.0, 0.0, 10.0],
+        [40.0, 0.0, 10.0],
+        [40.0, 30.0, 10.0],
+        [0.0, 30.0, 10.0],
+    ];
+    round(&b, &uprights, 3.0);
+    let want = 25_696.0 - 4.0 * (1.0 - PI / 4.0) * 9.0 * 20.0;
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-6, "four uprights: {got} vs {want}");
+}

@@ -82,6 +82,30 @@ pub fn straight_wedge(
     e: EdgeId,
     tol: f64,
 ) -> Result<Option<StraightWedge>> {
+    let Some(w) = wedge_with_any_ends(k, b, e, tol)? else {
+        return Ok(None);
+    };
+    for end in w.vertices {
+        for other in vertex::edges(b, end, None)? {
+            if other != e && is_concave_edge(k, b, other)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(w))
+}
+
+/// [`straight_wedge`] whatever meets the edge at its ends: for a blend that stops at its ends'
+/// planes instead of running on past them.
+///
+/// # Errors
+/// As [`straight_wedge`].
+pub(super) fn wedge_with_any_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<StraightWedge>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
         return Ok(None);
     };
@@ -150,13 +174,6 @@ pub fn straight_wedge(
     let (Some(i0), Some(i1)) = (into_of(n0, n1), into_of(n1, n0)) else {
         return Ok(None);
     };
-    for end in [s, t] {
-        for other in vertex::edges(b, end, None)? {
-            if other != e && is_concave_edge(k, b, other)? {
-                return Ok(None);
-            }
-        }
-    }
     Ok(Some(StraightWedge {
         edge: e,
         start,
