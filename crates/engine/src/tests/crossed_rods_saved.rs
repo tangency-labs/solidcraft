@@ -75,6 +75,27 @@ fn a_rod_cut_by_one_crossing_it_at_under_a_degree_still_builds() {
     assert!(m["bodies"][0]["closed"] == true && (got - PI * h).abs() < 1e-6, "{got} against {}: {m}", PI * h);
 }
 
+/// A cut 0.70.0 builds: two rods of radius 1 crossing at 70 degrees, 0.00001 mm into each other,
+/// which is the contact tolerance itself. They share less than 1e-9 mm^3, so the volume stays
+/// `pi h`, 53.405412.
+#[test]
+fn a_rod_cut_by_one_that_overlaps_it_by_the_tolerance_itself_still_builds() {
+    let h = 16.999470564006145;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -6.996434201057986], "axis": [0, 0, 1], "radius": 1, "height": h, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1.99999, -19.094467191738712, -6.872504295810891], "axis": [0, 0.9409110271852569, 0.33865386299462874],
+            "radius": 1, "height": 33.530344106161685, "operation": "new_body", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!(m["bodies"][0]["closed"] == true && (got - PI * h).abs() < 1e-6, "{got} against {}: {m}", PI * h);
+}
+
 /// SolidCraft 0.69.0 saved `crossed-rods-join-refused-0.69.0.sc`: the rods of radius 5 and 2
 /// crossing at 20 degrees, their distance apart the parameter `d`, joined at 30 mm and then changed
 /// to 6.99998 mm. 0.69.0 refused the join and saved the first rod alone, `pi 25 200`. Opened, the

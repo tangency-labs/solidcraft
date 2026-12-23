@@ -543,6 +543,11 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
     Ok(None)
 }
 
+/// How many contact tolerances two crossing walls may run into each other and still be left as
+/// touching: an overlap of the tolerance itself comes out of the subtraction a rounding above or
+/// below it, and the rest of the boolean takes the walls as touching there.
+const TOUCHING: f64 = 1.02;
+
 /// Where face `f` of `source`, on the cylinder `own`, is the patch of its wall inside a wall of
 /// `opposite` whose axis runs at an angle to its own (the module's proof, "Two walls crossing at
 /// an angle"): the point whose class it takes, a hundred intersection tolerances inside that
@@ -585,7 +590,7 @@ fn crossed_strip_witness(
         let overlap = own.radius + wall.radius - distance;
         // (written so that a NaN overlap is no strip)
         if !(distance > 0.0 && overlap <= 2.0 * reach)
-            || within_contact_tol(overlap, contact, size)
+            || within_contact_tol(overlap, TOUCHING * contact, size)
             || overlap + reach > 0.25 * own.radius
         {
             continue;
