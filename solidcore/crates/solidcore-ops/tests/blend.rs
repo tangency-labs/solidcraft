@@ -605,7 +605,10 @@ fn a_rib_round_ending_on_the_blocks_corner_stays_one_face() {
             &[1.0],
             &[],
             Corners::Filled,
-            BlendOptions::default(),
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(body.check(CheckLevel::All).unwrap().is_valid());

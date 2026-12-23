@@ -2310,6 +2310,7 @@ mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
 mod primitive_points;
+mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
