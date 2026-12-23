@@ -4614,9 +4614,9 @@ pub fn local_extension_reach_across(
                 else {
                     return Ok(None);
                 };
-                let (net, beside) = match (first, second) {
-                    (Exact::Net(net), beside) | (beside, Exact::Net(net)) => (net, beside),
-                    _ => return Ok(None),
+                let ((Exact::Net(net), beside) | (beside, Exact::Net(net))) = (first, second)
+                else {
+                    return Ok(None);
                 };
                 let beside = match beside {
                     Exact::Plane(t) => Implicit::Plane {
