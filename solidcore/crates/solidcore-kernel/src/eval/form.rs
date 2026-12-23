@@ -726,6 +726,51 @@ pub fn on_tube(
     ))
 }
 
+/// A circle edge along a sphere's meridian (a great circle through its poles, its centre and
+/// radius the sphere's within `tol`): the same circle, its angle measured from the sphere's
+/// equator towards the pole on its frame's axis, and its interval shifted to match, so its form
+/// lies on the sphere's quarter grid from pole to pole. An arc measured from a start of its own
+/// has its form's quarters elsewhere, and no straight pcurve on the sphere's form. `None` for
+/// another circle or surface.
+pub fn on_meridian(
+    c: &Curve,
+    [t0, t1]: [f64; 2],
+    sphere: &Surface,
+    tol: f64,
+) -> Option<(Curve, [f64; 2])> {
+    let (
+        Curve::Circle { frame: own, radius },
+        Surface::Sphere {
+            frame,
+            radius: of_sphere,
+        },
+    ) = (c, sphere)
+    else {
+        return None;
+    };
+    let (o, x, _, z) = axes(own)?;
+    let (fo, _, _, fz) = axes(frame)?;
+    if !((o - fo).len() <= tol && (radius - of_sphere).abs() <= tol && z.dot(fz).abs() <= 1e-9) {
+        return None;
+    }
+    // On the equator, where the circle's own direction runs on towards the pole.
+    let nx = fz.cross(z).normalized()?;
+    let ny = z.cross(nx);
+    let shift = det::atan2(x.dot(ny), x.dot(nx));
+    let relabel = Frame {
+        origin: [o.x, o.y, o.z],
+        x_axis: [nx.x, nx.y, nx.z],
+        y_axis: [ny.x, ny.y, ny.z],
+    };
+    Some((
+        Curve::Circle {
+            frame: relabel,
+            radius: *radius,
+        },
+        [t0 + shift, t1 + shift],
+    ))
+}
+
 /// Whether a circle round a torus's tube that is about `frame`'s axis (within `tol`) has one
 /// quarter grid on both: its angle from `frame` ([`on_frame`]) and from the tube start
 /// ([`on_tube`]) differ by whole quarters to rounding, so its form and both faces' lie on one
@@ -841,20 +886,22 @@ pub fn edge<'a>(
     edge_on(c, interval, frames, &[], tol)
 }
 
-/// [`edge`], with the torus faces the edge bounds: a circle round one of their tubes that is
-/// about none of `frames`' axes is labelled from that torus's tube start ([`on_tube`]), so its
-/// form lies on the face's quarter grid along the tube.
+/// [`edge`], with the torus and sphere faces the edge bounds (`rounds`): a circle about none of
+/// `frames`' axes that runs round one of the tubes is labelled from that torus's tube start
+/// ([`on_tube`]), and one along a sphere's meridian from its equator ([`on_meridian`]), so its
+/// form lies on the face's quarter grid along the tube or the meridian.
 pub fn edge_on<'a>(
     c: &Curve,
     interval: [f64; 2],
     frames: impl IntoIterator<Item = &'a Frame>,
-    tori: &[Surface],
+    rounds: &[Surface],
     tol: f64,
 ) -> Option<(Curve, [f64; 2], Option<(Curve, [f64; 2])>)> {
     let (label, iv) = frames
         .into_iter()
         .find_map(|f| on_frame(c, interval, f, tol))
-        .or_else(|| tori.iter().find_map(|t| on_tube(c, interval, t, tol)))
+        .or_else(|| rounds.iter().find_map(|t| on_tube(c, interval, t, tol)))
+        .or_else(|| rounds.iter().find_map(|s| on_meridian(c, interval, s, tol)))
         .unwrap_or_else(|| (c.clone(), interval));
     let form = match label {
         Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve(&label, iv)?),

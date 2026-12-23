@@ -7771,3 +7771,30 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
+
+/// solidcore#3780: two parts of a ball of radius 6, their cuts apart, joined to the whole ball,
+/// written to STEP and read back: 4/3 pi 6^3 = 288 pi = 904.778684 mm3 both times. The seam comes
+/// back in two arcs, and the second had no place on the sphere's parameters.
+#[test]
+fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_joined_with_its_seam_in_two_arcs.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-ball-two-arcs-{}.step", std::process::id()));
+    let file = json!({"path": path.to_string_lossy()});
+    s.execute("file.export_step", &file).unwrap();
+    let mut back = crate::session();
+    let read = back.execute("file.insert_step", &file);
+    std::fs::remove_file(&path).unwrap();
+    read.unwrap();
+    for (name, session) in [("joined", &s), ("read back", &back)] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 1, "{name}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 288.0 * std::f64::consts::PI).abs() < 1e-6, "{name}: {volume}");
+    }
+}
