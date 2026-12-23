@@ -1022,6 +1022,12 @@ pub struct VertexDefinition<O> {
     /// absorbed (`resolve_proto_edge`), each with the error bound of its coordinates,
     /// which [`VertexDefinition::set_position`] keeps within the tolerance.
     absorbed_hull: Vec<(Point3, f64)>,
+    /// Not upstream: the B-rep (1 or 2) whose imprint keeps its vertex at the position, and
+    /// the position this holds for: `resolve_vertex_definition` put that position on a seam
+    /// edge of the other B-rep, and this B-rep's classification is on no seam
+    /// ([`VertexDefinition::kept_on_seam_in`]). `None` before that, and when both
+    /// classifications or neither are on a seam.
+    seam_kept: Option<(i32, Point3)>,
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingError`): how far along its
@@ -1388,6 +1394,7 @@ impl<O: ClassObject> VertexDefinition<O> {
             first_placement: None,
             first_curve: None,
             absorbed_hull: Vec::new(),
+            seam_kept: None,
         };
 
         if !vd.pc1.are_parameters_set() {
@@ -1636,6 +1643,17 @@ impl<O: ClassObject> VertexDefinition<O> {
         } else {
             &mut self.pc2
         }
+    }
+
+    /// Not upstream: the B-rep (1 or 2) whose imprint keeps its vertex at the position:
+    /// `resolve_vertex_definition` put the position on a seam edge of the other B-rep, this
+    /// B-rep's classification was on no seam then, and the position has not moved since.
+    /// `None` otherwise: each B-rep's vertex is then placed as upstream places it.
+    #[must_use]
+    pub fn kept_on_seam_in(&self) -> Option<i32> {
+        self.seam_kept
+            .filter(|&(_, at)| at == self.position)
+            .map(|(which, _)| which)
     }
 
     /// Not upstream (WR-306): the tolerance this definition needs at `position` to keep
@@ -5284,10 +5302,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pv(v.proto_vertex)?;
         let tol = self.tolerance(k);
 
-        // (#18274) the seam a definition on a seam's vertex or edge keeps to
-        let seam = match seam_curve(geometry, &v.pc1)? {
-            Some(c) => Some(c),
-            None => seam_curve(geometry, &v.pc2)?,
+        // (#18274) the seam a definition on a seam's vertex or edge keeps to, and the B-rep
+        // whose vertex is kept on it too: the other one, when it is on no seam of its own
+        let (seam, kept_in) = match seam_curve(geometry, &v.pc1)? {
+            Some(c) => (
+                Some(c),
+                seam_curve(geometry, &v.pc2)?.is_none().then_some(2),
+            ),
+            None => (seam_curve(geometry, &v.pc2)?, Some(1)),
         };
 
         if dist > tol && dist1 + dist2 > EFF_ZERO {
@@ -5337,6 +5359,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let position = onto_seam(k, curve, self.vd(vd)?.position)?;
             if let Some(v) = self.vd_meta_mut(vd) {
                 v.position = position;
+                v.seam_kept = kept_in.map(|which| (which, position));
             }
         }
         Ok(0)

@@ -17403,6 +17403,278 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// The area of the convex polygon `poly` (counter-clockwise, in a plane) inside the disc of
+/// radius `r` about the origin: the sum over the polygon's sides of the signed area between the
+/// origin and the side, within the disc. A side is cut where it crosses the circle (the roots of
+/// |a + t(b - a)|² = r²); a piece inside the disc gives its triangle, ½ a × b, and a piece
+/// outside gives the circular sector it subtends, ½ r² ∠(a, b).
+#[allow(clippy::disallowed_methods)] // the test's reference, not ops computing geometry
+fn polygon_in_disc(poly: &[[f64; 2]], r: f64) -> f64 {
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    let mut area = 0.0;
+    for (i, &a) in poly.iter().enumerate() {
+        let b = poly[(i + 1) % poly.len()];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let at = |t: f64| [a[0] + t * d[0], a[1] + t * d[1]];
+        let (qa, qb, qc) = (dot(d, d), 2.0 * dot(a, d), dot(a, a) - r * r);
+        let mut cuts = vec![0.0];
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc > 0.0 {
+            let root = disc.sqrt();
+            for t in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
+                if t > 0.0 && t < 1.0 {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.push(1.0);
+        for w in cuts.windows(2) {
+            let (p, q, mid) = (at(w[0]), at(w[1]), at((w[0] + w[1]) / 2.0));
+            area += if dot(mid, mid) <= r * r {
+                0.5 * cross(p, q)
+            } else {
+                0.5 * r * r * cross(p, q).atan2(dot(p, q))
+            };
+        }
+    }
+    area
+}
+
+/// The corners of the twisted leg's section at `s` (0 at x = 6, 1 at x = 30) in (y, z): a 14 × 8
+/// rectangle about (12, 1), each corner on the straight line from its place in the near section
+/// to its place in the far one, which is the near one turned 10° about the centre (a ruled loft).
+#[allow(clippy::disallowed_methods)] // the test's operand and reference
+fn leg_section(s: f64) -> [[f64; 2]; 4] {
+    let (sin, cos) = 10f64.to_radians().sin_cos();
+    [[-7.0, -4.0], [7.0, -4.0], [7.0, 4.0], [-7.0, 4.0]].map(|[u, v]| {
+        let far = [u * cos - v * sin, u * sin + v * cos];
+        [
+            12.0 + (1.0 - s) * u + s * far[0],
+            1.0 + (1.0 - s) * v + s * far[1],
+        ]
+    })
+}
+
+/// The leg of [`leg_section`] from x = 6 to x = 30, lofted ruled between its two end sections:
+/// its four walls are twisted (bilinear) faces.
+fn twisted_leg() -> Body {
+    let section = |x: f64, s: f64| {
+        let c = leg_section(s);
+        (0..4)
+            .map(|i| Curve::Line {
+                start: [x, c[i][0], c[i][1]],
+                end: [x, c[(i + 1) % 4][0], c[(i + 1) % 4][1]],
+            })
+            .collect::<Vec<_>>()
+    };
+    solidcore_ops::sweep::loft(&[section(6.0, 0.0), section(30.0, 1.0)], 1, true).unwrap()
+}
+
+/// The ball of radius 17.4 about the origin, revolved about the x axis from a half disc in the
+/// plane y = 0 on +z: its seam is the meridian there.
+fn socket_ball() -> Body {
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 17.4,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [-17.4, 0.0, 0.0],
+            end: [17.4, 0.0, 0.0],
+        },
+    ];
+    revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap()
+}
+
+/// The socket shell about the x axis: between the spheres of radius 14.4 and 17.4 about the
+/// origin, inside the cone x = 0.4 ρ (polar angle acos 0.4) and outside the bore of radius 2.75
+/// about the axis. Its profile lies in the half plane through the axis `turn` degrees from +y
+/// towards +z, and the seams of its two spheres with it.
+#[allow(clippy::disallowed_methods)] // the test's operand, not ops computing geometry
+fn socket_shell(turn: f64) -> Body {
+    let (ri, ro, bore, th) = (14.4_f64, 17.4_f64, 2.75_f64, 0.4_f64.acos());
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let at = |r: f64, a: f64| [r * a.cos(), r * a.sin() * cos, r * a.sin() * sin];
+    let (ai, ao) = ((bore / ri).asin(), (bore / ro).asin());
+    let normal = [0.0, -sin, cos];
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: normal,
+            reference: [1.0, 0.0, 0.0],
+            radius: ro,
+            start: ao,
+            end: th,
+        },
+        Curve::Line {
+            start: at(ro, th),
+            end: at(ri, th),
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: normal.map(|c| -c),
+            reference: [1.0, 0.0, 0.0],
+            radius: ri,
+            start: -th,
+            end: -ai,
+        },
+        Curve::Line {
+            start: at(ri, ai),
+            end: at(ro, ao),
+        },
+    ];
+    revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap()
+}
+
+/// The volume of the twisted leg ([`leg_section`]) inside the ball of radius 17.4 about the
+/// origin: the integral over x from 6 to 17.4 of the area of the leg's section within the
+/// ball's section there, the disc of radius √(17.4² - x²) about the axis
+/// ([`polygon_in_disc`], exact per slice), by Simpson's rule with `n` steps.
+#[allow(clippy::disallowed_methods)] // the test's reference, not ops computing geometry
+fn leg_in_ball(n: u32) -> f64 {
+    let (a, b) = (6.0, 17.4_f64);
+    let h = (b - a) / f64::from(n);
+    let area = |x: f64| {
+        polygon_in_disc(
+            &leg_section((x - 6.0) / 24.0),
+            (b * b - x * x).max(0.0).sqrt(),
+        )
+    };
+    let inner: f64 = (1..n)
+        .map(|i| f64::from(2 + 2 * (i % 2)) * area(a + f64::from(i) * h))
+        .sum();
+    h / 3.0 * (area(a) + area(b) + inner)
+}
+
+/// A socket shell joined into the recess a ball cut for it, its seam across the recess's rim:
+/// the twisted leg ([`twisted_leg`]) less the ball ([`socket_ball`]), then joined with the
+/// shell ([`socket_shell`]) whose outer sphere is the ball's. The recess's rim on that sphere,
+/// where the ball crossed the leg's twisted walls, is four spline edges about 1e-8 off the
+/// sphere. With the shell's seam `turn` degrees from +y, the seam crosses the rim on the
+/// leg's wall at z = 5 (from about 5° to 43°): the join splits the old rim edge where it
+/// passes nearest the seam's point, 4.2e-8 from it at 30°, and put the vertex midway between
+/// the two, 1.4e-9 beside the seam, so the result failed face test 36 ("Face Near missing
+/// Seam") at 24°, 28.65°, 30°, 36° and 42°, and passed where the offset stayed under 1e-9
+/// (4.3e-10 at 20°). The vertex now stays on the seam at every angle. Each result is one valid
+/// solid of V = V(leg) - V(leg in ball) + V(shell), the shell lying inside the ball:
+/// - V(leg) = 14·8·24·(2 + cos 10°)/3: the section at s is the rectangle scaled by
+///   |1 - s + s·e^(i·10°)|, whose square integrates to (2 + cos 10°)/3;
+/// - V(leg in ball) by [`leg_in_ball`], 20 000 and 40 000 steps agreeing to 1e-10 relative;
+/// - V(shell) = 2π/3·(Ro³ - Ri³)·(1 - 0.4), the shell's sector of the two spheres, less the
+///   bore's part of it, 2π/3·[(Ro³ - (Ro² - b²)^1.5) - (Ri³ - (Ri² - b²)^1.5)], from the cap
+///   of a ball of radius R within the radius b of its axis, ∫ 2πρ·√(R² - ρ²) dρ.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's reference, not ops computing geometry
+fn a_shell_joins_the_recess_of_its_sphere_with_its_seam_across_the_recess_rim() {
+    all_fixes();
+    let (ri, ro, bore) = (14.4_f64, 17.4_f64, 2.75_f64);
+    let leg = 14.0 * 8.0 * 24.0 * (2.0 + 10f64.to_radians().cos()) / 3.0;
+    let (coarse, in_ball) = (leg_in_ball(20_000), leg_in_ball(40_000));
+    assert!(
+        (coarse - in_ball).abs() <= 1e-10 * in_ball,
+        "{coarse} {in_ball}"
+    );
+    let cap = |r: f64| r.powi(3) - (r * r - bore * bore).powf(1.5);
+    let shell = TAU / 3.0 * ((ro.powi(3) - ri.powi(3)) * 0.6 - (cap(ro) - cap(ri)));
+    let want = leg - in_ball + shell;
+    let recessed = boolean(twisted_leg(), socket_ball(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(
+        near(volume(&recessed), leg - in_ball),
+        "{}, closed form {}",
+        volume(&recessed),
+        leg - in_ball
+    );
+    let mut failures = Vec::new();
+    for turn in [0.0, 8.0, 20.0, 24.0, 28.65, 30.0, 36.0, 40.5, 42.0, 60.0] {
+        match boolean(
+            recessed.copy().unwrap(),
+            socket_shell(turn),
+            BooleanOp::Union,
+        ) {
+            Ok(Some(r)) => {
+                let report = r.check(CheckLevel::All).unwrap();
+                let v = volume(&r);
+                if !report.is_valid() || r.solid_count().unwrap() != 1 || !near(v, want) {
+                    failures.push(format!(
+                        "seam at {turn}°: {v} mm³, closed form {want}, {}",
+                        report.text
+                    ));
+                }
+            }
+            other => failures.push(format!("seam at {turn}°: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Two cylinders whose seams cross, joined: A of radius 5 about the z axis from z = -10 to 10,
+/// its seam the line (5, 0, z), and B of radius 3 along x from x = -10 to 10 with its axis at
+/// y = `c`, its seam the line (x, c, 3). The two seams pass `c` apart at (5, 0, 3), a point of
+/// both cylinders, so the line where the cylinders meet crosses both seams there. A vertex
+/// definition on a seam edge of each body is imprinted as before the seam of one body held the
+/// other body's vertex (`imprint_vertex_definition`): each body's vertex is merged by its own
+/// rule, and none is put onto the other body's seam, `c` beside its own. At every `c` from 0
+/// to 5e-6 either way the join is one valid solid of V = V(A) + V(B) - V(A ∩ B), with
+/// V(A) = 500π, V(B) = 180π and V(A ∩ B) = ∫ 2√(25 - y²) · 2√(9 - (y - c)²) dy over y from
+/// c - 3 to c + 3: at each y the part of B inside A is its chord across z,
+/// 2√(9 - (y - c)²), times A's chord along x, 2√(25 - y²). The integral is by tanh-sinh
+/// quadrature, steps 1/32 and 1/64 agreeing to 1e-13 relative.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's reference, not ops computing geometry
+fn cylinders_whose_seams_cross_within_tolerance_join() {
+    all_fixes();
+    let cylinder = |center: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = [Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(&circle, axis, 20.0, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let mut failures = Vec::new();
+    for c in [0.0, 1.5e-9, 3e-9, 1e-8, 1e-7, 1e-6, 5e-6, -1.5e-9, -1e-7] {
+        let common = |h: f64| {
+            tanh_sinh(
+                |y| {
+                    4.0 * (25.0 - y * y).max(0.0).sqrt() * (9.0 - (y - c) * (y - c)).max(0.0).sqrt()
+                },
+                c - 3.0,
+                c + 3.0,
+                h,
+            )
+        };
+        let (coarse, fine) = (common(1.0 / 32.0), common(1.0 / 64.0));
+        assert!((coarse - fine).abs() <= 1e-13 * fine, "{coarse} {fine}");
+        let want = 500.0 * PI + 180.0 * PI - fine;
+        let a = cylinder([0.0, 0.0, -10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.0);
+        let b = cylinder([-10.0, c, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 3.0);
+        match boolean(a, b, BooleanOp::Union) {
+            Ok(Some(r)) => {
+                let report = r.check(CheckLevel::All).unwrap();
+                let v = volume(&r);
+                if !report.is_valid() || r.solid_count().unwrap() != 1 || !near(v, want) {
+                    failures.push(format!(
+                        "seams {c:e} apart: {v} mm³, closed form {want}, {}",
+                        report.text
+                    ));
+                }
+            }
+            other => failures.push(format!("seams {c:e} apart: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #35225: a hole drilled through an open, hollowed block (`0.6k x 0.4k x 0.25k`, wall
 /// `0.03k`) so that its cylindrical side (`r = 0.05k`) bites `2e-5` (and `2.01e-5`,
 /// `2.05e-5`) into the inner wall `x = 0.03k` builds a valid 13-face solid matching the
