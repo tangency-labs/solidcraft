@@ -21848,35 +21848,3 @@ fn a_flat_face_moved_out_takes_the_fillet_in_its_corner_along() {
         }
     }
 }
-
-/// What else moves beside a round keeps what it gave before solidcraft#37981, for the designs that
-/// hold it: a boss's top moved in leaves the round on its rim standing, a wall `r` thick as high as
-/// the move (`pi (3^2 - (3 - r)^2)` of it over the boss modelled lower with its rim rounded).
-#[test]
-#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
-fn a_flat_face_moved_in_leaves_the_round_on_its_rim() {
-    all_fixes();
-    for (r, d) in [(0.8, 0.3), (0.8, 2.0), (1.5, 2.0)] {
-        let block = make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
-        let pin = make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
-        let b = crate::boolean::boolean(block, pin, crate::BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        let e = edge_at(&b, [0.0, 3.0, 6.0]);
-        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
-        let o = order(&b);
-        let top = through(&b, &o, [0.0, 0.0, 6.0]);
-        let up = [0.0, 0.0, 1.0];
-        assert!(transform_face(&b, &o, top, [0.0, 0.0, -d], [0.0; 3], up, 0.0).unwrap());
-        b.check_solid().unwrap();
-        let inset = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
-        let round = (1.0 - PI / 4.0) * r * r * 2.0 * PI * (3.0 - inset);
-        let wall = PI * (9.0 - (3.0 - r) * (3.0 - r)) * d;
-        let want = 9000.0 + 9.0 * PI * (6.0 - d) - round + wall;
-        assert!(
-            rel(volume(&b), want) < 1e-9,
-            "round {r}, moved in {d}: {} not {want}",
-            volume(&b)
-        );
-    }
-}

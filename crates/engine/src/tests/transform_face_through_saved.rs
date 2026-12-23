@@ -156,3 +156,39 @@ fn a_fillet_0_70_0_left_behind_a_moved_top_follows_it_after_undo() {
     assert!(rel(volume(&mut s), follows) < 1e-9, "the rebuild: {} not {follows}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #37981: only a fillet in an inside corner of a flat face moved straight out follows it. What else
+/// a move beside a round gives is as in 0.70.0, for the designs that hold it. A boss's top moved in
+/// leaves the round on its rim standing, a wall as thick as the round and as high as the move; and
+/// a block's top moved up with a fillet round its boss's foot and a round on an outside edge takes
+/// the fillet along and leaves the round, below a step as wide as the round.
+#[test]
+fn a_round_on_an_outside_edge_stays_where_a_face_moves_beside_it() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -2], "axis": [0, 0, 1], "radius": 3, "height": 8, "operation": "join", "targets": ["A"]}),
+        );
+        s
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let centroid = |r: f64| r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    for (r, d) in [(0.8, 0.3), (0.8, 2.0), (1.5, 2.0)] {
+        let mut s = part();
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 6]], "radius": r}));
+        run(&mut s, "solid.transform_face", json!({"face": [0, 0, 6], "translate": [0, 0, -d]}));
+        let wall = PI * (9.0 - (3.0 - r) * (3.0 - r)) * d;
+        let want = 9000.0 + 9.0 * PI * (6.0 - d) - corner(r) * 2.0 * PI * (3.0 - centroid(r)) + wall;
+        assert!(rel(volume(&mut s), want) < 1e-9, "round {r}, top moved in {d}: {} not {want}", volume(&mut s));
+    }
+    let (r, d) = (0.8, 3.0);
+    let mut s = part();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 0]], "radius": r}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": r}));
+    run(&mut s, "solid.transform_face", json!({"face": [-10, 0, 0], "translate": [0, 0, d]}));
+    let want = 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + corner(r) * (2.0 * PI * (3.0 + centroid(r)) - 30.0) - 30.0 * r * d;
+    assert!(rel(volume(&mut s), want) < 1e-9, "the fillet follows and the round stays: {} not {want}", volume(&mut s));
+}
