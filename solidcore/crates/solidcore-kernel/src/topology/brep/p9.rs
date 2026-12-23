@@ -2305,11 +2305,8 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         let end_gap = curve_end
             .distance(vertex::point(b, end_vertex)?)
             .max(farthest_end_gap(k, b, end_vertex)?);
-        // the check measures each gap again: cover it with room for that measure's rounding
-        for (v, gap) in [(start_vertex, start_gap), (end_vertex, end_gap)] {
-            let cover = crate::geom::tol::vertex_tol_covering_gap(gap, vertex::point(b, v)?);
-            vertex::set_tolerance(b, v, cover, true, true)?;
-        }
+        vertex::set_tolerance(b, start_vertex, 2.0 * start_gap, true, true)?;
+        vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
     sync_face_cache(b, face)?;

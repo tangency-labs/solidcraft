@@ -1,1 +1,1 @@
-offset: a vertex tolerance set from a gap now covers the check's own measure of it, so some drafts that were refused now build (#37554)
+offset: a local operation's body that missed its check at a vertex by rounding only is covered and checked again, so some drafts that were refused now build (#37554)

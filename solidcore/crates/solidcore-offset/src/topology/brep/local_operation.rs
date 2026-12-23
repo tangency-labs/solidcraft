@@ -2142,17 +2142,14 @@ fn local_operation_on(
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<()> {
+fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
     use crate::error::offset::Unsoundness;
-    let mut copy = b.clone_standing_for_self()?;
-    let found = validation::standing(k, &mut copy)?;
-    // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
-    // input is measured only where the body fails something
-    let added = if found.check.failure_classes().is_empty() {
-        Vec::new()
-    } else {
-        found.check.failures_beyond(&input.standing(k)?.check)
-    };
+    let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
+    // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
+    // measure only is covered and the body measured again
+    if !added.is_empty() && validation::cover_rounding_gaps(k, b)? {
+        (copy, found, added) = measure_result(k, b, input)?;
+    }
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
@@ -2183,6 +2180,30 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (not upstream) The body a local operation built, as its final gate ([`refuse_unsound`])
+/// measures it: the private copy checked, its [`validation::standing`], and the failure
+/// classes it has more of than the input.
+///
+/// # Errors
+///
+/// Those of the copy and the measurements.
+fn measure_result(
+    k: &mut Kernel,
+    b: &Brep,
+    input: &mut InputStanding,
+) -> Result<(Brep, validation::Standing, Vec<(FailureClass, usize)>)> {
+    let mut copy = b.clone_standing_for_self()?;
+    let found = validation::standing(k, &mut copy)?;
+    // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
+    // input is measured only where the body fails something
+    let added = if found.check.failure_classes().is_empty() {
+        Vec::new()
+    } else {
+        found.check.failures_beyond(&input.standing(k)?.check)
+    };
+    Ok((copy, found, added))
 }
 
 /// (not upstream) The input of a local operation as it was before anything changed, for its
@@ -6900,9 +6921,9 @@ mod tests {
     #[test]
     fn a_sound_result_leaves_its_input_unmeasured() {
         let mut k = Kernel::default();
-        let b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
         let mut input = InputStanding::of(&b).unwrap();
-        refuse_unsound(&mut k, &b, &mut input).unwrap();
+        refuse_unsound(&mut k, &mut b, &mut input).unwrap();
         assert!(input.measured.is_none() && input.copy.is_some());
     }
 
@@ -6912,7 +6933,7 @@ mod tests {
     #[test]
     fn the_gate_refuses_a_body_whose_sign_it_cannot_prove() {
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_cylindrical_box(
+        let mut b = crate::primitive::api_primitives::create_cylindrical_box(
             &mut k,
             Point3::ZERO,
             10.0,
@@ -6923,7 +6944,7 @@ mod tests {
         )
         .unwrap();
         let mut input = InputStanding::of(&b).unwrap();
-        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        let e = refuse_unsound(&mut k, &mut b, &mut input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
@@ -6945,7 +6966,7 @@ mod tests {
         let e = b.edges().ids().next().unwrap();
         b.edge_mut(e).unwrap().curve = None;
         let mut input = InputStanding::of(&b).unwrap();
-        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        let e = refuse_unsound(&mut k, &mut b, &mut input).unwrap_err();
         // a body that fails the check has the input measured, to hold it to what it adds
         let measured = input.measured.as_ref().expect("the input measured");
         assert!(

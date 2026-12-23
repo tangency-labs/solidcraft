@@ -107,8 +107,7 @@ fn centre_vertex(k: &mut Kernel, b: &mut Brep, v: VertexId, limit: f64) -> Resul
     let spread = zone_tol3d(k, lo.distance(hi));
     b.vertex_mut(v)?.point = (lo + hi) / 2.0;
     let gap = largest_gap(k, b, v)?;
-    let cover = crate::geom::tol::vertex_tol_covering_gap(gap, b.vertex(v)?.point);
-    let need = zone_tol3d(k, cover).max(spread);
+    let need = zone_tol3d(k, 2.0 * gap).max(spread);
     let edges = vertex::edges(b, v, None)?;
     let mut widest = b.tolerance();
     for &e in &edges {

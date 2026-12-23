@@ -2128,8 +2128,7 @@ pub fn find_sector_of_face<'e>(
 /// `UpdateVertexEdgeIntervals`: moves the end of every edge at `vertex` to the drop of
 /// the vertex point onto the edge curve when that is closer than the current end
 /// (notifying the edge of the pre-edit and rebuilding the UV trim curves of its edge
-/// use pairs), then sets the vertex tolerance to cover the largest remaining gap
-/// ([`crate::geom::tol::vertex_tol_covering_gap`]).
+/// use pairs), then sets the vertex tolerance to twice the largest remaining gap.
 ///
 /// # Errors
 ///
@@ -2271,9 +2270,7 @@ pub fn update_vertex_edge_intervals(
         max_dist = max2(max_dist, orig_dist);
     }
 
-    // (not upstream) twice the gap with room for the rounding of the check's own measure
-    let cover = tol::vertex_tol_covering_gap(max_dist, vertex::point(b, vertex)?);
-    vertex::set_tolerance(b, vertex, cover, true, true)?;
+    vertex::set_tolerance(b, vertex, max_dist * 2.0, true, true)?;
     Ok(())
 }
 
