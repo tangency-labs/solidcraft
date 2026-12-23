@@ -676,6 +676,9 @@ impl EditSteps {
         if !links_fresh {
             super::sketch_project::refresh(s, doc, id, &mut sk);
         }
+        if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
+            sk = shown;
+        }
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -764,6 +767,32 @@ impl EditSteps {
         sketch_store::checked(sk)?;
         Ok(rep)
     }
+}
+
+/// The stored sketch `sk` solved, when solving it as it is shrinks a curve to a point: `None`
+/// when it shrinks none, does not solve or throws points far away. An edit that isn't strict
+/// stores such a sketch as it was before the solve ([`settle`]), so the curve has a stored length
+/// and shows with none. A strict edit starts from the sketch as it shows, as a sheet sketch's
+/// edits do: from the stored length, each one shrank the curve again and was refused for it,
+/// whatever it changed (#33391).
+fn shown_if_shrunk(
+    s: &Session,
+    doc: &solidcraft_doc::Document,
+    id: u64,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
+    // The evaluated sketch says whether a curve shrank, so any other sketch costs no solve here.
+    shrunk(sk, &s.model.state().sketch(id)?.sketch)?;
+    let mut solved = sk.clone();
+    solved.refresh_offsets().ok()?;
+    #[cfg(test)]
+    solve_counts::record(Analysis::StatusOnly);
+    let values = doc.param_values_with(live_driven).0;
+    let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
+    // Its 3D curves are checked against the stored ones here: the edit's own check compares with
+    // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
+    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -1994,6 +2023,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
         exploded: s.exploded.clone(),
+        exploded_view: s.exploded_view,
         pending_move_records: s.pending_move_records.clone(),
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
@@ -2238,6 +2268,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: entry.pending_moves.clone(),
             exploded: entry.exploded.clone(),
+            exploded_view: entry.exploded_view,
             pending_move_records: entry.pending_move_records.clone(),
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
@@ -7006,6 +7037,24 @@ fn seg2_to_record_curve(seg: &cad_values::Seg2) -> Option<(solidcraft_kernel::ap
     }
 }
 
+/// The exact pieces of free-form sketch curve `ci` as kernel curves in the sketch's plane, in
+/// order, each with the interval it covers (its own range without one). `None` for a curve with
+/// no exact form.
+fn exact_record_pieces(sk: &Sketch, ci: usize) -> Option<Vec<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => segs.iter().map(seg2_to_record_curve).collect(),
+        None => super::sketch_rational::record(sk, ci).map(|record| vec![(record, None)]),
+    }
+}
+
+/// The length of free-form sketch curve `ci` along its exact pieces, by the kernel's arc length:
+/// never that of the polyline drawn for it. `None` where a piece has no exact form or length.
+pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
+    let pieces = exact_record_pieces(sk, ci)?;
+    let length = pieces.iter().map(|(curve, interval)| solidcraft_kernel::curves::arc_length(curve, *interval).ok()).sum::<Option<f64>>()?;
+    (length.is_finite() && length > 0.0).then_some(length)
+}
+
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,
 /// capped at half the curve's real arc length via `solidcraft_kernel::curves`.
 fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -> Option<Vec2> {
@@ -7014,13 +7063,7 @@ fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -
         return None;
     }
     let pos = sk.point(pi)?;
-    let pieces: Vec<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)> = if let Some(segs) = sk.exact_segs(ci) {
-        segs.iter().filter_map(seg2_to_record_curve).collect()
-    } else if let Some(record) = super::sketch_rational::record(sk, ci) {
-        vec![(record, None)]
-    } else {
-        sk.segs(ci).iter().filter_map(seg2_to_record_curve).collect()
-    };
+    let pieces = exact_record_pieces(sk, ci).unwrap_or_else(|| sk.segs(ci).iter().filter_map(seg2_to_record_curve).collect());
     if pieces.is_empty() {
         return Some(Vec2::new(target_mm, 0.0));
     }

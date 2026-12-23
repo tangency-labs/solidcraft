@@ -10,13 +10,16 @@ pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
+use solidcraft_engine::doc::{
+    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
+};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
+use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -102,11 +105,18 @@ crate::dialog_descriptor::dialog_descriptors! {
         // The two faces are picked, each where its surface is kept (#24974): the command takes a
         // point on each, which also says which side of the other surface stays.
         Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
-            FeatureKind::SurfaceFillet { radius, trim, extend, .. }) {
+            FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
-        } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
+            ftype: usize = 0 => SURFACE_FILLET_TYPES.iter().position(|(_, t)| t == section).unwrap_or(0),
+        } => {
+            let mut p = json!({"radius": radius, "extend": extend});
+            if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
+                p["type"] = json!(surface_fillet_type_word(*t));
+            }
+            trim_params(p, *trim)
+        };
         // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
         // sent for their type only.
         Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
@@ -162,6 +172,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// rail fits).
             Loft {
                 rail_fit: usize,
+                /// Whether the rail row holds guide rails or the centerline the walls follow
+                /// (#7754): an index into the sweep dialog's rail types, as Loft's.
+                rail_type: usize,
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
@@ -366,9 +379,9 @@ pub struct PatchEdge {
 /// back as it was (#36436): a whole sketch, every profile of one, or several profiles as one section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredSection {
-    sketch: u64,
+    pub(crate) sketch: u64,
     /// The profiles the Sections field shows for it, one pick after another.
-    picks: Vec<usize>,
+    pub(crate) picks: Vec<usize>,
     /// The section as `surface.loft` takes it.
     section: Value,
 }
@@ -392,7 +405,7 @@ impl StoredSection {
     }
 
     /// Whether `picks` start with all of this section's own.
-    fn starts(&self, picks: &[Sel]) -> bool {
+    pub(crate) fn starts(&self, picks: &[Sel]) -> bool {
         picks.len() >= self.picks.len()
             && self.picks.iter().zip(picks).all(|(own, x)| matches!(x, Sel::Profile { sketch, index } if *sketch == self.sketch && index == own))
     }
@@ -482,6 +495,22 @@ fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
         FilletTrim::Both => 0,
         FilletTrim::First => 1,
         FilletTrim::None => 2,
+    }
+}
+
+/// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
+const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
+    ("Constant radius", SurfaceFilletType::Constant),
+    ("Chord length", SurfaceFilletType::Chord),
+    ("ui.fillet_type_curvature", SurfaceFilletType::Curvature),
+];
+
+/// The word `surface.fillet`'s `type` takes for `t`.
+fn surface_fillet_type_word(t: SurfaceFilletType) -> &'static str {
+    match t {
+        SurfaceFilletType::Constant => "constant",
+        SurfaceFilletType::Chord => "chord",
+        SurfaceFilletType::Curvature => "curvature",
     }
 }
 
@@ -679,7 +708,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2], stored: Vec::new() },
+        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], stored: Vec::new() },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
@@ -723,8 +752,11 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
-        Surf::Fillet { radius, trim, extend } => {
-            enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
+        Surf::Fillet { radius, trim, extend, ftype } => {
+            let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
+            render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
+            let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+            enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
@@ -954,8 +986,12 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, continuity, .. } => {
-            crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+        Surf::Loft { rail_fit, rail_type, continuity, .. } => {
+            crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
+            // A centerline carries the sections as they are: it has no fit.
+            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+            }
             loft_continuity_rows(host, "sl", continuity);
         }
         Surf::SplitFace { direction, keep_direction } => {
@@ -1339,12 +1375,8 @@ pub(crate) enum Chain {
 }
 
 /// The picks grouped into curves: picks of one sketch (or one body) whose ends meet run on into
-/// one chain, in the order they were first picked; anything else is a curve of its own.
-fn chains(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<Chain>, String> {
-    Ok(grouped(s, picks)?.into_iter().map(|(c, _)| c).collect())
-}
-
-/// [`chains`], each with the picks it holds (indices into `picks`, in pick order), so a list of
+/// one chain, in the order they were first picked; anything else is a curve of its own. Each
+/// chain comes with the picks it holds (indices into `picks`, in pick order), so a list of
 /// curves and the command group the picks alike.
 pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<(Chain, Vec<usize>)>, String> {
     let st = crate::open_meshing::session_world(s);
@@ -1511,45 +1543,23 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, continuity, stored } => {
+        Surf::Loft { rail_fit, rail_type, continuity, stored } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
             // can come from one sketch (#8221). Body edge chains are also sections. The picks a
-            // stored section came back as are that section again, as it is stored (#36436).
-            let picks = items(inputs, 0);
-            let curves_and_edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::SketchCurve { .. } | Sel::Edge { .. })).cloned().collect();
-            let mut chained: Vec<Option<Chain>> = chains(&app.session, &curves_and_edges)?.into_iter().map(Some).collect();
+            // stored section came back as are that section again, as it is stored (#36436). The
+            // dialog lists them so (#34781).
             let mut sections: Vec<Value> = Vec::new();
-            let mut stored: Vec<&StoredSection> = stored.iter().collect();
-            let mut rest = picks;
-            while let Some((x, after)) = rest.split_first() {
-                if let Some(at) = stored.iter().position(|own| own.starts(rest)) {
-                    let own = stored.remove(at);
-                    sections.push(own.section.clone());
-                    rest = rest.get(own.picks.len()..).unwrap_or_default();
-                    continue;
-                }
-                rest = after;
-                match x {
-                    Sel::Profile { sketch, index } => {
-                        sections.push(json!({"sketch": sketch, "profiles": [index]}));
+            for (section, _) in crate::loft_sections::surface(&app.session, items(inputs, 0), stored)? {
+                sections.push(match section {
+                    SurfaceSection::Stored(own) => own.section.clone(),
+                    SurfaceSection::Profile { sketch, index } => json!({"sketch": sketch, "profiles": [index]}),
+                    SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => json!({"sketch": sketch, "curves": ids}),
+                    SurfaceSection::Chain(Chain::Edges { body, points }) => {
+                        json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()})
                     }
-                    Sel::SketchCurve { id, .. } => {
-                        let sk = crate::dialogs::picks_sketch(app, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Sketch { sketch, ids }) if *sketch == sk && ids.contains(id));
-                        if let Some(Some(Chain::Sketch { sketch, ids })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"sketch": sketch, "curves": ids}));
-                        }
-                    }
-                    Sel::Edge { body, point, .. } => {
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Edges { body: b, points }) if b == body && points.contains(point));
-                        if let Some(Some(Chain::Edges { body, points })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()}));
-                        }
-                    }
-                    _ => {}
-                }
+                });
             }
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
@@ -1558,8 +1568,17 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
-            // Connectors and end leaves set with the canvas handles (#16528).
-            crate::loft_handles::shape_params(extra, count, &mut p);
+            // The rail row's one chain is the centerline the walls follow (#7754).
+            if crate::dialogs_sweep::is_centerline(*rail_type) {
+                // A loft along a centerline takes no connectors or end leaves, and the canvas
+                // offers no handles for them: the ones the dialog holds (an edited loft's, or
+                // ones dragged before the type was set) are left out, so the loft builds.
+                crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+                crate::loft_handles::no_shape_params(extra, &mut p);
+            } else {
+                // Connectors and end leaves set with the canvas handles (#16528).
+                crate::loft_handles::shape_params(extra, count, &mut p);
+            }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(Continuity::as_str));
             ("surface.loft", p)
@@ -2226,7 +2245,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, sampled_sections, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, centerline, continuity, crown, connectors, leave, sampled_sections, .. } => {
             // What the dialog does not show is kept as it was: each end's crown, a loft saved
             // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
             // surface as it was), and the connectors and end leaves the canvas handles edit
@@ -2250,9 +2269,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     }
                 })
                 .collect();
-            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
+            // A centerline is picked in the first rail row, as the rail type says (#7754).
+            let rail_rows = centerline.as_ref().map_or(rails.as_slice(), std::slice::from_ref);
+            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rail_rows, s.active_sketch)).collect();
+            let rail_type = crate::dialogs_sweep::rail_type_index(centerline.is_some());
             let stored = sections.iter().filter_map(|sec| StoredSection::of(app, sec)).collect();
-            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity, stored }, fill)
+            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), rail_type, continuity: *continuity, stored }, fill)
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);

@@ -2262,6 +2262,78 @@ fn a_constraint_that_squeezes_a_side_to_a_hair_is_refused() {
     assert_eq!(sketch(&s), before);
 }
 
+/// A sketch as an edit can leave it: the vertical line `l2` is stored 30 mm long, but both its
+/// ends lie on the slanted fixed line `l1`, so it solves (and shows) with no length. `l3` and
+/// `l4` are free lines that nothing ties to it.
+fn sketch_with_a_line_its_constraints_collapse() -> Session {
+    let mut s = new_sketch();
+    for (points, infer) in [
+        (json!([[0, 0], [0, 100]]), false),
+        (json!(["on:l1:0,10", "on:l1:0,40"]), true),
+        (json!([[50, 0], [80, 7]]), false),
+        (json!([[50, 30], [70, 60]]), false),
+    ] {
+        run(&mut s, "sketch.line", json!({"points": points, "infer": infer}));
+        if s.doc.sketch(s.active_sketch.unwrap()).unwrap().curves.len() == 1 {
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l1"}));
+        }
+    }
+    let id = s.active_sketch.unwrap();
+    let mut doc = (*s.doc).clone();
+    let sk = doc.sketch_mut(id).unwrap();
+    for (point, at) in [("l1.end", Vec2::new(10.0, 100.0)), ("l2.start", Vec2::new(1.0, 10.0)), ("l2.end", Vec2::new(1.0, 40.0))] {
+        let i = sk.resolve_point(point).unwrap();
+        sk.points[i].pos = at;
+    }
+    let mut s = Session::new(doc);
+    s.active_sketch = Some(id);
+    assert!(line_length(&s, "l2") < 1e-6, "l2 shows with no length");
+    s
+}
+
+/// A line the sketch's own constraints already shrink to a point does not get other constraints
+/// refused (#33391): Perpendicular between two lines it has nothing to do with "conflicted" with
+/// its constraints, or "would shrink" it, although it showed as a point before.
+#[test]
+fn a_line_already_shrunk_to_a_point_refuses_no_other_constraint() {
+    for (id, p) in [
+        ("sketch.constraint.perpendicular", json!({"a": "l3", "b": "l4"})),
+        ("sketch.constraint.perpendicular", json!({"a": "l3", "b": "l1"})),
+        ("sketch.constraint.parallel", json!({"a": "l3", "b": "l4"})),
+        ("sketch.constraint.equal", json!({"a": "l3", "b": "l4"})),
+        ("sketch.constraint.horizontal", json!({"line": "l3"})),
+        ("sketch.dimension", json!({"entities": ["l3"], "value": 20})),
+    ] {
+        let mut s = sketch_with_a_line_its_constraints_collapse();
+        let before = sketch(&s);
+        let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        assert_eq!(r["sketch"]["solved"], true, "{id} {p}: {r}");
+        let after = sketch(&s);
+        assert_eq!(after.constraints.len(), before.constraints.len() + 1, "{id} {p}");
+        for point in ["l1.start", "l1.end", "l2.start", "l2.end"] {
+            let at = |sk: &solidcraft_sketch::Sketch| sk.point(sk.resolve_point(point).unwrap()).unwrap();
+            assert!(at(&before).dist(at(&after)) < 1e-6, "{id} {p}: {point} moved");
+        }
+        assert!(line_length(&s, "l3") > 1.0 && line_length(&s, "l4") > 1.0, "{id} {p}: a free line shrank");
+    }
+}
+
+/// Such a line does not hide a constraint that would shrink another curve to a point.
+#[test]
+fn a_line_already_shrunk_to_a_point_does_not_hide_another_that_would_shrink() {
+    let mut s = sketch_with_a_line_its_constraints_collapse();
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, 4], "p1": [-19, 27]}));
+    let sides = ids(&r["curves"]);
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let p = json!({"a": format!("{}.start", sides[0]), "b": format!("{}.start", sides[2])});
+    let e = s.execute("sketch.constraint.coincident", &p).unwrap_err().to_string();
+    assert!(sides.iter().any(|side| e.contains(side.as_str())), "the refusal names the rectangle's side: {e}");
+    assert!(!e.contains("l2"), "the refusal leaves l2 out: {e}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), undo);
+}
+
 #[test]
 fn coincident_circles_lie_on_each_other() {
     let mut s = new_sketch();
