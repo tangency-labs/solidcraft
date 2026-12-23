@@ -2022,7 +2022,8 @@ fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
 /// 1 x 3 with a boss of radius 0.3 sqrt(10) standing 3 out of it, both edges rounded 5: 0.69.0
 /// rounded one edge and left the other, 0.70.0 left material standing round the boss's foot. A corner
 /// cut 1 x 1 with a slot across one edge, that edge picked below the slot only and the other whole,
-/// rounded 2.872: 0.70.0 left a crease below the slot, where one ball rolls off the cut. Each design
+/// rounded 2.872: 0.70.0 left a crease below the slot, where one ball rolls off the cut. A corner cut
+/// 1 x 2 with a bore of 0.4 through the part near it, rounded 4.9193: 0.70.0 left one edge sharp. Each design
 /// opens as saved, the rebuild says it came out differently and keeps it, and Undo gives the part
 /// before the round, the round's error on it.
 #[test]
@@ -2030,11 +2031,13 @@ fn strip_rounds_saved_wrong_and_refused_now_are_kept_and_say_so() {
     let boss = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
     // the slot from x = 0.739 to 3.249, 0.332 deep, less the corner already cut there
     let slot = 7990.0 - (7.75 - 5.06) * ((3.249 - 0.739) * 0.332 - 0.5 * 0.261 * 0.261);
+    let hole = 8000.0 - 20.0 - PI * 0.16 * 20.0;
     let (large, sharp) = ("larger than the faces beside its edges allow", "leave this edge out, or use a smaller radius");
     for (file, saved, before, why) in [
         ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss, large),
         ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss, large),
-        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot, sharp),
+        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot, large),
+        ("strip-over-hole-round-0.70.0.sc", 7937.989053637766, hole, sharp),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
