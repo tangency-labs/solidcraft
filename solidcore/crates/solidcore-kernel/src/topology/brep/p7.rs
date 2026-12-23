@@ -2411,7 +2411,11 @@ pub(crate) fn glue_edges_general_searching(
             eu1::set_orientation(b, deu2, o1)?;
         }
 
-        let surv_eus = ed::edgeuses(b, surv, None, None)?;
+        let surv_eus = if surv_wire {
+            ed::edgeuses(b, surv, None, None)?
+        } else {
+            Vec::new()
+        };
         ed::add_oriented_eu_pair(b, surv, deu1, deu2, Some(sector))?;
         // The moved edge uses now reference `surv`'s curve, interval and orientation, so
         // any gaps cached against `del` are stale (#21432).
@@ -2466,8 +2470,9 @@ pub(crate) fn glue_edges_general_searching(
 
         // Upstream destroys the deleted edge once its last pair has moved
         // (`delete pDeleteEdge`: its destruction notification and attribute cleanup).
+        // `del` was already unlinked from `b.edge_list` above via `remove_from_edge_list`.
         if b.edge(del)?.edgeuses.is_empty() {
-            ed::destroy(k, b, del, env)?;
+            ed::destroy_unlisted(k, b, del, env)?;
         }
         jj -= 2;
     }
