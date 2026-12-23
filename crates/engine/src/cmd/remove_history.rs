@@ -15,12 +15,15 @@
 //! feature takes their body away just before the base feature brings the frozen one in.
 //!
 //! References to the body's faces and edges (later features, joints, face appearances) are moved
-//! to the base feature's faces through the face correspondence kept for each face. A reference
-//! that still fails is reported, never dropped silently.
+//! to the base feature's faces through the face correspondence kept for each face. The appearance
+//! of a face that a later feature cut into pieces goes to every piece. A reference that still fails
+//! is reported, never dropped silently.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::appearance::FaceLook;
 use solidcraft_doc::{BodyName, Document, FeatureKind, Model, ModelBody};
 
 use super::CommandSpec;
@@ -33,6 +36,8 @@ const CMD: &str = "body.remove_history";
 const CONTRACT: TypedContract<RemoveHistoryParams> = TypedContract::new();
 /// How many places in the body's history are tried for the base feature: each is one evaluation.
 const MAX_TRIALS: usize = 32;
+/// The most face appearances a design holds, as `appearance.assign` limits them.
+const MAX_FACE_LOOKS: usize = 100_000;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.remove_history", "Remove History", crate::checked!("body.remove_history", remove_history))
     .begins_edit()
@@ -97,6 +102,9 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
         .collect();
     Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
+
+/// The faces of the body a face appearance of the design shows on (by index), each with a point on it.
+type LookPieces = Vec<(usize, Vec3)>;
 
 /// One way of removing the history: the document, its model and what changed.
 struct Trial {
@@ -342,6 +350,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
+    let looks: Vec<LookPieces> = s.doc.appearances.faces.iter().map(|face| s.doc.face_look_pieces(&at_last, face)).collect();
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
     let others: BTreeMap<String, (&ModelBody, u64)> =
@@ -356,7 +365,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         // With the sketches only the removed features used, then (when that breaks something)
         // without removing them.
         for take_sketches in [true, false] {
-            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &others, want) {
+            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &looks, &others, want) {
                 Ok(t) => {
                     let fewer = best.as_ref().is_none_or(|b| t.broken.len() < b.broken.len());
                     let clean = t.broken.is_empty();
@@ -423,6 +432,7 @@ fn trial(
     take_sketches: bool,
     in_place_import: Option<u64>,
     frozen: &Frozen,
+    looks: &[LookPieces],
     others: &BTreeMap<String, (&ModelBody, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
@@ -571,6 +581,7 @@ fn trial(
             face.name = Some(new);
         }
     }
+    looks_on_base(&mut doc, base, frozen, looks)?;
     let mut removed = Vec::new();
     for id in gone.iter().copied().collect::<Vec<_>>() {
         if doc.feature(id).is_some() {
@@ -625,6 +636,33 @@ fn trial(
     }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// Put each face appearance of the body on every face of the base feature that shows it (`looks`, in
+/// the order of the design's face appearances): one appearance for each piece of a face that was
+/// cut after it was painted. The pieces take the place of the appearance they come from, so a later
+/// one still wins over an earlier one. One whose faces the base feature does not tell apart stays
+/// as the renaming left it.
+fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPieces]) -> Result<()> {
+    let mut faces = Vec::new();
+    for (k, face) in std::mem::take(&mut doc.appearances.faces).into_iter().enumerate() {
+        let pieces = looks.get(k).map_or(&[][..], Vec::as_slice);
+        let on_base = |&(index, point): &(usize, Vec3)| {
+            let index = frozen.faces.get(index).copied().flatten()?;
+            Some(FaceLook { point, name: Some(format!("F{base}:face:{index}")), ..face.clone() })
+        };
+        let moved: Vec<FaceLook> = pieces.iter().filter_map(on_base).collect();
+        if moved.is_empty() {
+            faces.push(face);
+        } else {
+            faces.extend(moved);
+        }
+    }
+    if faces.len() > MAX_FACE_LOOKS {
+        return Err(bad(CMD, "too many face appearances"));
+    }
+    doc.appearances.faces = faces;
+    Ok(())
 }
 
 /// What to say when faces painted on a body `before` are no longer found on it `after`.

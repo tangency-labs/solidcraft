@@ -596,14 +596,24 @@ impl Document {
         out
     }
 
-    /// How many of the appearances given to faces of `b` find their face on it.
+    /// How many faces of `b` show an appearance given to a face, each counted once.
     pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
-        let finds = |face: &&FaceLook| {
-            let mut found = Vec::new();
-            self.apply_face_overrides_from(b, std::iter::once(*face), &mut found);
-            !found.is_empty()
-        };
-        self.appearances.faces.iter().filter(|face| face.body == b.definition_name()).filter(finds).count()
+        self.authored_face_colors(b).len()
+    }
+
+    /// The faces of `b` that show the face appearance `face`, by index in ascending order: every
+    /// piece of a face cut since it was painted. Each comes with a point on it, where `b` is:
+    /// `face`'s own while that lies on it ([`crate::naming::FaceHit::exact_pick`]). A strict
+    /// appearance names one certified face, and gives none here.
+    pub fn face_look_pieces(&self, b: &crate::ModelBody, face: &FaceLook) -> Vec<(usize, Vec3)> {
+        if face.strict_name || face.body != b.definition_name() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        self.apply_face_overrides_from(b, std::iter::once(face), &mut found);
+        found.sort_unstable_by_key(|(index, _)| *index);
+        let at = crate::apply_point(&b.source_transform, face.point);
+        found.iter().map(|&(index, _)| (index, crate::name_lookup::exact_pick_on(b, index, at).unwrap_or(at))).collect()
     }
 
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
