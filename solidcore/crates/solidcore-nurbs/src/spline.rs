@@ -331,6 +331,20 @@ fn span_of(len: usize, at: &impl Fn(usize) -> Option<f64>, p: usize, n: usize, u
     Some(k)
 }
 
+/// The knots and control points of a B-spline (degree `p`) that shape it on `[a, b]`, a
+/// sub-interval of its domain: those of the spans `[a, b]` meets, from the control point `p`
+/// before the span of `a` to the last of the span `b` ends. A B-spline of its own, the same
+/// curve on `[a, b]`.
+fn spans_met<'a>(p: usize, knots: &'a [f64], ctrl: &'a [HPoint], a: f64, b: f64) -> (&'a [f64], &'a [HPoint]) {
+    let n = ctrl.len();
+    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
+    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
+    match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
+        (Some(k), Some(c)) => (k, c),
+        _ => (knots, ctrl),
+    }
+}
+
 /// The piece of a B-spline (degree `p`, knots, homogeneous control points) on `[a, b]`, a
 /// sub-interval of its domain, as a clamped B-spline of its own whose domain is exactly
 /// `[a, b]`: the same points at the same parameters. Exact up to rounding: Boehm insertion of
@@ -350,12 +364,7 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     // run on them alone (knot insertion changes control points only within p spans of the
     // knot), where copying the whole curve for each insertion made cutting a curve into its
     // spans quadratic in them.
-    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
-    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
-    let (lk, lc) = match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
-        (Some(k), Some(c)) => (k, c),
-        _ => (knots, ctrl),
-    };
+    let (lk, lc) = spans_met(p, knots, ctrl, a, b);
     // The knots a cut reads are the window's: a knot equal to `a` or `b` lies in it (the window
     // runs p knots past each end's span), so counting there gives the multiplicity, and no step
     // reads a knot outside it. Every cut checks them, inserting or not; the whole curve's knot
@@ -396,6 +405,93 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
         return invalid("segment counts");
     }
     Ok((out, points))
+}
+
+/// The most times [`strays`] halves a piece before it stops looking and answers that the curve
+/// strays.
+const MAX_STRAY_CUTS: usize = 256;
+
+/// Whether the B-spline (`knots`, homogeneous control points; the degree is what their counts
+/// leave) goes farther than `within` from the straight segment `from`-`to` anywhere between the
+/// parameters `range` (in either order; a part outside the domain is not looked at): what a
+/// polyline's segment is accepted by.
+///
+/// It is decided for the whole piece, not at sample parameters. A spline with positive weights
+/// lies in the hull of its control points, and the distance from a segment is convex, so a piece
+/// whose control points are all within `within` is within it. A clamped piece's first and last
+/// control points are on the curve, so one of them farther off is a point of the curve farther
+/// off. Otherwise the piece is halved; each half's control points lie closer to its curve.
+///
+/// `false` where there is no such bound to give: `within` is not a positive finite number, a
+/// weight is not positive, or the spline is not valid. `true` when 256 halvings
+/// (or the parameters' last bits) leave it open, or a piece meets too many spans to be cut
+/// ([`MAX_KNOTS`]; a shorter one meets fewer), so that `false` from a bound always holds.
+pub fn strays(
+    knots: &[f64],
+    ctrl: &[HPoint],
+    range: [f64; 2],
+    [from, to]: [Vec3; 2],
+    within: f64,
+) -> bool {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let n = ctrl.len();
+    let Some(p) = knots
+        .len()
+        .checked_sub(n + 1)
+        .filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p))
+    else {
+        return false;
+    };
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return false;
+    };
+    let [a, b] = range;
+    let (start, end) = (a.min(b).max(lo), a.max(b).min(hi));
+    if !(within > 0.0 && within.is_finite() && start < end) {
+        return false;
+    }
+    let off = |q: Vec3| q.dist_to_segment(from, to);
+    // of the spans it meets alone, so that a long curve's knots do not keep a short piece whole
+    let (knots, ctrl) = spans_met(p, knots, ctrl, start, end);
+    let whole = match segment(p, knots, ctrl, start, end) {
+        Ok(whole) => whole,
+        Err(e) => return matches!(e, SplineError::TooLarge(_)),
+    };
+    let mut open = vec![([start, end], whole)];
+    let mut cuts = 0;
+    while let Some(([u, v], (piece_knots, piece))) = open.pop() {
+        let mut inside = true;
+        for h in &piece {
+            match h.project() {
+                Some(q) if h.w > 0.0 => inside &= off(q) <= within,
+                _ => return false,
+            }
+        }
+        if inside {
+            continue;
+        }
+        if piece
+            .first()
+            .into_iter()
+            .chain(piece.last())
+            .filter_map(|h| h.project())
+            .any(|q| off(q) > within)
+        {
+            return true;
+        }
+        let m = 0.5 * (u + v);
+        if cuts >= MAX_STRAY_CUTS || !(u < m && m < v) {
+            return true;
+        }
+        cuts += 1;
+        for half in [[u, m], [m, v]] {
+            match segment(p, &piece_knots, &piece, half[0], half[1]) {
+                Ok(cut) => open.push((half, cut)),
+                Err(e) => return matches!(e, SplineError::TooLarge(_)),
+            }
+        }
+    }
+    false
 }
 
 /// Bernstein polynomial `Bᵢ,ₚ(x)`.
@@ -781,6 +877,31 @@ pub(crate) mod tests {
             }
         }
         assert!(worst < 1e-5, "derivative error {worst}");
+    }
+
+    /// A cubic with as many knots as a spline may have, its control points at y 1 up to its middle
+    /// and at y -1 past it, over [0, 1]. A stretch from inside one half to inside the other cannot
+    /// take the knots its two cuts add to the whole curve's, but it strays by 1 from the axis and
+    /// is told so; within 1.5 of the axis everywhere, it does not stray by that. The whole curve,
+    /// clamped already, is cut nowhere.
+    #[test]
+    fn a_stretch_of_a_spline_at_the_knot_limit_is_still_judged() {
+        let n = MAX_KNOTS - 4;
+        let spans = (n - 3) as f64;
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=n - 3).map(|i| i as f64 / spans));
+        knots.extend([1.0; 3]);
+        assert_eq!(knots.len(), MAX_KNOTS);
+        let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+        let ctrl: Vec<HPoint> = (0..n)
+            .map(|i| HPoint::weighted(at(i as f64 / (n - 1) as f64, if i < n / 2 { 1.0 } else { -1.0 }), 1.0))
+            .collect();
+        assert!(segment(3, &knots, &ctrl, 0.3, 0.7).is_err());
+        for range in [[0.3, 0.7], [0.0, 1.0]] {
+            let ends = [at(range[0], 0.0), at(range[1], 0.0)];
+            assert!(strays(&knots, &ctrl, range, ends, 0.5), "{range:?}");
+            assert!(!strays(&knots, &ctrl, range, ends, 1.5), "{range:?}");
+        }
     }
 
     #[test]
