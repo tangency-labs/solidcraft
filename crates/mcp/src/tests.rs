@@ -629,12 +629,13 @@ fn an_auto_bridge_follows_the_app_to_its_new_port() {
     use crate::Backend;
     use std::cell::Cell;
     use std::rc::Rc;
+    // The app is bound first, so the free port picked for `gone` can never be its port.
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let gone = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
-    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
@@ -6149,6 +6150,31 @@ fn batch_runs_a_script_file() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #34235: a script file's `timeline.add` steps get the design format its `about` names, as
+/// `solidcraft-cli run` and `engine.script` give them, so `batch` with `path` replays the file as
+/// they do; a step that names its own format, and every other step, is left as written.
+#[test]
+fn a_script_file_gives_its_steps_its_format() {
+    use solidcraft_engine::io::vfs::{self, PathScope};
+    let root = vfs::temp_dir().join(format!("solidcraft-mcp-script-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let add = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}}});
+    let own = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}, "format": "solidcraft/84"}});
+    let other = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}});
+    let about = json!({"format": "solidcraft/80"});
+    let path = root.join("script.json");
+    let steps = |script: &Value| {
+        std::fs::write(&path, script.to_string()).unwrap();
+        vfs::scoped(Some(PathScope::new([root.clone()])), || crate::tools::batch_file_steps(&json!({"path": path.to_string_lossy()}))).unwrap()
+    };
+    let read = steps(&json!({"about": about, "commands": [add, own, other]}));
+    assert_eq!(read[0]["params"], json!({"feature": {"type": "box"}, "format": "solidcraft/80"}));
+    assert_eq!((&read[1], &read[2]), (&own, &other));
+    assert_eq!(steps(&json!({"commands": [add]})), vec![add], "a script that says no format");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Batch steps may name the tools an agent knows: `list_commands` and `set_parameter` run as
 /// engine.commands (filtered as the tool filters) and parameters.change; tools that can't be
 /// steps fail the batch before anything is sent.
@@ -8055,6 +8081,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
+        (json!({"command": "VIEW.QUICK_MEASURE", "params": {"on": true}}), "view.quick_measure"),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
         assert_eq!(r["result"]["isError"], true, "{step}: {r}");
@@ -11250,6 +11277,10 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
     assert_eq!(r["error"]["command"], "file.save", "{r}");
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
     assert!(!path.exists());
+    let r = failed_script(&mut s, json!({"dry_run": true, "source": "view.quick_measure({})"}));
+    assert_eq!(r["error"]["command"], "view.quick_measure", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
+    assert_eq!(r["steps"], json!([]), "{r}");
     // Bad arguments are refused before anything runs.
     for args in [json!({"source": "1", "dry_run": "maybe"}), json!({"code": "1"})] {
         let r = raw_tool(&mut s, "run_script", args);
@@ -11436,4 +11467,62 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
     assert!(e.contains("radians") && e.contains("0.56"), "{e}");
+}
+
+/// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one
+/// table row. A tool listed without being named there, a parameter added to a tool without being
+/// named in its row, and a row pasted twice by a merge all fail here.
+#[test]
+fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_parameter() {
+    let doc = include_str!("../../../docs/mcp.md");
+
+    let start = doc.find("### Core tools").expect("docs/mcp.md has a Core tools section");
+    let section = &doc[start..start + doc[start..].find("```").expect("the Core tools section ends in a code block")];
+    let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"];
+    let count = words.get(crate::CORE_TOOLS.len()).expect("the test knows the count in words");
+    assert!(section.contains(&format!("lists {count} tools")), "the Core tools section should say it lists {count} tools:\n{section}");
+    // The names are looked for in the opening enumeration, not the whole section: `screenshot` is
+    // explained again further down, so dropping it from the list would otherwise go unseen.
+    let from = section.find(&format!("lists {count} tools")).expect("the section says how many tools it lists");
+    let enumeration =
+        &section[from..from + section[from..].find("(when connected").expect("the enumeration is followed by the note on assistant tools")];
+    for name in crate::CORE_TOOLS {
+        assert!(enumeration.contains(&format!("`{name}`")), "the Core tools enumeration does not name `{name}`:\n{enumeration}");
+    }
+
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let tools: Vec<&Value> = listed["result"]["tools"].as_array().unwrap().iter().collect();
+    // The table's rows: the tool names in the first cell and the arguments cell.
+    let rows: Vec<(Vec<&str>, &str)> = doc
+        .lines()
+        .filter(|l| l.starts_with("| `"))
+        .filter_map(|l| {
+            let mut cells = l[2..].splitn(3, " | ");
+            let (first, args) = (cells.next()?, cells.next()?);
+            cells.next()?;
+            let names: Vec<&str> = first.split('`').skip(1).step_by(2).collect();
+            (!names.is_empty() && names.iter().all(|n| tools.iter().any(|t| t["name"] == *n))).then_some((names, args))
+        })
+        .collect();
+    let names_param = |args: &str, param: &str| {
+        args.match_indices(&format!("`{param}")).any(|(at, m)| !args[at + m.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap();
+        let own: Vec<&str> = rows.iter().filter(|(names, _)| names.contains(&name)).map(|(_, args)| *args).collect();
+        assert!(own.len() <= 1, "docs/mcp.md has {} table rows for `{name}`: a merge pasted its row twice", own.len());
+        let Some(args) = own.first() else {
+            // The core tools, and the two the table gives the longest rows, must have a row; the
+            // other tools are documented in their own sections.
+            assert!(!crate::CORE_TOOLS.contains(&name) && !["export", "cancel"].contains(&name), "docs/mcp.md has no table row for `{name}`");
+            continue;
+        };
+        for param in tool["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()) {
+            // `document` is explained once for every tool that takes it, in the section on several open designs.
+            if param != "document" {
+                assert!(names_param(args, param), "the docs/mcp.md row of `{name}` does not name its parameter `{param}`: {args}");
+            }
+        }
+    }
 }
