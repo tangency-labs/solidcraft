@@ -100,6 +100,23 @@ fn chamfers_that_would_remove_a_pin_are_refused() {
     }
 }
 
+/// #36808: a chamfer round a boss's foot over a hole is refused naming the hole, and the part stays
+/// as it was, whatever else was tried after the check: at 1.51 the message was about the walls'
+/// rims, at 2.66 it named the hole. The boss is 8 in radius, the hole 0.5, 0.9 from the boss's side.
+#[test]
+fn a_chamfer_round_a_boss_that_would_fill_a_hole_names_the_hole() {
+    for distance in [1.51, 2.66] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 12, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 12, "base": [0, 0, 10], "axis": [0, 0, 1], "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 3.57, "base": [8.9, 0, 8.93], "axis": [0, 0, 1], "operation": "cut"}));
+        let before = volume(&mut s);
+        let e = s.execute("solid.chamfer", &json!({"edges": [[-8, 0, 12]], "distance": distance})).unwrap_err().to_string();
+        assert!(e.contains("hole inside its band"), "{distance}: {e}");
+        assert!((volume(&mut s) - before).abs() < 1e-9, "{distance}");
+    }
+}
+
 /// #36808: pins and holes the chamfer doesn't reach, or reaches in part, and a pin lower than the
 /// chamfer all over it, build as before.
 #[test]
