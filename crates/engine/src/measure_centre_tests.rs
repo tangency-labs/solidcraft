@@ -725,6 +725,69 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
 }
 
+/// A flat face with one circle around it has that circle's diameter and radius beside its area
+/// and perimeter (#37720), wherever it stands. A face with a hole, a half disc and a square have
+/// none.
+#[test]
+fn a_flat_round_end_has_its_circles_diameter() {
+    let sizes = |r: &Value, d: f64| {
+        assert!(close(&r["diameter"], d, 1e-9) && close(&r["radius"], d / 2.0, 1e-9), "{r}");
+        let item = &r["items"][0];
+        assert!(close(&item["diameter"], d, 1e-9) && close(&item["radius"], d / 2.0, 1e-9), "{r}");
+        assert!(close(&item["perimeter_mm"], PI * d, 1e-6) && close(&item["area_mm2"], PI * d * d / 4.0, 1e-6), "{r}");
+        assert_eq!((&item["planar"], item.get("round"), r.get("center")), (&json!(true), None, None), "it stays a plane: {r}");
+    };
+    let none = |r: &Value| assert!(r.get("diameter").is_none() && r["items"][0].get("radius").is_none(), "{r}");
+    let top = |p: Vec3| (p.z - 10.0).abs() < 1e-9;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10}));
+    let end = flat(&s, top);
+    sizes(&measure(&mut s, vec![end.clone()]), 6.0);
+    // To the other end it measures as before: the distance between two planes.
+    let other = flat(&s, |p| p.z.abs() < 1e-9);
+    let r = measure(&mut s, vec![end, other]);
+    assert!(close(&r["distance_mm"], 10.0, 1e-9) && r.get("center_distance").is_none(), "{r}");
+
+    // Tilted: the pin turned 30° about X.
+    let name = body(&s);
+    run(&mut s, "solid.move", json!({"bodies": [name], "axis": [1, 0, 0], "angle": "30 deg"}));
+    let n = Vec3::new(0.0, -0.5, 0.75_f64.sqrt());
+    let end = flat(&s, |p| (p.dot(n) - 10.0).abs() < 1e-6);
+    sizes(&measure(&mut s, vec![end]), 6.0);
+
+    // A rim in two arcs is one circle; one of the arcs closed by a line is a half disc.
+    let arc = |s: &mut Session, through: f64| {
+        run(s, "sketch.arc.three_point", json!({"start": [-4, 0], "through": [0, through], "end": [4, 0]}));
+    };
+    for whole in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+        arc(&mut s, 4.0);
+        if whole {
+            arc(&mut s, -4.0);
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[-4, 0], [4, 0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Round", "distance": 10, "operation": "new"}));
+        let end = flat(&s, top);
+        let r = measure(&mut s, vec![end]);
+        if whole { sizes(&r, 8.0) } else { none(&r) }
+    }
+
+    // A ring has two circles, a square none.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 12, "base": [0, 0, -1], "operation": "cut"}));
+    let end = flat(&s, top);
+    none(&measure(&mut s, vec![end]));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 10}));
+    let end = flat(&s, top);
+    none(&measure(&mut s, vec![end]));
+}
+
 /// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
 /// perimeter of the face it bounds: a curve that is neither a line nor a circle was measured
 /// along the polyline drawn for it, which runs inside it. The prism's top is the ellipse with

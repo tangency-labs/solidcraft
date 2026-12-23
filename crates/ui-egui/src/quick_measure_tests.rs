@@ -93,6 +93,19 @@ fn a_face_shows_its_area_and_perimeter() {
     assert_eq!(readout(&mut h), vec![row("Area", crate::prefs::show_mm(&h.app, 200.0, 2)), row("Perimeter", crate::prefs::show_mm(&h.app, 60.0, 1))]);
 }
 
+/// A pin's flat end says its size before its area and perimeter (#37720).
+#[test]
+fn a_flat_round_end_shows_its_diameter_and_radius() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.frames(2);
+    h.app.session.selection = vec![face_at_height(&h, 10.0)];
+    let mm = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+    let tau = std::f64::consts::TAU;
+    let want = vec![row("Ø", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
+    assert_eq!(readout(&mut h), want);
+}
+
 #[test]
 fn a_sketch_line_shows_its_length() {
     let mut h = harness();

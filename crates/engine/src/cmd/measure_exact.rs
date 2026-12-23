@@ -207,6 +207,24 @@ pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len
     Some(Perimeter { total, outer_inner })
 }
 
+/// The radius of the one circle that bounds the flat patch of faces `patch` (a pin's end), whole
+/// or in arcs that go all the way round it. `circle` gives an edge's centre, radius and angle when
+/// it is exactly a circle or an arc. `None` for any other border: a face with a hole, too, has no
+/// diameter of its own (#37720).
+pub(crate) fn patch_circle(mesh: &Mesh, patch: &[usize], tol: f64, circle: impl Fn(usize) -> Option<(Vec3, f64, f64)>) -> Option<f64> {
+    let mut found: Option<(Vec3, f64)> = None;
+    let mut turn = 0.0;
+    for edge in border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)) {
+        let (center, radius, angle) = circle(edge)?;
+        let (c, r) = *found.get_or_insert((center, radius));
+        if c.dist(center) > tol || (r - radius).abs() > tol {
+            return None;
+        }
+        turn += angle.abs();
+    }
+    found.filter(|_| (turn - std::f64::consts::TAU).abs() < 1e-3).map(|(_, radius)| radius)
+}
+
 /// The length of the outer loop of a flat face's border `edges`, when they form several loops.
 /// The outer loop is the one with the widest box: every hole lies inside the outer loop, so a
 /// hole's box fits in the outer loop's box, even when the hole's own length is the greater.

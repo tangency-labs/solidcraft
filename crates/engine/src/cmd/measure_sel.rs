@@ -560,6 +560,18 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                     json["inner_perimeter_mm"] = json!(inner);
                 }
             }
+            // A flat round end has the size of the circle around it (#37720). It stays a plane: a
+            // distance to it is still measured from the face, not from its centre.
+            if measure && planar.is_some() {
+                let circle = |edge: usize| match edge_round_within(b, &m, edge, false, tol)? {
+                    (Shape::Round { center, radius, angle, .. }, true) => Some((center, radius, angle)),
+                    _ => None,
+                };
+                if let Some(radius) = super::measure_exact::patch_circle(&m, &patch, tol * 10.0, circle) {
+                    json["diameter"] = json!(2.0 * radius);
+                    json["radius"] = json!(radius);
+                }
+            }
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
             let surface = face_surface_of(b, *index);
             let shape = match surface {
