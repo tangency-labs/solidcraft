@@ -16989,6 +16989,8 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
         assert_eq!(h.app.preferences.msaa, msaa);

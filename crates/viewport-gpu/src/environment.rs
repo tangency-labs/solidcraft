@@ -528,8 +528,9 @@ mod tests {
     #[test]
     fn the_studio_lights_a_part_from_above_and_leaves_its_sides_darker() {
         // A face looking up gets about unit light, so PBR Neutral shows it in its assigned colour;
-        // upright faces the eye can see get a third to a half of that, the bottom less (#19994: the
-        // old room lit every side alike, 0.92 to 0.98, and parts looked flat and self-lit).
+        // upright faces get at least a fifth less, the bottom least (#19994: the first room lit
+        // every side alike, 0.92 to 0.98, and parts looked flat and self-lit). The key light is on
+        // the left, so a box's two visible sides differ too: the left gets half as much again.
         let (_, diffuse) = prefilter(studio());
         let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
         let up = at([0.0, 1.0, 0.0]);
@@ -537,7 +538,9 @@ mod tests {
         let down = at([0.0, -1.0, 0.0]);
         eprintln!("STUDIO up {up} sides {sides:?} down {down}");
         assert!((0.9..1.1).contains(&up), "{up}");
-        assert!(sides.iter().all(|s| (0.25..0.6).contains(s)), "{sides:?}");
+        assert!(sides.iter().all(|s| (0.25..0.8 * up).contains(s)), "{sides:?}");
+        let [_, right, left] = sides;
+        assert!(left > 1.5 * right, "{sides:?}");
         assert!(down < 0.4, "{down}");
     }
 
