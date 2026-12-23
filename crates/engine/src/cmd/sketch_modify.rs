@@ -778,7 +778,7 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
 
 /// Break's refusal of a pick (`at`) on a curve with no place to split it at, saying what it needs
 /// (#38073). The window shows both sentences in its language, without the part for commands.
-pub(super) fn no_break_place(cmd: &str, closed: bool) -> EngineError {
+pub(super) fn no_break_place(cmd: &str, closed: bool) -> crate::EngineError {
     let why = if closed { BREAK_NEEDS_TWO_PLACES } else { BREAK_NEEDS_A_PLACE };
     bad(cmd, format!("{why}{BREAK_OR_POINTS}"))
 }
