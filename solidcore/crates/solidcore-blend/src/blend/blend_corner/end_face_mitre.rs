@@ -94,7 +94,7 @@ pub(crate) struct EndFaceRing {
 /// What the corner built as this mitre keeps for its later steps
 /// ([`FilletCorner::end_face_mitre`]): its ring and, for each round, which of its rails is on
 /// its other face.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EndFaceMitre {
     /// The ring.
     pub ring: EndFaceRing,
@@ -102,6 +102,9 @@ pub(crate) struct EndFaceMitre {
     pub wall_rails: [usize; 2],
     /// Where the crease leaves one round before F and the other runs on alone, if it does.
     pub run_on: Option<RunOn>,
+    /// The error that kept [`run_on_past_wall`] from deciding, if one did. The corner is then
+    /// built as where the crease reaches F, and this is its cause if that mitre is refused.
+    pub undecided: Option<SolidError>,
 }
 
 /// The typed refusal of the mitre at `step` ([`BlendFailure::CornerUnbuildable`]).

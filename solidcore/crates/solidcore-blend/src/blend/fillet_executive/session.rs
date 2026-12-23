@@ -4605,6 +4605,11 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 corner,
                 extended_surfaces,
             )? {
+                // a look for a run-on that failed is why there is no other mitre to try
+                let undecided = corner.end_face_mitre.as_ref();
+                if let Some(error) = undecided.and_then(|mitre| mitre.undecided.clone()) {
+                    return Err(error);
+                }
                 note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
                 return Err(crate::blend::blend_corner::end_face_mitre::refused(
                     crate::blend::blend_corner::end_face_mitre::OP_PLACE,
