@@ -17082,6 +17082,75 @@ fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The review's part on tangency-labs/solidcraft#36376: a hexagonal prism, its corners typed to
+/// three decimals so that its slanted flats lie 7e-6 inside the circle of radius 20, joined with
+/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. The
+/// section of a flat with the cone reported a deviation without room for rounding, and the
+/// vertex with that tolerance failed the check of its own gap by the last digit at (1000, 250)
+/// ("Bad Gap: Vertex/Face gap across Edgeuse end larger than tol"). The volume is the prism's
+/// and, over the cone's height, the disc's part outside the hexagon, integrated from these
+/// numbers: 12958.145587897.
+#[test]
+fn a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin() {
+    all_fixes();
+    let polygon = |p: &[[f64; 3]]| -> Vec<Curve> {
+        (0..p.len())
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % p.len()],
+            })
+            .collect()
+    };
+    let mut failed = Vec::new();
+    for [x, y] in [
+        [1000.0, 250.0],
+        [0.0, 0.0],
+        [250.0, 1000.0],
+        [-730.5, 410.25],
+        [3000.0, -2000.0],
+        [-5000.0, -5000.0],
+    ] {
+        let hexagon = polygon(
+            &[
+                [20.0, 11.547],
+                [0.0, 23.094],
+                [-20.0, 11.547],
+                [-20.0, -11.547],
+                [0.0, -23.094],
+                [20.0, -11.547],
+            ]
+            .map(|[a, b]| [x + a, y + b, 0.0]),
+        );
+        let up = [0.0, 0.0, 1.0];
+        let prism = extrude(&hexagon, up, 9.096, 0.0, DraftCorner::Curvature, true).unwrap();
+        let section = polygon(
+            &[
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [23.096_317_477, 3.096_317_48],
+                [0.0, 3.096_317_48],
+            ]
+            .map(|[a, h]| [x + a, y, h]),
+        );
+        let cone = revolve(&section, [x, y, 0.0], up, TAU, true).unwrap();
+        match boolean(prism, cone, BooleanOp::Union) {
+            Ok(Some(joined)) => {
+                let report = joined.check(CheckLevel::All).unwrap();
+                let v = joined.volume(1e-12).unwrap();
+                if !report.is_valid()
+                    || joined.solid_count().unwrap() != 1
+                    || (v - 12_958.145_587_897).abs() > 1e-3
+                    || v.is_nan()
+                {
+                    failed.push(format!("at {x}, {y}: {v}, {}", report.text));
+                }
+            }
+            other => failed.push(format!("at {x}, {y}: {other:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// #35225: a hole drilled through an open, hollowed block (`0.6k x 0.4k x 0.25k`, wall
 /// `0.03k`) so that its cylindrical side (`r = 0.05k`) bites `2e-5` (and `2.01e-5`,
 /// `2.05e-5`) into the inner wall `x = 0.03k` builds a valid 13-face solid matching the

@@ -11390,6 +11390,36 @@ fn a_nut_chamfer_revolved_about_any_origin_on_the_prisms_axis_cuts_the_same_body
     }
 }
 
+/// The review's script on #36376: a hexagonal prism at (1000, 250), its corners typed to three
+/// decimals so that its slanted flats lie 7e-6 inside the cone's circle, joined with that cone.
+/// The first version of #36333's fix refused it by a rounding error in the last digit. The volume
+/// is integrated in `solidcore-ops`'s
+/// `a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin`.
+#[test]
+fn a_cone_joins_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Hexagon"})),
+        (
+            "sketch.line",
+            json!({"points": [[1020.0, 261.547], [1000.0, 273.094], [980.0, 261.547], [980.0, 238.453], [1000.0, 226.906], [1020.0, 238.453], [1020.0, 261.547]]}),
+        ),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Hexagon", "distance": 9.096, "operation": "new", "body_name": "N"})),
+        ("sketch.create", json!({"plane": {"origin": [1000, 250, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"})),
+        ("sketch.line", json!({"points": [[0, 0], [20, 0], [23.096317477, 3.09631748], [0, 3.09631748], [0, 0]]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.revolve",
+            json!({"sketch": "Profile", "axis": {"origin": [1000, 250, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "operation": "join", "targets": ["N"]}),
+        ),
+    ] {
+        run(&mut s, command, params);
+    }
+    let v = volume(&mut s);
+    assert!(rel(v, 12_958.145_587_897) < 1e-7, "{v}");
+}
+
 /// The bodies of #28150: `post` (radius 8, z -3..9) shown, with `bottom_plate` (60 x 60 x 5, z
 /// -8..-3) under it and `top_plate` (z 30..35) above it, both hidden. The sketch `Pin`, a circle
 /// of radius 3, lies on XY inside `post`.

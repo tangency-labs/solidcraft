@@ -473,9 +473,18 @@ fn section_touching_a_rim(
     let touch = rim - distance * normal;
     let on_a_side = touch_on_a_side(plane, other_domain, touch, contact_tol_3d(k), size);
     // Moved by `lens / tan(a)` along its axis, the cone is `lens` narrower at every height, so
-    // no point of its section lies farther than that from this cone (`lens` is exact: the rim's
-    // radius less a distance within a factor 2 of it). The exact section lies on both.
-    let deviation = if on_a_side { lens } else { 0.0 };
+    // no point of its section lies farther than that from this cone, but for rounding: a point
+    // is some 16 rounded steps from the cone's and the plane's frames, and what reads its
+    // distance back takes as many again, on numbers up to the coordinates' size and the far
+    // rim's radius; and where the boolean moved its operands to the origin, the result's own
+    // place rounds them once more (`shifted_origin_rounding`). Without that room a vertex given
+    // `lens` as its tolerance failed the check of its own gap by the last digit, 1000 from the
+    // origin. The exact section lies on both.
+    let deviation = if on_a_side {
+        lens + crate::nurbs::math::gamma(32) * (size + far) + shifted_origin_rounding(k)
+    } else {
+        0.0
+    };
     let pieces = if on_a_side {
         // A line edge of the plane's face runs through the touch (#36333): the section
         // of the cone moved along its axis by `lens / tan(a)`, whose vertex is the touch,
@@ -3481,14 +3490,17 @@ mod tests {
             assert_eq!(out.curve_types, vec![TsectCurveType::Crossing; want.len()]);
             // the moved cone's section says how far it lies from this cone, and does
             let lens = 1.0 - touch.x;
-            assert_eq!(out.deviations, vec![lens; want.len()]);
+            assert_eq!(out.deviations.len(), want.len());
+            for d in &out.deviations {
+                assert!((lens..lens + 1e-13).contains(d), "{y:?}: {d} for {lens}");
+            }
             for curve in &out.curves_3d {
                 let ivl = curve.natural_interval();
                 for i in 0..=20 {
                     let t = ivl.min() + f64::from(i) / 20.0 * (ivl.max() - ivl.min());
                     let p = curve.evaluate_point(&k, t).unwrap();
                     let gap = (det::hypot(p.x, p.y) - (1.0 + p.z)).abs();
-                    assert!(gap <= lens + 1e-13, "{y:?}: {p:?} is {gap} off");
+                    assert!(gap <= out.deviations[0], "{y:?}: {p:?} is {gap} off");
                 }
             }
             let mut far_ends = Vec::new();
