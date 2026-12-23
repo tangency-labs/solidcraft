@@ -238,8 +238,9 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
 }
 
 /// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
-/// it and a rim edge of the sheet runs over several spans, the thicken with those edges cut at
-/// their joints (a side wall per span), if that one passes; else `first` as it was. Tried once.
+/// it and a rim edge of the sheet runs over several spans, the thicken with the rim edges cut
+/// first ([`Brep::thicken_by_joints`], a side wall per piece), if that one passes; else `first`
+/// as it was. Tried once.
 fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, first: Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
     use crate::validation::Step;
     // A check left to the end of the feature is run here for a sheet that has the other way

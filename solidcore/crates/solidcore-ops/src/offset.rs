@@ -30,6 +30,8 @@ use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::geom::geom_utility::ContinuityType;
+use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
@@ -1383,11 +1385,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
     thicken_sheet(body, thickness, symmetric, false)
 }
 
-/// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
-/// stretch between two joints gets a side wall of its own: for a caller whose check refuses the
-/// one wall along the whole edge. That wall is ruled between the edge and its offset, which need
-/// not run at the same pace, and it can then turn sharply at a joint the edge itself passes
-/// smoothly.
+/// [`thicken`] with the sheet's rim edges first cut, for a caller whose check refuses the one
+/// wall along a whole edge. That wall is ruled between the edge and its offset, which need not
+/// run at the same pace, and it can then turn sharply at a knot the edge itself passes smoothly.
+/// A curved sheet's edges are cut where the wall turns so. A flat sheet's, and one whose wall
+/// still turns after that, are cut at their joints ([`has_rim_joints`]), so each stretch between
+/// two joints gets a side wall of its own.
 ///
 /// # Errors
 /// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
@@ -1435,6 +1438,146 @@ fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore:
     Ok(joints)
 }
 
+/// A point of each place where a face of the thickened sheet `b` turns sharply across a knot, as
+/// the kernel's surface check measures it (less than `G1` along the surface's iso-parametric
+/// lines). `back` is how far the sheet is moved first, for a symmetric thicken. None where the
+/// sheet cannot be thickened.
+fn sharp_places(
+    k: &mut Kernel,
+    b: &Brep,
+    thickness: f64,
+    back: Option<f64>,
+) -> solidcore::Result<Vec<solidcore::math::Point3>> {
+    let moved = match back {
+        Some(d) => {
+            let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+            match offset_brep_simple(k, &mut copy, offset_options(d)) {
+                Ok(moved) => Some(moved),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(Vec::new()),
+            }
+        }
+        None => None,
+    };
+    let made = match shell_brep_full(k, moved.as_ref().unwrap_or(b), thickness, &[]) {
+        Ok(made) => made,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut places = Vec::new();
+    for f in solidcore::topology::brep::p1::faces(&made, None)? {
+        let Some(surface) = solidcore::topology::face::surface(&made, f)? else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+            continue;
+        }
+        for (along, across) in [
+            (SurfParamType::U, SurfParamType::V),
+            (SurfParamType::V, SurfParamType::U),
+        ] {
+            let continuities = match surface.calculate_continuities(k, along) {
+                Ok((_, continuities)) => continuities,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let (knots, _) = surface.knots_with_nurb(k, along, None)?;
+            let (others, _) = surface.knots_with_nurb(k, across, None)?;
+            let Some(&other) = others.first() else {
+                continue;
+            };
+            let inner = knots.len().saturating_sub(2);
+            for (&t, continuity) in knots.iter().zip(&continuities).skip(1).take(inner) {
+                if matches!(
+                    continuity,
+                    ContinuityType::Discontinuous | ContinuityType::C0
+                ) {
+                    let uv = if along == SurfParamType::U {
+                        solidcore::math::Point2::new(t, other)
+                    } else {
+                        solidcore::math::Point2::new(other, t)
+                    };
+                    places.push(surface.evaluate_point(k, uv)?);
+                }
+            }
+        }
+    }
+    Ok(places)
+}
+
+/// The point of `b`'s rim edges nearest each of `places`, with its edge.
+fn on_rims(
+    k: &Kernel,
+    b: &Brep,
+    places: &[solidcore::math::Point3],
+) -> solidcore::Result<Vec<(EdgeId, solidcore::math::Point3)>> {
+    let mut rims = Vec::new();
+    for e in solidcore::topology::brep::p1::edges(b, None)? {
+        if solidcore::topology::edgeuse::p1::edge_is_lamina(b, e)?
+            && solidcore::topology::edge::curve(b, e)?.is_some()
+        {
+            rims.push(e);
+        }
+    }
+    let mut cuts = Vec::new();
+    for &place in places {
+        let mut best: Option<(EdgeId, f64, f64)> = None;
+        for &e in &rims {
+            let Some(c) = solidcore::query::edge::closest_point(k, b, e, place)? else {
+                continue;
+            };
+            if best.is_none_or(|(_, _, d)| c.distance < d) {
+                best = Some((e, c.parameter, c.distance));
+            }
+        }
+        let Some((e, t, _)) = best else {
+            continue;
+        };
+        if let Some(curve) = solidcore::topology::edge::curve(b, e)? {
+            cuts.push((e, curve.evaluate_point(k, t)?));
+        }
+    }
+    Ok(cuts)
+}
+
+/// The most times [`cut_where_sharp`] cuts and looks again.
+const SHARP_ROUNDS: usize = 4;
+
+/// Cuts the rim edges of the curved sheet `b` where a face of its thickening turns sharply
+/// ([`sharp_places`]), again while the pieces' walls still do. Whether it cut an edge and left
+/// no such place. A flat sheet is left as it is.
+fn cut_where_sharp(
+    k: &mut Kernel,
+    b: &mut Brep,
+    thickness: f64,
+    back: Option<f64>,
+) -> solidcore::Result<bool> {
+    let mut flat = true;
+    for f in solidcore::topology::brep::p1::faces(b, None)? {
+        if let Some(surface) = solidcore::topology::face::surface(b, f)? {
+            flat &= surface
+                .is_planar(k, solidcore::topology::face::tolerance(b, f)?)?
+                .is_planar;
+        }
+    }
+    if flat {
+        return Ok(false);
+    }
+    let mut cut = false;
+    for _ in 0..SHARP_ROUNDS {
+        let places = sharp_places(k, b, thickness, back)?;
+        if places.is_empty() {
+            return Ok(cut);
+        }
+        let cuts = on_rims(k, b, &places)?;
+        if !cut_edges(k, b, &cuts)? {
+            break;
+        }
+        cut = true;
+    }
+    Ok(false)
+}
+
 /// [`thicken`], or (`by_joints`) [`thicken_by_joints`].
 fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) -> Result<()> {
     if !distance_ok(thickness) {
@@ -1444,7 +1587,12 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
-        if by_joints {
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+        )]
+        let back = -0.5 * thickness;
+        if by_joints && !cut_where_sharp(k, b, thickness, symmetric.then_some(back))? {
             let joints = rim_joints(k, b)?;
             if !cut_edges(k, b, &joints)? {
                 return Ok(Err(Error::NoEffect));
@@ -1452,11 +1600,6 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
         }
         // a thickened sheet must be a closed solid, whatever the sheet
         let expect = Expect::SOLID;
-        #[allow(
-            clippy::float_arithmetic,
-            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
-        )]
-        let back = -0.5 * thickness;
         if symmetric {
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,

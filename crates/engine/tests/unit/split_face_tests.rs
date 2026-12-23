@@ -157,6 +157,48 @@ fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
     assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
 }
 
+/// A curved sheet trimmed by a wavy spline: the one wall along the cut is refused, and the
+/// edge is cut where that wall turns sharply. The sheet is a spline extruded straight, so it has
+/// no Gaussian curvature: thickened by `t` to one side, a sheet of area `A` gives `A t` less
+/// `t² / 2` times the integral over it of the sum of its principal curvatures, and to the other
+/// side `A t` plus that. So the symmetric volume is `A t`, and the two sides' volumes add to `2 A t`.
+#[test]
+fn a_wavy_trim_of_a_curved_sheet_thickens() {
+    let volume = |thickness: f64, symmetric: bool| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[-25.25, 0], [-10.1, 2.5250000000000004], [10.1, -2.5250000000000004], [25.25, 0]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["s1"], "distance": 42.5, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [
+                [-10.625, -8.108951656036849], [-3.541666666666667, 4.916450996326867],
+                [3.541666666666666, 11.710878189363216], [10.625, -10.603290275471808],
+                [17.708333333333332, -1.6389788905882816], [24.791666666666664, -1.5616135012093926],
+                [31.875, 4.917468355352592], [38.958333333333336, 7.3515180923559456],
+                [46.041666666666664, -2.4648495241019965], [53.125, -1.5375833477961411]
+            ]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [21.25, -22.725, 0]}));
+        let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+        run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": thickness, "symmetric": symmetric, "body_name": "P"}));
+        (faces_volume(&mut s, "P").1, area * 0.52)
+    };
+    let (both, slab) = volume(0.52, true);
+    assert!((both - slab).abs() < 2e-4 * slab, "{both} {slab}");
+    let (one, slab) = volume(0.52, false);
+    let (other, _) = volume(-0.52, false);
+    assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
+}
+
 /// A triangle of three lines on the top: by default each side is extended across the face; with
 /// `loops` the sides are joined first and the closed loop cuts out the triangle only. Open curves
 /// are extended either way.
