@@ -96,7 +96,7 @@ struct Along {
     before: f64,
     whole: f64,
     /// Read from its end: an edge its face's loop runs along backward. So an edge that is made anew
-    /// the other way round says the same.
+    /// the other way round starts at the same end.
     back: bool,
 }
 
@@ -108,12 +108,13 @@ impl Along {
     }
 
     /// The part of the piece from the curve's parameter `a` to `b`, and the length of the whole
-    /// piece (mm): the parameter's share of the curve taken for the length's.
+    /// piece (mm): the parameter's share of the curve taken for the length's. From is the larger
+    /// where the piece is read from the curve's end.
     fn span(&self, a: f64, b: f64) -> [f64; 3] {
         let [lo, hi] = self.range;
         let at = |t: f64| self.before + self.length * ((t - lo) / (hi - lo)).clamp(0.0, 1.0);
         let (from, to) = (at(a), at(b));
-        if self.back { [self.whole - to, self.whole - from, self.whole] } else { [from, to, self.whole] }
+        if self.back { [self.whole - from, self.whole - to, self.whole] } else { [from, to, self.whole] }
     }
 }
 

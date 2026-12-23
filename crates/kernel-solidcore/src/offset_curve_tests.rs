@@ -780,7 +780,8 @@ fn each_curve_says_where_along_its_source_it_comes_from() {
 /// An edge is read along its face's loop, whichever way its curve runs. Two sheets sewn along x = 20,
 /// from (20, 0) to (20, 20), their tops falling 10 over the 20 to either side: offset 10 from that
 /// edge into each, the curve goes up from y = 0 to 15, where the top cuts it. The loops run along the
-/// edge opposite ways, up for one sheet and down for the other: 0 to 15 of 20, and 5 to 20.
+/// edge opposite ways, up for one sheet and down for the other: 0 to 15 of 20, and 5 to 20. The
+/// edge's curve runs with one of them, so just one says its larger end first.
 #[test]
 fn an_edges_curves_lie_along_it_as_its_faces_loop_runs() {
     let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 10.0]]);
@@ -795,6 +796,8 @@ fn an_edges_curves_lie_along_it_as_its_faces_loop_runs() {
             o.spans[0]
         })
         .collect();
+    assert_eq!(spans.iter().filter(|[from, to, _]| from > to).count(), 1, "{spans:?}");
+    spans.iter_mut().for_each(|[from, to, _]| (*from, *to) = (from.min(*to), from.max(*to)));
     spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let at = [0.0, 15.0, 20.0, 5.0, 20.0, 20.0];
     assert!(spans.iter().flatten().zip(at).all(|(span, at)| (span - at).abs() < 1e-3), "{spans:?}");
