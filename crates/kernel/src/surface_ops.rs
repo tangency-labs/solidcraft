@@ -265,7 +265,7 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
 }
 
 /// [`extend_surface_noted`] up to a point ([`adapter::extend_up_to_point`]): up to the plane
-/// through it square to the direction the extension leaves the picked edge nearest it in (a law
+/// through it square to the direction the extension leaves the picked edge nearest it in (an Angle
 /// strip's ruling, at `angle` radians), saying how far the new edge passes from the point where a
 /// curved extension does not pass through it.
 ///

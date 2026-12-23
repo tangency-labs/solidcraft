@@ -5,7 +5,7 @@
 //! and what is to be said where the new edge does not pass through the point.
 //!
 //! The direction is read at the point of the picked edges nearest the target point, on the edge
-//! that point lies on: across the surface square to the edge, away from the face, or a law strip's
+//! that point lies on: across the surface square to the edge, away from the face, or an Angle strip's
 //! ruling there ([`ExactSurface::leaving_direction`]).
 //!
 //! On a flat extension the new edge passes through the point, or its foot where it lies off the
@@ -37,7 +37,7 @@ struct Leaving {
 }
 
 /// `body`'s boundary edges picked by `at` extended up to `point` (`mode`, `neighbours`, and for a
-/// law strip its `angle` in radians, as [`ExtendOptions`] give them): up to the plane through
+/// Angle strip its `angle` in radians, as [`ExtendOptions`] give them): up to the plane through
 /// `point` square to the direction the extension leaves the edge nearest `point` in (see the
 /// module notes), with what the caller may want to say about the extension.
 ///
@@ -145,7 +145,7 @@ fn leaving(r: &brep::Brep, body: &Body, (e, f): (usize, usize), t: f64, mode: Ex
     let ruling = match mode {
         ExtendMode::Law => {
             let from_normal =
-                ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
+                ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the Angle extension's angle must lie between -90° and 90°".into()))?;
             Some(Ruling { from_normal, forward: body.face_forward(f) })
         }
         _ => None,
@@ -207,7 +207,7 @@ mod tests {
         }
     }
 
-    /// A law strip leaves the edge x = 20 at its angle: at 0° flat, the plane x = 27 again, 540;
+    /// An Angle strip leaves the edge x = 20 at its angle: at 0° flat, the plane x = 27 again, 540;
     /// at 30° its ruling is (cos 30°, 0, sin 30°), so the plane through (27, 5, 0) square to it
     /// meets the strip (20 wide) 7 · cos 30° from the edge, the foot of the point on the strip:
     /// 400 + 20 · 7 · cos 30° = 521.24…, its far edge at height 7 · cos 30° · sin 30°.
