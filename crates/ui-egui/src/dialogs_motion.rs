@@ -889,6 +889,9 @@ pub struct Table {
     pub active: Option<String>,
     /// Placement labels by id, shared by the picker and the headers at this design revision.
     pub occurrence_names: BTreeMap<u64, String>,
+    /// Labels, by name, of the parameters a feature or a sketch dimension made: the name with where
+    /// it comes from ("d7 (ContourFlange1, Distance)").
+    pub parameter_labels: BTreeMap<String, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -917,7 +920,13 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string), occurrence_names: BTreeMap::new() }
+    Table {
+        columns,
+        rows,
+        active: v.get("active").and_then(Value::as_str).map(str::to_string),
+        occurrence_names: BTreeMap::new(),
+        parameter_labels: BTreeMap::new(),
+    }
 }
 
 /// The unit a value of this kind is shown in.
@@ -937,11 +946,13 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
-            "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
-            "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
-            _ => json!(text),
-        },
+        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld" => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
+                "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
+                _ => json!(text),
+            }
+        }
         _ => json!(text),
     }
 }

@@ -91,6 +91,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
@@ -1024,7 +1025,7 @@ impl Document {
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
-        let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
+        let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
 
@@ -1099,6 +1100,19 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
+    /// tool can mark. Read the placed curve directly: a hover need not name or mesh any edges.
+    pub fn can_mark_open_arc(&self, model: &Model, body: &str, index: usize, path: &[u64], basis: &Plane) -> bool {
+        let state = model.state();
+        let mut placed = state
+            .bodies
+            .iter()
+            .filter(|b| b.name == body && !b.body.is_mesh())
+            .filter_map(|b| self.body_frame_at(b, path).ok().map(|frame| (&b.body, frame)));
+        let Some((body, frame)) = placed.next() else { return false };
+        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis).is_some())
+    }
+
     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
     /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
@@ -1147,7 +1161,10 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let plane = b.body.planar_face(face).ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` isn't flat: give a flat face", b.name)))?;
+        let plane = b
+            .body
+            .planar_face(face)
+            .ok_or_else(|| DocError::Invalid(format!("{} of `{}` isn't flat: give a flat face", crate::face_numbers::face(face), b.name)))?;
         let frame = self.body_frame_at(b, path)?;
         Ok((apply_point(&frame, plane.origin), apply_vector(&frame, plane.normal())))
     }
@@ -1572,10 +1589,14 @@ impl Document {
                 let (body, face) = picker.face(pick)?;
                 let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
                 if !matches!(face_surface(&b.body, face), Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })) {
-                    return Err(DocError::Invalid(format!("face {face} of `{}` has no axis: give a cylinder or cone face", b.name)));
+                    return Err(DocError::Invalid(format!(
+                        "{} of `{}` has no axis: give a cylinder or cone face",
+                        crate::face_numbers::face(face),
+                        b.name
+                    )));
                 }
                 let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
-                let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
+                let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
         }
@@ -2613,13 +2634,36 @@ impl<'a> Lookup<'a> {
     /// circles are listed, and none is chosen.
     pub(super) fn whole_arc(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         let found = self.edges(edge)?;
+        self.face_on_arc(edge, basis, &found)
+    }
+
+    /// Even a short split arc names its circle. A mark extends from its projected rim, while
+    /// radial dimensions and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
+    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<MarkCircle, Status> {
+        let found = self.edges(edge)?;
+        // Face-on, use exactly the radial dimension's reading. On a variable
+        // fillet the end tangents locate the terminal ball more accurately than a
+        // fitted circle through the edge. Only a missing reading needs projection.
+        let reason = match self.face_on_arc(edge, basis, &found) {
+            Ok((radius, points, exact)) => return Ok(MarkCircle { centre: points[0], radius, projected_radii: [radius; 2], exact }),
+            Err(reason) => reason,
+        };
+        if let Some(arc) = self.exact_circle(&found)
+            && let Some((centre, projected_radii)) = open_arc_for_mark(&arc, &found.frame, basis)
+        {
+            return Ok(MarkCircle { centre, radius: arc.radius, projected_radii, exact: found.exact });
+        }
+        Err(reason)
+    }
+
+    fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         if !found.whole && one_circle(&found.pieces).is_none() {
-            return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
+            return Err(Status::Ambiguous(edge_candidates(&edge.body, found)));
         }
         let length = |line: &[Vec3]| line.windows(2).map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b))).sum::<f64>();
         let longest = found.pieces.iter().max_by(|a, b| length(&a.1).total_cmp(&length(&b.1)));
         let not_found = || Status::lost(format!("edge `{}` no longer exists", edge.name));
-        let (radius, points) = self.arc(edge, &found, longest.ok_or_else(not_found)?, basis)?;
+        let (radius, points) = self.arc(edge, found, longest.ok_or_else(not_found)?, basis)?;
         Ok((radius, points, found.exact))
     }
 
@@ -3473,6 +3517,14 @@ fn one_edge(pick: &EdgePick, on: &[(usize, usize)]) -> Result<(usize, usize)> {
 /// pick already reads as a line on the sheet.
 const EDGE_ON: f64 = 1e-6;
 
+/// An open arc may be foreshortened but must not collapse to a line. A full rim keeps
+/// the existing face-on rule, even if only part of it is visible.
+fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> Option<(Vec3, [f64; 2])> {
+    let (centre, axis) = solidcraft_kernel::affine::placed_axis(frame, &crate::IDENTITY, arc.center.into(), Vec3::from(arc.axis).into()).ok()?;
+    let radii = cad_geom::circle_points::projected_arc_radii(axis.into(), arc.angle, arc.radius, basis, SAME_ANGLE, EDGE_ON)?;
+    Some((centre.into(), radii))
+}
+
 /// The longest arc of `sphere`'s contour on the view `seen` (both in `b`'s own frame) that lies on
 /// `faces` of `b`: its start angle and its sweep, or `None` when none does. The contour is cut where
 /// it crosses the faces' rim `rim` (the kernel's `outline_cuts`: one call for every rim edge, each
@@ -3967,7 +4019,7 @@ impl<'a> Picker<'a> {
             EdgePick::Index { body, index } => {
                 let b = self.named(body, "face")?;
                 let count = self.state.bodies.get(b).map_or(0, |b| b.body.face_count());
-                require(*index < count, || format!("body `{body}` has no face {index}"))?;
+                require(*index < count, || format!("body `{body}` has no {}", crate::face_numbers::face(*index)))?;
                 vec![(b, *index)]
             }
             EdgePick::Point(p) => {
