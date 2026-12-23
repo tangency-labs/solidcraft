@@ -1480,6 +1480,9 @@ impl SurfaceSheet {
         if !offset.is_finite() {
             return err("the flange offset must be a finite length");
         }
+        if !(radius >= 0.0) {
+            return err("the bend radius must not be negative");
+        }
         if radius == 0.0 {
             return err(crate::sheet::KNIFE_EDGE);
         }
@@ -1552,6 +1555,11 @@ impl SurfaceSheet {
                 })
                 .fold(0.0, f64::max)
         };
+        // How far in behind the edge the panel reaches at most, across its whole outline. A bend
+        // starting deeper in than that would start before the sheet does: its zone would take
+        // more than the panel has, and the flange would stand on a base that is not there
+        // (#34690). `None` where the outline's reach cannot be told: nothing is refused then.
+        let behind = self.sheet.panels.get(edge.panel).and_then(|x| solidcraft_kernel::affine::region_reach_behind(&x.region, a, out, 1e-9));
         // Each run's stretch as its bend's anchors run, from `a` to `b`: it starts at its `to`
         // (`hi`) and ends at its `from` (`lo`).
         let mut plans = Vec::with_capacity(runs.len());
@@ -1582,6 +1590,15 @@ impl SurfaceSheet {
                     other => format!(" from {}", other.datum()),
                 };
                 return err(format!("the flange height{datum} must be at least {:.3} mm for this bend", from.before_leg(angle, radius, t)));
+            }
+            // The bend's tangent line on the panel lies `start` in from the edge (its sharp `by`
+            // out from the edge, less `sharp`): the panel must reach that far behind the edge.
+            if let Some(deep) = behind
+                && deep < start - 1e-6
+            {
+                return err(format!(
+                    "the sheet must reach at least {start:.3} mm in from the edge for this bend to start on it: it reaches {deep:.3} mm"
+                ));
             }
             let by = sharp - start;
             // The anchor runs where the edge's neighbours meet its line moved to the sharp (on a

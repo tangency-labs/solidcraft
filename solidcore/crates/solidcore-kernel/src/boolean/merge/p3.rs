@@ -283,6 +283,19 @@ impl DependencyMerge {
         self.engine.as_ref()
     }
 
+    /// Not upstream (tangency-labs/solidcraft#24694): a driver set as this one before it ran,
+    /// for a second try of the same boolean; `None` for one that adopted an engine, which a
+    /// second try could not share.
+    #[must_use]
+    pub fn unstarted_copy(&self) -> Option<Self> {
+        self.engine.is_none().then_some(Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        })
+    }
+
     /// A driver whose merges carry the operands' own attributes (see the type).
     #[must_use]
     pub fn carrying_attributes() -> Self {

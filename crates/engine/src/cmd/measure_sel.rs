@@ -483,7 +483,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 json: json!({"type": "point", "position": p}),
                 shape: Shape::Point(p),
                 slot: None,
-                exact: None,
+                exact: Some(Exact::Point(p)),
             })
         }
         Sel::Vertex { point, .. } => Some(Item {
@@ -922,8 +922,8 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
-/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// vertices against one another, bounded sketch lines against trimmed body faces, points against
+/// whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
 /// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
@@ -957,6 +957,18 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        // A point and a whole body: the nearest of all its exact faces (#34560). A mesh body gives
+        // `None`, as below.
+        (Some(Exact::Body { body: x }), Some(Exact::Point(p))) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            point_closest(*p, x, Members::Faces(&faces)).map(swap)
+        }
+        (Some(Exact::Point(p)), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            point_closest(*p, y, Members::Faces(&faces))
         }
         // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
         // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.

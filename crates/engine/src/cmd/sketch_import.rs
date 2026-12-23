@@ -75,13 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The sketch import command for a drawing file name, regardless of extension case.
 pub fn drawing_import_command(path: &str) -> Option<&'static str> {
-    let ext = std::path::Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dxf") {
-        Some("sketch.insert_dxf")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("sketch.insert_svg")
-    } else {
-        None
+    match solidcraft_io::formats::import_for_path(path)?.id {
+        "dxf-sketch" => Some("sketch.insert_dxf"),
+        "svg-sketch" => Some("sketch.insert_svg"),
+        _ => None,
     }
 }
 
@@ -613,7 +610,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             }
             geom3.retain(|g| keep.contains(&g.layer));
         }
-        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+        let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
         };
         // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
@@ -630,13 +627,17 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         };
         let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        // `at_z` moves the placed drawing up or down, as `at` moves it across.
+        let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
+        // The pivot's height stays 0, so `center` brings the middle of the box to the origin in X and
+        // Y only and both keep the file's own heights (scaled); `at_z` is what moves them.
         let pivot = match str_(p, "align") {
-            None | Some("origin") => [0.0, 0.0],
-            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            None | Some("origin") => [0.0, 0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0],
             Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
-        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y, at_z]);
         let flatten = num_any(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
@@ -899,7 +900,8 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     for t in texts {
         let Geom2::Text { text, at, height, angle: own } = t else { continue };
         let mark = sk.added_mark();
-        let source = LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+        let source =
+            LinkSource::Text { text, at, height, angle: own + angle, font: None, color: None, style: Default::default(), exprs: Default::default() };
         if super::sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
             n += 1;
         } else {
@@ -1110,8 +1112,10 @@ fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
     drawn
 }
 
-/// The parts of the profiles' lines and arcs that no drawn outline covers: an end that runs on
-/// past the loop it helps to close. An outline holds only the pieces that bound its region.
+/// The parts of the profiles' open curves (lines, arcs, splines and conics) that no drawn outline
+/// covers: an end that runs on past the loop it helps to close. An outline holds only the pieces
+/// that bound its region. A closed curve (a circle, an ellipse, a periodic spline) bounds a region
+/// itself, so it has no such end.
 fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&str>) -> Vec<Seg2> {
     // Closer than this is the same place: outline ends are joined across smaller gaps.
     const TOL: f64 = 1e-3;
@@ -1123,10 +1127,19 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
         .collect();
     let mut past = Vec::new();
     for (i, c) in sk.curves.iter().enumerate() {
-        if c.construction || !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }) || !in_profile.contains(c.id.as_str()) {
+        let open =
+            matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. });
+        if c.construction || !open || !in_profile.contains(c.id.as_str()) {
             continue;
         }
-        for seg in sk.segs(i) {
+        // The pieces the outlines are cut from: exact, as a spline's or a conic's loop pieces are.
+        let pieces = sk.exact_pieces(i);
+        // A curve that ends where it starts (a spline whose last control point is its first) bounds a
+        // region itself, as a periodic one does: it is the outline, with no end running past.
+        if pieces.first().zip(pieces.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= TOL) {
+            continue;
+        }
+        for seg in pieces {
             // Only the outline segments whose boxes meet this one's can run along it.
             let bounds = seg.bounds();
             let near: Vec<Seg2> = outlines.iter().filter(|(b, _)| b.overlaps(&bounds)).map(|(_, o)| *o).collect();
@@ -1365,7 +1378,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let in_profile = outline_ids.union(&cut_ids).copied().collect();
         for seg in past_outlines(sk, &drawn, &in_profile) {
-            let shapes = solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&[seg]), style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+            let path = [seg];
+            let write = |style| solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&path), style);
+            // With no style asked for, an end the exact writer refuses goes as a polyline, as the
+            // loose open curves do, rather than failing the whole export.
+            let shapes = write(style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+                .or_else(|e| if style.is_none() { write(solidcraft_io::DxfPathStyle::Polyline) } else { Err(e) })
                 .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?;
             entities.extend(shapes.into_iter().map(|shape| DxfEntity { layer: base_layer.into(), shape: shape.scaled(scale) }));
         }
@@ -1659,6 +1677,47 @@ mod tests {
         assert_eq!(arcs.len(), 2);
         let arcs = arcs_of("0\nARC\n10\n0\n20\n0\n30\n0\n40\n3\n50\n40\n51\n40\n");
         assert_eq!(arcs.len(), 2);
+    }
+
+    /// Place by Middle centres the drawing in X and Y only, as before; both Place by choices keep
+    /// the file's own heights (scaled about 0), and `at_z` moves them.
+    #[test]
+    fn place_by_middle_keeps_the_heights_and_at_z_moves_them() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nENDSEC\n0\nEOF\n";
+        let ends = |extra: serde_json::Value| {
+            let mut params = json!({"text": dxf, "three_d": true, "by_layer": false});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+            let w = sk.wires.iter().find(|w| w.fit.len() == 2).expect("the line is a 3D wire");
+            (w.fit[0], w.fit[1])
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        let (a, b) = ends(json!({"align": "origin"}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({"align": "center"}));
+        near(a.x, -5.0);
+        near(a.y, -5.0);
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        // At twice the size the heights scale about 0, as they always did.
+        let (a, b) = ends(json!({"align": "center", "scale": 2}));
+        near(a.z, 3960.0);
+        near(b.z, 4000.0);
+        // `at_z` moves the placed heights, whichever Place by is chosen.
+        let (a, b) = ends(json!({"align": "center", "at_z": -1980}));
+        near(a.z, 0.0);
+        near(b.z, 20.0);
+        let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
+        near(a.z, 1985.0);
+        near(b.z, 2005.0);
     }
 
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is
@@ -2321,8 +2380,16 @@ EOF
                 design_copies::record();
                 let mut doc = (*s.doc).clone();
                 let mut sk = sketch_store::read(&doc, id).unwrap().clone();
-                let source =
-                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                let source = LinkSource::Text {
+                    text,
+                    at,
+                    height,
+                    angle: own + angle,
+                    font: None,
+                    color: None,
+                    style: Default::default(),
+                    exprs: Default::default(),
+                };
                 if sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
                     sketch_store::write(&mut doc, id, sk).unwrap();
                     *s.doc_mut() = doc;
@@ -3891,6 +3958,80 @@ EOF
                 assert!((length - outlines - past).abs() < 0.01, "{format} {params}: {length} for {outlines} and {past} past them");
             }
         }
+    }
+
+    /// A spline or a conic that runs on past the outline it helps to close keeps that end, as a line
+    /// or an arc does; a curve from side to side has none.
+    #[test]
+    fn export_keeps_the_ends_of_splines_and_conics_that_run_past_an_outline() {
+        use super::{drawn_profiles, past_outlines};
+        use cad_values::Seg2;
+        use solidcraft_geom::Seg2Geom;
+        use std::collections::HashSet;
+        let (width, height) = (40.0, 20.0);
+        let cases = [
+            ("sketch.spline.fit_point", json!({"points": [[10, -10], [15, 10], [30, 30]]})),
+            ("sketch.spline.control_point", json!({"points": [[10, -10], [12, 12], [28, 8], [30, 30]]})),
+            ("sketch.conic", json!({"start": [10, -10], "end": [30, 30], "apex": [30, -10], "rho": 0.5, "connect": false})),
+            // From side to side: nothing runs past.
+            ("sketch.spline.fit_point", json!({"points": [[0, 5], [20, 12], [40, 5]]})),
+        ];
+        for (cmd, params) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [width, height]})).unwrap();
+            s.execute(cmd, &params).unwrap();
+            let state = s.model.state();
+            let ss = &state.sketches[0];
+            // The curve's own length outside the rectangle, from the chords it is sampled in.
+            let poly = ss.sketch.polyline(4);
+            let outside = |p: Vec2| p.x < -1e-9 || p.x > width + 1e-9 || p.y < -1e-9 || p.y > height + 1e-9;
+            let expected: f64 = poly.windows(2).filter(|w| outside((w[0] + w[1]) * 0.5)).map(|w| w[0].dist(w[1])).sum();
+            let drawn = drawn_profiles(&ss.profiles);
+            let mut in_profile = HashSet::new();
+            for prof in &ss.profiles {
+                in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+            }
+            let past = past_outlines(&ss.sketch, &drawn, &in_profile);
+            let length: f64 = past.iter().map(|seg| seg.length()).sum();
+            // The chords it is sampled in straddle each crossing, so they are off by up to a chord there.
+            assert!((length - expected).abs() < 2.5, "{cmd} {params}: {length} past the outlines, {expected} outside them");
+            // The pieces reach both writers: the ends outside are in the DXF, and the SVG draws them.
+            let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+            assert_eq!(svg["elements"].as_u64(), Some((drawn.len() + past.len()) as u64), "{cmd} {params}");
+            let dxf = s.execute("sketch.export_dxf", &json!({"join": true})).unwrap();
+            let mut read = Session::default();
+            let r = read.execute("sketch.insert_dxf", &json!({"text": dxf["dxf"]})).unwrap();
+            let state = read.model.state();
+            let sk = &state.sketch(r["sketch"].as_u64().unwrap()).unwrap().sketch;
+            let written: Vec<Seg2> = (0..sk.curves.len()).flat_map(|i| sk.segs(i)).collect();
+            for end in [poly.first(), poly.last()].into_iter().flatten().filter(|p| outside(**p)) {
+                let near = written.iter().map(|seg| seg.distance_to(*end)).fold(f64::INFINITY, f64::min);
+                assert!(near < 0.05, "{cmd} {params}: the end {end:?} is {near} from the file");
+            }
+        }
+    }
+
+    /// A spline that ends where it starts, though not periodic, is its own outline: the export does
+    /// not draw it a second time as an end running past one.
+    #[test]
+    fn export_draws_a_closed_spline_once() {
+        use super::{drawn_profiles, past_outlines};
+        use std::collections::HashSet;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[0, 0], [30, 30], [-30, 30], [0, 0]]})).unwrap();
+        let state = s.model.state();
+        let ss = &state.sketches[0];
+        assert!(!ss.profiles.is_empty(), "the closed spline bounds a region");
+        let drawn = drawn_profiles(&ss.profiles);
+        let mut in_profile = HashSet::new();
+        for prof in &ss.profiles {
+            in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+        }
+        assert!(past_outlines(&ss.sketch, &drawn, &in_profile).is_empty());
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"].as_u64(), Some(drawn.len() as u64), "{svg}");
     }
 
     /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
