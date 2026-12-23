@@ -5522,9 +5522,14 @@ fn shell_with_rim_clearance(
     faces: &[FaceId],
     splits: OpenSplits,
 ) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
-    use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+    use crate::offset::shell_seams::{join_open_seam_splits, seams_clear_of_loops, Clearance};
     let tori = Clearance::TorusRims(options.offset.distance);
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    // (not upstream, solidcraft#14423) two open faces a seam splits apart are one here
+    let mut open = faces.to_vec();
+    if splits == OpenSplits::Joined {
+        join_open_seam_splits(kernel, &mut source, &mut open, &mut cleared)?;
+    }
     let mut tried = cleared.features;
     let mut refusal = None;
     let mut pole_on_rim = None;
@@ -5535,9 +5540,10 @@ fn shell_with_rim_clearance(
                 r => r?,
             };
             tried = cleared.features;
+            open = faces.to_vec();
         }
         if clearance == tori || (clearance == Clearance::SpherePoles && tried > 0) {
-            let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
+            let more = match seams_clear_of_loops(kernel, &mut source, &open, tori) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
             };
@@ -5550,7 +5556,7 @@ fn shell_with_rim_clearance(
         if tried == 0 {
             continue;
         }
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, &open, splits) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
             Ok(made) if clearance == Clearance::SpherePoles => {

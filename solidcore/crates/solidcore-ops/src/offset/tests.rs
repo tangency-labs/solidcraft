@@ -102,6 +102,125 @@ fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
     }
 }
 
+/// A rectangle 10 to 20 out from the z axis, from height `z0` to `z1`, turned by `angle` about it, up
+/// (from the +x side on through +y) or down (through -y).
+fn ring_part(z0: f64, z1: f64, up: bool, angle: f64) -> Body {
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let corners = [p(10.0, z0), p(20.0, z0), p(20.0, z1), p(10.0, z1)];
+    let lines: Vec<_> = (0..4)
+        .map(|i| crate::sweep::Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let axis = [0.0, 0.0, if up { 1.0 } else { -1.0 }];
+    crate::sweep::revolve(&lines, [0.0; 3], axis, angle, true).unwrap()
+}
+
+/// `b` with a slot 4 wide cut through its height from 14 out, `degrees` round.
+fn slotted(b: Body, degrees: f64) -> Body {
+    let slot = make_box([14.0, -2.0, -2.0], [12.0, 4.0, 14.0]).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees * PI / 180.0).unwrap();
+    slot.transform(&turn).unwrap();
+    crate::boolean::boolean(b, slot, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The two bodies in one.
+fn united(a: Body, b: Body) -> Body {
+    crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The area within the radius 20 of a strip from `from` out, `half` to each side of its middle line:
+/// the integral of sqrt(400 - v^2) - from over |v| <= half.
+fn slot_area(half: f64, from: f64) -> f64 {
+    half * (400.0 - half * half).sqrt() + 400.0 * det::asin(half / 20.0) - 2.0 * half * from
+}
+
+/// solidcraft#14423: half a ring with two slots cut through its wall, joined to the other half. The
+/// wall's last piece keeps the surface of its whole half turn, which grown over the 235 degrees of
+/// the wall beside it is a whole turn, so the two stayed apart, and moving the piece between the slots
+/// was refused. The wall is one face but for that piece, and the piece moves: between the slots'
+/// sides, 2 off the lines at -60 and -120 degrees, the area from r to r + dr spans pi/3 - 2 asin(2/r).
+#[test]
+fn a_ring_slotted_before_its_halves_join_moves_the_wall_between_the_slots() {
+    all_fixes();
+    let f = |r: f64| r * r / 2.0 * det::asin(2.0 / r) + (r * r - 4.0).sqrt();
+    for by in [0.5, 0.1, -0.5, 1.0] {
+        let half = slotted(slotted(ring_part(0.0, 5.0, false, PI), -60.0), -120.0);
+        let b = united(ring_part(0.0, 5.0, true, PI), half);
+        // the top, the bottom and the inner wall, the outer wall's 2 pieces, and each slot's 3
+        let faces = b.to_record().unwrap().0.faces.len();
+        assert_eq!(faces, 3 + 2 + 6);
+        let o = order(&b);
+        let between = face(&b, &o, |e| {
+            e.max().y < -17.0 && e.max().z - e.min().z > 4.0 && e.min().x > -9.0 && e.max().x < 9.0
+        });
+        offset_faces(&b, &o, &[between], by).unwrap_or_else(|e| panic!("{by}: {e}"));
+        let r = 20.0 + by;
+        let moved = PI / 6.0 * (r * r - 400.0) - 2.0 * (f(r) - f(20.0));
+        let want = 5.0 * (300.0 * PI - 2.0 * slot_area(2.0, 14.0) + moved);
+        let got = volume(&b);
+        assert!((got - want).abs() < 1e-4, "{by}: {got} not {want}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{by}: {}", report.text);
+    }
+}
+
+/// solidcraft#14423: a ring 5 high, one half of it 8, with a slot away from its outer wall's seam,
+/// which a step of the rim ends on, hollowed 0.5 from that wall. The seam splits the wall in two, both
+/// open, and its end on the step was refused; the ring made of two halves was built. Made of two
+/// halves or of one turn with the taller half on it, the volume is the ring's less the cavity's: the
+/// cavity is 0.5 in from every wall, its part above 4.5 the taller half's, 0.5 in from the step.
+#[test]
+fn a_stepped_ring_hollowed_from_its_slotted_wall_builds_past_the_walls_seam() {
+    all_fixes();
+    let t = 0.5;
+    // the half disc of radius r beyond a line t past its middle
+    let beyond = |r: f64| PI * r * r / 2.0 - t * (r * r - t * t).sqrt() - r * r * det::asin(t / r);
+    for one_turn in [false, true] {
+        for degrees in [90.0, -90.0] {
+            let ring = if one_turn {
+                united(
+                    ring_part(0.0, 5.0, true, 2.0 * PI),
+                    ring_part(5.0, 8.0, false, PI),
+                )
+            } else {
+                united(
+                    ring_part(0.0, 5.0, true, PI),
+                    ring_part(0.0, 8.0, false, PI),
+                )
+            };
+            let b = slotted(ring, degrees);
+            let (record, o) = b.to_record().unwrap();
+            let open: Vec<usize> = (0..record.faces.len())
+                .filter(|&i| {
+                    matches!(record.faces[i].surface,
+                        solidcore_record::brep::Surface::Cylinder { radius, .. } if radius > 15.0)
+                })
+                .collect();
+            assert_eq!(open.len(), 2, "{one_turn} {degrees}");
+            shell(&b, &o, &open, -t).unwrap_or_else(|e| panic!("{one_turn} {degrees}: {e}"));
+            let taller = degrees < 0.0;
+            let grown = slot_area(2.0 + t, 14.0 - t);
+            let solid = 150.0 * PI * 13.0 - if taller { 8.0 } else { 5.0 } * slot_area(2.0, 14.0);
+            let low = PI * (400.0 - (10.0 + t) * (10.0 + t)) - grown;
+            let high = beyond(20.0) - beyond(10.0 + t) - if taller { grown } else { 0.0 };
+            let want = solid - (5.0 - 2.0 * t) * low - 3.0 * high;
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{one_turn} {degrees}: {got} not {want}"
+            );
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{one_turn} {degrees}: {}", report.text);
+        }
+    }
+}
+
 /// solidcraft#14423: a disc of radius 20 and height 10, its wall one face all round, with holes
 /// right through its side, and its top moved down until it cuts them open. Each hole has both its
 /// mouths in that one wall, so the lines the top and the hole meet along run from one crossing of

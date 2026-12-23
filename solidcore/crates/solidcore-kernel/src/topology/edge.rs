@@ -2483,6 +2483,10 @@ fn sweeps_across(k: &Kernel, b: &Brep, faces2: [FaceId; 2]) -> Result<bool> {
 /// `None`, with both surfaces as they were, where that finds no cover, fails, or closes the turn
 /// with no edge for its seam to run along ([`whole_turn_seam`]).
 ///
+/// Each face is tried as the covering one: a piece cut from a half turn still has that half turn's
+/// surface, which grown over 235 degrees beside the piece is a whole turn, while the surface of those
+/// 235 degrees takes in the piece's 54 and leaves the turn open.
+///
 /// The cover grows the surfaces it is given, so it is tried on copies standing in the faces, and
 /// done on the surfaces themselves once it is known to hold: an evaluation copy has not all a
 /// face's surface keeps (a round's or a weld bead's definition).
@@ -2491,6 +2495,28 @@ fn sweeps_across(k: &Kernel, b: &Brep, faces2: [FaceId; 2]) -> Result<bool> {
 ///
 /// A cancellation or the fuel run out, and those of the B-rep's lookups.
 fn cover_across_sweeps(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    faces2: [FaceId; 2],
+    tol: f64,
+) -> Result<Option<(f64, Option<FaceId>, Extent2d)>> {
+    let [f, g] = faces2;
+    for order in [[f, g], [g, f]] {
+        if let Some(cover) = cover_across_sweeps_by(k, b, e, order, tol)? {
+            return Ok(Some(cover));
+        }
+    }
+    Ok(None)
+}
+
+/// [`cover_across_sweeps`] with the faces asked in the order given: the first covers the second
+/// where it can.
+///
+/// # Errors
+///
+/// Those of [`cover_across_sweeps`].
+fn cover_across_sweeps_by(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,

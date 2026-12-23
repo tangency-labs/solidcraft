@@ -377,6 +377,51 @@ fn join_seam_splits(
     Ok(())
 }
 
+/// Every seam split of `b` between two faces of `open` joined into one face, as
+/// [`join_seam_splits`] joins those of the walls, and the face that went out taken out of `open`.
+/// Neither face has a wall behind it, so the edge between them bounds nothing in the cavity, but a
+/// step of the rim that ends on it makes that end of the seam no closed rim's, which the offset
+/// refuses (a ring one half of which is taller, slotted anywhere but at its wall's seam,
+/// solidcraft#14423).
+///
+/// # Errors
+///
+/// Those of [`join_seam_splits`].
+pub(crate) fn join_open_seam_splits(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &mut Vec<FaceId>,
+    out: &mut SeamsCleared,
+) -> Result<()> {
+    for e in bp1::edges(b, None)? {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        let faces = edge::faces(b, e, None)?;
+        if faces.len() != 2 || !faces.iter().all(|f| open.contains(f)) {
+            continue;
+        }
+        let read = match seam_split(k, b, e, &[]) {
+            Ok(None) => ruling_split(k, b, e, &[]),
+            read => read,
+        };
+        let split = match read {
+            Ok(Some(split)) => split,
+            Err(cause) if cause.is_unported_or_cancelled() => return Err(cause),
+            Ok(None) | Err(_) => continue,
+        };
+        if join_on_copy(k, b, &split)?.is_none() {
+            open.retain(|&f| b.face(f).is_ok());
+            out.features += 1;
+            out.turned.push(TurnedSeam {
+                was: split.was,
+                turned: split.turned,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
 /// builds: both faces given the turned surface, whose seam then crosses neither, and joined
 /// across the edge between them ([`join_across_seam`]). `None` then; otherwise the cause, and
