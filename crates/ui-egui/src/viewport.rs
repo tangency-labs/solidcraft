@@ -1278,6 +1278,9 @@ pub(crate) struct LostSource {
     pub sketch: u64,
     /// The projection's first curve: what a click on its ring selects (#27398).
     pub curve: Option<String>,
+    /// The projection's first point and where it is in its sketch, for a projection without
+    /// curves (a projected vertex): what a click on its ring selects then (#34707).
+    pub point: Option<(String, Vec2)>,
 }
 
 /// The sources of `unplaced`'s lost face, edge and vertex projections, placed as `placed` (the same
@@ -1293,7 +1296,8 @@ fn lost_sources_of(unplaced: &solidcraft_engine::doc::SolvedSketch, placed: &sol
         }
         let foot = placed.plane.to_world(unplaced.plane.to_local(*at));
         let curve = unplaced.sketch.link_curves(&link.id).first().and_then(|c| unplaced.sketch.curves.get(*c)).map(|c| c.id.clone());
-        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot, sketch: placed.feature, curve });
+        let point = unplaced.sketch.link_points(&link.id).first().and_then(|q| unplaced.sketch.points.get(*q)).map(|q| (q.id.clone(), q.pos));
+        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot, sketch: placed.feature, curve, point });
     }
 }
 
@@ -7214,6 +7218,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
+    // The lost-projection rings are offered only when the selection filter takes them.
+    app.ui.pick_off.hash(&mut h);
     app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
@@ -7351,14 +7357,118 @@ pub(crate) fn pick_through(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     scoped_hits(app, proj, pos, options).unwrap_or_default()
 }
 
+/// The model's surface under `pos`, for the wheel's zoom anchor: what [`pick_cached`] finds as the
+/// first face, from the ray on the faces alone (no edges, vertices, sketches or planes are
+/// searched, and no answer is kept: the camera moves with every notch). The faces are those a
+/// click takes: the section's cut, hidden, disabled, ghosted and other-view parts, and a mesh whose
+/// index is not made yet (a large one is left, as the hover leaves it, for a later notch).
+pub(crate) fn surface_under(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec3> {
+    surface_under_with(app, proj, pos, &PickOptions::default())
+}
+
+fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &PickOptions<'_>) -> Option<Vec3> {
+    let gray_canvas = crate::render_workspace::active(app);
+    // Modes that answer with other hits or change the face's point keep the full pick.
+    if crate::pattern_skip::active(app)
+        || crate::snap_wake::pivot_face(app).is_some()
+        || crate::hole_place::snapping(app)
+        || crate::sketch_pick_scope::applies(app, app.tool.as_ref())
+    {
+        let hits = pick_cached(app, proj, pos);
+        return hits.iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
+    }
+    if gray_canvas && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
+        return None;
+    }
+    let st = if joint_motions::world(app).is_some() { crate::open_meshing::session_world(&app.session) } else { interaction_state(app) };
+    let bounds = body_bounds(app, &st);
+    let chained = crate::dialogs_move::chained(app);
+    let (o, d) = proj.ray(pos);
+    let section = section_planes(app);
+    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let walk_eps = 1e-6 * (1.0 + scene_radius(app));
+    let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
+    let tree = (options.use_body_tree() && chained.is_none() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
+    let candidates = match &tree {
+        Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some()).into_iter()),
+        None => BodyIndices::All(0..st.bodies.len()),
+    };
+    let (mut enabled, mut disabled): (Option<(f64, Vec3)>, Option<(f64, Vec3)>) = (None, None);
+    for i in candidates {
+        let Some(b) = st.bodies.get(i) else { continue };
+        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+            continue;
+        }
+        let end_faces = match &ends {
+            Some(ends) => match ends.get(&i) {
+                Some(faces) => Some(faces),
+                None => continue,
+            },
+            None => None,
+        };
+        let best = if app.session.body_disabled(&b.name) { &mut disabled } else { &mut enabled };
+        if let Some((_, bb)) = bounds.get(i) {
+            let moved = chain_of(chained.as_ref(), &b.name).map(|c| {
+                let mut moved = solidcraft_engine::geom::Aabb3::EMPTY;
+                for k in 0..8 {
+                    let corner = Vec3::new(
+                        if k & 1 == 0 { bb.min.x } else { bb.max.x },
+                        if k & 2 == 0 { bb.min.y } else { bb.max.y },
+                        if k & 4 == 0 { bb.min.z } else { bb.max.z },
+                    );
+                    moved.add(solidcraft_engine::doc::apply_point(&c, corner));
+                }
+                moved
+            });
+            let bb = moved.as_ref().unwrap_or(bb);
+            match ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9) {
+                None => continue,
+                Some(t0) if best.is_some_and(|(bt, _)| t0 > bt) => continue,
+                _ => {}
+            }
+        }
+        let (m, place) = b.mesh_in_place();
+        let place = chain_of(chained.as_ref(), &b.name).map_or(place, |c| solidcraft_engine::doc::mat_mul(&c, &place));
+        let index = app.viewport.pick_index.of(&m);
+        if scan_too_long(m.triangle_count(), index.is_some()) {
+            return None;
+        }
+        let wanted = |face: usize| end_faces.is_none_or(|faces| faces.contains(&face));
+        let nearest = first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), f64::INFINITY, walk_eps, |t, ti| {
+            kept(o + d * t) && wanted(m.tri_face.get(ti).copied().unwrap_or(0) as usize)
+        });
+        if let Some((t, _)) = nearest
+            && best.is_none_or(|(bt, _)| t < bt)
+        {
+            *best = Some((t, o + d * t));
+        }
+    }
+    // A disabled placement's face is taken only when no enabled face lies along the ray.
+    let front = enabled.or(disabled);
+    if gray_canvas {
+        return front.map(|(_, point)| point);
+    }
+    // The cut cap hides the faces behind it, as it does for a click.
+    let cap = crate::view_pick::section_entry(&section, o, d).and_then(|(t_cap, _)| {
+        let replaced = app.preview.effective_replaced();
+        crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cap, true, replaced, &None).is_some().then_some(t_cap)
+    });
+    front.filter(|(t, _)| cap.is_none_or(|c| *t <= c)).map(|(_, point)| point)
+}
+
 fn pick_with_sketch_points(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool) -> Vec<Hit> {
     picks_with_feedback(app, proj, pos, other_sketch_points, None).unwrap_or_default()
 }
 
+/// Whether `pos` is on the Render workspace's gray canvas, outside the rendered image. Gray canvas
+/// can navigate but cannot supply an invisible surface for selection, cursor orbit or surface zoom
+/// beyond the rendered image's captured camera frame.
+pub(crate) fn off_render_image(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos)
+}
+
 fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, feedback: Option<&egui::Context>) -> Option<Vec<Hit>> {
-    // Gray canvas can navigate but cannot supply an invisible surface for selection,
-    // cursor orbit or surface zoom beyond the rendered image's captured camera frame.
-    if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
+    if off_render_image(app, proj, pos) {
         return Some(Vec::new());
     }
     let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
@@ -7491,6 +7601,12 @@ impl<'a> ShownSession<'a> {
     fn get(&self) -> &solidcraft_engine::Session {
         self.scratch.get_or_init(|| interaction_session(self.app)).as_ref().unwrap_or(&self.app.session)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many picks on this thread went on to search edges and vertices.
+    static EDGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -7775,8 +7891,16 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             .into_iter()
             .filter(|source| source.sketch == active)
             .filter_map(|source| {
-                let hit = Hit::SketchCurve { sketch: active, id: source.curve?, straight: false, point: source.at, ink_frame: None };
-                Some((hit, source.at, LOST_SOURCE_RING + 3.0))
+                // A projected vertex has no curve: its ring picks its point (#34707).
+                let hit = match (source.curve, source.point) {
+                    (Some(id), _) => Hit::SketchCurve { sketch: active, id, straight: false, point: source.at, ink_frame: None },
+                    (None, Some((id, at))) => Hit::SketchPoint { sketch: active, id, at },
+                    (None, None) => return None,
+                };
+                // A ring the selection filter turns off (Sketch points or Sketch curves) is left
+                // out here, not after the pick: nearer than a construction point, it would take
+                // that point's place and then be dropped, so neither could be picked.
+                crate::selection_mode::allowed(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
             })
             .collect(),
         _ => Vec::new(),
@@ -8050,6 +8174,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let reach = crate::pick_index::reach(proj, pos, 8.0);
     // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
     let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    #[cfg(test)]
+    EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
     let mut beste = Near::new(all);
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
@@ -8965,6 +9091,12 @@ fn selected_sketches(app: &SolveApp, items: &[Sel]) -> Vec<u64> {
 }
 
 pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
+    displayed_selection_in(app, item, &mut solidcraft_engine::pick_pieces::Grouping::default())
+}
+
+/// [`displayed_selection`] of one of many items in one pass: each body's whole-edge table and
+/// seam links are read once for all of them, not once for each (#34268).
+pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut solidcraft_engine::pick_pieces::Grouping) -> Vec<Sel> {
     if app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some() && matches!(item, Sel::Face { .. } | Sel::Edge { .. }) {
         return vec![item.clone()];
     }
@@ -9001,7 +9133,7 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
             .filter(|name| app.body_visible(name))
             .map(|name| Sel::Body { name })
             .collect(),
-        _ => grouped_selection_in(&crate::open_meshing::still_world(app), item),
+        _ => grouping.group(&crate::open_meshing::still_world(app), item),
     }
 }
 
@@ -9956,7 +10088,25 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
 /// The edge a selection refers to now: by index if it still passes through the stored point,
 /// otherwise the edge nearest the point.
 fn edge_of(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3) -> Option<&Vec<Vec3>> {
-    let tol = m.bounds().diagonal().max(1.0) * 1e-6;
+    edge_of_within(m, index, point, edge_tolerance(m))
+}
+
+/// How near its stored point an edge of `m` must pass to be the one a selection refers to: a
+/// pass over every point of `m`, so a selection of many edges of one body measures it once.
+fn edge_tolerance(m: &solidcraft_engine::geom::Mesh) -> f64 {
+    #[cfg(test)]
+    EDGE_TOLERANCES.with(|c| c.set(c.get() + 1));
+    m.bounds().diagonal().max(1.0) * 1e-6
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The meshes [`edge_tolerance`] measured on this thread (a test's).
+    pub(crate) static EDGE_TOLERANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`edge_of`] with the mesh's [`edge_tolerance`] `tol`.
+fn edge_of_within(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3, tol: f64) -> Option<&Vec<Vec3>> {
     let near = |e: &Vec<Vec3>| e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
     if let Some(e) = m.edges.get(index)
         && near(e) < tol
@@ -11244,13 +11394,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let sketches = selected_sketches(app, &items);
     let mut sel = Vec::new();
     let mut seen_bodies: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_faces: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    // Faces and edges by body and index, the rest by `same_item`: a selection of every edge of a
+    // faceted mesh compared each with all before it, a minute a frame (#34268).
+    let mut seen = crate::selection::ItemSet::default();
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
     for item in &items {
-        for piece in displayed_selection(app, item).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. })) {
+        for piece in
+            displayed_selection_in(app, item, &mut grouping).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. }))
+        {
             let unique = match &piece {
                 Sel::Body { name } => seen_bodies.insert(name.clone()),
-                Sel::Face { body, index, .. } => seen_faces.insert((body.clone(), *index)),
-                _ => !sel.iter().any(|x| crate::selection::same_item(x, &piece)),
+                _ => seen.insert(&piece),
             };
             if unique {
                 sel.push(piece);
@@ -11731,6 +11885,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
     let mut selected_curve_segments = Vec::new();
+    let mut edge_tols: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -11855,7 +12010,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
-                        edge_of(&m, *index, point)
+                        // Measured once a body: measuring the whole mesh for each of its picked
+                        // edges made a selection of every edge quadratic (#34268).
+                        let tol = *edge_tols.entry(body.as_str()).or_insert_with(|| edge_tolerance(&m));
+                        edge_of_within(&m, *index, point, tol)
                     } {
                         let cols = weld_colour(x).map_or(selected_edge, |c| EdgeColours::new(&mut feedback, c, c.gamma_multiply(0.5)));
                         edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
@@ -12145,6 +12303,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         if faces.is_empty() {
             continue;
         }
+        // Looked up for each triangle and each edge: a list made a feature's or row's thousands
+        // of faces cost faces x edges (#34268).
+        let lit_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
         if stood_in {
             for m in stand_ins {
                 for (ei, e) in m.edges.iter().enumerate() {
@@ -12173,10 +12334,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             } else {
                 let lit = shown(b);
                 let selected_faces = selected_faces.get(b.name.as_str());
-                let hovered_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
                 let keeps = |f: u32| {
                     let f = f as usize;
-                    hovered_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
+                    lit_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
                 // (a lit bead's process texture is the model's picture over it: it shows on top)
                 mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
@@ -12210,7 +12370,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             if whole {
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
-            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
+            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| lit_faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
             }
         }
@@ -13057,6 +13217,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (canv_pressed, canv_down) =
         if app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
     let canvas_dragging = crate::browser_canvas::drag(app, &proj, hover.filter(|_| inside), canv_pressed, canv_down);
+    if let Some(icon) = hover.filter(|_| inside && !navigating).and_then(|p| crate::browser_canvas::cursor(app, &proj, p)) {
+        ui.ctx().set_cursor_icon(icon);
+    }
     list_hover(app);
     let over_preview = hover.filter(|_| inside && !navigating && !skip_picking && !held).map(|p| proj.ray(p));
     let feedback = (!(primary_down || resp.clicked())).then_some(ui.ctx());
@@ -13079,6 +13242,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.dialog.is_none()
             && form.is_none()
             && !joint_handle_pointer
+            // Edit Canvas owns a press on its image or grips and the drag that follows, release
+            // frame included: ink under the image stays still. An ink move already under way may
+            // still pass over the image.
+            && !canvas_dragging
+            && (!canvas_handle_pointer || app.viewport.ink_move.is_some())
             && ui.is_enabled()
             && !held
             && primary_nav.is_none()
@@ -13096,6 +13264,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !layered
         && !held
         && !ink_drag
+        // A pointer moving onto Edit Canvas's image draws a frame, which sets the move cursor.
+        && !crate::browser_canvas::grips_shown(app)
         && !flat
         && !corner_hovered
         && !manipulator_dragging
@@ -15452,7 +15622,7 @@ pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec
     grouped_selection(s, sel)
 }
 
-pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, grouped_selection_in, polyline_mid};
+pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, polyline_mid};
 
 /// Measure keeps one entry per visible item, rather than using its two slots for kernel halves.
 /// A whole circle's pieces are one entry; a piece of an open edge a seam splits stays itself, as
@@ -15982,13 +16152,17 @@ fn origin_point_shown(app: &SolveApp) -> bool {
     app.origin_visible() && !app.session.visibility.hidden_origin.iter().any(|h| h == "O")
 }
 
+/// Whether a scan of `triangles` unindexed triangles is too long for the window's thread.
+fn scan_too_long(triangles: usize, indexed: bool) -> bool {
+    const FEEDBACK_SCAN_LIMIT: usize = 512 * 1024;
+    !indexed && triangles > FEEDBACK_SCAN_LIMIT
+}
+
 /// Use the existing full scan for clicks and for small meshes. Only defer cosmetic
 /// feedback when a large candidate's index is still on the worker.
 pub(crate) fn postpone_triangle_scan(feedback: Option<&egui::Context>, triangles: usize, indexed: bool) -> bool {
-    const FEEDBACK_SCAN_LIMIT: usize = 512 * 1024;
     if let Some(ctx) = feedback
-        && !indexed
-        && triangles > FEEDBACK_SCAN_LIMIT
+        && scan_too_long(triangles, indexed)
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(32));
         return true;
@@ -19762,6 +19936,108 @@ mod tests {
             }
         }
         assert!(saw_face && saw_edge && saw_vertex, "probes must exercise faces ({saw_face}), edges ({saw_edge}), and vertices ({saw_vertex})");
+    }
+
+    /// The model under a wheel notch: a small core and a block beside it, between a huge roof and
+    /// a huge floor, seen from above. `scenario` hides the roof or cuts the model across its middle.
+    fn zoom_scene(scenario: &str) -> (SolveApp, Rect) {
+        let mut s = solidcraft_engine_app::session();
+        for (name, size, centre) in [
+            ("Core", 10.0, [0.0, 0.0, 0.0]),
+            ("Side", 10.0, [30.0, 10.0, 0.0]),
+            ("Roof", 2000.0, [0.0, 0.0, 25.0]),
+            ("Floor", 2000.0, [0.0, 0.0, -25.0]),
+        ] {
+            let height = if size > 100.0 { 10.0 } else { size };
+            s.execute(
+                "solid.box",
+                &json!({"length": size, "width": size, "height": height, "center": centre, "operation": "new", "body_name": name}),
+            )
+            .unwrap();
+        }
+        match scenario {
+            "hidden" => {
+                s.execute("browser.visibility", &json!({"items": ["Roof"], "visible": false})).unwrap();
+            }
+            "section" => {
+                s.execute("inspect.section", &json!({"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}})).unwrap();
+            }
+            _ => {}
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.zoom_to_cursor = true;
+        app.cam.target = Vec3::ZERO;
+        app.cam.distance = 400.0;
+        app.cam.yaw = 0.65;
+        app.cam.pitch = 0.45;
+        (app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)))
+    }
+
+    /// Cursor positions over the view, with the core's and the block's top faces among them.
+    fn zoom_probes(app: &SolveApp, rect: Rect) -> Vec<Pos2> {
+        let proj = projection(app, rect);
+        let mut probes: Vec<Pos2> = (0..16).flat_map(|i| (0..12).map(move |j| pos2(25.0 + i as f32 * 50.0, 25.0 + j as f32 * 50.0))).collect();
+        probes.extend([Vec3::new(0.0, 0.0, 5.0), Vec3::new(30.0, 10.0, 5.0)].into_iter().filter_map(|p| proj.to_screen(p)));
+        probes
+    }
+
+    /// The wheel's zoom anchor asks only for the surface under the cursor: wherever the cursor is,
+    /// it is the point of the first face a full pick finds, with the same rules for the parts a
+    /// section cuts away, the hidden ones and the bodies' search by hierarchy or one by one.
+    #[test]
+    fn the_surface_under_the_cursor_is_the_first_face_a_pick_finds() {
+        let mut found = Vec::new();
+        for scenario in ["plain", "hidden", "section"] {
+            for perspective in [true, false] {
+                let (mut app, rect) = zoom_scene(scenario);
+                app.ui.perspective = perspective;
+                let proj = projection(&app, rect);
+                let mut points = Vec::new();
+                for pos in zoom_probes(&app, rect) {
+                    let by_pick =
+                        pick_cached(&mut app, &proj, pos).iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
+                    let surface = surface_under(&mut app, &proj, pos);
+                    let linear = surface_under_with(&mut app, &proj, pos, &PickOptions { linear_bodies: true, ..PickOptions::default() });
+                    assert_eq!(surface, by_pick, "{scenario}, perspective={perspective}: the surface at {pos:?}");
+                    assert_eq!(linear, by_pick, "{scenario}, perspective={perspective}: the surface at {pos:?}, bodies one by one");
+                    points.push(surface);
+                }
+                assert!(points.iter().any(Option::is_some), "{scenario}: some positions hit");
+                if perspective {
+                    found.push((scenario, points));
+                }
+            }
+        }
+        assert_ne!(found[0].1, found[1].1, "hiding the roof shows what lies under it");
+        assert_ne!(found[0].1, found[2].1, "the section removes the roof, and the cap hides the floor behind it");
+    }
+
+    /// A wheel notch no longer runs the search for edges and vertices a full pick makes.
+    #[test]
+    fn a_zoom_notch_searches_no_edges_or_vertices() {
+        let (mut app, rect) = zoom_scene("plain");
+        let searches = || EDGE_SEARCHES.with(std::cell::Cell::get);
+        let before = searches();
+        let mut anchored = 0;
+        for pos in zoom_probes(&app, rect) {
+            let proj = projection(&app, rect);
+            let anchor = crate::navigation::zoom_anchor(&mut app, rect, Some(pos), true);
+            assert!(anchor.is_some(), "the cursor's ray or the target's depth always gives an anchor");
+            anchored += usize::from(surface_under(&mut app, &proj, pos).is_some());
+        }
+        assert!(anchored > 0, "some notches landed on the model");
+        assert_eq!(searches(), before, "the zoom asked for faces only");
+        let proj = projection(&app, rect);
+        pick_cached(&mut app, &proj, pos2(400.0, 300.0));
+        assert!(searches() > before, "a full pick still searches them");
+    }
+
+    /// A large mesh whose index is not made yet is left alone, a small or indexed one is not.
+    #[test]
+    fn a_large_unindexed_mesh_is_not_scanned_on_the_windows_thread() {
+        assert!(scan_too_long(600_000, false));
+        assert!(!scan_too_long(600_000, true));
+        assert!(!scan_too_long(1_000, false));
     }
 
     /// The origin point hides behind bodies under the same rule as the axes and planes (#10050):
@@ -23868,6 +24144,105 @@ mod tests {
     }
 
     #[test]
+    fn freecad_gesture_left_click_selects_and_left_drag_orbits() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap_or(pos2(400.0, 300.0));
+        let button = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at), button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![button(false, at)]);
+        assert!(app.session.has_selection(), "a plain left click still selects the model");
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(40.0, 25.0))]);
+        assert_ne!(app.cam, before, "a left drag over the model orbits");
+        hover_frame(&mut app, &ctx, vec![button(false, at + vec2(40.0, 25.0))]);
+        let at = at + vec2(40.0, 25.0);
+        let before = app.cam;
+        let right = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "right drag does not orbit");
+        assert_ne!(app.cam.target, before.target, "right drag pans");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(30.0, 20.0))]);
+        let at = at + vec2(30.0, 20.0);
+        let middle = |pressed| Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![middle(true)]);
+        hover_frame(&mut app, &ctx, vec![middle(false)]);
+        assert!(app.viewport.centred_pivot.is_some(), "middle click sets the rotation point");
+        crate::navigation::set_centred_pivot(&mut app, None);
+        app.preferences.orbit_around_selection = true;
+        let pivot = crate::navigation::selection_pivot(&app).expect("the selected body's center");
+        let pivot_before = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(35.0, 0.0))]);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "two buttons tilt without orbiting");
+        assert_ne!(app.cam.roll, before.roll, "a sideways two-button drag tilts the view");
+        let pivot_after = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
+        assert!(pivot_before.distance(pivot_after) < 1.0, "tilting holds the selected body on screen");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(35.0, 0.0)), button(false, at + vec2(35.0, 0.0))]);
+    }
+
+    #[test]
+    fn freecad_gesture_keeps_sketch_drags_and_uses_alt_to_orbit() {
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        let ctx = crate::fonts::test_context();
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        assert!(crate::sketch_view::active_sketch(&app).is_some());
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let press = |pressed, at, mods| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: mods };
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_eq!(app.cam, before, "a plain sketch drag does not orbit");
+        assert!(app.viewport.point_drag.is_some(), "a plain sketch drag edits the point");
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::NONE)]);
+
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(at), press(true, at, Modifiers::ALT)]);
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_ne!(app.cam, before, "Alt+left drag orbits while editing a sketch");
+        assert!(app.viewport.point_drag.is_none(), "the Alt drag does not edit the point");
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::ALT)]);
+
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.preferences.nav_button_map.insert("left".into(), "pan".into());
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(at), press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_ne!(app.cam.target, before.target, "a custom left-button mapping wins in a sketch");
+        assert!(app.viewport.point_drag.is_none());
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::NONE)]);
+        let at = at + vec2(30.0, 20.0);
+        let before = app.cam;
+        let right = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(35.0, 0.0))]);
+        assert_eq!(app.cam.roll, before.roll, "a custom button mapping disables Gesture's two-button tilt");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(35.0, 0.0)), press(false, at + vec2(35.0, 0.0), Modifiers::NONE)]);
+    }
+
+    #[test]
     fn right_click_that_moves_a_fraction_of_a_point_opens_the_menu_without_orbiting() {
         // A Magic Mouse right-click as logged on macOS (#5517): the pointer creeps 0.1 pt while the
         // button is down, in its own frames or in the release frame.
@@ -27460,8 +27835,8 @@ mod tests {
         assert_eq!(h.app.cam, after, "the orbit must not drift once input stops");
     }
 
-    /// #15079: only Blender swaps the Fusion mapping. The other presets still pan with two
-    /// fingers, and Blender with two-finger panning off zooms like the wheel.
+    /// #15079: only Blender swaps the Fusion pan and orbit mapping. Gesture uses two fingers
+    /// for zoom; the other presets pan unless two-finger panning is turned off.
     #[test]
     fn blender_trackpad_scroll_leaves_other_presets_and_legacy_scroll_alone() {
         for preset in crate::prefs::NAV_PRESETS.iter().map(|preset| preset.id) {
@@ -27486,6 +27861,8 @@ mod tests {
             if h.app.preferences.trackpad_pans() {
                 assert_ne!(h.app.cam.target, before.target, "{preset}: two fingers must pan");
                 assert_eq!(h.app.cam.half_height(), before.half_height(), "{preset}: must not zoom");
+            } else if preset == "freecad-gesture" {
+                assert_ne!(h.app.cam.half_height(), before.half_height(), "Gesture: two fingers zoom");
             }
         }
         // With two-finger panning off the scroll zooms like the wheel, in Blender too.

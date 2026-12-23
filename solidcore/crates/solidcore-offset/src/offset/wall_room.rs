@@ -358,6 +358,124 @@ pub(crate) fn feature_wall_room(
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
 }
 
+/// A wall a shell left thicker than asked, under a feature it kept solid
+/// ([`thicker_under_a_cap`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThickWall {
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: Point3,
+    /// The point of the feature nearest to it.
+    pub outside: Point3,
+    /// How far apart the hollow and the outside of the body are there.
+    pub thickness: f64,
+}
+
+/// Where taking the feature `feature` off `b` leaves the wall under it thickest, when that is
+/// thicker than asked, `None` when no such place is found (solidcraft#36479): `base` is `b`
+/// without the feature, closed by the faces `caps` over its footprint. The hollow of `base` ends `wall` under a cap, as if the outside were there. That
+/// is the hollow of `b` only under a footprint no wider than two walls, where the walls of the
+/// feature's own sides meet. Under a wider one the hollow rises into the feature.
+///
+/// Shown by a point of a cap farther than the wall from every face of `b` but the feature's
+/// (the footprint's rim, where the face the feature stands on ends), with the point `wall`
+/// under it farther than the wall from every face of `b`: the hollow of `b` reaches past the
+/// hollow of `base` there. "Farther" is by the larger of [`RESOLUTION`] tolerances and a
+/// thousandth of the wall, as in [`feature_wall_room`]. The points are samples of the caps,
+/// each moved along its cap away from the nearest of those faces, and the thickest place met
+/// is the one given. A search, not a proof: `None` is no claim, and the wall can be thicker
+/// still elsewhere.
+///
+/// # Errors
+/// Those of the classifications, evaluations and closest-point solves but operation failures,
+/// whose samples and faces are skipped.
+pub(crate) fn thicker_under_a_cap(
+    k: &mut Kernel,
+    b: &Brep,
+    feature: &[FaceId],
+    base: &Brep,
+    caps: &[FaceId],
+    wall: f64,
+) -> Result<Option<ThickWall>> {
+    let tol = b.tolerance();
+    let past = Margin::wall_fraction(wall, tol).found;
+    let (mut own, mut rest) = (FaceSet::new(), FaceSet::new());
+    for f in brep_p1::faces(b, None)? {
+        let set = if feature.contains(&f) {
+            &mut own
+        } else {
+            &mut rest
+        };
+        if !set.add(k, b, f)? {
+            return Ok(None);
+        }
+    }
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
+    // the classifications may make UV trims on the body they read
+    let mut probe = base.clone_standing_for_self_keeping_definitions()?;
+    for &f in caps {
+        let Some(fu) = outer_faceuse(&probe, f)? else {
+            continue;
+        };
+        let inward = if probe.faceuse(fu)?.orientation == OrientType::Same {
+            -1.0
+        } else {
+            1.0
+        };
+        let domain = probe.face(f)?.uv_domain;
+        let first = samples.len();
+        sample_wall(k, &mut probe, f, domain, inward, 0, &mut samples)?;
+        if samples.len() == first {
+            sample_planar_trim(k, &probe, f, domain, inward, 0, &mut samples)?;
+        }
+    }
+    // the closest-point solves read the body through a mutable view; its ids are `b`'s
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let k: &Kernel = k;
+    let mut found: Option<ThickWall> = None;
+    for (mut at, inward, _) in samples {
+        k.check_cancelled(OP)?;
+        let (mut d, mut rim) = rest.nearest(k, &objects, at)?;
+        let mut stride = 0.9;
+        for _ in 0..STEPS {
+            if d >= past {
+                let under = at + inward * wall;
+                let (up, outside) = own.nearest(k, &objects, under)?;
+                let thickness = up.min(rest.nearest(k, &objects, under)?.0);
+                let thickest = found.map_or(past, |w| w.thickness);
+                if let Some(outside) = outside.filter(|_| thickness >= thickest) {
+                    found = Some(ThickWall {
+                        at: under,
+                        outside,
+                        thickness,
+                    });
+                }
+            }
+            let Some(from) = rim.filter(|_| d.is_finite()) else {
+                break;
+            };
+            let away = at - from;
+            let Some((_, along)) = (away - inward * inward.dot(away)).length_and_unit() else {
+                break;
+            };
+            // shorter than the distance to the rim, so the point stays over the cap
+            let next = at + along * (stride * d);
+            let (dn, rn) = rest.nearest(k, &objects, next)?;
+            if above(dn, d + 1e-9 * d) {
+                (at, d, rim) = (next, dn, rn);
+            } else {
+                stride *= 0.5;
+                if stride * d < 0.1 * tol {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
 /// ([`is_outward_solid`] answered true, or a proof that stands in for it) and not changed
 /// since, so it does not prove the orientation again. With no open faces, the minimum witness
