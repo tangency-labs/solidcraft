@@ -1961,10 +1961,15 @@ fn a_hole_parted_through_its_axis_is_left_as_drawn_and_one_off_it_refused() {
 
 /// #35612 (QA, 12-21): an inside round cut along its core circle has no natural draft either: a
 /// groove (a Ø10 circle at 30 mm revolved about z, cut into a Ø60 cylinder) parted on XY through
-/// its middle leans back at the plane on each side, so it's refused as a hole or inside round,
-/// where the same torus outside (a bent tube) is left alone.
+/// its middle leans back at the plane on each side, so it's refused, where the same torus outside
+/// (a bent tube) is left alone. It's refused as 0.69.0 and 0.70.0 refuse it, word for word: a
+/// round that can't follow the drafted walls, with Parting Draft to move before the groove (Bill,
+/// 12-23, after bherbruck's review of #32671).
+///
+/// Changed with that: this test was `a_groove_parted_through_its_middle_is_refused_as_an_inside_round`,
+/// and asserted `e.contains("is a hole or inside round") && e.contains("Groove")`.
 #[test]
-fn a_groove_parted_through_its_middle_is_refused_as_an_inside_round() {
+fn a_groove_round_a_post_parted_through_its_middle_is_refused_as_in_the_releases() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 30, "base": [0, 0, -15], "body_name": "B", "name": "Post"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
@@ -1976,7 +1981,10 @@ fn a_groove_parted_through_its_middle_is_refused_as_an_inside_round() {
         json!({"sketch": "Section", "axis": "Z", "angle": "360 deg", "operation": "cut", "targets": ["B"], "name": "Groove"}),
     );
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("is a hole or inside round") && e.contains("Groove"), "{e}");
+    // 0.69.0 and 0.70.0, on XY at 2° (work/pr4-32671/fixture-1223, 12-23)
+    let releases = "1 has less than the draft angle and can't follow the drafted walls yet (1 from Groove: F3:side:c1): \
+                    move Parting Draft before Groove in the History, so the rounds come after it";
+    assert!(e.contains(releases) && !e.contains("may need a core"), "{e}");
 }
 
 /// A review of #32671 (12-22): a groove turned into a shaft, parted through the shaft's axis, is

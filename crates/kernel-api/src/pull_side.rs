@@ -64,7 +64,9 @@ pub enum Catch {
     Overhang,
     /// A cylinder square to the pull or at a slant to it, with the material outside it: a hole
     /// or an inside round; or a cone, torus or sphere the plane cuts through its axis or centre
-    /// with the material outside it.
+    /// with the material outside it (a torus about an axis in the plane: one about the pull with
+    /// its material outside its tube, a groove round a post, is [`Lie::Other`] and caught by
+    /// nothing).
     Hole,
     /// An outside cylinder across the pull (a boss, a lug) with part of it facing straight back
     /// at the plane.

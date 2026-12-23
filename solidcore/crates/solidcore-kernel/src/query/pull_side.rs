@@ -140,7 +140,9 @@ pub enum Catch {
     Overhang,
     /// A cylinder whose axis is square to the pull or at a slant to it, with the material
     /// outside it: a hole or an inside round not square to the parting plane; or a cone, torus or
-    /// sphere the plane cuts through its axis or centre with the material outside it.
+    /// sphere the plane cuts through its axis or centre with the material outside it (a torus
+    /// about an axis in the plane: one about the pull with its material outside its tube is
+    /// [`Lie::Other`] and caught by nothing, as [`faces_on_side`] reads it).
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
@@ -962,15 +964,17 @@ pub fn faces_on_side(
         // A torus about an axis along the pull, centred on the plane, with its material outside
         // its tube (a groove round a post, the inside of a ring), leans back at the plane on each
         // side, and no core along an axis frees it: its halves don't pull apart, so it isn't cut
-        // through its axis in that sense. It stays [`Lie::Other`], as the surface alone read it
-        // before a ring lying in the plane (material inside its tube) was cut through its axis.
-        let lie = match surface {
+        // through its axis in that sense. It is read as it was before a ring lying in the plane
+        // (material inside its tube) was cut through its axis: [`Lie::Other`], with nothing
+        // found to catch it, so Parting Draft refuses it as the releases do (a round that can't
+        // follow the drafted walls).
+        let (lie, catch) = match surface {
             Some(&Analytic::Torus { axis, .. })
                 if lie == Lie::CutThroughAxis && catch == Catch::Hole && along(axis, p) =>
             {
-                Lie::Other
+                (Lie::Other, Catch::Free)
             }
-            _ => lie,
+            _ => (lie, catch),
         };
         let mut tangents = Vec::new();
         if let Some(a) = surface {
