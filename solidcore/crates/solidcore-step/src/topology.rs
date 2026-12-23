@@ -2531,13 +2531,18 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
 /// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
 /// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
 fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
-    face_edge_uses(ex, face).into_iter().map(|l| l.into_iter().map(|(edge, _)| edge).collect()).collect()
+    let uses = face_edge_uses(ex, face).unwrap_or_default();
+    uses.into_iter().map(|l| l.into_iter().map(|(edge, _)| edge).collect()).collect()
 }
 
 /// [`face_edge_loops`], each edge with whether its loop runs from the EDGE_CURVE's start to its
 /// end, by the orientations of its ORIENTED_EDGEs and of the loop's bound.
-fn face_edge_uses(ex: &Exchange, face: &Entity) -> Vec<Vec<(u64, bool)>> {
+///
+/// `None` past [`MAX_LOOP`] uses, counted before a loop is collected: a face may name one long loop
+/// in bound after bound, a few bytes each, and [`Builder::bound`] refuses such a face as well.
+fn face_edge_uses(ex: &Exchange, face: &Entity) -> Option<Vec<Vec<(u64, bool)>>> {
     let mut out = Vec::new();
+    let mut count = 0usize;
     let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
     for bound in bounds.iter().filter_map(Param::as_ref_id) {
         let Some(bound) = ex.get(bound) else { continue };
@@ -2549,6 +2554,10 @@ fn face_edge_uses(ex: &Exchange, face: &Entity) -> Vec<Vec<(u64, bool)>> {
             continue;
         }
         let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+        count = count.saturating_add(uses.len());
+        if count > MAX_LOOP {
+            return None;
+        }
         let mut edges = Vec::new();
         for u in uses.iter().filter_map(Param::as_ref_id) {
             let (mut edge, mut along) = (u, forward);
@@ -2568,7 +2577,7 @@ fn face_edge_uses(ex: &Exchange, face: &Entity) -> Vec<Vec<(u64, bool)>> {
         }
         out.push(edges);
     }
-    out
+    Some(out)
 }
 
 /// An edge on its schema curve.

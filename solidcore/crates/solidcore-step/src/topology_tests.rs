@@ -11440,6 +11440,31 @@ fn an_arc_written_as_its_chord_is_read_as_the_arc_its_faces_meet_in() {
     }
 }
 
+/// A face that names one loop in bound after bound is a few bytes a bound, but each names every edge
+/// of the loop again. Past [`MAX_LOOP`] uses its edges are not collected, on the way to the arcs
+/// written as chords or anywhere else; at the limit they are, and the file is refused as before.
+#[test]
+fn a_loop_named_by_many_bounds_is_not_collected_past_the_limit() {
+    let per_loop = MAX_LOOP / 4;
+    let face = |bounds: usize| {
+        // As long as references in a real file are: the parser refuses a text of too many parameters
+        // for its length.
+        let edges = vec!["#1000001"; per_loop].join(",");
+        let bounds = vec!["#3"; bounds].join(",");
+        let text = format!(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1000001=ORIENTED_EDGE('',*,*,#9,.F.);\n#2=EDGE_LOOP('',({edges}));\n\
+             #3=FACE_BOUND('',#2,.T.);\n#4=ADVANCED_FACE('',({bounds}),#8,.T.);\nENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        p21::parse(&text).unwrap()
+    };
+    let at = face(4);
+    let uses = face_edge_uses(&at, at.get(4).unwrap()).unwrap();
+    assert!(uses.len() == 4 && uses.iter().all(|l| l.len() == per_loop && l.iter().all(|u| *u == (9, false))));
+    let past = face(5);
+    assert!(face_edge_uses(&past, past.get(4).unwrap()).is_none(), "{} uses", 5 * per_loop);
+    assert!(face_edge_loops(&past, past.get(4).unwrap()).is_empty());
+}
+
 /// A chord within what an edge's tolerance covers stays the line the file writes, so a file whose
 /// curves are drawn in short segments reads as it did: over 8 degrees the outer wall's chord lies
 /// 10 (1 - cos 4 degrees) = 0.0244 mm off it.

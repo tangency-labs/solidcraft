@@ -42,11 +42,16 @@ impl ChordArc {
         Mapped { curve, interval: [0.0, self.angle], with_step: self.with_step, sense_mismatch: false }
     }
 
-    /// Whether the plane through `origin` with unit normal `normal` holds the arc's circle.
+    /// Whether the plane through `origin` with unit normal `normal` holds the arc's circle: every
+    /// point of it within `reach`. The farthest is as far as the centre and, on top, the radius
+    /// times the normal's part in the circle's plane. The slack is more than the rounding of the
+    /// three dot products, each a few units in the last place of its terms.
     fn lies_on(&self, origin: Vec3, normal: Vec3, reach: f64) -> bool {
-        let (x, y) = (v3(self.frame.x_axis), v3(self.frame.y_axis));
-        let tilt = self.radius * normal.dot(x).abs().max(normal.dot(y).abs());
-        tilt <= reach && (v3(self.frame.origin) - origin).dot(normal).abs() <= reach
+        let (x, y) = (normal.dot(v3(self.frame.x_axis)), normal.dot(v3(self.frame.y_axis)));
+        let d = v3(self.frame.origin) - origin;
+        let terms = (d.x * normal.x).abs() + (d.y * normal.y).abs() + (d.z * normal.z).abs();
+        let slack = 8.0 * f64::EPSILON * (terms + self.radius);
+        d.dot(normal).abs() + self.radius * (x * x + y * y).sqrt() + slack <= reach
     }
 }
 
@@ -94,7 +99,7 @@ impl Builder<'_, '_> {
         let mut uses: HashMap<u64, (usize, bool)> = HashMap::new();
         for &face in faces {
             let Some(e) = self.face_entity(face, 0).ok().and_then(|f| self.ex.get(f)) else { continue };
-            for (edge, _) in face_edge_uses(self.ex, e).into_iter().flatten() {
+            for (edge, _) in face_edge_uses(self.ex, e).into_iter().flatten().flatten() {
                 let Some(arc) = arcs.get(&edge) else { continue };
                 let flat = match self.face_surface(e).as_deref() {
                     Some(Surface::Plane { position }) => arc.lies_on(v3(position.origin), v3(position.axis), reach),
@@ -120,7 +125,7 @@ impl Builder<'_, '_> {
 
     /// The chords of face `face`, where it lies on a cylinder: each edge, its arc, and whether it
     /// lies farther off the cylinder than an edge's tolerance may cover. `None` for any other
-    /// face, and for one whose loops do not read.
+    /// face, and for one whose loops do not read or are too long to.
     fn cylinder_chords(&mut self, face: u64) -> Option<Vec<(u64, ChordArc, bool)>> {
         let face = self.face_entity(face, 0).ok()?;
         let e = self.ex.get(face)?;
@@ -132,7 +137,7 @@ impl Builder<'_, '_> {
         let outward = e.params().get(3)?.as_bool()?;
         let (origin, axis, radius, reach) = (v3(position.origin), v3(position.axis), *radius, self.reach());
         let mut loops = Vec::new();
-        for uses in face_edge_uses(self.ex, e) {
+        for uses in face_edge_uses(self.ex, e)? {
             let sides: Option<Vec<Side>> = uses.into_iter().map(|(edge, along)| self.side(edge, along, origin, axis)).collect();
             loops.push(sides?);
         }
@@ -211,5 +216,29 @@ impl Builder<'_, '_> {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane holds an arc only when all of its circle lies within reach: a plane tilted between
+    /// the frame's two axes is farther from the circle than along either axis (0.008 in each over
+    /// a radius of 10 is 0.0800 along them and 0.1131 between them), and a tilt adds to the
+    /// centre's own distance. The same circle within reach by both together is held.
+    #[test]
+    fn a_plane_holds_an_arc_only_with_its_whole_circle_in_reach() {
+        let frame = Frame { origin: [3.0, -2.0, 7.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let arc = ChordArc { frame, radius: 10.0, angle: 1.0, with_step: true };
+        let centre = Vec3::new(3.0, -2.0, 7.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let between = Vec3::new(0.008, 0.008, (1.0f64 - 2.0 * 0.008 * 0.008).sqrt());
+        let along = Vec3::new(0.006, 0.0, (1.0f64 - 0.006 * 0.006).sqrt());
+        assert!(arc.lies_on(centre, up, 0.1));
+        assert!(arc.lies_on(centre, between, 0.1132));
+        assert!(!arc.lies_on(centre, between, 0.1), "0.1131 mm off between the axes");
+        assert!(arc.lies_on(centre - along * 0.03, along, 0.1));
+        assert!(!arc.lies_on(centre - along * 0.06, along, 0.1), "0.06 mm off at the centre and as much again at the rim");
     }
 }
