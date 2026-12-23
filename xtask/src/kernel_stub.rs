@@ -309,6 +309,19 @@ mod tests {
         }
     }
 
+    /// #34335: a program that only runs commands, through engine-app or engine-cam, compiles no
+    /// plugin runtime. The workspace dependency on the engine leaves `plugins` off and the crates
+    /// that load plugins ask for it themselves; before that, these graphs reached wasmtime.
+    #[test]
+    fn the_headless_command_crates_reach_no_plugin_runtime() {
+        let root = crate::root();
+        for package in ["solidcraft-engine-app", "solidcraft-engine-cam"] {
+            let g = tree(&root, package, "normal,build", &[]).unwrap();
+            let runtime: Vec<&str> = ["craft-plugin-wasm", "wasmtime"].into_iter().filter(|name| g.packages.contains_key(*name)).collect();
+            assert!(runtime.is_empty(), "{package} reaches the plugin runtime: {runtime:?}");
+        }
+    }
+
     #[test]
     fn the_tree_is_read_with_every_edge() {
         let g = parse_tree(TREE);
