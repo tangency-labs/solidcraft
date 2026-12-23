@@ -552,12 +552,13 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
             } else {
                 None
             };
-            let label = match (description, &shown) {
-                (Some(text), Sel::Vertex { body, point }) => crate::dialogs::section::point_text(body, *point, text),
-                (Some(text), _) => format!("{text} · {}", label(app, &shown)),
-                _ => label(app, &shown),
+            let (label, short_label) = match (description, &shown) {
+                (Some(text), Sel::Vertex { body, point }) => {
+                    (crate::dialogs::section::point_text(body, *point, text), crate::dialogs::section::point_text("", *point, text))
+                }
+                (Some(text), _) => (format!("{text} · {}", label(app, &shown)), format!("{text} · {}", short_label(app, &shown))),
+                _ => (label(app, &shown), short_label(app, &shown)),
             };
-            let short_label = description.map_or_else(|| short_label(app, &shown), str::to_owned);
             let category = Category::of(&shown);
             let hierarchy = hierarchy_for(app, &shown);
             Row { icon: icon(app, &shown), hit, sel, label, short_label, category, hierarchy }

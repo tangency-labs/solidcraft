@@ -8560,9 +8560,9 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
-    // A section joins those on show, or moves the one opened: until its plane is picked (or
-    // while it cannot be made) the planes on show stay as they are.
-    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    // A replacement may preview its last complete plane while waiting for a valid pick.
+    // Without a preview the planes already on show stay as they are.
+    let Some((_, mut p)) = crate::dialogs::preview_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
     // Save also keeps the cut as a saved section of the design, which copies the whole design

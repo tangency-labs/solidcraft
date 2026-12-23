@@ -2185,9 +2185,6 @@ impl Dialog {
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
         let distinct_bodies = s.all_bodies_selected();
-        if matches!(d.kind, Kind::Section { .. }) {
-            d.listed = Some(0);
-        }
         for sel in &preselection {
             if !matches!(d.kind, Kind::Section { .. } | Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
@@ -6074,7 +6071,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         }
         Sel::Plane { name, .. } => names.label(name).to_string(),
         Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } | Sel::JointOrigin { name } => name.clone(),
-        Sel::Face { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
+        Sel::Face { body, index, .. } if matches!(d.kind, Kind::Section { .. }) && (axis || inp.multi) => {
             let number = solidcraft_engine::doc::face_numbers::number(*index);
             let face = tr!("ui.surface_types_face", index = &number.to_string(), body = body);
             if axis { format!("{} · {face}", tr!("section.refs_axis")) } else { face.to_string() }
@@ -6889,6 +6886,9 @@ fn clear_hole_saved_targets(d: &mut Dialog, index: usize) {
 pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if let Kind::Section { placement, .. } = &mut d.kind {
         **placement = Default::default();
+        if let Some(input) = d.inputs.first_mut() {
+            input.multi = false;
+        }
         d.extra.remove("pivot");
         d.error = None;
     }
@@ -9043,6 +9043,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
             **placement = Default::default();
             (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+            section::sync_list(&mut d);
             for key in ["turn0", "pivot", "pivot_grab"] {
                 d.extra.remove(key);
             }
@@ -10802,8 +10803,8 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
             };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = last.plane;
-                d.listed = Some(0);
             }
+            section::sync_list(d);
             if let Some(p) = last.pivot {
                 section::set_pivot(d, p);
             }
@@ -10856,7 +10857,7 @@ pub(crate) fn section_draft(app: &SolveApp, plane: solidcraft_engine::SectionPla
 /// turns it about that x, then Y Angle about its y as X Angle left it (right-handed); the
 /// offset then runs along the turned normal.
 pub(crate) fn section_cut(s: &Session, d: &Dialog) -> Result<(solidcraft_kernel::api::Plane, bool), String> {
-    section_turn(s, d, section::base(s, d)?)
+    section_turn(s, d, section::base(s, d, false)?)
 }
 
 fn section_turn(s: &Session, d: &Dialog, base: cad_values::Plane) -> Result<(cad_values::Plane, bool), String> {
@@ -10897,7 +10898,7 @@ fn section_support(s: &Session, item: &Sel) -> Option<cad_values::Plane> {
 /// Orbit rings on the section's plane: about its x (X Angle) and about its y as X Angle turned
 /// it (Y Angle), where the plane cuts nearest the view's centre (its ghost's centre).
 pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
-    let base = section::base(&app.session, d).ok()?;
+    let base = section::base(&app.session, d, false).ok()?;
     // While a ring is dragged the rings keep the turn they had when the drag began: a ring drawn
     // on a frame that turns with its own angle follows the pointer only half way.
     let a = match d.extra.get("turn0").and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok()) {
@@ -10932,7 +10933,7 @@ pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
         .or_else(|| {
             let items = sels(d, 0);
             (items.len() > 1 || items.first().is_some_and(|i| matches!(section::reference(&app.session, i), Some(section::Reference::Axis(_)))))
-                .then(|| section::base(&app.session, d).ok().map(|b| b.origin))
+                .then(|| section::base(&app.session, d, false).ok().map(|b| b.origin))
                 .flatten()
         })
         .unwrap_or(app.cam.target);
@@ -11033,6 +11034,7 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();
     }
+    section::sync_list(d);
     let base = o.into_iter().zip(canonical).map(|(o, n)| o - n * distance).collect::<Vec<_>>();
     d.extra.insert("plane".into(), json!({"origin": base, "normal": canonical}));
 }
@@ -11117,6 +11119,13 @@ pub struct SectionDraft {
     pub ry: String,
     pub plane: Vec<Sel>,
     pub cut: (Vec3, Vec3),
+}
+
+impl SectionDraft {
+    /// Reopen a cut from its dialog fields, with no pending replacement or custom pivot.
+    pub fn new(id: u64, offset: String, flip: bool, hatch: bool, rx: String, ry: String, plane: Vec<Sel>, cut: (Vec3, Vec3)) -> Self {
+        Self { id, offset, flip, hatch, rx, ry, plane, cut, placement: Default::default(), pivot: None }
+    }
 }
 
 /// The same cut, up to rounding.
@@ -12786,7 +12795,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
         }
         Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
-            let (cut, turned) = section_cut(s, d)?;
+            if !d.extra.contains_key("plane") {
+                need(0, "a plane or planar face")?;
+            }
+            let (cut, turned) = section_turn(s, d, section::base(s, d, preview)?)?;
             // An origin plane goes by name while it is not turned: the reply then gives its axis.
             let plane = match sels(d, 0).first() {
                 Some(Sel::Plane { name, feature: None }) if sels(d, 0).len() == 1 && !turned && matches!(name.as_str(), "XY" | "XZ" | "YZ") => {

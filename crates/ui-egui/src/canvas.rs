@@ -71,7 +71,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         let (centre, _) = crate::dialogs::section_shown(app, d)?;
         let (cut, _) = crate::dialogs::section_cut(&app.session, d).ok()?;
         let n = cut.normal();
-        return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
+        return Some((cut.intersect_ray(centre, n)?, Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
@@ -1294,18 +1294,18 @@ fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj:
     if d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) == Some(true) {
         return;
     }
-    let Some((plane, slice)) = section::ghost(&app.session, d, &item) else { return };
-    let c = if matches!(d.kind, Kind::Section { ref placement, .. } if placement.target != 0) {
-        plane.origin
-    } else {
-        plane.to_world(plane.to_local(app.cam.target))
-    };
+    let Some((mut plane, slice)) = section::ghost(&app.session, d, &item) else { return };
     let n = plane.normal();
+    if matches!(d.kind, Kind::Section { ref placement, .. } if placement.target == 0) {
+        let Some(centre) = plane.intersect_ray(app.cam.target, n) else { return };
+        plane.origin = centre;
+    }
+    let c = plane.origin;
     let size = app.cam.half_height() * 0.4;
     if let Some(q) = offset_plane_quad(proj, c, n, size) {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.4, t.hover_edge)));
     }
-    if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(c - n * (size * 0.55))) {
+    if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(plane.offset(-size * 0.55).origin)) {
         arrow(painter, a, b, t.hover_edge);
     }
 }
