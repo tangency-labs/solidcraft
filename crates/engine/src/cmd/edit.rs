@@ -892,11 +892,16 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = 0;
     }
     s.clear_selection();
-    let made = made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name);
-    // How the deleted bodies were shown is forgotten once the design is evaluated without them.
-    if defer {
+    let mut forgotten: std::collections::BTreeSet<String> =
+        deleted_bodies.into_iter().chain(made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name)).collect();
+    // A deleted body that is hidden, locked or see-through is forgotten in this step, on the
+    // design evaluated without it: a later step of the run may give a new body its name.
+    let shown_apart = defer && {
         let placed = s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies);
-        s.defer_delete(deleted_bodies.into_iter().chain(placed).chain(made).collect());
+        s.has_display_of(&forgotten.iter().cloned().chain(placed).collect())
+    };
+    if defer && !shown_apart {
+        s.defer_delete();
         let out = TimelineDeleteResult {
             deleted: gone,
             joints: (!joints.is_empty()).then_some(joints),
@@ -908,8 +913,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, out);
     }
     s.finish_deferred_edits(None)?;
-    let placed = s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies);
-    s.forget_deleted_bodies(deleted_bodies.into_iter().chain(placed).chain(made).collect());
+    forgotten.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
+    s.forget_deleted_bodies(forgotten);
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),

@@ -1917,9 +1917,6 @@ pub struct Session {
     /// whether the model is still older than the design they left.
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
-    /// The bodies a deferred `timeline.delete` removed: how they were shown is forgotten
-    /// ([`Session::forget_deleted_bodies`]) once the design is evaluated again.
-    deferred_gone_bodies: std::collections::BTreeSet<String>,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -2900,7 +2897,6 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
-            deferred_gone_bodies: std::collections::BTreeSet::new(),
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -4228,10 +4224,10 @@ impl Session {
         self.deferred_dirty = true;
     }
 
-    /// A `timeline.delete` removed features and left evaluation to a later step in the run;
-    /// how the bodies `gone` were shown is forgotten once the design is evaluated.
-    pub(crate) fn defer_delete(&mut self, gone: std::collections::BTreeSet<String>) {
-        self.deferred_gone_bodies.extend(gone);
+    /// A `timeline.delete` removed features and left evaluation to a later step in the run. Only
+    /// where no body it removed has a shown state of its own to forget
+    /// ([`Session::has_display_of`]).
+    pub(crate) fn defer_delete(&mut self) {
         self.deferred_dirty = true;
     }
 
@@ -4244,7 +4240,6 @@ impl Session {
     pub(crate) fn clear_deferred_edits(&mut self) {
         self.deferred_edits.clear();
         self.deferred_dirty = false;
-        self.deferred_gone_bodies.clear();
     }
 
     /// Evaluate the design deferred edits left, before something reads the model.
@@ -4620,12 +4615,6 @@ impl Session {
             }
         }
         cmd::motion::associative::refresh(self);
-        // The bodies deferred deletes removed are now gone from the model: how they were shown
-        // is forgotten, as a delete evaluated at once does.
-        if !self.deferred_gone_bodies.is_empty() {
-            let gone = std::mem::take(&mut self.deferred_gone_bodies);
-            self.forget_deleted_bodies(gone);
-        }
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
         {
@@ -6958,7 +6947,6 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
-            deferred_gone_bodies: std::collections::BTreeSet::new(),
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -7248,7 +7236,6 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
-            deferred_gone_bodies: std::collections::BTreeSet::new(),
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),

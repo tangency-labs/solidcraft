@@ -13607,26 +13607,72 @@ fn coalesced_error_erased_by_delete_surfaces_at_delete() {
     assert!(!err.to_string().is_empty(), "deferred error must surface instead of being erased by delete");
 }
 
-/// A `timeline.delete` deferred in a coalesced run forgets how its bodies were shown (hidden,
-/// locked, see-through) once the run is evaluated, as a delete evaluated at once does.
+/// A `timeline.delete` in a coalesced run that removes a hidden body forgets the hide in its own
+/// step, as without coalescing: a piece a later step makes under the freed name is shown, and a
+/// later step that changes nothing keeps no undo step.
 #[test]
-fn coalesced_delete_forgets_the_deleted_body_shown_state_when_the_run_is_evaluated() {
-    let mut s = Session::default();
-    let keep = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}))["feature"].as_u64().unwrap();
-    let gone = run(
-        &mut s,
-        "solid.box",
-        json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Gone"}),
-    )["feature"]
-        .as_u64()
-        .unwrap();
-    s.visibility.hidden_bodies.push("Gone".into());
-    s.set_defer_edit_refreshes(true);
-    s.execute("timeline.delete", &json!({"feature": gone})).unwrap();
-    assert!(s.visibility.hidden_bodies.iter().any(|n| n == "Gone"), "the deferred delete is not evaluated yet");
-    s.set_defer_edit_refreshes(false);
-    s.execute("timeline.edit", &json!({"feature": keep, "set": {"height": "12"}})).unwrap();
-    assert!(!s.visibility.hidden_bodies.iter().any(|n| n == "Gone"), "the run's evaluation forgets the deleted body's hide");
+fn coalesced_delete_of_a_hidden_body_forgets_its_hide_in_its_own_step() {
+    let hidden = |s: &Session| s.visibility.hidden_bodies.clone();
+    let compare = |label: &str, build: &dyn Fn(&mut Session) -> Vec<(&'static str, Value)>, undo_steps: usize| {
+        let (mut coalesced, mut reference) = (Session::default(), Session::default());
+        let steps = build(&mut coalesced);
+        assert_eq!(build(&mut reference), steps, "{label}: the same design");
+        let undo_before = coalesced.undo.len();
+        for (i, (cmd, params)) in steps.iter().enumerate() {
+            coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+            let r = coalesced.execute(cmd, params);
+            coalesced.set_defer_edit_refreshes(false);
+            r.unwrap_or_else(|e| panic!("{label}: coalesced step {i} ({cmd}) failed: {e}"));
+            run(&mut reference, cmd, params.clone());
+        }
+        assert_state_matches(label, &mut coalesced, &mut reference);
+        assert_eq!(coalesced.undo.len() - undo_before, undo_steps, "{label}: undo steps");
+        assert_eq!(hidden(&coalesced), Vec::<String>::new(), "{label}: nothing stays hidden");
+        assert_eq!(hidden(&reference), Vec::<String>::new(), "{label}: nothing stays hidden without coalescing");
+        // the undo brings the hide back with the body
+        for _ in 0..undo_steps {
+            run(&mut coalesced, "edit.undo", json!({}));
+            run(&mut reference, "edit.undo", json!({}));
+            assert_state_matches(label, &mut coalesced, &mut reference);
+            assert_eq!(hidden(&coalesced), hidden(&reference), "{label}: hidden bodies after an undo");
+        }
+        assert_eq!(hidden(&coalesced).len(), 1, "{label}: the deleted body is back, hidden");
+        (coalesced, reference)
+    };
+
+    // The cut, deepened, splits `Base`: its new piece takes the deleted body's name.
+    let split = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Base (1)"}),
+        )["feature"]
+            .clone();
+        let cut = run(s, "solid.box", json!({"length": 2, "width": 40, "height": 5, "corner": [9, -5, 0], "operation": "cut"}))["feature"].clone();
+        run(s, "browser.visibility", json!({"items": ["Base (1)"], "visible": false}));
+        vec![("timeline.delete", json!({"feature": drop})), ("timeline.edit", json!({"feature": cut, "set": {"height": "15"}}))]
+    };
+    let (mut coalesced, _) = compare("a split takes the freed name", &split, 2);
+    run(&mut coalesced, "edit.redo", json!({}));
+    run(&mut coalesced, "edit.redo", json!({}));
+    let names: Vec<String> = coalesced.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(names.contains(&"Base (1)".to_string()), "the new piece has the freed name: {names:?}");
+
+    // The parameter is set to the value it has: only the delete is an undo step.
+    let same_value = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+        run(s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "body_name": "A"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "D"}),
+        )["feature"]
+            .clone();
+        run(s, "browser.visibility", json!({"items": ["D"], "visible": false}));
+        vec![("timeline.delete", json!({"feature": drop})), ("parameters.change", json!({"name": "w", "expression": "8 mm"}))]
+    };
+    compare("a parameter set to the value it has", &same_value, 1);
 }
 
 /// #33320 (Fault D): path-dependent sketches (underconstrained geometry and angle-dimension
