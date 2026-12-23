@@ -2014,9 +2014,9 @@ impl CurveBasedFs {
     /// original (a B-spline based curve) as its end span's polynomial (C-infinity, not
     /// upstream's G1: the parameter runs on past the end at the speed it has there, as the
     /// radius law read by it does, #2706) to twice the overshoot, at least a tenth of the
-    /// interval length past the end, and keeps the extension. Not upstream (#29650): what it
-    /// extends beyond `parameter` stays within half of the way to where the two ends of an open
-    /// edge meet ([`curve_room_to_run_on`](super::p2::curve_room_to_run_on)).
+    /// interval length past the end, and keeps the extension. Not upstream (#29650): an extension
+    /// that would run past where the two ends of an open edge meet, when `parameter` doesn't,
+    /// stops half of the way there ([`curve_room_to_run_on`](super::p2::curve_room_to_run_on)).
     ///
     /// # Errors
     ///
@@ -2090,17 +2090,26 @@ impl CurveBasedFs {
                 } else if extend_param < ivl.max() + len / 10.0 {
                     extend_param = ivl.max() + len / 10.0;
                 }
-                // Not upstream (#29650): the slack stays short of the edge's own other end. A rim
-                // with a small notch leaves less than a tenth of its length open, and run on
-                // over its other end a foot on it is either end's.
+                // Not upstream (#29650): slack that would run past where the edge's two ends meet
+                // stops half of the way there. A rim with a small notch leaves less than a tenth
+                // of its length open, and run on over its other end a foot on it is either end's.
+                let own = original.natural_interval();
+                let (past, slack) = if parameter < ivl.min() {
+                    (own.min() - parameter, own.min() - extend_param)
+                } else {
+                    (parameter - own.max(), extend_param - own.max())
+                };
                 let tol = self.solver.approx_tol_3d;
                 if let Some(room) = super::p2::curve_room_to_run_on(k, original, tol)? {
-                    let most = room * original.natural_interval().length();
-                    extend_param = if parameter < ivl.min() {
-                        extend_param.max((ivl.min() - most).min(parameter))
-                    } else {
-                        extend_param.min((ivl.max() + most).max(parameter))
-                    };
+                    let most = room * own.length();
+                    if past <= 2.0 * most && slack > 2.0 * most {
+                        let run = if past > most { past } else { most };
+                        extend_param = if parameter < ivl.min() {
+                            own.min() - run
+                        } else {
+                            own.max() + run
+                        };
+                    }
                 }
                 // (not upstream's G1, which keeps the tangent but not the speed: the radius law
                 // read by this parameter would turn at the joint, a corner of the balls; the
@@ -4671,7 +4680,7 @@ mod tests {
             .expect("arc");
             let ivl = arc.natural_interval();
             let len = ivl.length();
-            for past in [1e-4, 0.03] {
+            for past in [1e-4, 0.015] {
                 for end in [true, false] {
                     let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
                     fs.set_original_curve(Some(Curve::from(arc.clone())));
