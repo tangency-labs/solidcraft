@@ -8490,7 +8490,6 @@ impl OffsetGeometryCreation {
     /// parameter `at`, and the unit normal of that use's face there, turned the way the face is
     /// offset.
     fn edge_point_and_offset_normal<O: ClassObject + SolutionObject>(
-        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         edgeuse: O,
@@ -8533,7 +8532,7 @@ impl OffsetGeometryCreation {
         at: f64,
     ) -> Result<Option<Point3>> {
         let [first, second] = uses;
-        let (point, n1) = self.edge_point_and_offset_normal(k, brep, first, at)?;
+        let (point, n1) = Self::edge_point_and_offset_normal(k, brep, first, at)?;
         // (the other use may run the other way)
         let there = edgeuse_normalized_evaluate(k, brep, second, at, false, false, true)?;
         let back = edgeuse_normalized_evaluate(k, brep, second, 1.0 - at, false, false, true)?;
@@ -8542,7 +8541,7 @@ impl OffsetGeometryCreation {
         } else {
             at
         };
-        let (_, n2) = self.edge_point_and_offset_normal(k, brep, second, at)?;
+        let (_, n2) = Self::edge_point_and_offset_normal(k, brep, second, at)?;
         let spread = 1.0 + n1.dot(n2);
         Ok((spread >= CORNER_LEAST).then(|| point + (n1 + n2) * (self.offset_distance / spread)))
     }
