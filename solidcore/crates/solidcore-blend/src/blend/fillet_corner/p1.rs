@@ -1163,6 +1163,24 @@ pub fn check_nx1_degeneracy_status(
     corner_vert: VertexId,
     fil_edgeuse: EdgeuseId,
 ) -> Result<Result<bool, SolidError>> {
+    check_nx1_degeneracy_status_tol(k, b, corner_vert, fil_edgeuse, EFF_ZERO_SQRT)
+}
+
+/// [`check_nx1_degeneracy_status`] with an explicit angle tolerance `ang_tol_deg` (degrees)
+/// for the side face normals' parallelism test: NURBS blend surfaces tangent to an adjacent
+/// face can differ in normal by more than `EFF_ZERO_SQRT` (`1e-6` degrees) while still G1
+/// within the kernel's angular tolerance.
+///
+/// # Errors
+///
+/// As [`check_nx1_degeneracy`]'s guards.
+pub(crate) fn check_nx1_degeneracy_status_tol(
+    k: &Kernel,
+    b: &mut Brep,
+    corner_vert: VertexId,
+    fil_edgeuse: EdgeuseId,
+    ang_tol_deg: f64,
+) -> Result<Result<bool, SolidError>> {
     let null = || SolidError::invalid_input(OP_NX1, NULL_DEREF);
     // Get adjacent edgeuses of filleted edgeuse
     let side_eu1 = eu1::cw_edgeuse(b, fil_edgeuse)?.ok_or_else(null)?;
@@ -1233,11 +1251,11 @@ pub fn check_nx1_degeneracy_status(
     // from the vertex and the fillet ends there as at any other corner
     if k.fixes.fillet_knife_edge_rounds {
         // (`bAntiParallel` starts FALSE; `IsParallelTo` leaves it for a zero vector)
-        let (parallel, anti) = faceuse_normal1.parallel_sense(faceuse_normal2, EFF_ZERO_SQRT);
+        let (parallel, anti) = faceuse_normal1.parallel_sense(faceuse_normal2, ang_tol_deg);
         return Ok(Ok(parallel && !anti.unwrap_or(false)));
     }
     Ok(Ok(
-        faceuse_normal1.is_parallel_to(faceuse_normal2, EFF_ZERO_SQRT)
+        faceuse_normal1.is_parallel_to(faceuse_normal2, ang_tol_deg)
     ))
 }
 

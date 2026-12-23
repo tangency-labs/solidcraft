@@ -1,0 +1,1 @@
+blend: a round or chamfer of straight edges that runs into an open run of walls standing square on its face (a window's sides past its filled corners) builds cut off by those walls carried on, instead of being refused as running into the material (tangency-labs/solidcore#3466)

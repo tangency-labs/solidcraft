@@ -153,7 +153,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn plate(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::frame::{PlateHoles, PlateShape};
     let cmd = "frame.plate";
-    let args: PlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: PlateParams = crate::schema::read(cmd, p)?;
     let required = |value: Option<crate::schema::LengthExpr>, name: &str| {
         value.map(|v| v.0).ok_or_else(|| bad(cmd, format!("`{name}` is required for this plate shape")))
     };

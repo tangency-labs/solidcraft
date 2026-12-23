@@ -1677,7 +1677,9 @@ impl<'a> Celled<'a> {
 /// largest bound of the cells kept is the result, returned with the number of cells
 /// enclosed. A cell where either rate is not
 /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
-/// is halved like any other.
+/// is halved like any other. A cell whose bound is at most `enough` is not halved: a result
+/// of at most `enough` is a bound that halving might lower, one past `enough` is the same as
+/// without it, as long as the budget lasts.
 fn centred(
     first: &Curve,
     a: [f64; 2],
@@ -1685,7 +1687,7 @@ fn centred(
     second: &Curve,
     b: [f64; 2],
     br: Ivl,
-    halving: Halving,
+    (halving, enough): (Halving, f64),
 ) -> Result<(f64, usize)> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
@@ -1747,7 +1749,7 @@ fn centred(
             used += 1;
             let (bound, small) = cell(s0, s1)?;
             let m = 0.5 * (s0 + s1);
-            if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
+            if small || bound <= enough || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
                 upper = upper.max(bound);
             } else {
                 split.push((s0, m, s1, bound));
@@ -1774,6 +1776,18 @@ fn centred(
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+    curves_within(first, a, second, b, f64::NEG_INFINITY)
+}
+
+/// [`curves`] for a caller that takes any bound of at most `enough` as readily as the
+/// tightest one: the mean-value form ([`centred`]) does not refine a cell already within it.
+pub(crate) fn curves_within(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    enough: f64,
+) -> Result<f64> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1847,7 +1861,8 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             )
         })
     {
-        return centred(first, a, ar, second, b, br, Halving::StopsAtRounding).map(|(u, _)| u);
+        let stop = (Halving::StopsAtRounding, enough);
+        return centred(first, a, ar, second, b, br, stop).map(|(u, _)| u);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.
@@ -2033,7 +2048,8 @@ mod tests {
         halving: Halving,
     ) -> (f64, usize) {
         let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
-        let (bound, cells) = centred(first, a, ar, second, b, br, halving).unwrap();
+        let all = f64::NEG_INFINITY;
+        let (bound, cells) = centred(first, a, ar, second, b, br, (halving, all)).unwrap();
         if halving == Halving::StopsAtRounding {
             let through = curves(first, a, second, b).unwrap();
             assert_eq!(bound.to_bits(), through.to_bits(), "{a:?} {b:?}");
@@ -2109,6 +2125,43 @@ mod tests {
             }
         }
         assert_eq!(compared, 15);
+    }
+
+    /// A bound within `enough` is not refined: two curves about `1e-4` apart, asked about
+    /// within `1e-3`, are settled on the 32 starting cells, and the bound still holds. Asked
+    /// about within less than their distance, the bound is the refined one, bit for bit.
+    #[test]
+    fn a_bound_within_enough_is_not_refined_and_one_past_it_is_the_same() {
+        let curve = wave(40, |_| NOW, &[]);
+        let (a, b) = ([3.0, 3.25], [3.0 + 1.0e-4, 3.25 + 1.0e-4]);
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let asked = |enough: f64| {
+            let stop = (Halving::StopsAtRounding, enough);
+            let (bound, cells) = centred(&curve, a, ar, &curve, b, br, stop).unwrap();
+            let through = curves_within(&curve, a, &curve, b, enough).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "within {enough}");
+            (bound, cells)
+        };
+        let k = Kernel::default();
+        let apart = (0..=200)
+            .map(|i| {
+                let t = a[0] + (a[1] - a[0]) * f64::from(i) / 200.0;
+                let p = curve.evaluate_point(&k, t).unwrap();
+                p.distance(curve.evaluate_point(&k, t + 1.0e-4).unwrap())
+            })
+            .fold(0.0_f64, f64::max);
+        let (refined, all) = asked(f64::NEG_INFINITY);
+        let (within, cells) = asked(1.0e-3);
+        assert!(refined < 1.0e-3 && within <= 1.0e-3, "{refined} {within}");
+        assert!(
+            apart <= within && refined <= within,
+            "{apart} {refined} {within}"
+        );
+        assert_eq!(cells, 32);
+        assert!(all > cells, "{all} cells refined");
+        let (past, past_cells) = asked(0.5 * apart);
+        assert_eq!(past.to_bits(), refined.to_bits());
+        assert_eq!(past_cells, all);
     }
 
     fn cp(x: f64, y: f64, w: f64) -> CPoint {

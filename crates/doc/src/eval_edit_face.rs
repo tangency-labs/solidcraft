@@ -59,6 +59,47 @@ fn counts(c: NetCounts) -> String {
     format!("{} x {}", c.u, c.v)
 }
 
+/// How far apart two knots on `[0, 1]` can be by rounding alone.
+const SAME_KNOT: f64 = 1e-12;
+
+/// A face's control net as it is now.
+#[derive(Clone)]
+struct NetNow {
+    degree: NetCounts,
+    count: NetCounts,
+    /// Its knots along u and v on `[0, 1]`, as the kernel gives a field on this net; read only
+    /// where the kernel refused a changed net.
+    knots: Option<[Vec<f64>; 2]>,
+    /// Whether its surface is rational: it then takes an edit only on the net it was made on,
+    /// whether the edit moves an edge or not.
+    rational: bool,
+}
+
+/// Whether the knots `now` are not the knots `then`, both on `[0, 1]`.
+fn knots_moved(then: &[f64], now: &[f64]) -> bool {
+    then.len() != now.len() || then.iter().zip(now).any(|(a, b)| (a - b).abs() > SAME_KNOT)
+}
+
+/// What changed between the net an edit was made on and the face's net now, after "its control
+/// net": its point counts, else its degrees, else the directions its knots moved in. `field` is on
+/// the knots of the net it was made on.
+fn net_change(made_on: &EditFaceBase, field: &EditField, now: &NetNow) -> String {
+    let still = counts(now.count);
+    if now.count != made_on.count {
+        return format!("changed from {} to {still} points", counts(made_on.count));
+    }
+    if now.degree != made_on.degree {
+        return format!("still has {still} points, but its degrees changed from {} to {}", counts(made_on.degree), counts(now.degree));
+    }
+    let along = match now.knots.as_ref().map(|[u, v]| (knots_moved(&field.knots.u, u), knots_moved(&field.knots.v, v))) {
+        Some((true, true)) => "u and v",
+        Some((true, false)) => "u",
+        Some((false, true)) => "v",
+        Some((false, false)) | None => return format!("still has {still} points, but is no longer the net the edit was made on"),
+    };
+    format!("still has {still} points, but its knots along {along} moved")
+}
+
 /// The face an Edit Face's pick names now, or the error saying how it can no longer be followed.
 fn followed_face(body: &str, mb: &ModelBody, at: Vec3) -> Result<usize> {
     crate::appearance::one_face_at(mb, at).map_err(|held| {
@@ -85,14 +126,14 @@ fn changed_face(why: &NetRefused) -> String {
 }
 
 /// The kernel's refusal of the field as the design's error: stopped work is the kernel's, a net
-/// changed under a moved side says what it was and is, any other refusal keeps its code.
-fn refused(why: NetEditRefused, made_on: &EditFaceBase, now: NetCounts) -> DocError {
+/// changed under a moved side says what changed ([`net_change`]), any other refusal keeps its code.
+fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: &NetNow) -> DocError {
     match why {
         NetEditRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("Edit Face: {words}"))),
         NetEditRefused::NetChanged { .. } => DocError::Invalid(format!(
-            "Edit Face can't follow its face: its control net changed from {} to {} points, and the edit moves its edges; edit the face again (net_changed)",
-            counts(made_on.count),
-            counts(now)
+            "Edit Face can't follow its face: its control net {}, and {}; edit the face again (net_changed)",
+            net_change(made_on, field, now),
+            if now.rational { "a rational surface takes an edit only on the net it was made on" } else { "the edit moves its edges" }
         )),
         NetEditRefused::Net { why, .. } => DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why), why.code())),
         why => DocError::Invalid(format!("Edit Face: {why} ({})", why.code())),
@@ -127,13 +168,22 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
         ));
     }
     let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
-    let (now_count, now_degree) = (as_counts(net.count), as_counts(net.degree));
-    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| refused(why, made_on, now_count))?;
-    if now_count != made_on.count || now_degree != made_on.degree {
+    let now = NetNow { degree: as_counts(net.degree), count: as_counts(net.count), knots: None, rational: net.rational };
+    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| {
+        // Only a changed net's message names the knots. A field that moves nothing is on the
+        // face's net as it is now, its knots mapped as the saved field's were.
+        let knots = match why {
+            NetEditRefused::NetChanged { .. } => {
+                kernel::nets::face_field(&mb.body, fi, &[], kernel::nets::FieldLocks::default()).ok().map(|still| still.knots)
+            }
+            _ => None,
+        };
+        refused(why, made_on, field, &NetNow { knots, ..now.clone() })
+    })?;
+    if now.count != made_on.count || now.degree != made_on.degree {
         let note = format!(
-            "Edit Face followed a changed face: its net was {} points, now {}; the edit's shape is kept over the new net",
-            counts(made_on.count),
-            counts(now_count)
+            "Edit Face followed a changed face: its control net {}; the edit's shape is kept over the new net",
+            net_change(made_on, field, &now)
         );
         *warning = Some(match warning.take() {
             Some(prior) => format!("{prior}; {note}"),
@@ -191,16 +241,89 @@ mod tests {
     #[test]
     fn can_t_follow_errors_say_what_changed() {
         let base = EditFaceBase { degree: NetCounts { u: 3, v: 3 }, count: NetCounts { u: 7, v: 7 }, same_sense: Some(true) };
-        let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, NetCounts { u: 9, v: 7 });
+        let clamped = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+        let field =
+            EditField { degree: base.degree, count: base.count, knots: crate::EditKnots { u: clamped.clone(), v: clamped.clone() }, vectors: vec![] };
+        let mut moved = clamped.clone();
+        moved[5] += 0.005;
+        let now = NetNow { degree: base.degree, count: base.count, knots: Some([clamped.clone(), clamped.clone()]), rational: false };
+        let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, &NetNow { count: NetCounts { u: 9, v: 7 }, ..now.clone() });
         assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 x 7 to 9 x 7") && w.contains("net_changed")), "{net:?}");
-        let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, base.count);
+        // The same counts: never "from 7 x 7 to 7 x 7", but what did change (#36721).
+        let says = |now: &NetNow, what: &str| {
+            let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, now);
+            let want = format!("its control net still has 7 x 7 points, but {what}, and the edit moves its edges");
+            assert!(matches!(&net, DocError::Invalid(w) if w.contains(&want) && w.contains("net_changed")), "{net:?}, want {want}");
+        };
+        says(&NetNow { knots: Some([moved.clone(), clamped.clone()]), ..now.clone() }, "its knots along u moved");
+        says(&NetNow { knots: Some([clamped.clone(), moved.clone()]), ..now.clone() }, "its knots along v moved");
+        says(&NetNow { knots: Some([moved.clone(), moved.clone()]), ..now.clone() }, "its knots along u and v moved");
+        says(&NetNow { degree: NetCounts { u: 2, v: 3 }, ..now.clone() }, "its degrees changed from 3 x 3 to 2 x 3");
+        // Where no change is found, or the knots can't be read, the message names none.
+        says(&now, "is no longer the net the edit was made on");
+        says(&NetNow { knots: None, ..now.clone() }, "is no longer the net the edit was made on");
+        // A rational surface refuses a changed net before it looks at the edges.
+        let rational = NetNow { knots: Some([clamped, moved]), rational: true, ..now.clone() };
+        let rational = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, &rational);
+        let want = "its knots along v moved, and a rational surface takes an edit only on the net it was made on; edit the face again (net_changed)";
+        assert!(matches!(&rational, DocError::Invalid(w) if w.ends_with(want)), "{rational:?}");
+        let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, &field, &now);
         assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("no control net to edit")), "{plane:?}");
-        let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, base.count);
+        let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &now);
         assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed")), "{trimmed:?}");
         assert_eq!(
-            refused(NetEditRefused::Stopped("cancelled".into()), &base, base.count),
+            refused(NetEditRefused::Stopped("cancelled".into()), &base, &field, &now),
             DocError::Kernel(kernel::KernelError::Stopped("Edit Face: cancelled".into()))
         );
+    }
+
+    /// A sheet from a 2 x 5 net, one of its corners moved by an Edit Face, then its inner knot along
+    /// v moved from 0.5 to 0.6 of the way: the counts stay 2 x 5, and the refusal names the knots
+    /// along v (#36721). The knots along both run three times as far as before, which moves none.
+    /// The sheet is rational, so its edit is taken only on the net it was made on: on a sheet that
+    /// is not, the edit follows, its moved edges being this face's alone.
+    #[test]
+    fn a_moved_knot_under_a_moved_side_is_named() {
+        let net = |inner: f64, end: f64| crate::NetData {
+            degree: NetCounts { u: 1, v: 3 },
+            knots: Some(crate::NetKnots { u: vec![0.0, 0.0, end, end], v: vec![0.0, 0.0, 0.0, 0.0, inner * end, end, end, end, end] }),
+            control_points: [0.0, 10.0].map(|x| [0.0, 5.0, 10.0, 15.0, 20.0].map(|y| Vec3::new(x, y, 0.1 * y * y)).to_vec()).to_vec(),
+            weights: Some(vec![vec![1.0, 1.0, 2.0, 1.0, 1.0]; 2]),
+        };
+        let mut doc = crate::Document::default();
+        let sheet = doc.add_feature(FeatureKind::SurfaceFromNet { net: std::sync::Arc::new(net(0.5, 1.0)) }, Some("Net")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let made = state.bodies.first().expect("the sheet");
+        let face = kernel::nets::face_net(&made.body, 0, usize::MAX).unwrap();
+        let moves = [kernel::nets::PointMove { at: [0, 0], by: [0.0, 0.0, 1.0] }];
+        let field = kernel::nets::face_field(&made.body, 0, &moves, kernel::nets::FieldLocks::default()).unwrap();
+        let as_counts = |[u, v]: [usize; 2]| NetCounts { u: u32::try_from(u).unwrap(), v: u32::try_from(v).unwrap() };
+        let [u, v] = field.knots.clone();
+        let edit = FeatureKind::EditFace {
+            body: made.name.clone().into(),
+            face: crate::FacePick(Vec3::from(face.points[0])),
+            field: EditField {
+                degree: as_counts(field.degree),
+                count: as_counts(field.count),
+                knots: crate::EditKnots { u, v },
+                vectors: field.vectors,
+            },
+            made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
+            freeform: false,
+        };
+        doc.add_feature(edit, Some("Edit")).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+        doc.feature_mut(sheet).unwrap().kind = FeatureKind::SurfaceFromNet { net: std::sync::Arc::new(net(0.6, 3.0)) };
+        model.evaluate(&doc);
+        let error = model.results.iter().find_map(|r| r.error.as_ref()).expect("the edit can't follow").to_string();
+        // The body can come back with its face's u and v the other way round.
+        let (size, along) = if face.count == [2, 5] { ("2 x 5", "v") } else { ("5 x 2", "u") };
+        let want = format!("its control net still has {size} points, but its knots along {along} moved");
+        assert!(error.contains(&want) && error.contains("net_changed"), "{error}, want {want}");
     }
 
     /// An Edit Face reads and writes as `edit_face`, its pick scoped to its own body.

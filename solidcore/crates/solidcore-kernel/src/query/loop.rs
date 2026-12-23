@@ -900,6 +900,12 @@ impl WindingHull {
         (lo.x <= hi.x && lo.y <= hi.y).then_some(Self { lo, hi, face: f })
     }
 
+    /// The UV hull's lower and upper corners `(lo, hi)`.
+    #[must_use]
+    pub(crate) const fn bounds(&self) -> (Point2, Point2) {
+        (self.lo, self.hi)
+    }
+
     /// Whether `uv` lies outside the hull in `u` or `v` by more than an evaluation's
     /// rounding (`1e-6` of the hull's size and of the coordinates), so that the walk of
     /// [`contains_uv_point`] from it cannot answer [`PointContainment::Inside`], given
@@ -908,6 +914,25 @@ impl WindingHull {
     /// first test; such a point is never excluded).
     pub(crate) fn excludes(&self, uv: Point2, on_domain_side: bool) -> bool {
         !on_domain_side && self.excludes_by(uv, 0.0)
+    }
+
+    /// The hull as a rectangle of `domain`, or `None` where it reaches out of it by more than
+    /// an evaluation's rounding, or has no size in `u` or `v`.
+    pub(crate) fn within(
+        &self,
+        domain: &crate::geom::extent2d::Extent2d,
+    ) -> Option<crate::geom::extent2d::Extent2d> {
+        let clamped = |lo: f64, hi: f64, min: f64, max: f64| {
+            let pad = 1e-6 * (max - min);
+            (lo >= min - pad && hi <= max + pad && hi - lo > 2.0 * pad)
+                .then(|| (lo.max(min), hi.min(max)))
+        };
+        let (u0, u1) = clamped(self.lo.x, self.hi.x, domain.u_min(), domain.u_max())?;
+        let (v0, v1) = clamped(self.lo.y, self.hi.y, domain.v_min(), domain.v_max())?;
+        Some(crate::geom::extent2d::Extent2d::from_points(
+            Point2::new(u0, v0),
+            Point2::new(u1, v1),
+        ))
     }
 
     /// Whether `uv` lies outside the hull in `u` or `v` by more than `margin` and an

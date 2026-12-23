@@ -480,6 +480,17 @@ pub const MAX_TRIM_TARGETS: usize = 256;
 /// The largest weld gap (mm).
 pub const MAX_TRIM_GAP: f64 = 1000.0;
 
+/// Whether a Frame Trim to `to` with the weld gap `gap` (mm) offsets a target (#33587): only a gap
+/// above 0, and only for a body or a face's surface, which the member is coped to and which the gap
+/// moves towards it (`kernel::offset_tool`, `kernel::offset_surface`). A member, plane, point or
+/// line is met by a plane moved back by the gap, and a gap of 0 moves nothing. The evaluation
+/// copes with an offset, and a saved trim needs the offset family
+/// (`model_cache::required_family`), by this one test, so the two cannot drift apart.
+#[must_use]
+pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
+    gap > 0.0 && to.iter().any(|t| matches!(t, TrimTarget::Body { .. } | TrimTarget::Surface { .. }))
+}
+
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
 /// a trim rebuilds it from its feature's line and profile with its ends moved.
 #[derive(Clone, Debug, Serialize, Deserialize)]

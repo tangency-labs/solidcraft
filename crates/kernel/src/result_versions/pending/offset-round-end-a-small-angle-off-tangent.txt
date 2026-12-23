@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a round ending where its edge meets a taller wall a small angle off tangent builds it as a fillet does, where it was refused; where the put-back built such a round on a cylinder or a cone its end curve is now refined at the knee

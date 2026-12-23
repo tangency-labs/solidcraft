@@ -96,7 +96,16 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
     let mut out = Vec::new();
     match geo {
         Geometry::Spans(segs) => {
+            // A finite support keeps only hits within 1e-6 of it (below): a span that cannot come
+            // that close spends no intersection work (#34203).
+            let reach = match *shape {
+                Shape::Line { a, b } => Seg2::Line { a, b },
+                Shape::Round { c, r, start, sweep } => Seg2::Arc { center: c, radius: r, start, sweep },
+            };
             for seg in segs {
+                if !infinite && !cad_geom::sketch::segs_may_meet(seg, &reach, 1e-6) {
+                    continue;
+                }
                 out.extend(support::hits_for(cmd, shape, seg, budget)?);
             }
         }

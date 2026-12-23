@@ -92,6 +92,102 @@ fn extensions() {
         assert!(!is_native_cad_path(other), "{other}");
     }
     assert!(crate::is_step_path("c.FCStd") && crate::is_step_path("c.3dm"), "read as an Import feature like STEP and IGES");
+    // Creo: parts and assemblies, each version saved as a file of its own.
+    for creo in ["a/Part.PRT", "top.asm", "part.prt.3", "TOP.ASM.12"] {
+        assert!(is_native_cad_path(creo) && crate::is_creo_path(creo) && crate::is_step_path(creo), "{creo}");
+    }
+    for other in ["part.3", "part.step.2", "c.prt.x", "prt"] {
+        assert!(!crate::is_creo_path(other), "{other}");
+    }
+    assert_eq!(crate::creo_unversioned("dir/part.prt.3"), "dir/part.prt");
+    assert_eq!(crate::creo_unversioned("model.step.2"), "model.step.2");
+}
+
+/// cadmpeg's synthetic Creo test files (Apache-2.0, `crates/cadmpeg/src/fixtures/creo`): a solid
+/// tetrahedron of volume 1 × 0.5 × 0.5 / 6 mm³, an assembly placing the part `BRACKET` twice and
+/// the subassembly `SUBASM` once, and a part with no geometry.
+const TETRA_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+const MEMBERS_ASM: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/assembly_member_table.prt");
+const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empty_part.prt");
+
+/// A Creo assembly opened from a folder reads the part it places from the file beside it, the
+/// latest version of it (version 10 holds the tetrahedron, the others nothing), whichever reader is
+/// chosen: two placements of one solid, a component for each.
+#[test]
+fn a_creo_assembly_reads_its_parts_from_its_folder() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.asm.4"), MEMBERS_ASM).unwrap();
+    for older in ["bracket.prt", "bracket.prt.1", "bracket.prt.9"] {
+        std::fs::write(dir.join(older), EMPTY_PRT).unwrap();
+    }
+    std::fs::write(dir.join("Bracket.PRT.10"), TETRA_PRT).unwrap();
+    let file = dir.join("top.asm.4").to_string_lossy().to_string();
+    for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
+        let sf =
+            crate::step_import_feature_read(MEMBERS_ASM, &file, crate::StepNames::default(), reader).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+        assert_eq!(sf.import.bodies.len(), 2, "{reader:?}: {:?}", sf.warnings);
+        for b in &sf.import.bodies {
+            let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+            assert!((v - 1.0 * 0.5 * 0.5 / 6.0).abs() < 1e-9, "{reader:?}: volume {v}");
+            assert_eq!(b.body.face_count(), 4);
+        }
+        assert!(matches!(&sf.kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "top.asm"), "{reader:?}");
+        assert!(sf.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", sf.warnings);
+    }
+    // A folder that is not there holds nothing to read, and the message says so.
+    let e = native_cad_records(MEMBERS_ASM, &dir.join("gone/top.asm").to_string_lossy()).expect_err("no folder");
+    assert!(e.starts_with("top.asm") && e.contains("no files beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly named without a folder is in the current one, and so are its parts: `top.asm`
+/// reads what `./top.asm` does.
+#[test]
+fn a_bare_creo_assembly_name_is_in_the_current_folder() {
+    let folder = |file: &str| creo_folder(file).map(|d| d.to_string_lossy().to_string());
+    assert_eq!(folder("top.asm").as_deref(), Some("."));
+    assert_eq!(folder("./top.asm.3").as_deref(), Some("."));
+    assert_eq!(folder("jobs/top.asm").as_deref(), Some("jobs"));
+    // The parts are looked for there, not refused for want of a folder.
+    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no parts in this crate's folder");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+}
+
+/// A caller confined to some folders gets no part from outside them, not even through a link in
+/// the assembly's own folder.
+#[cfg(unix)]
+#[test]
+fn a_creo_assembly_reads_no_part_outside_the_callers_folders() {
+    let root = std::env::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("bracket.prt"), TETRA_PRT).unwrap();
+    std::os::unix::fs::symlink(outside.join("bracket.prt"), inside.join("bracket.prt")).unwrap();
+    let file = inside.join("top.asm").to_string_lossy().to_string();
+    assert_eq!(native_cad_records(MEMBERS_ASM, &file).unwrap().records.bodies.len(), 2, "with no limit the link is followed");
+    let scope = crate::vfs::PathScope::new([inside.clone()]);
+    let e = crate::vfs::scoped(Some(scope), || native_cad_records(MEMBERS_ASM, &file)).expect_err("the part is outside");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Creo part is read whatever its version number, and a cut one is refused naming the file.
+#[test]
+fn a_creo_part_imports_and_a_cut_one_is_refused() {
+    let sf = crate::step_import_feature_read(TETRA_PRT, "tetra.prt.7", crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
+    assert_eq!(sf.import.bodies.len(), 1);
+    assert_eq!(sf.name, "tetra");
+    // The file states no unit: that is the first thing the import says, before cadmpeg's notes.
+    assert!(sf.warnings[0].contains("taken as millimeters"), "{:?}", sf.warnings);
+    let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
+    assert!(e.starts_with("cut.prt"), "{e}");
+    // Another program's `.prt` says what it is not.
+    for other in [&b"UGII part file of another program"[..], b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0\0\0", b""] {
+        let e = native_cad_records(other, "other.prt").expect_err("not Creo");
+        assert_eq!(e, "other.prt: not a Creo file, though it is named like one");
+    }
 }
 
 #[test]
@@ -1168,7 +1264,7 @@ fn galvanometer_solids() -> Vec<(i64, [i64; 6])> {
 fn a_box_exports_to_rhino_and_reads_back() {
     let mut doc = solidcraft_doc::Document::new("Block");
     add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::RHINO).unwrap();
     assert!(bytes.starts_with(b"3D Geometry File Format "), "{:?}", bytes.get(..32));
     assert!(warnings.is_empty(), "{warnings:?}");
     let name = evaluated(&doc).state().bodies[0].name.clone();
@@ -1197,7 +1293,7 @@ fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
-    let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::RHINO).unwrap();
     let sphere = &names[1];
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as its mesh only"))), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as a mesh without its name or colour"))), "{warnings:?}");
@@ -1232,7 +1328,7 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let options =
         crate::CadmpegOptions { hidden: crate::Hidden { bodies: names.iter().cloned().collect(), ..Default::default() }, ..Default::default() };
     let (_, warnings) =
-        cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::Rhino).unwrap();
+        cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::RHINO).unwrap();
     let shown = |name: &str| warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(shown(&names[1]), "{warnings:?}");
     assert!(!shown(&names[0]), "{warnings:?}");
@@ -1242,7 +1338,7 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
 /// shows it, with a warning, and reads back there.
 #[test]
 fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
-    let (bytes, warnings) = exported(&galvanometer(), "galvanometer.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&galvanometer(), "galvanometer.3dm", crate::Format::RHINO).unwrap();
     assert!(warnings.iter().any(|w| w.contains("components and placements are not written")), "{warnings:?}");
     for reader in READERS {
         let sf = read(&bytes, "galvanometer.3dm", reader);
@@ -1257,18 +1353,18 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
 fn cadmpeg_export_refuses_what_it_cannot_write() {
     let mut doc = solidcraft_doc::Document::new("Block");
     add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    let e = exported(&doc, "block.FCStd", crate::Format::FreeCad).unwrap_err();
+    let e = exported(&doc, "block.FCStd", crate::Format::FREECAD).unwrap_err();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
-    let e = exported(&doc, "block.obj", crate::Format::Obj).unwrap_err();
+    let e = exported(&doc, "block.obj", crate::Format::OBJ).unwrap_err();
     assert!(e.contains("not written through cadmpeg"), "{e}");
     // The plain export says the same of FreeCAD, and sends Rhino to `file.export`.
     let state = evaluated(&doc).state();
     let painted = doc.painted(&state);
-    let e = crate::export(&painted, &[], crate::Format::FreeCad, "Block").unwrap_err().to_string();
+    let e = crate::export(&painted, &[], crate::Format::FREECAD, "Block").unwrap_err().to_string();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
-    let e = crate::export(&painted, &[], crate::Format::Rhino, "Block").unwrap_err().to_string();
+    let e = crate::export(&painted, &[], crate::Format::RHINO, "Block").unwrap_err().to_string();
     assert!(e.contains("use file.export"), "{e}");
-    assert!(exported(&solidcraft_doc::Document::new("Empty"), "empty.3dm", crate::Format::Rhino).is_err());
+    assert!(exported(&solidcraft_doc::Document::new("Empty"), "empty.3dm", crate::Format::RHINO).is_err());
     let model = evaluated(&doc);
     let st = model.state();
     assert!(
@@ -1280,13 +1376,13 @@ fn cadmpeg_export_refuses_what_it_cannot_write() {
             &crate::CadmpegOptions::default(),
             "x.3dm",
             crate::MeshQuality::Standard,
-            crate::Format::Rhino
+            crate::Format::RHINO
         )
         .is_err()
     );
     let mut odd = solidcraft_doc::Document::new("\0\u{7}  ");
     add_box(&mut odd, cad_values::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
-    let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::Rhino));
+    let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::RHINO));
     assert!(r.is_ok(), "an odd design panicked");
 }
 
@@ -1331,26 +1427,25 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
     let (parts, parts_want) = box_and_cylinder();
     let blue = [0.0, 64.0 / 255.0, 1.0];
     for (label, doc, want) in [("parts", parts, parts_want), ("galvanometer", galvanometer(), galvanometer_solids())] {
-        for (file, format) in [("x.step", crate::Format::Step), ("x.igs", crate::Format::Iges)] {
+        for (file, format) in [("x.step", crate::Format::STEP), ("x.igs", crate::Format::IGES)] {
             let (bytes, warnings) = exported(&doc, file, format).unwrap_or_else(|e| panic!("{label} {file}: {e}"));
             let assembly = label == "galvanometer";
             let flattened = warnings.iter().any(|w| w.contains("components and placements are not written"));
-            assert_eq!(flattened, assembly && format == crate::Format::Iges, "{label} {file}: {warnings:?}");
+            assert_eq!(flattened, assembly && format == crate::Format::IGES, "{label} {file}: {warnings:?}");
             // STEP names the components but not the solids; nothing else is reported lost.
             let unnamed = warnings.iter().any(|w| w.contains("the bodies' names are not written"));
-            assert_eq!(unnamed, format == crate::Format::Step, "{label} {file}: {warnings:?}");
+            assert_eq!(unnamed, format == crate::Format::STEP, "{label} {file}: {warnings:?}");
             assert_eq!(warnings.len(), usize::from(flattened) + usize::from(unnamed), "{label} {file}: {warnings:?}");
             let ours = crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
             assert_eq!(solids(&ours), want, "{label} {file}: SolidCraft's reader");
-            let theirs = match format {
-                crate::Format::Step => {
-                    crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::Cadmpeg).unwrap()
-                }
-                _ => iges_by_cadmpeg(&bytes),
+            let theirs = if format == crate::Format::STEP {
+                crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::Cadmpeg).unwrap()
+            } else {
+                iges_by_cadmpeg(&bytes)
             };
             assert_eq!(solids(&theirs), want, "{label} {file}: cadmpeg's reader");
             let theirs: Vec<_> = theirs.import.bodies.iter().map(|b| (colour_of(b), b.path.clone(), body_box(b))).collect();
-            if format == crate::Format::Step {
+            if format == crate::Format::STEP {
                 assert!(ours.import.schema.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"), "{}", ours.import.schema);
             }
             let ours: Vec<_> = ours.import.bodies.iter().map(|b| (colour_of(b), b.path.clone(), body_box(b))).collect();
@@ -1370,7 +1465,7 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
                         1,
                         "{label} {file} {reader}: only the cylinder is coloured: {bodies:?}"
                     );
-                } else if format == crate::Format::Step {
+                } else if format == crate::Format::STEP {
                     let needles = bodies.iter().filter(|(_, p, _)| p.iter().map(String::as_str).eq(["Galvanometer", "Frame", "Needle"])).count();
                     assert_eq!(needles, 2, "{label} {file} {reader}: {bodies:?}");
                 }
@@ -1396,7 +1491,7 @@ fn cadmpeg_step_keeps_a_faces_own_colour() {
         strict_name: false,
         certificate: None,
     });
-    let (bytes, warnings) = exported(&doc, "x.step", crate::Format::Step).unwrap();
+    let (bytes, warnings) = exported(&doc, "x.step", crate::Format::STEP).unwrap();
     assert!(warnings.iter().all(|w| w.contains("the bodies' names are not written")), "{warnings:?}");
     for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
         let read = crate::step_import_feature_read(&bytes, "x.step", crate::StepNames::default(), reader).unwrap();
@@ -1606,4 +1701,20 @@ fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
     assert_eq!(design::polar_angle(deg(120.0), 4.0), None);
     assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
     assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
+}
+
+/// macOS's file dialog goes by a name's last extension, which for `plate.prt.12` is the version.
+#[test]
+fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
+    let listed = |name: &str| {
+        let last = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_string();
+        dialog_last_extensions("prt").contains(&last)
+    };
+    for name in ["plate.prt", "plate.prt.1", "plate.prt.12", "plate.prt.99"] {
+        assert!(listed(name), "{name}");
+    }
+    for name in ["plate.prt.bak", "notes.txt", "plate.prt.0"] {
+        assert!(!listed(name), "{name}");
+    }
+    assert_eq!(dialog_last_extensions("step"), ["step"]);
 }

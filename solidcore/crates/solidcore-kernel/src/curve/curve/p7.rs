@@ -1691,6 +1691,96 @@ mod tests {
         }
     }
 
+    /// A plane a depth `g` below the farthest point of a circle of radius `r` crosses it at two
+    /// points `2 √(g (2r − g))` apart, however small a part of the circle lies between them
+    /// (tangency-labs/solidcraft#31834: at `r` 8000 and `g` 1e-4 they are 5.6e-5 of the
+    /// circle's interval apart, and one was lost). Both are kept where the circle is more than
+    /// the intersection tolerance (2e-5) off the plane a quarter of the way in, `3g / 4`; the
+    /// depths are also either side of the one where the two are 1e-4 of the interval apart.
+    /// The farthest point is at a knot (the plane's normal along the axis), inside a span (at
+    /// 45 degrees), and at the circle's closing point (square to the axis), where the two lie
+    /// either side of its ends and are kept at any depth. A plane under the tolerance keeps one
+    /// at a knot, as does one that touches the circle there or at its closing point.
+    /// So does one whose readings the rounding of a circle 3e9 from the origin could account for:
+    /// at `g` 1e-4 they are 7.5e-5 and 1e-4, and a point's bound there is 9e-5.
+    #[test]
+    fn a_plane_just_inside_a_large_circle_keeps_both_crossings() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let (knot, closing, span) = (Vec3::Z, Vec3::X, Vec3::new(half, 0.0, half));
+        // the points where the circle of a torus of radii `major` and `r` meets the plane
+        // square to `normal` a depth below the circle's farthest point along it
+        let crossings = |major: f64, r: f64, normal: Vec3, depth: f64| -> Vec<Point3> {
+            let frame = Axis2Placement::default();
+            let torus =
+                Torus::create_canonical(&k, &frame, major, r, TorusOptions::default(), None)
+                    .unwrap();
+            let circle = torus.base().gen_curve().unwrap();
+            let opts = PropertyAnalysisOptions::<Obj> {
+                property_value: Some(-(major * normal.x + r - depth)),
+                opt_vectors: &[normal],
+                ..PropertyAnalysisOptions::default()
+            };
+            let ivl = circle.natural_interval();
+            let plane = CurvePropertyType::PlaneIntersection;
+            let found = circle
+                .global_property_analysis(&k, &ivl, plane, 1e-5, &opts)
+                .unwrap()
+                .solutions;
+            let mut points: Vec<Point3> = Vec::new();
+            for s in found.as_slice() {
+                let p = circle
+                    .evaluate_point(&k, s.start.param(0).unwrap())
+                    .unwrap();
+                // (a contact at the closing point is found at both of the circle's ends)
+                if points.iter().all(|q| q.distance(p) > 1e-5) {
+                    points.push(p);
+                }
+            }
+            points
+        };
+        let mut wrong = Vec::new();
+        for (major, r, depths) in [
+            (30000.0, 8000.0, [2.8e-5, 1e-4, 3.1e-4, 3.4e-4]),
+            (3000.0, 1000.0, [2.8e-5, 3.9e-5, 4.2e-5, 1e-4]),
+            (3000.0, 400.0, [1.7e-5, 2e-5, 2.8e-5, 1e-4]),
+        ] {
+            let mut pairs = Vec::new();
+            for depth in depths {
+                pairs.extend([(knot, depth), (closing, depth)]);
+                if depth > 2e-5 {
+                    pairs.push((span, depth));
+                }
+            }
+            pairs.push((closing, 1.2e-5));
+            for (normal, depth) in pairs {
+                let found = crossings(major, r, normal, depth);
+                let apart = 2.0 * (depth * (2.0 * r - depth)).sqrt();
+                let centre = Point3::new(major, 0.0, 0.0);
+                let off = |p: &Point3| ((*p - centre).dot(normal) - (r - depth)).abs();
+                let good = found.len() == 2
+                    && (found[0].distance(found[1]) - apart).abs() < 1e-5 * apart
+                    && found.iter().all(|p| off(p) < 1e-10);
+                if !good {
+                    wrong.push(format!("r {r} normal {normal:?} depth {depth}: {found:?}"));
+                }
+            }
+            for (normal, depth) in [(knot, 0.0), (knot, 1.2e-5), (closing, 0.0)] {
+                let found = crossings(major, r, normal, depth);
+                if found.len() != 1 {
+                    wrong.push(format!("r {r} normal {normal:?} depth {depth}: {found:?}"));
+                }
+            }
+        }
+        let far = crossings(3e9, 8000.0, knot, 1e-4);
+        if far.len() != 1 {
+            wrong.push(format!("3e9 from the origin: {far:?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn perpendicular_to_vector_of_a_line_has_no_solution() {
         let k = Kernel::default();

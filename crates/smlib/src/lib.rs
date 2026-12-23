@@ -42,12 +42,15 @@ pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
 pub use ops::Overflow;
 pub use ops::OverflowScope;
+pub use ops::PairedRiserScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
 pub use ops::chamfer_corner;
 pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
+pub use ops::paired_riser;
+pub use ops::paired_riser_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +129,7 @@ pub enum Error {
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
     /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
     /// that face narrows to a point, so no blend of any size fits there (#16404).
-    FaceClosesToPoint { at: Option<[f64; 3]> },
+    FaceClosesToPoint { at: Option<[f64; 3]>, walls_gap: Option<f64> },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -192,6 +195,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
+pub use solidcore_ops::offset::ThickWall;
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -281,7 +285,18 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size"
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;

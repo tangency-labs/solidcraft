@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// `surface.tspline`: a flat grid on a plane.
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline";
-    let q: TsplineParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: TsplineParams = crate::schema::read(cmd, p)?;
     if q.size.iter().any(|w| !(w.is_finite() && *w > 0.0 && *w <= MAX_SIZE)) {
         return Err(bad(cmd, format!("`size` must be a width and a height, each more than 0 and at most {MAX_SIZE} mm")));
     }

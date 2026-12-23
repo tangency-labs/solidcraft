@@ -753,6 +753,10 @@ pub struct OffsetParams {
     /// Offset the whole connected chain, ends that only coincide included. Default: true.
     #[serde(default)]
     pub chain: Option<bool>,
+    /// Let both ends of an open offset of lines and arcs slide along the offset
+    /// without changing its distance. Default: false.
+    #[serde(default)]
+    pub free_ends: Option<bool>,
     /// Reverse the primary side. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -844,6 +848,7 @@ impl OffsetParams {
         // The handler reads a `side` that is not a point as left out, so this does too.
         let side = p.get("side").and_then(params::vec2).map(Point2);
         let chain = flag(p, "chain")?;
+        let free_ends = flag(p, "free_ends")?;
         let direction = p.get("direction").filter(|v| !v.is_null()).cloned();
         let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
             None | Some("positive") | Some("one_side") => flag(p, "symmetric")?,
@@ -859,7 +864,22 @@ impl OffsetParams {
         let param = name_or_null(p, "param")?;
         let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
+        Ok(OffsetParams {
+            curves,
+            distance,
+            side,
+            chain,
+            free_ends,
+            flip,
+            direction,
+            symmetric,
+            distance2,
+            instances,
+            construction,
+            param,
+            param2,
+            sketch,
+        })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a

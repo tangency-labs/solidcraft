@@ -1,0 +1,1 @@
+boolean: a spline surface keeps two breaks that lie very close together, and extends on them

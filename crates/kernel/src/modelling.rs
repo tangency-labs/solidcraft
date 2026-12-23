@@ -20,7 +20,7 @@
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
-    RailFit, RevolveSides, Taper, TrimKeep,
+    RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -545,15 +545,24 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked
+/// (solidcore's shell says so; another kernel's gives none).
+///
+/// # Errors
+/// Those of [`shell`].
+pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::shell(b, open, thickness)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_with_walls(b, open, thickness)),
     }
 }
 
@@ -1025,6 +1034,28 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
 pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume(b, motion)),
+    }
+}
+
+/// [`swept_volume`] where the kernel joins it directly, refused where only a slower way round
+/// would: for asking what the motion meets, with [`swept_parts`] where it is refused.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow, parts that do not join directly).
+pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_direct(b, motion)),
+    }
+}
+
+/// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
+/// they do not join into one solid.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_parts(b, motion),
     }
 }
 

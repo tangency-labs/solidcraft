@@ -121,6 +121,10 @@ impl Queries for Solidcore {
         query.closest_in_ball_known(center, radius, accept)
     }
 
+    fn query_sharp_edge_side(&self, query: &Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        query.sharp_edge_side(edge, min_angle_rad, accept)
+    }
+
     fn query_sharp_convex_edges(&self, query: &Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
         query.sharp_convex_edges(min_angle_rad, accept)
     }

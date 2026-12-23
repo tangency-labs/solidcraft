@@ -1,0 +1,1 @@
+blend: a partway tangent rollover at an open end whose first rolled face does not meet the end's side edge walks across consecutive smooth tangent edges until reaching the face that does, building each intermediate piece along the way, and uses the solved vertex's own intersection point for tangent-rollover UV guesses regardless of rail orientation

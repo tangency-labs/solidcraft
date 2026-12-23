@@ -826,6 +826,39 @@ fn an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again() {
     near(zones(&mut s, first), wide, 6.0, "the ASME profile set");
 }
 
+/// `asme-tables-0.69.0.sc` was saved by SolidCraft 0.69.0: an ANSI B sheet (431.8 x 279.4 mm) and an
+/// A3 sheet (420 x 297 mm), set to ASME, each with a parts list in the top right corner of its drawing
+/// border and a revision table in the bottom left one. 0.69.0 lays them against a border 10 mm in from
+/// the paper, and its drawing check lists nothing outside a sheet. Opened, the tables stay there. Once
+/// ASME is set again the border moves in by the 5 mm its zone strip gains, and they go with it.
+#[test]
+fn the_tables_of_an_asme_drawing_saved_by_0_69_0_stay_where_they_were() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-tables-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    // Each sheet's parts list, by its top right corner, then its revision table, by its bottom left one.
+    let corners = |s: &mut Session| {
+        [("2jhpm46189mzf", false), ("7cn5c88qkage4", true), ("a0014tccqws59", false), ("9xwcygnrayth4", true)].map(|(table, revisions)| {
+            let shown = run(s, "drawing.table.inspect", json!({"table": table}));
+            let [x0, y0, x1, y1]: [f64; 4] = serde_json::from_value(shown["outline_mm"].clone()).unwrap();
+            if revisions { [x0, y0] } else { [x1, y1] }
+        })
+    };
+    let near = |got: [[f64; 2]; 4], want: [[f64; 2]; 4], what: &str| {
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() < 1e-9), "{what}: {got:?}");
+    };
+    let saved = [[421.8, 269.4], [10.0, 10.0], [410.0, 287.0], [10.0, 10.0]];
+    near(corners(&mut s), saved, "opened");
+    let counts = run(&mut s, "drawing.check", json!({}))["counts"].clone();
+    assert_eq!(counts, json!([{"count": 15, "kind": "empty_field"}, {"count": 2, "kind": "not_ballooned"}]), "as 0.69.0 counts them");
+
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    near(corners(&mut s), [[416.8, 264.4], [15.0, 15.0], [405.0, 282.0], [15.0, 15.0]], "ASME set again");
+    run(&mut s, "edit.undo", json!({}));
+    near(corners(&mut s), saved, "undone");
+}
+
 /// A view in `visible_hidden` is drawn as its snapshot is, its hidden lines dashed under its outline,
 /// and a sheet's provider sees the style's change as any other's: the last lines show until the view
 /// is drawn again, and it ends at the built scene. The pocket is 40 x 10 mm into the back face, so
@@ -1227,6 +1260,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
         bodies: vec![shown],
+        covered_edges: Vec::new(),
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
     let drawn = Drawn {
@@ -4617,6 +4651,77 @@ fn a_press_names_the_line_under_it() {
     assert!(s.execute("drawing.scene.line", &json!({"sheet": "no such", "point_mm": [0.0, 0.0]})).is_err());
 }
 
+/// Two separate cylinders have the same rim in front projection. Even well away
+/// from a seam, picking the omitted circle should name the back cylinder's edge.
+#[test]
+fn hidden_dimension_priority_picks_the_covered_circle_in_each_quadrant() {
+    let mut s = Session::default();
+    for (body, y) in [("FrontPin", 0), ("BackPin", 20)] {
+        run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[0,y,0],"axis":"Y","body_name":body,"operation":"new"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
+    run(&mut s, "drawing.view.base", front);
+    let sheet = s.doc.drawings[0].sheets[0].id;
+    for point in [[106.0, 168.0], [94.0, 168.0], [94.0, 152.0], [106.0, 152.0]] {
+        let ordinary = line_under(&mut s, sheet, point, 0.1);
+        assert_eq!(ordinary["body"], "FrontPin", "{point:?}: {ordinary}");
+        let p = json!({"sheet": "Sheet 1", "point_mm": point, "band_mm": 0.1, "prefer_hidden": true});
+        let hit = run(&mut s, "drawing.scene.line", p);
+        assert_eq!(hit["line"]["body"], "BackPin", "{point:?}: {hit}");
+        assert_eq!(hit["line"]["source"]["kind"], "edge");
+        assert_eq!(line_under(&mut s, sheet, point, 0.1), ordinary);
+    }
+}
+
+/// A 45 mm cover hides the plate's top edge. A 6 mm notch at x=30 leaves
+/// 100 - (30 + 6) = 64 mm of that edge to the right, including the covered part.
+#[test]
+fn hidden_dimension_priority_names_the_model_edge_under_a_cover() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
+    let notch = json!({"radius": 6, "height": 52, "base": [30, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.cylinder", notch);
+    let cover = json!({"corner": [15, -10, 0], "length": 45, "width": 5, "height": 20, "body_name": "Cover", "operation": "new"});
+    run(&mut s, "solid.box", cover);
+    run(&mut s, "drawing.create", json!({}));
+    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
+    let view = run(&mut s, "drawing.view.base", front)["view"].clone();
+    let sheet = s.doc.drawings[0].sheets[0].id;
+    let pick = |s: &mut Session, point: [f64; 2], prefer: bool| {
+        let p = json!({"sheet": "Sheet 1", "point_mm": point, "band_mm": 0.15, "prefer_hidden": prefer});
+        run(s, "drawing.scene.line", p)["line"].clone()
+    };
+    let on = [100.0, 170.0];
+    let visible = line_under(&mut s, sheet, on, 0.15);
+    let projections = s.drawing_scenes.projections;
+    assert_eq!(visible["body"], "Cover");
+    assert_eq!(pick(&mut s, on, false), visible);
+    let hidden = pick(&mut s, on, true);
+    assert_eq!(hidden["body"], "Plate");
+    // The same model edge is visible beyond the cover. Its rear rim must not take its place.
+    let exposed = [130.0, 170.0];
+    assert_eq!(hidden["source"], line_under(&mut s, sheet, exposed, 0.15)["source"]);
+    assert_eq!(pick(&mut s, exposed, true), pick(&mut s, exposed, false));
+    // Just inside the rim, a dashed arc is in the band but the cover is nearer.
+    let near = [85.9, 170.0];
+    assert_eq!(pick(&mut s, near, false)["body"], "Cover");
+    let arc = pick(&mut s, near, true);
+    assert_eq!(arc["body"], "Plate");
+    assert_eq!(arc["source"], line_under(&mut s, sheet, [80.0, 164.0], 0.15)["source"]);
+    assert_eq!(s.drawing_scenes.projections, projections, "picking must not redraw the view");
+    for (hit, expected) in [(&visible, 45.0), (&hidden, 64.0)] {
+        let edge = json!({"body": hit["body"], "index": hit["source"]["edge"]});
+        let p = json!({"view": view, "kind": {"length": {"edge": edge}}});
+        let dimension = run(&mut s, "drawing.dimension.add", p);
+        assert_eq!(dimension["exact"], true);
+        assert!((dimension["value"].as_f64().unwrap() - expected).abs() < 1e-6, "{dimension}");
+    }
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "visible"}}));
+    assert_eq!(pick(&mut s, on, true)["body"], "Cover");
+    assert!(pick(&mut s, [80.0, 164.0], true).is_null());
+}
+
 /// A press names the part a line is of, and says when that part is reference: part `over`'s top edge
 /// lies at z 20 and x 10..30, drawn with the percent taking it in.
 #[test]
@@ -4988,6 +5093,86 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
     let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
     let made = run(s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}}));
     ids::decode(made["view"].as_str().unwrap()).unwrap()
+}
+
+/// Making and first drawing a section takes just one pass over the cut bodies, whether the
+/// command chooses the place or the caller supplies one. The paper result matches a fresh build.
+#[test]
+fn a_new_sections_cut_reaches_its_first_drawing() {
+    use crate::drawing_view::SECTION_RUNS;
+    for (kind, points, explicit) in [
+        ("full", json!([[10, -10], [10, 30]]), false),
+        ("half", json!([[-10, 10], [50, 10], [50, 70]]), true),
+        ("offset", json!([[30, -10], [30, 10], [70, 10], [70, 30]]), false),
+    ] {
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let line = json!({"kind": kind, "points": points, "arrows": "right"});
+        let mut request = json!({"parent": ids::encode(front), "line": line});
+        if explicit {
+            request["place"] = json!({"at": [260.0, 100.0]});
+        }
+        SECTION_RUNS.set(0);
+        let made = run(&mut s, "drawing.view.section", request);
+        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: contact, placement and reply");
+        let d = s.drawing("test").unwrap().clone();
+        if explicit {
+            settled(&mut s, sheet);
+        }
+        let hot = as_shown(&mut s, &d, sheet).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: the first drawing");
+        let b = crate::drawing_view::on_sheet(&s, &d, section, "test").unwrap().boundary;
+        assert_eq!(made["boundary_mm"], json!({"min": [b.min.x, b.min.y], "max": [b.max.x, b.max.y]}));
+        assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+    }
+}
+
+#[test]
+fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
+    use crate::drawing_view::SECTION_RUNS;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    let line = json!({"kind": "full", "points": [[-10, 10], [110, 10]], "arrows": "right"});
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
+    let d = s.drawing("test").unwrap().clone();
+    SECTION_RUNS.set(0);
+    let hot = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
+    assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+}
+
+#[test]
+fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let before = s.drawing("test").unwrap().clone();
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
+}
+
+/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
+#[test]
+fn a_late_cancel_preserves_the_previous_section_cache() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let previous = add_full_section(&mut s, front, 30.0);
+    let before = s.drawing("test").unwrap().clone();
+    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(kept(&s), vec![previous]);
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    CANCEL_STAGED_SECTION.set(true);
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(!CANCEL_STAGED_SECTION.replace(false));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.staged_section.is_none());
+    assert_eq!(kept(&s), vec![previous]);
 }
 
 /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of

@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 23] = [
+const NO_KERNEL: [&str; 25] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,6 +157,9 @@ const NO_KERNEL: [&str; 23] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
+    "paired_riser_scope",
+    "paired_riser",
     // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
     "chamfer_corner_scope",
     "chamfer_corner",
@@ -193,6 +196,8 @@ const ANSWERING: &[&str] = &[
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
     "blend_dropping_edges",
+    "blend_dropping_edges_into_square_walls",
+    "blend_dropping_into_square_walls",
     "blend_setback",
     "blend_setback_edges",
     "blend_setback_open",
@@ -209,6 +214,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "shell_faces_with_walls",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -240,6 +246,7 @@ const ANSWERING: &[&str] = &[
     "classify_point",
     "classify_points",
     "mass_properties",
+    "clearly_encloses_volume",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
@@ -268,6 +275,7 @@ const ANSWERING: &[&str] = &[
     "project_curves",
     "face_section",
     "loft",
+    "loft_with",
     "sweep_stations",
     "loft_to_point",
     "loft_to_point_tangent",
@@ -374,6 +382,10 @@ fn every_entry_point_answers() {
     );
     says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
     assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+    says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
+    says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
@@ -392,6 +404,7 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
@@ -437,6 +450,7 @@ fn every_entry_point_answers() {
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says("mass_properties", a.mass_properties(1e-6));
+    says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
@@ -467,7 +481,8 @@ fn every_entry_point_answers() {
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
         .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
+    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));

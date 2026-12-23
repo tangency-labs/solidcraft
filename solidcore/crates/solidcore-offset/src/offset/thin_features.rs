@@ -27,7 +27,12 @@
 //! only where that certificate holds, or the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
 //! room test proves a cavity, it does not prove there is none; it asks for a thousandth of the
 //! wall beyond it, so a feature a few micrometres wider than two walls is still one the wall
-//! fills, where a shell keeps a cavity from 1e-4 on), and the whole result stands
+//! fills, where a shell keeps a cavity from 1e-4 on), and only where the wall under its
+//! footprint is then no thicker than asked ([`thicker_under_a_cap`]: a low dome wider than two
+//! walls has no room of its own, but the hollow of the body rises into it,
+//! solidcraft#36479), or where the refusal is one SolidCraft 0.69.0 already took such a
+//! feature off for ([`Wide`]), and then the caller is told where the wall is thicker and by how
+//! much ([`ThickWall`]); and the whole result stands
 //! only if every step builds; otherwise the caller's refusal stands. The features with a face
 //! whose inset collapses come off together, first, before one shell of what is left
 //! (solidcore#3353).
@@ -48,8 +53,10 @@ use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
-use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
-use crate::offset::wall_room::{feature_wall_room, WallRoom};
+use crate::offset::offset_executive::p2::{
+    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+};
+use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
@@ -57,6 +64,8 @@ use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
+
+pub use crate::offset::wall_room::ThickWall;
 
 /// The most features one shell takes off.
 const MAX_FEATURES: usize = 16;
@@ -87,6 +96,55 @@ pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
                 | OffsetFailure::NotCertified { .. }
         ))
     )
+}
+
+/// Whether a shell may leave solid a feature the wall under which is then thicker than asked
+/// ([`thicker_under_a_cap`], solidcraft#36479). SolidCraft 0.69.0 did, silently, for every
+/// refusal it took a feature off for: an offset that collapses, folds or meets its opposite, or
+/// an edge of it that vanishes. Designs saved with such a part keep it, and the shell says where
+/// the wall is thicker. It refused an offset not certified either way, so that one still
+/// refuses the shell, unless the face does fold: the search for the fold gives up early now
+/// (solidcraft#35632), and 0.69.0's found it ([`inset_face_folds`]).
+struct Wide {
+    /// The offsets not certified so far, each with the body it is of: not looked into until a
+    /// wide feature turns up.
+    unsettled: Vec<(Brep, FaceId)>,
+    /// Whether one of them was found not to fold.
+    refused: bool,
+}
+
+impl Wide {
+    const fn new() -> Self {
+        Self {
+            unsettled: Vec::new(),
+            refused: false,
+        }
+    }
+
+    /// Notes the refusal `e` of the shell of `b`.
+    fn note(&mut self, b: &Brep, e: &SolidError) -> Result<()> {
+        if let Some(Reason::Offset(OffsetFailure::NotCertified { face, .. })) =
+            e.failure().map(|f| &f.reason)
+        {
+            let of = b.clone_standing_for_self_keeping_definitions()?;
+            self.unsettled.push((of, *face));
+        }
+        Ok(())
+    }
+
+    /// Whether a wide feature may stay solid in the wall `wall`, after the refusals noted.
+    fn allowed(&mut self, k: &Kernel, wall: f64) -> Result<bool> {
+        while !self.refused {
+            let Some((b, face)) = self.unsettled.pop() else {
+                return Ok(true);
+            };
+            self.refused = match inset_face_folds(k, &b, face, wall) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                folds => !folds.unwrap_or(false),
+            };
+        }
+        Ok(false)
+    }
 }
 
 /// What an inward shell by `wall` does with a dome's inset ([`dome_void`]).
@@ -590,8 +648,17 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
-/// not looked for where the certificate shows there is none ([`proved_thin`]).
-fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Option<(Brep, Brep)>> {
+/// not looked for where the certificate shows there is none ([`proved_thin`]). With them, where
+/// the wall under its footprint is then thicker than asked, if it is ([`thicker_under_a_cap`]);
+/// not asked of a dome whose inset is a `void` of its own, which the shell cuts out
+/// ([`dome_void`]).
+fn take_off(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+    void: bool,
+) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only):
     // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
     // hole's edges can lie too far off the face for the cap's rim to come out; over any other
@@ -617,6 +684,7 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     };
     base.refresh_cached_topology();
     feature.refresh_cached_topology();
+    let capped = base.clone_standing_for_self_keeping_definitions()?;
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature that does not come off as a closed solid has no wall room to show (the room
     // test needs one), so it is not one taken off; the search goes on to the next candidate
@@ -626,30 +694,43 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
     // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
     if proved_thin(k, b, faces, wall)? {
-        return Ok(Some((base, feature)));
+        return Ok(Some((base, feature, None)));
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
-        WallRoom::NotShown { .. } => Some((base, feature)),
+        WallRoom::NotShown { .. } => {
+            let thick = if void {
+                None
+            } else {
+                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
+            };
+            Some((base, feature, thick))
+        }
         _ => None,
     })
 }
 
+/// The caps of `base` (`b` with the feature `faces` taken off): its faces that `b` did not
+/// have, and those whose id was a feature face's.
+fn caps(b: &Brep, base: &Brep, faces: &[FaceId]) -> Vec<FaceId> {
+    let had: BTreeSet<FaceId> = b.faces().ids().collect();
+    base.faces()
+        .ids()
+        .filter(|f| !had.contains(f) || faces.contains(f))
+        .collect()
+}
+
 /// `base` (`b` with the feature `faces` taken off by [`take_off`]) with the rims of its caps
 /// taken out where a cap and the face beside it lie on one surface, so that face runs on
-/// across the footprint (module docs). A cap is a face of `base` that `b` did not have, or one
-/// whose id was a feature face's. A rim stays where taking it out would grow a tolerance
+/// across the footprint (module docs; [`caps`]). A rim stays where taking it out would grow a tolerance
 /// (`remove_topological_joins`), and `base` stays as it was where the removal is refused.
 ///
 /// # Errors
 ///
 /// A cancellation, or an unported step, of the removal.
 fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) -> Result<()> {
-    let had: BTreeSet<FaceId> = b.faces().ids().collect();
-    let (caps, supports): (Vec<FaceId>, Vec<FaceId>) = base
-        .faces()
-        .ids()
-        .partition(|f| !had.contains(f) || faces.contains(f));
+    let caps = caps(b, base, faces);
+    let supports: Vec<FaceId> = base.faces().ids().filter(|f| !caps.contains(f)).collect();
     if caps.is_empty() {
         return Ok(());
     }
@@ -667,18 +748,22 @@ fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) 
 /// was refused for a feature narrower than twice the wall
 /// ([`refused_for_a_thin_feature`]): each such feature taken off, what is left shelled, and
 /// the features joined back on, solid (module docs). `None` when a feature cannot be taken
-/// off or has room for a cavity, more than [`MAX_FEATURES`] are refused, the shell of what
+/// off or has room for a cavity, one leaves a wall thicker than asked and `refused` is not a
+/// refusal that allows it ([`Wide`]), more than [`MAX_FEATURES`] are refused, the shell of what
 /// is left is refused for another reason, or a join fails: the caller's refusal stands.
+/// `refused` is that refusal, `None` where the shell was not tried. With the shell, the walls
+/// left thicker than asked.
 ///
 /// # Errors
 ///
 /// A cancellation, or an unported step, of any call made.
-pub fn shell_taking_off_thin_features(
+fn shell_taking_off_thin_features(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
-) -> Result<Option<Brep>> {
-    match taking_off(k, b, options) {
+    refused: Option<&SolidError>,
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+    match taking_off(k, b, options, refused) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -686,7 +771,12 @@ pub fn shell_taking_off_thin_features(
 }
 
 /// [`shell_taking_off_thin_features`], any failure of a step its own.
-fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<Brep>> {
+fn taking_off(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    refused: Option<&SolidError>,
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
     let wall = -options.offset.distance;
     let usable = wall.is_finite() && wall > 0.0 && options.create_offset_solid;
     if !usable {
@@ -703,6 +793,11 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
     let mut current = b.clone_standing_for_self_keeping_definitions()?;
     let mut taken: Vec<Brep> = Vec::new();
     let mut voids: Vec<(Point3, f64)> = Vec::new();
+    let mut thick: Vec<ThickWall> = Vec::new();
+    let mut wide = Wide::new();
+    if let Some(e) = refused {
+        wide.note(b, e)?;
+    }
     for step in steps(k, b, wall)? {
         let mut took = false;
         for faces in step {
@@ -716,9 +811,15 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
                 },
                 _ => None,
             };
-            let Some((base, feature)) = take_off(k, &current, &faces, wall)? else {
+            let Some((base, feature, wall_there)) =
+                take_off(k, &current, &faces, wall, void.is_some())?
+            else {
                 continue;
             };
+            if wall_there.is_some() && !wide.allowed(k, wall)? {
+                continue;
+            }
+            thick.extend(wall_there);
             voids.extend(void);
             taken.push(feature);
             current = base;
@@ -744,10 +845,16 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
                     result = cut;
                 }
                 result.refresh_cached_topology();
-                return Ok(Some(result));
+                return Ok(Some((result, thick)));
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(e) if refused_for_a_thin_feature(&e) => {}
+            Err(e) if refused_for_a_thin_feature(&e) => {
+                wide.note(&current, &e)?;
+                // a wide feature is off already, and this refusal does not allow one
+                if !thick.is_empty() && !wide.allowed(k, wall)? {
+                    return Ok(None);
+                }
+            }
             Err(_) => return Ok(None),
         }
     }
@@ -768,6 +875,21 @@ pub fn shell_brep(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
+    shell_brep_with_walls(k, b, options, open).map(|(made, _)| made)
+}
+
+/// [`shell_brep`], with each place where a feature it left solid leaves the wall thicker than
+/// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells.
+///
+/// # Errors
+///
+/// Those of [`shell_brep`].
+pub fn shell_brep_with_walls(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<(Brep, Vec<ThickWall>)> {
     // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
     // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
     // there, and refuses the body as no manifold solid
@@ -788,7 +910,7 @@ pub fn shell_brep(
             .into_error());
         }
         if !found.is_empty() {
-            if let Some(made) = shell_taking_off_thin_features(k, b, options)? {
+            if let Some(made) = shell_taking_off_thin_features(k, b, options, None)? {
                 return Ok(made);
             }
         }
@@ -796,13 +918,13 @@ pub fn shell_brep(
     let closed_inward = options.offset.distance < 0.0 && open.is_empty();
     let refused = match shell_brep_simple(k, b, options, open) {
         Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
-            match shell_taking_off_thin_features(k, b, options)? {
+            match shell_taking_off_thin_features(k, b, options, Some(&e))? {
                 Some(made) => return Ok(made),
                 None => e,
             }
         }
         Err(e) => e,
-        made => return made,
+        Ok(made) => return Ok((made, Vec::new())),
     };
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge

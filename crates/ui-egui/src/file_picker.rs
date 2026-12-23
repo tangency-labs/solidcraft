@@ -174,6 +174,8 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
+        *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
     }
 

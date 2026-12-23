@@ -1,0 +1,1 @@
+offset: Offset Face, Transform Face and Draft leave a corner no face moves at as it is, where a corner patch that cannot be extended refused the move (#34784)

@@ -598,7 +598,7 @@
     "forms.selection.none": "Nic nie zaznaczono",
     "forms.selection.point_one": "Punkty: {count}",
     "forms.selection.points": "Punkty: {count}",
-    "forms.selection.separator": ",",
+    "forms.selection.separator": ", ",
     "forms.selection.summary": "Zaznaczone: {items}",
     "forms.selection.surface_one": "Powierzchnie: {count}",
     "forms.selection.surfaces": "Powierzchnie: {count}",

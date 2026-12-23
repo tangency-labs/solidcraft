@@ -131,6 +131,8 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_over_features.rs"]
+mod offset_over_features;
 #[path = "../offset_split_step.rs"]
 mod offset_split_step;
 #[path = "../offset_surface.rs"]

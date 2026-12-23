@@ -1,0 +1,1 @@
+offset: Transform Face and Offset Face refuse a move whose outer skin does not close on a piece inside another piece's hollow, where the piece was dropped (#37118)

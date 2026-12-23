@@ -85,7 +85,7 @@ use crate::{Result, SolidError};
 pub(crate) use definition::net_sense;
 #[cfg(test)]
 use definition::proved_sign;
-use definition::{cone_draft, plane_draft, wall_distance, wall_of, wall_target, OP};
+use definition::{cone_draft, plane_draft, wall_distance, wall_of, wall_target, Wall, OP};
 pub use definition::{Draft, DraftDefinition, DraftRefusal};
 pub use solidcore_kernel::offset::draft::definition;
 
@@ -269,32 +269,15 @@ fn on_weight_of(a: CPoint, b: CPoint) -> CPoint {
     CPoint::new(b.x * scale, b.y * scale, b.z * scale, a.w)
 }
 
-/// Not upstream (#22809): the drafted surface of a face on `source`, a surface swept
-/// straight along the pull (the side of an extruded outline), about a neutral plane across
-/// the pull. Each point C(u) of the section on the neutral plane moves along the section's
-/// outward normal n(u) by `-h tan(angle)` at height h along the pull, so every ruling turns
-/// by the draft angle about the section's tangent: S(u, h) = C(u) + h (p - tan(angle) n(u)).
-/// The offset of a spline section is no spline, so the net is certified, not exact: the
-/// ruled net between the wall's two rows, each the boundary row of the certified offset
-/// ([`certified_offset`]) of the source continued to the wall by that row's distance, their
-/// knots merged and made tangent continuous at the offsets' joints where the wall still
-/// certifies ([`smooth_joints`]), then certified as a whole ([`wall_distance`]) within
-/// [`wall_target`]. A circle's arc has turned, rational offsets, and so a rational wall. The net keeps the source's parameters (its straight direction stretched
-/// past the face by [`WALL_MARGIN`]), so the face's trims stay on it. Both rows' offsets
-/// must be proved regular ([`certify_regular`]): the offset distance is linear in the height
-/// and each point's regularity `1 - d k` linear in the distance, so the two rows prove the
-/// wall.
-///
-/// # Errors
-///
-/// Those of [`wall_of`], the offsets and the certificate. A source not swept along the pull,
-/// a wall that folds or one not certified is an `Ok(Err(refusal))`.
-fn drafted_extrusion(
+/// Fast eligibility and regularity phase of drafting an extruded spline wall: builds the
+/// [`Wall`] via [`wall_of`] and proves both boundary rows regular via [`certify_regular`],
+/// without yet fitting the certified offset nets.
+fn prepare_extrusion_wall(
     k: &Kernel,
     source: &Surface,
     outward: bool,
     draft: &Draft,
-) -> Result<std::result::Result<Surface, DraftRefusal>> {
+) -> Result<std::result::Result<Wall, DraftRefusal>> {
     let wall = match wall_of(k, source, outward, draft, None)? {
         Ok(w) => w,
         Err(refusal) => return Ok(Err(refusal)),
@@ -306,6 +289,17 @@ fn drafted_extrusion(
             Regularity::NotCertified => return Ok(Err(DraftRefusal::WallNotCertified)),
         }
     }
+    Ok(Ok(wall))
+}
+
+/// Second phase of drafting an extruded spline wall (Not upstream, #22809): fits the ruled
+/// net between the two boundary-row certified offsets ([`certified_offset`]) of `wall`,
+/// merges and smooths their knots where the wall still certifies ([`smooth_joints`]), and
+/// certifies the whole wall via [`wall_distance`] within [`wall_target`].
+fn build_extrusion_wall(
+    k: &Kernel,
+    wall: &Wall,
+) -> Result<std::result::Result<Surface, DraftRefusal>> {
     let target = wall_target(k);
     // each row's offset is built to a quarter of the wall's bound: the wall's certificate
     // bounds the row, swept along the pull, by its own Bernstein forms, which are looser
@@ -365,7 +359,7 @@ fn drafted_extrusion(
             ga.u_knots().to_vec(),
             wall.net.v_knots().to_vec(),
         )?;
-        let bound = wall_distance(k, &wall, &net)?;
+        let bound = wall_distance(k, wall, &net)?;
         if matches!(
             bound.partial_cmp(&target),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
@@ -383,6 +377,40 @@ fn drafted_extrusion(
     Ok(Ok(Surface::from(BSplineSurface::from_nurb(net, false))))
 }
 
+/// Not upstream (#22809): the drafted surface of a face on `source`, a surface swept
+/// straight along the pull (the side of an extruded outline), about a neutral plane across
+/// the pull. Each point C(u) of the section on the neutral plane moves along the section's
+/// outward normal n(u) by `-h tan(angle)` at height h along the pull, so every ruling turns
+/// by the draft angle about the section's tangent: S(u, h) = C(u) + h (p - tan(angle) n(u)).
+/// The offset of a spline section is no spline, so the net is certified, not exact: the
+/// ruled net between the wall's two rows, each the boundary row of the certified offset
+/// ([`certified_offset`]) of the source continued to the wall by that row's distance, their
+/// knots merged and made tangent continuous at the offsets' joints where the wall still
+/// certifies ([`smooth_joints`]), then certified as a whole ([`wall_distance`]) within
+/// [`wall_target`]. A circle's arc has turned, rational offsets, and so a rational wall. The net
+/// keeps the source's parameters (its straight direction stretched
+/// past the face by [`WALL_MARGIN`]), so the face's trims stay on it. Both rows' offsets
+/// must be proved regular ([`certify_regular`]): the offset distance is linear in the height
+/// and each point's regularity `1 - d k` linear in the distance, so the two rows prove the
+/// wall.
+///
+/// # Errors
+///
+/// Those of [`wall_of`], the offsets and the certificate. A source not swept along the pull,
+/// a wall that folds or one not certified is an `Ok(Err(refusal))`.
+#[cfg(test)]
+fn drafted_extrusion(
+    k: &Kernel,
+    source: &Surface,
+    outward: bool,
+    draft: &Draft,
+) -> Result<std::result::Result<Surface, DraftRefusal>> {
+    let wall = match prepare_extrusion_wall(k, source, outward, draft)? {
+        Ok(w) => w,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    build_extrusion_wall(k, &wall)
+}
 /// The refusal of face `f` of the caller's body, which has no surface or no face use
 /// (`missing_surface`), with the capi's status for it, `SM_ERR_INVALID_INPUT`.
 fn invalid(f: FaceId, missing_surface: bool) -> SolidError {
@@ -396,30 +424,41 @@ fn invalid(f: FaceId, missing_surface: bool) -> SolidError {
         .into_error()
 }
 
-/// The surface face `f` of a solid takes drafted by `draft`, with its definition
-/// ([`DraftDefinition`], re-certified before it is returned): a plane parallel to the pull
-/// turned about its hinge on the neutral plane, a cone or cylinder about the pull the cone
-/// [`Cone::drafted_about_plane`] gives. The face's outward sense is read off its outer
-/// faceuse ([`outer_faceuse`]).
-///
-/// # Errors
-///
-/// `SM_ERR_INVALID_INPUT` for a face without a surface or without an outer faceuse; those
-/// of the surface's kind, copy, transform and evaluations, and of the re-certification. A
-/// face that cannot be drafted is an `Ok(Err(refusal))`.
-pub fn draft_surface(
+enum PendingDraftFace {
+    Ready(Box<Surface>),
+    Wall {
+        face: FaceId,
+        outward: bool,
+        wall: Wall,
+    },
+}
+
+fn finalize_draft_face(
+    k: &Kernel,
+    surf: &Surface,
+    outward: bool,
+    draft: &Draft,
+    mut drafted: Surface,
+) -> Result<Surface> {
+    let definition = DraftDefinition::create(k, surf, outward, *draft)?;
+    definition.recertify(k, &drafted)?;
+    drafted.set_draft_definition(definition);
+    Ok(drafted)
+}
+
+fn prepare_draft_face(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     draft: &Draft,
-) -> Result<std::result::Result<Surface, DraftRefusal>> {
+) -> Result<std::result::Result<PendingDraftFace, DraftRefusal>> {
     let fu = outer_faceuse(b, f)?;
     let surf = b.face(f)?.surface.as_ref();
     let (Some(surf), Some(fu)) = (surf, fu) else {
         return Err(invalid(f, surf.is_none()));
     };
     let outward = b.faceuse(fu)?.orientation == OrientType::Same;
-    let mut drafted = match surf.kind_with_nurb(k)? {
+    let ready = match surf.kind_with_nurb(k)? {
         SurfaceKind::Cone(c) => match c.drafted_about_plane(k, outward, draft)? {
             Ok(cone) => Surface::from(cone),
             Err(refusal) => return Ok(Err(refusal)),
@@ -461,15 +500,106 @@ pub fn draft_surface(
             tilted.transform(k, &turn, None)?;
             tilted
         }
-        _ => match drafted_extrusion(k, surf, outward, draft)? {
-            Ok(wall) => wall,
-            Err(refusal) => return Ok(Err(refusal)),
-        },
+        _ => {
+            let wall = match prepare_extrusion_wall(k, surf, outward, draft)? {
+                Ok(w) => w,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            return Ok(Ok(PendingDraftFace::Wall {
+                face: f,
+                outward,
+                wall,
+            }));
+        }
     };
-    let definition = DraftDefinition::create(k, surf, outward, *draft)?;
-    definition.recertify(k, &drafted)?;
-    drafted.set_draft_definition(definition);
-    Ok(Ok(drafted))
+    let finalized = finalize_draft_face(k, surf, outward, draft, ready)?;
+    Ok(Ok(PendingDraftFace::Ready(Box::new(finalized))))
+}
+
+fn finish_pending_draft_face(
+    k: &Kernel,
+    b: &Brep,
+    draft: &Draft,
+    item: PendingDraftFace,
+) -> Result<std::result::Result<Surface, DraftRefusal>> {
+    match item {
+        PendingDraftFace::Ready(surface) => Ok(Ok(*surface)),
+        PendingDraftFace::Wall {
+            face,
+            outward,
+            wall,
+        } => {
+            let Some(surf) = b.face(face)?.surface.as_ref() else {
+                return Err(invalid(face, true));
+            };
+            let drafted = match build_extrusion_wall(k, &wall)? {
+                Ok(wall_surface) => wall_surface,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            Ok(Ok(finalize_draft_face(k, surf, outward, draft, drafted)?))
+        }
+    }
+}
+
+/// The surface face `f` of a solid takes drafted by `draft`, with its definition
+/// ([`DraftDefinition`], re-certified before it is returned): a plane parallel to the pull
+/// turned about its hinge on the neutral plane, a cone or cylinder about the pull the cone
+/// [`Cone::drafted_about_plane`] gives. The face's outward sense is read off its outer
+/// faceuse ([`outer_faceuse`]).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a face without a surface or without an outer faceuse; those
+/// of the surface's kind, copy, transform and evaluations, and of the re-certification. A
+/// face that cannot be drafted is an `Ok(Err(refusal))`.
+pub fn draft_surface(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    draft: &Draft,
+) -> Result<std::result::Result<Surface, DraftRefusal>> {
+    let pending = match prepare_draft_face(k, b, f, draft)? {
+        Ok(item) => item,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    finish_pending_draft_face(k, b, draft, pending)
+}
+
+/// Drafted surfaces for all picked `faces` of `b` under `draft`, running fast per-face
+/// eligibility and regularity checks plus [`refuse_closing_wall`] before building expensive
+/// certified B-spline offset walls.
+///
+/// # Errors
+///
+/// As [`draft_surface`] and [`refuse_closing_wall`].
+pub fn draft_surfaces(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    draft: &Draft,
+) -> Result<std::result::Result<Vec<Surface>, DraftRefusal>> {
+    let mut pending = Vec::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let item = match prepare_draft_face(k, b, f, draft)? {
+            Ok(item) => item,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        pending.push(item);
+    }
+
+    // Check closing walls before spending time fitting certified B-spline offset nets.
+    refuse_closing_wall(k, b, faces, draft)?;
+
+    let mut surfaces = Vec::new();
+    for item in pending {
+        k.check_cancelled(OP)?;
+        match finish_pending_draft_face(k, b, draft, item)? {
+            Ok(surface) => surfaces.push(surface),
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+    Ok(Ok(surfaces))
 }
 
 /// Not upstream (#20767): the largest draft angle at which face `f` of `b`, a cone or
@@ -715,9 +845,6 @@ pub fn drafted_through(
     faces: &[FaceId],
     surfaces: &[Surface],
 ) -> Result<Option<DraftedThrough>> {
-    use crate::intersect::point_class::{PointClassType, PointClassification};
-    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
-    use crate::topology::face::p4::{edges, vertices};
     // each drafted plane face: its plane's origin and outward normal, and its drafted plane's
     let mut bands = Vec::new();
     for (&f, drafted) in faces.iter().zip(surfaces) {
@@ -743,18 +870,79 @@ pub fn drafted_through(
             tilted_at.z_axis() * sense,
         ));
     }
+    drafted_through_bands(k, b, faces, &bands)
+}
+
+/// [`drafted_through`] directly from `draft` for the planar faces among `faces`, without
+/// requiring drafted surfaces to have been built for non-planar faces (used on early refusal
+/// paths so `DraftCutsThrough` diagnostics remain available).
+///
+/// # Errors
+///
+/// As [`drafted_through`].
+pub fn drafted_through_draft(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    draft: &Draft,
+) -> Result<Option<DraftedThrough>> {
+    let mut bands = Vec::new();
+    for &f in faces {
+        let (Some(surf), Some(fu)) = (b.face(f)?.surface.as_ref(), outer_faceuse(b, f)?) else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surf.kind_with_nurb(k)? else {
+            continue;
+        };
+        let outward = b.faceuse(fu)?.orientation == OrientType::Same;
+        let sense = if outward { 1.0 } else { -1.0 };
+        let at = plane.position();
+        let n = at.z_axis() * sense;
+        let Ok(d) = plane_draft(at.origin(), n, draft) else {
+            continue;
+        };
+        let mut tilted = surf.copy(k)?;
+        tilted.clear_definition();
+        let mut turn = Axis2Placement::IDENTITY;
+        turn.rotate_about_axis_at_point(d.turn, d.hinge, d.axis);
+        tilted.transform(k, &turn, None)?;
+        let SurfaceKind::Plane(tilted_plane) = tilted.kind_with_nurb(k)? else {
+            continue;
+        };
+        let tilted_at = tilted_plane.position();
+        bands.push((
+            f,
+            at.origin(),
+            n,
+            tilted_at.origin(),
+            tilted_at.z_axis() * sense,
+        ));
+    }
+    drafted_through_bands(k, b, faces, &bands)
+}
+
+fn drafted_through_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    bands: &[(FaceId, Point3, Vec3, Point3, Vec3)],
+) -> Result<Option<DraftedThrough>> {
+    use crate::intersect::point_class::{PointClassType, PointClassification};
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    use crate::topology::face::p4::{edges, vertices};
     if bands.is_empty() {
         return Ok(None);
     }
     // what touches a drafted face: its edges' and vertices' other faces are trimmed or extended
-    let mut near_edges = Vec::new();
-    let mut near_vertices = Vec::new();
+    let face_set: std::collections::BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut near_edges = std::collections::BTreeSet::new();
+    let mut near_vertices = std::collections::BTreeSet::new();
     for &f in faces {
         near_edges.extend(edges(b, f, None, false, None)?);
         near_vertices.extend(vertices(b, f, None, false, None)?);
     }
     for g in crate::topology::brep::p1::faces(b, None)? {
-        if faces.contains(&g) {
+        if face_set.contains(&g) {
             continue;
         }
         let g_edges = edges(b, g, None, false, None)?;
@@ -784,7 +972,7 @@ pub fn drafted_through(
             }
         }
         let mut deepest: Option<DraftedThrough> = None;
-        for &(f, origin, n, hinge, normal) in &bands {
+        for &(f, origin, n, hinge, normal) in bands {
             for &(q, tol) in &points {
                 let (to_face, to_drafted) = (q - origin, q - hinge);
                 // the comparisons' rounding: a few units in the last place of the largest term

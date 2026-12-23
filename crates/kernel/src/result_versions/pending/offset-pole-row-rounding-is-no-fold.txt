@@ -1,0 +1,1 @@
+offset: a shell whose corner patch has a pole of control points apart by more than their rounding is not refused as a net that doubles back (#32234)

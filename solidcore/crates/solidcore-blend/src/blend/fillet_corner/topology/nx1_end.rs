@@ -25,6 +25,7 @@
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
 mod foot;
+pub(crate) mod reach;
 
 use std::collections::BTreeMap;
 
@@ -865,7 +866,8 @@ impl SegmentFrame {
 ///   line toward R (its far end within the tolerance of the line, ahead of W) lies on the
 ///   segment and is not clear.
 ///
-/// A curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
+/// A circle or another conic is checked on its exact spline form, over the same parameters. A
+/// curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
 /// proved.
 ///
 /// # Errors
@@ -893,10 +895,8 @@ fn edge_clear_of_segment(
             curve.evaluate_point(k, ivl.max())?,
         ]
     } else {
-        let CurveKind::BSpline(base) = curve.kind() else {
-            return Ok(false);
-        };
-        let Some(nurb) = base.nurb.as_ref() else {
+        // a circle or another conic is checked on its exact spline form, over the same parameters
+        let Some(nurb) = curve.b_spline_base().and_then(|base| base.nurb.as_ref()) else {
             return Ok(false);
         };
         let (Some(&first), Some(&last)) = (nurb.knots().first(), nurb.knots().last()) else {
@@ -2396,6 +2396,12 @@ impl FilletCorner {
                     Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
                     _ => &BoxSide::ALL,
                 };
+                self.end_extension = Some(reach::EndExtension {
+                    face,
+                    sides: extension_sides,
+                    how: extension,
+                    distance: ext_dist,
+                });
                 surface
                     .extended_sides(k, extension_sides, extension, ext_dist)?
                     .surface

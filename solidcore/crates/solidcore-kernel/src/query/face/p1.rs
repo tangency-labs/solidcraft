@@ -71,7 +71,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::shell::{self, ShellType};
 use crate::topology::{
     edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, BrepEdit, EdgeId, EdgeuseId,
-    FaceId, LoopId, RegionId, ShellId,
+    FaceId, LoopId, LoopuseStart, RegionId, ShellId,
 };
 use crate::{EntityRef, Result, SolidError};
 
@@ -629,7 +629,7 @@ pub fn calculate_bounding_box_in(
     if tight {
         return tight_face_box(k, lb, f);
     }
-    loose_face_box(k, lb.get(), f, None)
+    loose_face_box(k, lb.get(), f, EdgeBoxLookup::None)
 }
 
 /// Loose face bounding box reusing edge loose boxes already computed by
@@ -640,14 +640,42 @@ pub(crate) fn calculate_bounding_box_with_edges(
     f: FaceId,
     edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
 ) -> Result<Extent3d> {
-    loose_face_box(k, b, f, Some(edge_boxes))
+    loose_face_box(k, b, f, EdgeBoxLookup::Map(edge_boxes))
+}
+
+/// Loose face bounding box reusing unexpanded edge boxes indexed by `EdgeId::index()`
+/// (e.g., from [`crate::topology::brep_cache::BrepCache::build_trees`]).
+pub(crate) fn calculate_bounding_box_with_edge_slice(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &[Option<Extent3d>],
+) -> Result<Extent3d> {
+    loose_face_box(k, b, f, EdgeBoxLookup::Slice(edge_boxes))
+}
+
+#[derive(Clone, Copy)]
+enum EdgeBoxLookup<'a> {
+    None,
+    Map(&'a std::collections::HashMap<EdgeId, Extent3d>),
+    Slice(&'a [Option<Extent3d>]),
+}
+
+impl EdgeBoxLookup<'_> {
+    fn get(self, e: EdgeId) -> Option<Extent3d> {
+        match self {
+            Self::None => None,
+            Self::Map(map) => map.get(&e).copied(),
+            Self::Slice(slice) => slice.get(e.index() as usize).copied().flatten(),
+        }
+    }
 }
 
 fn loose_face_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    edge_boxes: Option<&std::collections::HashMap<EdgeId, Extent3d>>,
+    edge_boxes: EdgeBoxLookup<'_>,
 ) -> Result<Extent3d> {
     let mut face_box = Extent3d::new();
 
@@ -658,29 +686,111 @@ fn loose_face_box(
     let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
 
     // If one of the directions of the surface is linear we can compute the bounding box
-    // using the edges and vertices.
+    // using the edges and vertices. Walk the upward faceuse's loopuses directly without
+    // allocating intermediate vertex/edge lists (Extent3d::union is idempotent).
     if u_deg == 1 || v_deg == 1 {
-        for v in super::p2::face_vertices(b, f, false, None)? {
-            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
-            v_box.expand_absolute(vertex::tolerance(b, v)?);
-            face_box = face_box.union(&v_box);
-        }
+        if let Some(fu) = fp2::upward_faceuse(b, f)? {
+            let max_eus = b.edgeuses().len();
+            let loopuses = &b.faceuse(fu)?.loopuses;
 
-        // Now load the Edge Tree
-        for e in topology_traverser::face_edges(b, f)? {
-            if let Some(&cached) = edge_boxes.and_then(|map| map.get(&e)) {
-                if b.edge(e)?.curve.is_some() {
-                    let mut e_box = cached;
-                    e_box.expand_absolute(edge::tolerance(b, e)?);
-                    face_box = face_box.union(&e_box);
+            // Vertex pass (matching `face_vertices` error order)
+            for &lu in loopuses {
+                match b.loopuse(lu)?.start {
+                    LoopuseStart::Vertexuse(Some(vu)) => {
+                        let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                            SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                        })?;
+                        let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                        v_box.expand_absolute(vertex::tolerance(b, v)?);
+                        face_box = face_box.union(&v_box);
+                    }
+                    LoopuseStart::Vertexuse(None) => {
+                        return Err(SolidError::invalid_input(
+                            OP_FACE_BOX,
+                            "vertex loop use without vertex use",
+                        ));
+                    }
+                    LoopuseStart::Edgeuse(Some(start)) => {
+                        let mut eu = Some(start);
+                        let mut steps = 0usize;
+                        while let Some(cur) = eu {
+                            if steps > max_eus {
+                                return Err(SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "loop use CCW chain does not close",
+                                ));
+                            }
+                            steps += 1;
+                            let eu_rec = b.edgeuse(cur)?;
+                            let vu = eu_rec.vertexuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "edge use without vertex use",
+                                )
+                            })?;
+                            let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                            })?;
+                            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                            v_box.expand_absolute(vertex::tolerance(b, v)?);
+                            face_box = face_box.union(&v_box);
+                            eu = eu_rec.ccw;
+                            if eu == Some(start) {
+                                break;
+                            }
+                        }
+                    }
+                    LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => {}
                 }
-            } else if let Some(curve) = edge::curve(b, e)? {
-                let mut e_box = curve
-                    .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
-                    .normal
-                    .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "missing edge box"))?;
-                e_box.expand_absolute(edge::tolerance(b, e)?);
-                face_box = face_box.union(&e_box);
+            }
+
+            // Edge pass (matching `face_edges`, reusing precomputed edge boxes when available)
+            for &lu in loopuses {
+                if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
+                    let mut eu = Some(start);
+                    let mut steps = 0usize;
+                    while let Some(cur) = eu {
+                        if steps > max_eus {
+                            return Err(SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "loop use CCW chain does not close",
+                            ));
+                        }
+                        steps += 1;
+                        let eu_rec = b.edgeuse(cur)?;
+                        let e = eu_rec.edge.ok_or_else(|| {
+                            SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "GetEdges: edge use without edge",
+                            )
+                        })?;
+                        if let Some(cached) = edge_boxes.get(e) {
+                            if b.edge(e)?.curve.is_some() {
+                                let mut e_box = cached;
+                                e_box.expand_absolute(edge::tolerance(b, e)?);
+                                face_box = face_box.union(&e_box);
+                            }
+                        } else if let Some(curve) = edge::curve(b, e)? {
+                            let mut e_box = curve
+                                .calculate_bounding_box(
+                                    k,
+                                    &edge::interval(b, e)?,
+                                    NORMAL_BOX,
+                                    true,
+                                )?
+                                .normal
+                                .ok_or_else(|| {
+                                    SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
+                                })?;
+                            e_box.expand_absolute(edge::tolerance(b, e)?);
+                            face_box = face_box.union(&e_box);
+                        }
+                        eu = eu_rec.ccw;
+                        if eu == Some(start) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     } else {

@@ -1641,7 +1641,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 for (i, curve) in entry.mesh.edges.iter().enumerate() {
                     if entry.mesh.edge_visible(i) {
                         for pair in curve.windows(2) {
-                            scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0, false);
+                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
                         }
                     }
                 }
@@ -1661,7 +1661,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in entry.mesh.edges.iter().enumerate() {
                         if entry.mesh.edge_visible(i) {
                             for pair in curve.windows(2) {
-                                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0, false);
+                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
                             }
                         }
                     }
@@ -1703,14 +1703,14 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in mesh.edges.iter().enumerate() {
                         if !mesh.seams.get(i).copied().unwrap_or(false) {
                             for pair in curve.windows(2) {
-                                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4, false);
+                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
                             }
                         }
                     }
                 } else {
                     for (_, curve) in ghost.map_or(&form.surface.boundaries, |p| &p.boundaries) {
                         for pair in curve.windows(2) {
-                            scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4, false);
+                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
                         }
                     }
                 }
@@ -1719,7 +1719,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for t in wire_mesh.triangle_indices() {
                         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
                             if let (Some(a), Some(b)) = (wire_mesh.positions.get(a as usize), wire_mesh.positions.get(b as usize)) {
-                                scene.line(a.to_f32(), b.to_f32(), edge_color, 0.6, false);
+                                line_on_faces(&mut scene, a.to_f32(), b.to_f32(), edge_color, 0.6);
                             }
                         }
                     }
@@ -1738,6 +1738,12 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     if !combining {
         extrusion::scene_submitted(app, proj);
     }
+}
+/// A line lying on the faces of the Form's scene, raised by a pixel and half its width. Faces are
+/// pushed back by their slope over one pixel of the frame as drawn, which supersampling makes
+/// smaller than the line is wide: a plain line sank into a sloping patch and broke into dashes.
+fn line_on_faces(scene: &mut GpuScene, a: [f32; 3], b: [f32; 3], color: crate::gpu::PaletteIndex, width: f32) {
+    scene.lifted_line(a, b, color, width, [[0.0; 3]; 2]);
 }
 fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
     let mut triangles: Vec<_> = mesh
@@ -4039,6 +4045,33 @@ mod tests {
         assert!(restored.tris.is_empty() && restored.instanced.is_empty(), "empty design scene has no form body geometry");
         assert!(reuploaded_sketch.is_some(), "sketch scene must re-upload after cancelling a form");
         assert!(reuploaded_hl.is_some(), "highlight scene must re-upload after cancelling a form");
+    }
+    /// The patch lines and the wire lie on the Form's own faces, so they are raised lines: the top
+    /// bit of a line's width word. Plain ones broke into dashes with supersampling on.
+    #[test]
+    fn the_forms_lines_are_raised_off_its_faces() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.run("form.prototype.create", json!({})).unwrap();
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let mut lines = |wire: bool| {
+            app.forms_prototype.wire = wire;
+            view_scene(&mut app, &proj);
+            let scene = app.preview.slot.lock().unwrap().take().unwrap();
+            let words: Vec<u32> = scene.lines.as_chunks::<32>().0.iter().map(|line| u32::from_le_bytes(line[28..].try_into().unwrap())).collect();
+            assert!(words.iter().all(|word| word >> 31 == 1), "every line on the Form is raised (wire {wire})");
+            words.len()
+        };
+        let patches = lines(false);
+        assert!(patches > 0);
+        assert!(lines(true) > patches, "the wire adds its own");
     }
     #[test]
     fn cancelling_edited_form_reuploads_original_design_scene() {

@@ -148,6 +148,19 @@ pub const MAX_SOLVE_DEPTH: usize = 1_000;
 /// finding `geom.global_solver--tiny-torus-c-reaches-ub175-2026-10-26`).
 pub const MAX_SOLVE_BRANCHES: u64 = 1 << 23;
 
+/// The operation of the refusal [`solve_branch`] returns past [`MAX_SOLVE_BRANCHES`].
+const BRANCH_LIMIT_OPERATION: &str = "geom::global_solver::solve_branch";
+/// That refusal's reason: with its operation, what [`ran_past_branch_limit`] knows it by.
+const BRANCH_LIMIT_REASON: &str = "solve visits more than MAX_SOLVE_BRANCHES branches";
+
+/// Whether `e` is a solve's refusal for visiting more than [`MAX_SOLVE_BRANCHES`] branches.
+/// Such a solve gave no answer, which is not the same as finding none: a caller that reads
+/// a failed solve as "no solutions" can tell it apart with this (#13766).
+pub fn ran_past_branch_limit(e: &SolidError) -> bool {
+    matches!(e, SolidError::InvalidInput { operation, reason }
+        if *operation == BRANCH_LIMIT_OPERATION && *reason == BRANCH_LIMIT_REASON)
+}
+
 /// One node per traversed tree (`SmTreeNode* apBranch[SM_GS_MAX_TREES]`);
 /// `None` is a null pointer. Slots past the solver's tree count are `None`.
 pub type Branch = [Option<NodeId>; MAX_SOLVER_TREES];
@@ -2053,8 +2066,8 @@ where
     }
     if s.branches_visited > MAX_SOLVE_BRANCHES {
         return Err(SolidError::invalid_input(
-            "geom::global_solver::solve_branch",
-            "solve visits more than MAX_SOLVE_BRANCHES branches",
+            BRANCH_LIMIT_OPERATION,
+            BRANCH_LIMIT_REASON,
         ));
     }
 

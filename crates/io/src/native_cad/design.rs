@@ -813,6 +813,7 @@ impl Builder {
                     tangent_chain: true,
                     // As a new fillet: keep the edges past a face the round is bigger than.
                     overflow: solidcraft_doc::FilletOverflow::NEW,
+                    saved_radii: Vec::new(),
                 }
             } else {
                 let spec = g.get("size").ok_or_else(|| format!("{name}: no size"))?;
@@ -838,6 +839,7 @@ impl Builder {
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
+                    overflow: solidcraft_doc::FilletOverflow::NEW_CHAMFER,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };

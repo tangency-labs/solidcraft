@@ -1627,3 +1627,74 @@ fn heap_bytes_charges_a_blend_face_at_least_its_points_and_knots() {
         "charged {charged}, the points and knots hold {points_and_knots}"
     );
 }
+
+#[test]
+fn region_contacts_merges_signed_zero_vertices_and_edge_intervals() {
+    let pos = tetra();
+    let mut neg = tetra();
+    let mut flipped_vertex = false;
+    for v in &mut neg.vertices {
+        for c in &mut v.point {
+            if *c == 0.0 {
+                *c = -0.0;
+                flipped_vertex = true;
+            }
+        }
+    }
+    let mut flipped_interval = false;
+    for e in &mut neg.edges {
+        for t in &mut e.interval {
+            if *t == 0.0 {
+                *t = -0.0;
+                flipped_interval = true;
+            }
+        }
+    }
+    assert!(flipped_vertex && flipped_interval);
+    let same_sign = part::compound(&[&pos, &pos]).unwrap();
+    let mixed_sign = part::compound(&[&pos, &neg]).unwrap();
+    let expected = same_sign.brep.region_contacts().unwrap();
+    let actual = mixed_sign.brep.region_contacts().unwrap();
+    assert_eq!(
+        expected,
+        vec![part::RegionContact {
+            regions: [0, 1],
+            contact: part::Contact::Edge,
+        }]
+    );
+    assert_eq!(actual, expected);
+
+    let inv_faces: [&[usize]; 4] = [&[0, 1, 2], &[0, 3, 1], &[1, 3, 2], &[0, 2, 3]];
+    let opp_pos_pts = TETRA.map(|p| p.map(|x| if x == 0.0 { 0.0 } else { -x }));
+    let opp_neg_pts = TETRA.map(|p| p.map(|x| -x));
+    assert!(opp_neg_pts[0].iter().all(|c| c.is_sign_negative()));
+    let opp_regions = || {
+        vec![
+            infinite(vec![0]),
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ]
+    };
+    let opp_pos = faceted(&opp_pos_pts, &[&inv_faces], opp_regions());
+    let opp_neg = faceted(&opp_neg_pts, &[&inv_faces], opp_regions());
+    let vertex_expected = part::compound(&[&pos, &opp_pos])
+        .unwrap()
+        .brep
+        .region_contacts()
+        .unwrap();
+    let vertex_actual = part::compound(&[&pos, &opp_neg])
+        .unwrap()
+        .brep
+        .region_contacts()
+        .unwrap();
+    assert_eq!(
+        vertex_expected,
+        vec![part::RegionContact {
+            regions: [0, 1],
+            contact: part::Contact::Vertex,
+        }]
+    );
+    assert_eq!(vertex_actual, vertex_expected);
+}

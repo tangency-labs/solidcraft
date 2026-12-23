@@ -691,7 +691,7 @@ mod tests {
 
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        h.app.viewport.point_drag = Some(("p3".into(), 0, None, Vec2::ZERO, true));
+        h.app.viewport.point_drag = Some(("p3".into(), crate::undo_merge::GestureStart::of(&[]), None, Vec2::ZERO, true));
         CURRENT.with(|c| {
             *c.borrow_mut() = Some(Snap {
                 point: "p3".into(),

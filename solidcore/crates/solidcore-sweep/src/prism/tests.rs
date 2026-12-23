@@ -2165,6 +2165,28 @@ fn a_region_reaches_along_a_direction_as_far_as_its_outer_loop() {
 }
 
 #[test]
+fn a_region_reaches_behind_a_point_from_its_least_extent() {
+    // The rectangle from (-2, 1) to (4, 7): along +y its least coordinate is 1, so from a point
+    // on its top edge (y = 7) it reaches 6 behind; from a point below it, less than nothing.
+    let y = p(0.0, 1.0);
+    let r = rectangle(p(-2.0, 1.0), p(4.0, 7.0));
+    assert_eq!(r.reach_behind(p(0.0, 7.0), y, 1e-9), Some(6.0));
+    assert_eq!(r.reach_behind(p(3.0, -1.0), y, 1e-9), Some(-2.0));
+    // Along -x the least coordinate is -4 (its right side): from x = -2 it reaches 6 behind.
+    assert_eq!(r.reach_behind(p(-2.0, 5.0), p(-1.0, 0.0), 1e-9), Some(6.0));
+    // The same as `d · p` less the least of `extent_along`.
+    let diag = p(FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    let at = p(4.0, 7.0);
+    let (lo, _) = r.extent_along(diag, 1e-9).unwrap();
+    assert_eq!(r.reach_behind(at, diag, 1e-9), Some(at.dot(diag) - lo));
+    // Refusals: those of `extent_along`, and a point that is not finite.
+    assert_eq!(r.reach_behind(p(0.0, 7.0), p(2.0, 0.0), 1e-9), None);
+    assert_eq!(r.reach_behind(p(0.0, 7.0), y, 0.0), None);
+    assert_eq!(r.reach_behind(p(f64::NAN, 7.0), y, 1e-9), None);
+    assert_eq!(Region2::default().reach_behind(p(0.0, 7.0), y, 1e-9), None);
+}
+
+#[test]
 fn directed_planar_sweep_keeps_quadrants_and_tiny_seam_angles() {
     let sweep = super::profile::counterclockwise_sweep;
     let center = Point2::new(0.0, 0.0);

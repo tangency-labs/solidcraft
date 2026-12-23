@@ -1,5 +1,6 @@
 //! Tensor B-spline fitting of original logical subdivision patches.
-//! Reported deviation is a sampled check on the next refinement level, not a bound.
+//! Reported deviation is a sampled check on the next refinement level, not a bound: between points
+//! at the same parameters, or to the nearest point of the patch where no fit passes that way.
 use super::{Cage, Result, bad};
 use cad_values::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
@@ -342,6 +343,11 @@ impl Cage {
         {
             return Ok(fit);
         }
+        if tiled.is_err()
+            && let Ok(fit) = self.fit_root_patches_across_surface(tolerance)
+        {
+            return Ok(fit);
+        }
         tiled
     }
     fn fit_tiled_patches(&self, tolerance: f64, levels: std::ops::RangeInclusive<usize>) -> Result<Fit> {
@@ -630,7 +636,7 @@ mod tests {
     #[test]
     fn a_form_fit_budget_error_names_a_tolerance_that_passes() {
         for (kind, size, requested, reason) in
-            [("sphere", 50.0, 0.01, "CAD fit validation budget"), ("box", 2_000.0, 0.05, "supported refinement budget")]
+            [("sphere", 50.0, 0.001, "CAD fit validation budget"), ("box", 2_000.0, 0.001, "supported refinement budget")]
         {
             let cage = super::super::primitives::Parameters { kind: kind.into(), dimensions: [size; 3], ..Default::default() }.build().unwrap();
             let error = cage.fit_patches(requested).unwrap_err().to_string();
@@ -640,6 +646,39 @@ mod tests {
             assert!(retry > requested && retry <= 1.0, "{error}");
             let fit = cage.fit_patches(retry).unwrap();
             assert!(fit.sampled_deviation <= retry, "{fit:?}");
+        }
+    }
+
+    /// 0.01 mm is refused at the same parameters (0.035 mm apart at best), though the patches lie
+    /// closer than that to the surface.
+    #[test]
+    fn a_form_whose_fit_only_slides_along_its_surface_is_not_refused() {
+        let sphere = super::super::primitives::Parameters { kind: "sphere".into(), dimensions: [50.0; 3], ..Default::default() };
+        let cage = sphere.build().unwrap();
+        let fit = cage.fit_patches(0.01).unwrap();
+        assert!(fit.sampled_deviation <= 0.01, "{}", fit.sampled_deviation);
+        // Neither a common root basis nor level 5's four tiles a face.
+        assert!(fit.root_basis.is_none() && fit.subdivision_level == 5 && fit.patches.len() == cage.faces.len());
+    }
+
+    /// #37130: a cylinder's 16-sided opening filled by quads that meet at one point, and by quads
+    /// that all start at one rim point.
+    #[test]
+    fn a_filled_cylinder_end_fits_at_the_default_tolerance_with_shared_seams() {
+        use super::super::topology_tools::FillMode;
+        let cylinder = super::super::primitives::Parameters { kind: "cylinder".into(), dimensions: [40.0, 40.0, 60.0], ..Default::default() };
+        let open = cylinder.build().unwrap().delete_faces(&(32..48).collect::<Vec<_>>()).unwrap();
+        let [rim] = <[_; 1]>::try_from(open.boundary_loops().unwrap()).unwrap();
+        assert_eq!(rim.len(), 16);
+        for mode in [FillMode::Automatic, FillMode::Minimal] {
+            let cage = open.fill_boundaries(&[[rim[0], rim[1]]], mode).unwrap();
+            let fit = cage.fit_patches(0.05).unwrap();
+            assert!(fit.sampled_deviation <= 0.05 && fit.patches.len() == cage.faces.len(), "{}", fit.sampled_deviation);
+            for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
+                let [a, b] = charts.as_slice() else { panic!("a closed cage has two charts at each edge") };
+                let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+                assert!(gap < 1e-10, "{gap}");
+            }
         }
     }
 
@@ -700,6 +739,90 @@ mod tests {
             assert!(count > 0);
         }
     }
+
+    /// #23996: measure the normal angle across every interior seam of a finished Form. A regular
+    /// face gets an exact tensor patch, so its seams are smooth; a face touching a star point (a
+    /// cage vertex whose valence is not 4) falls to the independent per-face fit, which ties
+    /// positions but not cross-boundary derivatives. This pins the current behaviour; the fix
+    /// lowers the star-point bound.
+    #[test]
+    fn star_point_seams_are_only_positional_today() {
+        use cad_geom::det::DetMath;
+        use cad_values::Vec3;
+        use solidcraft_geom::tess::nurbs_surface;
+        // Four spans a side: interior faces have all vertices valence 4 (regular), corners have
+        // valence 3 (star points) and the seams beside them are the issue's other kinds.
+        let cage = super::super::primitive("box", 2.0, 4).unwrap();
+        let fit = cage.fit_root_patches(0.05).unwrap();
+        let topo = cage.topology().unwrap();
+        let boundary = |face: &[usize], a: usize, b: usize| -> Option<(usize, bool)> {
+            (0..face.len()).find_map(|i| {
+                let (x, y) = (face[i], face[(i + 1) % face.len()]);
+                if x == a && y == b {
+                    Some((i, false))
+                } else if x == b && y == a {
+                    Some((i, true))
+                } else {
+                    None
+                }
+            })
+        };
+        // A whole-face patch maps the face's corners to (u, v) = (0,0), (1,0), (1,1), (0,1).
+        let sample = |patch: &super::NurbsSurface, corner: usize, reversed: bool, t: f64| -> (Vec3, Vec3) {
+            let s = if reversed { 1.0 - t } else { t };
+            let (u, v) = match corner {
+                0 => (s, 0.0),
+                1 => (1.0, s),
+                2 => (1.0 - s, 1.0),
+                _ => (0.0, 1.0 - s),
+            };
+            let jet = nurbs_surface(patch).jet(u, v).unwrap();
+            (jet.point, jet.normal().expect("a fitted patch is not singular"))
+        };
+        let regular_face = |f: usize| cage.faces[f].iter().all(|&v| topo.incident[v].len() == 4);
+        let (mut regular_worst, mut beside_worst, mut star_worst) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut regular, mut beside, mut star) = (0, 0, 0);
+        for edge in &topo.edges {
+            if edge.faces.len() != 2 {
+                continue;
+            }
+            let (fa, fb) = (edge.faces[0], edge.faces[1]);
+            let (Some((ca, ra)), Some((cb, rb))) = (boundary(&cage.faces[fa], edge.a, edge.b), boundary(&cage.faces[fb], edge.a, edge.b)) else {
+                panic!("an interior edge is not on both of its faces");
+            };
+            let kind = if topo.incident[edge.a].len() != 4 || topo.incident[edge.b].len() != 4 {
+                2
+            } else if !regular_face(fa) || !regular_face(fb) {
+                1
+            } else {
+                0
+            };
+            for k in 0..=16 {
+                let t = k as f64 / 16.0;
+                let (pa, na) = sample(&fit.patches[fa], ca, ra, t);
+                let (pb, nb) = sample(&fit.patches[fb], cb, rb, t);
+                assert!(pa.dist(pb) < 1e-6, "the seam is closed: {pa:?} versus {pb:?}");
+                let angle = na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees();
+                match kind {
+                    2 => star_worst = star_worst.max(angle),
+                    1 => beside_worst = beside_worst.max(angle),
+                    _ => regular_worst = regular_worst.max(angle),
+                }
+            }
+            match kind {
+                2 => star += 1,
+                1 => beside += 1,
+                _ => regular += 1,
+            }
+        }
+        eprintln!(
+            "{regular} regular, worst G1 {regular_worst} deg; {beside} beside a star-point face, worst G1 {beside_worst} deg; {star} ending at a star point, worst G1 {star_worst} deg"
+        );
+        assert!(regular > 0 && star > 0, "the case has both seam kinds");
+        assert!(regular_worst < 0.01, "regular seams are smooth: {regular_worst} deg");
+        assert!(star_worst > 1.0, "a star-point seam still kinks today: {star_worst} deg");
+    }
+
     #[test]
     fn fixed_root_basis_is_linear_and_rechecks_the_geometry_independently() {
         use cad_values::Vec3;
@@ -781,14 +904,8 @@ mod tests {
         }
         for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
             let [a, b] = charts.as_slice() else { panic!("closed Sphere needs both source charts") };
-            let point = |chart: &super::EdgeChart, t: f64| {
-                let [u, v] = std::array::from_fn(|axis| chart.uv[0][axis] * (1.0 - t) + chart.uv[1][axis] * t);
-                fit.patches[chart.face].eval(u, v).unwrap()
-            };
-            for i in 0..=32 {
-                let t = i as f64 / 32.0;
-                assert!(point(a, t).dist(point(b, t)) < 1e-10);
-            }
+            let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+            assert!(gap < 1e-10, "{gap}");
         }
     }
     #[test]

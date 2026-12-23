@@ -1,0 +1,1 @@
+blend: closed tangent-chain rounds that pinch at a NURBS blend face classify the pinch within angular tolerance and step past the tolerance-sized tangency gap onto the true branch

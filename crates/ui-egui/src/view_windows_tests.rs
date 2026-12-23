@@ -1,6 +1,6 @@
 //! Views and panels opened in their own windows: each window is its own native viewport, with its
 //! own keyboard and pointer input, drawn while the main window draws its frame.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use cad_values::Vec3;
@@ -10,6 +10,10 @@ use solidcraft_engine::Sel;
 use crate::dialogs::{Kind, face_sel};
 use crate::scenario::Harness;
 
+const WINDOW_SIZES: (egui::Vec2, egui::Vec2) = (egui::vec2(1600.0, 1000.0), egui::vec2(1000.0, 700.0));
+
+type SearchBox = (egui::Rect, Option<egui::Id>);
+
 thread_local! {
     /// Events waiting for each view window's next frame.
     static PENDING: RefCell<HashMap<egui::ViewportId, Vec<egui::Event>>> = RefCell::default();
@@ -17,12 +21,24 @@ thread_local! {
     static FOCUSED: RefCell<Option<egui::ViewportId>> = const { RefCell::new(None) };
     /// The view windows drawn so far.
     static SEEN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
+    /// The sizes of the main window and of each view window.
+    static SIZES: Cell<(egui::Vec2, egui::Vec2)> = const { Cell::new(WINDOW_SIZES) };
+    /// Each view window's Search commands box: its place, and the top layer there.
+    static SEARCH: RefCell<HashMap<egui::ViewportId, SearchBox>> = RefCell::default();
     /// The windows whose last frame drew the context menu.
     static MENU_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
 }
 
 fn context_menu_area(ctx: &egui::Context) -> bool {
     crate::ui_kit::Menu::is_open(ctx, egui::Id::unique("sc_context_menu"))
+}
+
+/// Where the current window's Search commands box is, and the top layer at its middle.
+fn search_box(ctx: &egui::Context) -> Option<SearchBox> {
+    ctx.memory(|m| {
+        let rect = m.area_rect(egui::Id::unique("sc_sbox"))?;
+        Some((rect, m.layer_id_at(rect.center()).map(|layer| layer.id)))
+    })
 }
 
 fn info(focused: bool) -> egui::ViewportInfo {
@@ -47,7 +63,7 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
         let focused = FOCUSED.with(|f| *f.borrow()) == Some(id);
         let mut raw = egui::RawInput {
             viewport_id: id,
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZES.get().1)),
             time: Some(ctx.input(|i| i.time)),
             focused,
             events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
@@ -57,6 +73,9 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
         let mut cb = viewport.viewport_ui_cb;
         let mut out = ctx.run_ui(raw, |ui| {
             cb(ui);
+            if let Some(found) = search_box(ui.ctx()) {
+                SEARCH.with(|s| s.borrow_mut().insert(id, found));
+            }
             let drawn = context_menu_area(ui.ctx());
             MENU_IN.with(|m| {
                 let mut m = m.borrow_mut();
@@ -76,6 +95,8 @@ fn windows(n: usize) -> (Harness, Vec<egui::ViewportId>) {
     SEEN.with(|s| s.borrow_mut().clear());
     PENDING.with(|p| p.borrow_mut().clear());
     FOCUSED.with(|f| *f.borrow_mut() = None);
+    SIZES.set(WINDOW_SIZES);
+    SEARCH.with(|s| s.borrow_mut().clear());
     let mut h = Harness::new();
     h.ctx.set_embed_viewports(false);
     install_renderer();
@@ -99,7 +120,7 @@ fn frame(h: &mut Harness, root: Vec<egui::Event>) {
     let focused = FOCUSED.with(|f| *f.borrow());
     let time = h.ctx.input(|i| i.time) + 1.0 / 60.0;
     let mut raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZES.get().0)),
         time: Some(time),
         focused: focused.is_none(),
         events: root,
@@ -556,15 +577,17 @@ fn choosing_at_top_edge_in_a_pop_out_window_keeps_it_open_and_its_icons_drawn() 
 }
 
 /// The Search commands box in a view window (#26848): with the window's ribbon hidden, the window
-/// draws no box, and revealing its ribbon leaves the main window's stored slot in place.
+/// draws no box, and revealing its ribbon leaves the main window's stored slot in place. The box
+/// is then the top layer at its place: the view window's ribbon is a layer too, and covered it.
 #[test]
 fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place() {
     thread_local! {
         static BOX_SHAPES: RefCell<Vec<usize>> = RefCell::default();
+        static ON_TOP: RefCell<Option<egui::Id>> = RefCell::default();
     }
     let (mut h, children) = windows(1);
     let child = children[0];
-    let sbox = egui::LayerId::new(egui::Order::Background, egui::Id::unique("sc_sbox"));
+    let sbox = egui::Id::unique("sc_sbox");
     egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
         let id = viewport.ids.this;
         let mut raw = egui::RawInput {
@@ -578,8 +601,16 @@ fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place()
         let mut cb = viewport.viewport_ui_cb;
         let mut out = ctx.run_ui(raw, |ui| {
             cb(ui);
-            let shapes = ui.ctx().graphics(|g| g.get(sbox).map(|l| l.next_idx().0).unwrap_or(0));
+            let shapes = ui.ctx().graphics(|g| {
+                [egui::Order::Background, egui::Order::Middle]
+                    .into_iter()
+                    .filter_map(|order| g.get(egui::LayerId::new(order, sbox)))
+                    .map(|l| l.next_idx().0)
+                    .sum()
+            });
             BOX_SHAPES.with(|b| b.borrow_mut().push(shapes));
+            let on_top = ui.ctx().memory(|m| m.area_rect(sbox).and_then(|rect| m.layer_id_at(rect.center()))).map(|layer| layer.id);
+            ON_TOP.with(|t| *t.borrow_mut() = on_top);
         });
         out.textures_delta.clear();
     });
@@ -596,4 +627,61 @@ fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place()
         assert_eq!(h.ctx.data(|d| d.get_temp::<egui::Rect>(anchor)), main_slot, "the view window's ribbon leaves the main window's slot in place");
     }
     assert!(BOX_SHAPES.with(|b| b.borrow().last().copied()).unwrap_or(0) > 0, "the revealed ribbon draws the view window's own box");
+    assert_eq!(ON_TOP.with(|t| *t.borrow()), Some(sbox), "the revealed ribbon does not cover the box");
+}
+
+/// The Search commands field is on top and opens with a click in the main window and in a view
+/// window, before the list was ever open and again once it has closed (#36861).
+#[test]
+fn the_search_field_is_on_top_and_clickable_in_every_window() {
+    for sizes in [WINDOW_SIZES, (egui::vec2(760.0, 570.0), egui::vec2(720.0, 540.0))] {
+        let (mut h, children) = windows(1);
+        let child = children[0];
+        let (_, window) = crate::documents::view_window_ids(&h.app)[0];
+        h.app.run("tab.window.set_options", json!({"window": window, "ribbon": true, "ribbon_auto_hide": false})).unwrap();
+        SIZES.set(sizes);
+        for _ in 0..30 {
+            frame(&mut h, Vec::new());
+        }
+        let on_top = |h: &Harness, when: &str| {
+            for (name, found) in [("main", search_box(&h.ctx)), ("view", SEARCH.with(|s| s.borrow().get(&child).copied()))] {
+                let (rect, top) = found.unwrap_or_else(|| panic!("the {name} window has a search box, {when}, {sizes:?}"));
+                assert_eq!(top, Some(egui::Id::unique("sc_sbox")), "nothing covers the {name} window's box at {rect:?}, {when}, {sizes:?}");
+            }
+        };
+        for target in [None, Some(child), None, Some(child)] {
+            FOCUSED.with(|f| *f.borrow_mut() = target);
+            let to = |h: &mut Harness, events: Vec<egui::Event>| match target {
+                Some(window) => {
+                    send(window, events);
+                    frame(h, Vec::new());
+                }
+                None => frame(h, events),
+            };
+            on_top(&h, "closed");
+            let field = match target {
+                Some(window) => SEARCH.with(|s| s.borrow()[&window].0),
+                None => search_box(&h.ctx).unwrap().0,
+            };
+            let pos = field.center();
+            let button =
+                |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            to(&mut h, vec![egui::Event::PointerMoved(pos)]);
+            to(&mut h, vec![button(true)]);
+            to(&mut h, vec![button(false)]);
+            assert!(h.app.ui.palette_open, "a click on the field at {pos:?} opens the search in {target:?}, {sizes:?}");
+            for _ in 0..12 {
+                frame(&mut h, Vec::new());
+            }
+            on_top(&h, "open");
+            let mut esc = type_key(egui::Key::Escape, "");
+            esc.retain(|event| matches!(event, egui::Event::Key { .. }));
+            to(&mut h, esc);
+            assert!(!h.app.ui.palette_open, "Esc closes the search in {target:?}, {sizes:?}");
+            for i in 0..12 {
+                frame(&mut h, Vec::new());
+                on_top(&h, &format!("{i} frames after closing"));
+            }
+        }
+    }
 }

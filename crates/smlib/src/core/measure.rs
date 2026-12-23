@@ -41,6 +41,11 @@ pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<Mas
     Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
 }
 
+/// Whether the body surely encloses a positive volume ([`Body::clearly_encloses_volume`]).
+pub(crate) fn clearly_encloses_volume(body: &Body) -> Result<bool> {
+    ops_as("clearly_encloses_volume", &[("brep", body)], measure_error, || body.clearly_encloses_volume())
+}
+
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
 pub(crate) fn area(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let accuracy = accuracy(relative_accuracy)?;

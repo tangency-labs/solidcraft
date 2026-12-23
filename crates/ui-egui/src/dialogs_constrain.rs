@@ -39,6 +39,9 @@ pub struct ConstrainForm {
     pub angle: String,
     /// Turn the moving part over.
     pub flip: bool,
+    /// The Mate's own option, for a mate between two planar faces: bring the two faces' centres
+    /// together, as a Planar joint does.
+    pub center_faces: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -61,8 +64,8 @@ pub struct ConstrainForm {
 }
 
 /// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
-/// or the angle it was made with. The picks, the two parts, Flip and Center belong to the rule
-/// just made, so they are never reused.
+/// or the angle it was made with. The picks, the two parts, Flip, Center and a mate's centre
+/// option belong to the rule just made, so they are never reused.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recalled {
     rule: Constraint,
@@ -160,6 +163,12 @@ pub(crate) fn shape(s: &SnapPt) -> RefShape {
     }
 }
 
+/// Whether a pick is a planar face: the snap at the face's own centre. A datum plane is the same
+/// shape with a `plane`, and has no face centre to meet.
+fn planar_face(s: &SnapPt) -> bool {
+    s.kind == SnapKind::FaceCenter && s.param.get("face").is_some()
+}
+
 /// A rule's name in the user's language.
 pub(crate) fn label(c: Constraint) -> &'static str {
     solidcraft_ui_text::tr(match c {
@@ -223,6 +232,9 @@ fn picks(app: &SolveApp, inputs: &[SelInput]) -> Option<[(Sel, SnapPt); 2]> {
 /// new rule is made with (`None` for a loaded constraint, which keeps its own).
 struct Refs {
     shapes: [RefShape; 2],
+    /// Whether each reference is a pick of a planar face: only a mate between two of them has
+    /// faces to centre.
+    faces: [bool; 2],
     parts: [u64; 2],
     params: Option<[Value; 2]>,
 }
@@ -236,12 +248,18 @@ fn refs(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Refs> 
         let st = app.session.model.state();
         return Some(Refs {
             shapes: [RefShape::of_in(&st, &j.a.snap), RefShape::of_in(&st, &j.b.snap)],
+            faces: [matches!(j.a.snap, joints::Snap::FaceCenter { .. }), matches!(j.b.snap, joints::Snap::FaceCenter { .. })],
             parts: [j.a.part(), j.b.part()],
             params: None,
         });
     }
     let [(_, a), (_, b)] = picks(app, inputs)?;
-    Some(Refs { shapes: [shape(&a), shape(&b)], parts: [part_of(&a), part_of(&b)], params: Some([a.param, b.param]) })
+    Some(Refs {
+        shapes: [shape(&a), shape(&b)],
+        faces: [planar_face(&a), planar_face(&b)],
+        parts: [part_of(&a), part_of(&b)],
+        params: Some([a.param, b.param]),
+    })
 }
 
 /// The part a snap is on: the placement it names (a datum plane's or axis's as well as a face's;
@@ -405,6 +423,7 @@ fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, activ
     f.loaded_offset = Some(f.offset.clone());
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| format!("{} deg", crate::dialogs_coupling::trim(j.angle.to_degrees())));
     f.flip = false;
+    f.center_faces = j.center_faces;
     f.error = None;
     f.editing = Some((id, sides));
 }
@@ -449,6 +468,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+        // The Mate's own option; only a mate between two planar faces has faces to centre.
+        if f.rule == Some(Constraint::Mate) && now.as_ref().is_some_and(|r| r.faces == [true, true]) {
+            options.push(Field::toggle("center_faces", tr!("constrain.center_faces"), &mut f.center_faces).target("dialog:center_faces"));
+        }
     }
     host.show([Field::section("constrain_options", "Options", true, options)]);
     if was != (f.center, f.center_pair) {
@@ -597,6 +620,9 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
         Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = offset_value(app, f, inputs),
         _ => {}
+    }
+    if rule == Constraint::Mate && r.faces == [true, true] {
+        p["center_faces"] = json!(f.center_faces);
     }
     let id = if editing(f, inputs).is_some() { "assembly.constraint.edit" } else { "assembly.constraint.create" };
     Ok((id.into(), p))

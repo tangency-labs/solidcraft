@@ -65,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "flip",
+            "free_ends",
             "instances",
             "param",
             "param2",
@@ -379,6 +380,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     // A `side` that is not a point is read as left out, as the handler does.
     assert_eq!(offset(json!({"side": "left"})), none);
     assert_eq!(offset(json!({"flip": 1})), ["`flip` must be true or false"]);
+    assert_eq!(offset(json!({"free_ends": true})), none);
+    assert_eq!(offset(json!({"free_ends": "yes"})), ["`free_ends` must be true or false"]);
     assert_eq!(offset(json!({"direction": "down"})), ["unknown direction `down` (one_side, symmetric)"]);
     assert_eq!(
         offset(json!({"direction": "FLIP"})),
@@ -518,6 +521,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<OffsetParams>(),
         &[
             (json!({"curves": ["l1"], "distance": 2}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": true}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": "yes"}), false),
             (json!({"curves": "l1", "distance": "w / 2", "direction": "symmetric", "instances": 3, "side": [1, 2]}), true),
             (json!({"curves": ["l1"]}), false),
             (json!({"distance": 2}), false),

@@ -277,13 +277,30 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     let (disc, name) = face_at(&s, "B", [20., 15., 22.]);
     let top = solidcraft_doc::naming::strip_piece(&name).to_string();
     let k = s.doc.features.iter().position(|f| f.name == "Raise").unwrap();
-    // As an older build saved the Offset Face's pick: the disc by the top's bare name.
+    // As an older build saved the Offset Face's pick: the disc by the top's bare name, in a file
+    // without the change that lets Offset Faces save a face's own name for all its pieces: not named
+    // among its pending changes or, once format 99 has taken the change in, saved as format 98.
     let mut old: solidcraft_doc::Document = (*s.doc).clone();
     old.features[k].face_names = vec![top.clone()];
-    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
+    let mut file: serde_json::Value = serde_json::from_str(&old.to_json()).unwrap();
+    let change = "offset-faces-whole-split-face";
+    match file.get_mut("format_pending").and_then(serde_json::Value::as_array_mut) {
+        Some(pending) if pending.iter().any(|p| p == change) => pending.retain(|p| p != change),
+        _ => {
+            file["format"] = json!(solidcraft_doc::format::format_string(98));
+            file.as_object_mut().unwrap().remove("format_pending");
+        }
+    }
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
     t.refresh();
     assert!(t.model.results.iter().all(|r| r.error.is_none()), "{:?}", t.model.results);
     assert!((faces_volume(&mut t, "B").1 - raised).abs() < 1e-9 * raised);
+    // Saved by this build, the top's own name stands for every piece of it: the whole top rises.
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
+    t.refresh();
+    assert!(t.model.results.iter().all(|r| r.error.is_none()), "{:?}", t.model.results);
+    let whole = 24000.0 + 40.0 * 30.0 * 2.0;
+    assert!((faces_volume(&mut t, "B").1 - whole).abs() < 1e-9 * whole);
     // And the ring by the box's sides around it.
     let st = s.model.state();
     let (ring, _) = face_at(&s, "B", [2., 2., 20.]);

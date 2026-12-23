@@ -1,0 +1,1 @@
+offset: a spline surface keeps two breaks that lie very close together, and a shell or offset extends it on them

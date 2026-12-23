@@ -27,10 +27,9 @@
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
-//! or not decided is no answer, and neither is a bracket that still straddles `tol` when
-//! the pairs reach [`MAX_CONTACT_PAIRS`]: [`Verdict::Undecided`], with the bracket, which
-//! names the size that would decide. A distance within rounding of `tol` never decides, so
-//! the limit is what ends the search there.
+//! or not decided is no answer. If the bracket still straddles `tol` at [`MAX_CONTACT_PAIRS`],
+//! a radial gap between the entire solids can still prove separation (a pin in a through
+//! bore). Otherwise return [`Verdict::Undecided`] with the bracket.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
@@ -987,11 +986,18 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
+    let (mut lower, upper, witness, done) =
+        bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        Verdict::Undecided
+        let clearance = radial_clearance(k, a, pa, b, &pb, tol);
+        if let Some(gap) = usable_radial_gap(clearance, upper)? {
+            lower = lower.max(gap);
+            Verdict::No
+        } else {
+            Verdict::Undecided
+        }
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
         match (point_in(k, b, &pb, a)?, point_in(k, a, pa, b)?) {
@@ -2862,6 +2868,62 @@ fn body_outside_cylinder(
     Ok(true)
 }
 
+/// The radial proof is optional. A failed proof or a bound above the witness's
+/// upper bound leaves the bracket undecided. A caller's stop still propagates.
+fn usable_radial_gap(clearance: Result<Option<f64>>, upper: f64) -> Result<Option<f64>> {
+    match clearance {
+        Ok(Some(gap)) if gap <= upper => Ok(Some(gap)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
+/// A hole in a planar trim can keep the patch boxes overlapping. Try two cylinders
+/// about the *same* axis instead. Distance to the axis is 1-Lipschitz, so if every
+/// point of one solid has radius at most r and every point of the other at least R,
+/// their distance is at least R - r. A single separating cylinder would allow touch.
+fn radial_clearance(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    tol: f64,
+) -> Result<Option<f64>> {
+    if !is_manifold_solid(a)?
+        || !is_manifold_solid(b)?
+        || no_unsure_region(a).is_err()
+        || no_unsure_region(b).is_err()
+    {
+        return Ok(None);
+    }
+    let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
+        return Ok(None);
+    };
+    for inner in candidate_separating_cylinders(k, a, b, scale)? {
+        k.check_cancelled(OP)?;
+        // Account for the slack on both face tests. Round the certified radii
+        // outwards and the difference down before comparing it with the reach.
+        let r = round_up(inner.radius + inner.eps);
+        let outer = CylSpec {
+            radius: round_up(round_up(r + tol) + 2.0 * inner.eps),
+            ..inner
+        };
+        let gap = round_down(round_down(outer.radius - outer.eps) - r);
+        if !gap.is_finite() || gap <= tol {
+            continue;
+        }
+        if (body_inside_cylinder(k, a, pa, &inner, None)?
+            && body_outside_cylinder(k, b, pb, &outer)?)
+            || (body_inside_cylinder(k, b, pb, &inner, None)?
+                && body_outside_cylinder(k, a, pa, &outer)?)
+        {
+            return Ok(Some(gap));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a cylindrical face of `a` or `b` defines an exact analytic separating cylinder
 /// (`inner ⊂ {r <= R}` and `outer ⊂ {r >= R}`), proving `int(a) ∩ int(b) == ∅` for coaxial
 /// flush pin-in-bore contact.
@@ -3058,6 +3120,25 @@ mod tests {
         assert!(d <= 2e-162 && d > 1.999_999e-162, "{d:e}");
         let d = boxes_apart(origin, point(0.0, 0.0, 1e-200));
         assert!(d <= 1e-200 && d > 0.999_999e-200, "{d:e}");
+    }
+
+    #[test]
+    fn radial_proof_failure_leaves_contact_undecided_but_preserves_cancellation() {
+        let failure = SolidError::invalid_input(OP, "cylinder unavailable");
+        assert_eq!(usable_radial_gap(Err(failure), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(None), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(Some(0.26)), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(Some(0.25)), 0.25), Ok(Some(0.25)));
+        for stop in [
+            SolidError::cancelled(OP),
+            SolidError::OutOfFuel {
+                operation: OP,
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert_eq!(usable_radial_gap(Err(stop.clone()), 0.25), Err(stop));
+        }
     }
 
     #[test]

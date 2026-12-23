@@ -100,10 +100,18 @@ pub fn faces_along(k: &Kernel, b: &mut Brep, e: EdgeId, dir: Vec3) -> Result<[(F
 /// [`SolidError::InvalidInput`] for an edge without a blend edge use or its mate (not between
 /// two faces), or a face whose normal vanishes there; the evaluators' errors.
 pub fn wedge_at_middle(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    wedge_at(k, b, e, t)
+}
+
+/// [`wedge_at_middle`] at parameter `t` of the edge.
+///
+/// # Errors
+/// As [`wedge_at_middle`].
+pub(crate) fn wedge_at(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64) -> Result<f64> {
     let u0 =
         edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
     let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
-    let t = b.edge(e)?.interval.evaluate(0.5);
     let (_, n0) = outward(k, b, u0, t)?;
     let (_, n1) = outward(k, b, u1, t)?;
     Ok(det::acos(n0.dot(n1).clamp(-1.0, 1.0)))
@@ -577,6 +585,25 @@ pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) ->
         (t0, t1),
         &[t_mid, t0, t1],
         -1.0,
+        gap,
+        NARROWEST_PIECES,
+    )?;
+    Ok(at)
+}
+
+/// The parameter of edge `e` at which its faces' wedge is widest: [`narrowest_wedge_station`]'s
+/// search for the largest cosine. A station, not [`widest_wedge_bound`]'s bound, so the wedge
+/// measured there is one the edge has.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn widest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (_, at, _) = cosine_search(
+        &sides,
+        (t0, t1),
+        &[t_mid, t0, t1],
+        1.0,
         gap,
         NARROWEST_PIECES,
     )?;

@@ -40,6 +40,7 @@ fn corner(edges: &[&str]) -> BodyPoint {
         centre: false,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }

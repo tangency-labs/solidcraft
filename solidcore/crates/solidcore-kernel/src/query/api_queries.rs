@@ -931,10 +931,84 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
+}
+
+/// A cylinder band from the built surface, enclosing its boundary witnesses too.
+/// Unproved curves or nonanalytic surfaces supply no bound.
+///
+/// # Errors
+/// Those of the topology queries and certified curve residual bound.
+pub fn face_cylinder_band(
+    brep: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+    use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+    use cad_geom::interval::Interval as I;
+    let Some(surface) = crate::topology::face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    let Some(support @ AnalyticSupport::Cylinder { placement, radius }) =
+        AnalyticSupport::of(surface)
+    else {
+        return Ok(None);
+    };
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let origin = array(placement.origin());
+    let axis = array(placement.x_axis().cross(placement.y_axis()));
+    let mut boundary = 0.0_f64;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        let Some(form) = curve.b_spline_base() else {
+            return Ok(None);
+        };
+        let Some(bound) = curve_off_bound(form, &support.implicit())? else {
+            return Ok(None);
+        };
+        let tolerance = edge::tolerance(brep, e)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(bound).max(tolerance);
+    }
+    for vertex in crate::topology::face::p4::vertices(brep, face, None, false, None)? {
+        let p = array(crate::topology::vertex::point(brep, vertex)?);
+        let Some(d) = cad_geom::cylinder::box_axis_distances(origin, axis, p, p) else {
+            return Ok(None);
+        };
+        let off = d.sub(I::point(radius));
+        let tolerance = crate::topology::vertex::tolerance(brep, vertex)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(off.lo.abs()).max(off.hi.abs()).max(tolerance);
+    }
+    let reach = face_reach_tolerance(brep, face)?;
+    if !tol.is_finite() || tol < 0.0 || !reach.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
+    let range = I::point(radius).add(I {
+        lo: -margin.hi,
+        hi: margin.hi,
+    });
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
@@ -1162,6 +1236,72 @@ pub struct MembersClosest {
     pub on_members: Point3,
 }
 
+/// The single-edge point member query without whole-body topology objects or edits.
+/// Uses the same trimmed curve, owner tolerance, solve tolerance and minimum search as
+/// the topology solver's `PointEdge` local solve.
+pub fn point_to_edge_members(
+    k: &Kernel,
+    brep: &Brep,
+    id: EdgeId,
+    point: Point3,
+) -> Result<MembersClosest> {
+    let edge = brep.edge(id)?;
+    let curve = edge
+        .curve
+        .as_ref()
+        .ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
+    let mut curve = curve.clone_for_evaluation()?;
+    curve.set_owner_zone_tol_3d(Some(edge.tolerance));
+    let zone_tol = |_: CurveHandle| Ok(edge.tolerance);
+    let solutions = curve.global_point_solve(
+        k,
+        &edge.interval,
+        SolverOperation::Minimize,
+        point,
+        crate::geom::tol::ZONE_TOL_3D,
+        SolutionRequested::All,
+        &GlobalPointSolveOptions {
+            handle: Some(CurveHandle(0, Some(curve.natural_interval()))),
+            analytic_handle: Some(CurveHandle(1, None)),
+            zone_tol_3d: Some(crate::geom::global_solver::ObjectZoneTol(&zone_tol)),
+            ..GlobalPointSolveOptions::default()
+        },
+    )?;
+    // Shape::new includes an edge's vertices. They need not lie exactly on its
+    // curve (the B-rep permits a vertex/curve gap), so retain their witnesses too.
+    let mut best = None;
+    for vertex in edge::vertices(brep, id, None)?.into_iter().flatten() {
+        let witness = crate::topology::vertex::point(brep, vertex)?;
+        let distance = crate::math::det::sqrt((point - witness).length_squared());
+        if best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, witness));
+        }
+    }
+    if let Some(solution) = solutions.as_slice().first() {
+        let distance = solution.start.solution_value;
+        if best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, curve.evaluate_point(k, solution.start.param(0)?)?));
+        }
+    }
+    let (distance, on_members) =
+        best.ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
+    if on_members.is_undef()
+        || ![on_members.x, on_members.y, on_members.z]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return Err(SolidError::query(
+            OP,
+            QueryFailure::ClosestPointNotEvaluated,
+        ));
+    }
+    Ok(MembersClosest {
+        distance,
+        on_probe: point,
+        on_members,
+    })
+}
+
 /// The closest points of `probe` and the faces `faces` (as they are trimmed, their edges and
 /// vertices included) and edges `edges` (over their own intervals, their vertices included) of
 /// B-rep `brep`, known as `id` (not upstream): the kernel's own minimum-distance solve on the
@@ -1236,14 +1376,45 @@ pub fn closest_to_points(
 ) -> Result<Vec<Result<MembersClosest>>> {
     let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
     let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    solve_each(k, brep, points.iter().map(|&point| (&shape, point)))
+}
+
+/// [`closest_to_members`] of each pair of `pairs`, its point against its one face (not upstream):
+/// the search objects, which read the whole B-rep, are made once for all the pairs, where a call
+/// a pair makes them again each time, so many faces of one body cost its size once and not once a
+/// face. Answers and errors are each pair's own, as in [`closest_to_points`].
+///
+/// # Errors
+///
+/// As [`closest_to_points`].
+pub fn closest_on_faces(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    pairs: &[(FaceId, Point3)],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let mut shapes = Vec::new();
+    for &(face, point) in pairs {
+        k.check_cancelled(OP)?;
+        let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;
+        shapes.push((shape, point));
+    }
+    solve_each(k, brep, shapes.iter().map(|(shape, point)| (shape, *point)))
+}
+
+/// The closest points of each shape of `brep` and its point, over one set of search objects.
+fn solve_each<'s>(
+    k: &Kernel,
+    brep: &mut Brep,
+    probes: impl Iterator<Item = (&'s Shape, Point3)>,
+) -> Result<Vec<Result<MembersClosest>>> {
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
-    let k = &*k;
     let mut found = Vec::new();
-    for &point in points {
+    for (shape, point) in probes {
         let options = solve_options(k, SolutionRequested::Single);
-        let one = TopologySolver::shape_point_solve(k, &objects, &shape, point, options).and_then(
+        let one = TopologySolver::shape_point_solve(k, &objects, shape, point, options).and_then(
             |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
         );
         match one {
@@ -3291,6 +3462,49 @@ mod tests {
             let alone =
                 closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
             assert_eq!(found, alone);
+        }
+    }
+
+    /// Each point is measured against its own face alone, all in one call; a stop is the call's
+    /// error, never one pair's.
+    #[test]
+    fn closest_on_faces_measures_each_point_against_its_own_face() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        // From (4, 6, 7) the six faces of the 1 x 2 x 3 box are nearest at the corner (1, 2, 3)
+        // or, on the three faces through the origin, at the corner of that face nearest it.
+        let far = Point3::new(4.0, 6.0, 7.0);
+        let pairs: Vec<_> = faces.iter().map(|f| (*f, far)).collect();
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let found = closest_on_faces(&mut k, &mut b, id, &pairs).unwrap();
+        let polls = count.polls().unwrap();
+        assert_eq!(found.len(), 6);
+        let mut squared: Vec<f64> = Vec::new();
+        for (face, found) in faces.iter().zip(found) {
+            let found = found.unwrap();
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &[*face], &[], Probe::Point(far)).unwrap();
+            assert_eq!(found, alone);
+            squared.push(found.distance * found.distance);
+        }
+        // 9 + 16 + 16 at the corner; the far faces add 4^2 - 3^2, 6^2 - 4^2 and 7^2 - 4^2.
+        squared.sort_by(f64::total_cmp);
+        for (got, want) in squared.iter().zip([41.0, 41.0, 41.0, 48.0, 61.0, 74.0]) {
+            assert!((got - want).abs() <= 1e-8, "{squared:?}");
+        }
+        // A stop is the call's error, never one pair's.
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_on_faces(&mut k, &mut b, id, &pairs) {
+                Err(e) => assert!(e.is_cancelled(), "poll {n}: {e}"),
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
         }
     }
 

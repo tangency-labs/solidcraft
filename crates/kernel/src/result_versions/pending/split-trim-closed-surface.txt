@@ -1,0 +1,1 @@
+split: Surface Trim by a whole surface, and a mutual trim, cut a surface that closes on itself (#35984)

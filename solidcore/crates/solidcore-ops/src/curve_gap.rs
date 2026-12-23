@@ -263,9 +263,11 @@ impl GapFace {
 
 impl Body {
     /// A proved upper bound on the distance from `curve` over `interval` to the surface of record
-    /// face `face` ([`solidcore::query::curve_surface_gap::curve_face_gap_bound`]); `None` when
-    /// the kernel does not enclose the gap (a face without a surface or whose surface is not a
-    /// NURBS net, an interval past the curve's domain, or a piece the bisection cannot bound).
+    /// face `face` ([`solidcore::query::curve_surface_gap::curve_closed_face_gap_bound`]: a piece
+    /// that ends at the seam of a closed face, or a hair past it, is read on one side of it);
+    /// `None` when the kernel does not enclose the gap (a face without a surface or whose surface
+    /// is not a NURBS net, an interval past the curve's domain, or a piece the bisection cannot
+    /// bound).
     /// `floor` is the scale below which a tighter bound changes nothing. The body is only read.
     ///
     /// # Errors
@@ -290,7 +292,7 @@ impl Body {
             return Err(Error::Argument);
         }
         read_body("curve_face_gap_bound", self, |k, b| {
-            solidcore::query::curve_surface_gap::curve_face_gap_bound(
+            solidcore::query::curve_surface_gap::curve_closed_face_gap_bound(
                 k, b, f, &curve.0, interval, floor,
             )
         })

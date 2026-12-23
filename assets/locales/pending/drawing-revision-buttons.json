@@ -78,5 +78,15 @@
     "revision.date": "日期",
     "revision.description": "说明",
     "revision.drawn": "绘制"
+  },
+  "uk": {
+    "cmd.drawing_revision": "Додати ревізію креслення",
+    "cmd.drawing_revision_table": "Таблиця ревізій",
+    "help.drawing.revision": "Додає до креслення рядок ревізії з сьогоднішньою датою та іменем, яке ви вказали минулого разу в полі «Розробив». Використовуйте щоразу, коли креслення змінено й випущено знову.",
+    "help.drawing.revision_table": "Розміщує на цьому аркуші таблицю ревізій креслення. Використовуйте, щоб показати історію ревізій креслення.",
+    "revision.checked": "Перевірив",
+    "revision.date": "Дата",
+    "revision.description": "Опис",
+    "revision.drawn": "Розробив"
   }
 }

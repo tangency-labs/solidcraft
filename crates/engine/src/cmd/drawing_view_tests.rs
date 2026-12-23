@@ -7042,6 +7042,44 @@ fn a_full_section_through_a_stepped_bore_hatches_both_walls() {
     assert_eq!(sides, BTreeSet::from([false, true]), "both walls carry strokes: {bore:?}");
 }
 
+/// A tube 60 outside, 30 inside and 40 long, with a 5 x 45 degree chamfer on its bore, cut through
+/// its axis from a top view at 1:1 (#33116). One hatch line runs along the chamfer of one wall,
+/// within the rounding of its corners. Both walls are hatched whichever way the arrows point.
+///
+/// By hand, with the part's middle at the origin and `d = 1.5 sqrt(2) k` for the line x + y = d (or
+/// its mirror image): the wall whose chamfer lies across the lines holds k = -2 to 23, from the bore,
+/// the chamfer (where x = y) or the end to the outside or the other end. The other wall holds
+/// k = 1 to 23, as k = 0 runs along its chamfer. That line may show along the chamfer itself.
+#[test]
+fn a_full_section_through_a_chamfered_bore_is_hatched_whichever_way_its_arrows_point() {
+    let d = |k: i32| 1.5 * 2.0_f64.sqrt() * f64::from(k);
+    let across = (-2..=23).map(d).map(|d| (20.0 + d).min(30.0) - 15.0_f64.max(d / 2.0).max(d - 20.0));
+    let along = (1..=23).map(d).map(|d| (20.0 + d).min(30.0) - (d.max(35.0) - 20.0));
+    let wanted = 2.0_f64.sqrt() * across.chain(along).sum::<f64>();
+    // The chamfered end is at the top of the view with the arrows to the left, else at the bottom.
+    for (arrows, up) in [("left", 1.0), ("right", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[-15, 0, 40]], "distance": 5}));
+        run(&mut s, "drawing.create", json!({}));
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [100, 120]}));
+        let line = json!({"kind": "full", "points": [[-40, 0], [40, 0]], "arrows": arrows});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line}));
+        let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let tube = hatch_of(&set, &hatches, "Body1");
+        assert_eq!((tube.angle, tube.spacing_mm), (3.0 * std::f64::consts::FRAC_PI_4, 1.5), "the hatch worked out by hand");
+        assert_eq!(tube.regions.len(), 2, "{arrows}: two walls");
+        assert_hatching_inside(tube);
+        let on_chamfer = |p: Vec2| (p.x.abs() - p.y * up).abs() < EPS && p.x.abs() > 15.0 - EPS && p.x.abs() < 20.0 + EPS;
+        let strokes: Vec<_> = tube.strokes.iter().map(stroke_ends).filter(|(p, q)| !(on_chamfer(*p) && on_chamfer(*q))).collect();
+        assert_eq!(strokes.len(), 26 + 23, "{arrows}");
+        let length: f64 = strokes.iter().map(|(p, q)| p.dist(*q)).sum();
+        assert!((length - wanted).abs() < EPS * 100.0, "{arrows}: {length} of {wanted} mm");
+    }
+}
+
 /// A 100 x 60 x 10 plate cut through a centred 10 mm bore and a 30 x 20 x 5 pocket.
 /// The bore removes -30 < x < -20 throughout the centred section; the pocket removes
 /// 5 < x < 35 above y = 0. Every complete stroke must stay out of both open rectangles.
@@ -7183,7 +7221,7 @@ fn a_cut_along_a_mating_face_hatches_no_uncut_face() {
 /// `s`'s bodies written to STEP and read back as the one feature of a new design, as an imported
 /// part arrives: no modelling history of its own.
 fn imported(s: &Session) -> Session {
-    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::Step, "Parts").unwrap();
+    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::STEP, "Parts").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "parts.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported parts");
     let import = doc.add_feature(imported.kind, None).unwrap();
@@ -7856,4 +7894,133 @@ fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
     }
     let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
     assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
+}
+
+#[test]
+fn drawing_view_labels_resolve_and_ids_keep_priority() {
+    let (mut s, [front, right, _]) = three_views();
+    let by_label = run(&mut s, INSPECT, json!({"view": "Front"}));
+    let by_id = inspect_view(&mut s, front);
+    assert_eq!(by_label, by_id);
+    // Duplicated labels require ids, which still identify the original view.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let kind = d.view(front).unwrap().kind.clone();
+    let other = Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap());
+    other.kind = kind;
+    other.place = ViewPlace::At([300.0, 150.0]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains("Front"), "{why}");
+    assert!(why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+}
+
+#[test]
+fn unknown_drawing_view_label_lists_at_most_eight_candidates() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let original = d.view(front).unwrap().clone();
+    let mut ids_source = solidcraft_doc::ids::IdSource::seeded(35864);
+    for _ in 0..10 {
+        let mut copy = original.clone();
+        copy.id = d.allocate_id(&mut ids_source).unwrap();
+        d.add_views([Arc::new(copy)]);
+    }
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Missing"})).unwrap_err().to_string();
+    assert!(why.contains("the drawing has no view Missing") && why.contains("Front"), "{why}");
+    assert_eq!(why.matches("Front (").count(), 8, "{why}");
+}
+
+#[test]
+fn drawing_command_families_accept_view_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": "Front",
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": section["view"]}))["parent"], json!(ids::encode(front)));
+    let detail = run(
+        &mut s,
+        DETAIL,
+        json!({
+            "parent": "Front", "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}},
+            "place": {"at": [60.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": detail["view"]}))["parent"], json!(ids::encode(front)));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": "Front", "kind": {"overall": {"body": "Block", "direction": "horizontal"}}
+        }),
+    );
+    assert_eq!(dimension["view"], json!(ids::encode(front)));
+    let mut same = s.scratch();
+    let by_label = run(&mut s, "drawing.dimension.from_model", json!({"view": "Front"}));
+    let by_id = run(&mut same, "drawing.dimension.from_model", json!({"view": ids::encode(front)}));
+    assert_eq!(by_label, by_id);
+}
+
+#[test]
+fn drawing_view_printed_and_saved_names_resolve_with_structural_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    view.name = "Cut through block".into();
+    assert_eq!(view.called().as_deref(), Some("B-B"));
+    s.doc_mut().put_drawing(Arc::new(d));
+    for text in ["B-B", " Cut through block ", "Section of Front"] {
+        assert_eq!(run(&mut s, INSPECT, json!({"view": text}))["view"], section["view"]);
+    }
+    assert!(s.execute(INSPECT, &json!({"view": "b-b"})).is_err());
+}
+
+#[test]
+fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
+    let (mut s, [front, right, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    let mut copy = view.clone();
+    copy.id = right;
+    copy.name = "Second cut".into();
+    *d.views.iter_mut().find(|v| v.id == right).unwrap() = Arc::new(copy);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "B-B"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(id)) && why.contains(&ids::encode(right)), "{why}");
+    // A saved name must not shadow a different view's structural label.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap()).name = "Front".into();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }

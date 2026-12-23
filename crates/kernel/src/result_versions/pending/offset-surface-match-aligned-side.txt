@@ -1,0 +1,1 @@
+offset: surface match picks the aligned side rather than twisting a perpendicular side, and refuses ambiguous midpoints (#34799)

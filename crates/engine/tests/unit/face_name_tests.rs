@@ -26,6 +26,35 @@ fn vec(v: &Value) -> Vec3 {
     Vec3::new(v[0].as_f64().unwrap_or(f64::NAN), v[1].as_f64().unwrap_or(f64::NAN), v[2].as_f64().unwrap_or(f64::NAN))
 }
 
+#[test]
+fn a_blend_moving_across_join_keeps_the_named_rim_on_the_consumed_tool() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base":[10,10,10],"radius":4,"height":5,"body_name":"Peg","operation":"new"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Peg"],"operation":"join"}));
+    run(&mut s, "solid.chamfer", json!({"body":"Plate","edges":[[6,10,15]],"distance":1,"name":"Bevel"}));
+    let rim = s.doc.features[3].edge_names.clone();
+    let original = volume(&mut s, "Plate");
+    for position in [2, 3] {
+        run(&mut s, "timeline.reorder", json!({"feature":"Bevel","position":position}));
+        assert_eq!(s.doc.features[position].edge_names, rim);
+        assert!((volume(&mut s, "Plate") - original).abs() < 1e-6);
+    }
+    assert!(s.execute("timeline.reorder", &json!({"feature":"Bevel","position":1})).is_err());
+    // A history marker before the blend (which skips it) or between it and the Join changes
+    // nothing, and stays where it was.
+    for marker in [2, 3] {
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        for position in [2, 3] {
+            run(&mut s, "timeline.reorder", json!({"feature":"Bevel","position":position}));
+            assert_eq!(s.doc.marker, Some(marker));
+            assert_eq!(s.doc.features[position].edge_names, rim, "marker {marker}, position {position}");
+        }
+        run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+        assert!((volume(&mut s, "Plate") - original).abs() < 1e-6, "marker {marker}");
+    }
+}
+
 /// A `l` x `w` x `h` plate with a through hole of radius 5 in the middle.
 fn plate_with_hole(s: &mut Session, l: f64, w: f64, h: f64) {
     run(s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "Plate"}));

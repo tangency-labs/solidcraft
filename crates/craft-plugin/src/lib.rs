@@ -461,6 +461,13 @@ pub trait PluginHost {
     fn request_import_folder(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Whether `relative`, a path inside `folder` (the folder of the file being imported), passes
+    /// through a name the host keeps out of a plugin's reach. Names starting with a dot by default. Asked
+    /// only once no part of `relative` is a link, so a host may resolve the path.
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        let _ = folder;
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }

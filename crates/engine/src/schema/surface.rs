@@ -977,7 +977,7 @@ fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
         "additionalProperties": false
     });
     json_schema!({
-        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0.",
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0; a surface loft without rails also takes them on open sections drawn in 3D sketches (not yet on closed ones, or on a body's edges).",
         "type": ["array", "null"],
         "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
         "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}
@@ -1054,6 +1054,12 @@ pub struct SurfaceLoftParams {
     /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
+    /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
+    /// sections, body edges, connectors or ends above g0.
+    #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_centerline_schema")]
+    pub centerline: Option<Value>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned

@@ -28,7 +28,9 @@
 //! classification curve's cache has no owner in reach through the caller's geometry and
 //! still builds on the system tolerance. An edge's circle and the source circle that
 //! overlap past touching by less than [`contact_tol_3d`] touch at one point (WR-787,
-//! #15429), and so do a line and a circle, either one the edge's (#14599). Ignored native
+//! #15429), and so do a line and a circle, either one the edge's (#14599). A blend's rail
+//! along an edge meets the vertices it passes or does not run along the edge
+//! ([`super::refused_vertex_run`], #32350). Ignored native
 //! evaluation and drop statuses preserve initialized outputs; unported errors propagate. The
 //! native checked-drop guess aliases its output and is reset to zero before solving;
 //! the Rust call explicitly uses that zero guess. A 3D trim-boundary source returns
@@ -856,6 +858,16 @@ impl<O: ClassObject> CurveClassification<O> {
                         }
                     }
                 }
+                // not upstream (#32350): a blend's rail along an edge whose vertex it was
+                // too far off to meet either meets that vertex or does not run along it
+                super::refused_vertex_run::settle_runs(
+                    k,
+                    &*geometry,
+                    self,
+                    working,
+                    edge,
+                    &mut solutions,
+                )?;
                 (solutions, tolerance)
             };
             if !solutions.is_empty() {

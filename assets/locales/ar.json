@@ -8835,6 +8835,7 @@
   "ui.plugin_edit_revalidated": "تغيّر التصميم. راجع الحقول، ثم اضغط تطبيق مرة أخرى.",
   "ui.plugin_edit_unknown": "أمر الإضافة هذا غير متاح.",
   "ui.plugin_edit_unset": "إلغاء التعيين",
+  "ui.plugin_hook_no_answer": "لم ترسل الإضافة قيمها الخاصة. تحقق من القيم المعروضة، ثم اضغط الزر مرة أخرى لاستخدامها.",
   "ui.plugin_hook_unavailable": "تحديث حقول الإضافة غير متاح. تُستخدم الحقول المعلنة.",
   "ui.plugin_hook_waiting": "جارٍ تحديث حقول الإضافة…",
   "ui.plugin_importer_remember": "تذكّر هذه الخيارات",

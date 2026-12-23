@@ -275,7 +275,15 @@ pub(crate) fn compose_regions(
 const CLEAR: f64 = 1e-6;
 
 /// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-const ON_LINE: f64 = 1e-7;
+/// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
+/// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
+/// `1e-7` mm while the piece still runs along the bend (#35449).
+const ON_LINE: f64 = 2e-5;
+
+/// Shortest edge (mm) along a zone's tangent line that still counts as running along it.
+/// Kept separate from [`ON_LINE`] at the pre-#35449 `1e-7` mm threshold so short exact contacts
+/// between `1e-7` and `2e-5` mm are still sorted as running along the line.
+const MIN_ALONG_EDGE: f64 = 1e-7;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
 /// zones less what their panels leave out under them, all less what the development cuts from the
@@ -626,7 +634,7 @@ pub(crate) fn along(region: &Region2, [a, b]: [Vec2; 2]) -> bool {
     let l = a.dist(b);
     let Some(u) = (b - a).normalized() else { return false };
     let on = |p: Vec2| (p - a).cross(u).abs() <= ON_LINE && (-ON_LINE..=l + ON_LINE).contains(&(p - a).dot(u));
-    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > ON_LINE && on(s.start()) && on(s.end()))
+    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > MIN_ALONG_EDGE && on(s.start()) && on(s.end()))
 }
 
 /// A development's pieces (see [`pieces`]) joined into its flat.

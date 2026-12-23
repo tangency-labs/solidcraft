@@ -588,7 +588,7 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// `route.body`: a Cable feature for a saved route, in the top assembly's timeline.
 pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.body";
-    let params: RouteBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteBodyParams = crate::schema::read(cmd, p)?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     let route = &s.doc.cable_routes[index];

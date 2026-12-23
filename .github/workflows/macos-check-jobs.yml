@@ -1,0 +1,52 @@
+# The jobs of the macOS check: macos-check.yml says when they run and why they are in a file of their own.
+name: macOS check jobs
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      # A pull request's merge commit and its parents: the first is the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Does the change name macOS?
+        id: diff
+        run: |
+          macos=false
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            macos=true
+          else
+            scripts/ci/names_macos.sh HEAD^1 HEAD && macos=true
+          fi
+          echo "macos=$macos" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: Compile check
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/merge-main
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - name: Clippy for macOS
+        run: cargo clippy --workspace --profile ci --locked -- -D warnings

@@ -1,0 +1,1 @@
+offset: a moved or offset face beside a chamfer that runs into a ball cut or a leaning round hole puts that chamfer back with its end on the one arc, so its area can differ in the 9th digit (#36541)

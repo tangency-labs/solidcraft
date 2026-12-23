@@ -4078,6 +4078,39 @@ fn grouped_planar_openings_union_only_the_overlapping_row() {
     assert!((area(&result[0]) - 92.0).abs() < 1e-8);
 }
 
+/// Running out of fuel stops the grouped openings. It is not a refused group, which would be
+/// left closed and counted in `skipped`.
+#[test]
+fn grouped_planar_openings_stop_when_fuel_runs_out() {
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    // The two overlap and reach past the board's left edge, so the group needs a union and a
+    // subtraction.
+    let openings = [
+        rectangle(v(-1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+    ];
+    let cut =
+        || solidcore_ops::prism::subtract_planar_openings(std::slice::from_ref(&base), &openings);
+    let mut stopped = 0;
+    // Double each call's limit until the work fits: every shorter limit must stop.
+    for power in 0..40 {
+        match fuel::within(Fuel::Limit(1 << power), cut) {
+            Err(Error::OutOfFuel { .. }) => stopped += 1,
+            Ok((result, skipped)) => {
+                assert_eq!(skipped, 0, "a stopped group was counted as refused");
+                // The openings remove 4 by 2 from the 10 by 10 board.
+                assert!((result.iter().map(area).sum::<f64>() - 92.0).abs() < 1e-8);
+                assert!(stopped > 0, "the smallest limit never ran out");
+                return;
+            }
+            Err(other) => panic!("limit 2^{power}: {other:?}"),
+        }
+    }
+    panic!("the cut never fit its fuel");
+}
+
 /// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving
 /// polyline (as a skewed sheet-metal bend zone's side does) runs `boolean_2d` cleanup before
 /// copying that face into the primary operand. When `Line::join_with` merges `(-2e-5, 3) -> (0, 2)`

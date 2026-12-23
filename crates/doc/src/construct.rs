@@ -6,6 +6,7 @@
 //! vertex the names of the edges that meet there, so they follow the model when earlier features
 //! change; the picked point is the fallback.
 
+use cad_geom::chain::AtBranch;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -1518,17 +1519,15 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
     }
 }
 
-/// Where a sketch curve starts and ends, with its direction of travel at each.
-struct CurveEnds {
-    start: (Vec3, Vec3),
-    end: (Vec3, Vec3),
+/// The curves in walking order, before measuring their lengths. A selection stops at a
+/// fork, while a plane or point positioned by length must refuse an ambiguous path.
+struct SketchStep {
+    id: String,
+    curves: Vec<(Curve, [f64; 2])>,
+    reversed: bool,
 }
 
-/// The curves of sketch `sketch` that `curve` and the curves continuing it tangentially make,
-/// in walking order ([`sketch_chain_order`]), each with its id. `None` when the chain is `curve`
-/// alone. The other curves are those [`sketch_chain_ids`] names; one that cannot be read is left
-/// out. Only the curves the chain takes are measured.
-fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<(String, ChainCurve)>>> {
+fn sketch_steps(st: &ModelState, sketch: u64, curve: &str, branch: AtBranch) -> Result<Option<Vec<SketchStep>>> {
     let mut ends = Vec::new();
     let mut read = Vec::new();
     let mut picked = None;
@@ -1546,14 +1545,35 @@ fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<
         if id == curve {
             picked = Some(read.len());
         }
-        ends.push(CurveEnds { start, end });
+        ends.push(cad_geom::chain::CurveEnds { start: (start.0.into(), start.1.into()), end: (end.0.into(), end.1.into()) });
         read.push(Some((id, curves)));
     }
     let Some(i) = picked else { return Ok(None) };
-    let Some(order) = sketch_chain_order(&ends, i)? else { return Ok(None) };
+    let order = cad_geom::chain::tangent_chain_order_with(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into()), branch)
+        .map_err(|_| bad("the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch"))?;
+    let Some(order) = order else { return Ok(None) };
     let mut pieces = Vec::with_capacity(order.len());
     for (k, reversed) in order {
         let (id, curves) = read.get_mut(k).and_then(Option::take).ok_or_else(|| bad("a curve of the chain is gone"))?;
+        pieces.push(SketchStep { id, curves, reversed });
+    }
+    Ok(Some(pieces))
+}
+
+/// The picked sketch curve and its smooth continuations up to the first corner or fork
+/// in each direction. A pick that cannot be walked stays selected on its own.
+pub fn sketch_curve_chain(st: &ModelState, sketch: u64, curve: &str) -> Vec<String> {
+    match sketch_steps(st, sketch, curve, AtBranch::Stop) {
+        Ok(Some(steps)) => steps.into_iter().map(|step| step.id).collect(),
+        _ => vec![curve.to_string()],
+    }
+}
+
+/// Only the curves used by a Plane or Point Along Path need their lengths measured.
+fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<(String, ChainCurve)>>> {
+    let Some(steps) = sketch_steps(st, sketch, curve, AtBranch::Refuse)? else { return Ok(None) };
+    let mut pieces = Vec::with_capacity(steps.len());
+    for SketchStep { id, curves, reversed } in steps {
         let length: f64 = curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum();
         if !(length.is_finite() && length >= 0.0) {
             return Err(bad("a curve of the chain has no length"));
@@ -1583,28 +1603,6 @@ fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Str
         ids.push(curve.to_string());
     }
     Ok(ids)
-}
-
-/// The order a chain of sketch curves is walked from curve `i` ([`chain_order`] for sketch
-/// curves), as [`cad_geom::chain::tangent_chain_order`] walks it, within
-/// [`solidcraft_geom::TANGENT_CHAIN`] — the angle Fillet's Tangent chain allows — and
-/// [`point_tolerance`]. Two things differ from the kernel: an `i` the slice has not got is an
-/// error here, where the kernel answers `None`; and a chain that branches, meaning two curves
-/// continue the walk at one point, is refused with a message.
-fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usize, bool)>>> {
-    // The kernel answers `Ok(None)` for an index it has not got; a bad pick is still an error here.
-    if curves.get(i).is_none() {
-        return Err(bad("pick an edge or sketch curve as the path"));
-    }
-    let ends: Vec<cad_geom::chain::CurveEnds> = curves
-        .iter()
-        .map(|c| cad_geom::chain::CurveEnds { start: (c.start.0.into(), c.start.1.into()), end: (c.end.0.into(), c.end.1.into()) })
-        .collect();
-    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into())).map_err(|_| {
-        bad(
-            "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
-        )
-    })
 }
 
 /// The ids of the curves of sketch `sketch` that a Plane or Point Along Path with Tangent chain

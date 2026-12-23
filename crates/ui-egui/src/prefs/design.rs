@@ -317,7 +317,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             setting::forms_greedy_selection(app, ui);
             let response = setting::forms_preserve_selection(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_preserve_selection_help"));
             crate::scenario::publish_target("prefs:forms_preserve_selection", response.rect);
-            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+            let help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "forms.prototype.region_help")).into_owned();
+            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(help);
             crate::scenario::publish_target("prefs:forms_region_selection", response.rect);
             setting::forms_match_adjacent(app, ui);
             setting::forms_surface_partition(app, ui);

@@ -148,9 +148,9 @@ fn placement_rows<'a>(doc: &Document, properties: &PhysicalProperties, paths: im
                 path: path.clone(),
                 name: path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()),
                 body_count: bodies.len(),
-                mass_g: closed.clone().filter_map(|b| b.mass_g).sum(),
-                volume_mm3: closed.filter_map(|b| b.volume_mm3).sum(),
-                area_mm2: bodies.iter().map(|b| b.area_mm2).sum(),
+                mass_g: closed.clone().filter_map(|b| b.mass_g).sum::<f64>() + 0.0,
+                volume_mm3: closed.filter_map(|b| b.volume_mm3).sum::<f64>() + 0.0,
+                area_mm2: bodies.iter().map(|b| b.area_mm2).sum::<f64>() + 0.0,
             }
         })
         .collect()

@@ -43,6 +43,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::SolidError;
+use std::collections::HashMap;
 
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
 /// means the bounds on the signed area could not establish its sign.
@@ -1208,8 +1209,9 @@ fn each_pcurve(
     tolerance: f64,
 ) -> Result<Vec<Vec<Result<Curve2>>>> {
     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
-    // A seam edge used twice is worked out once.
-    let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
+    // A seam edge used twice is worked out once: each edge's use worked out so far, by edge (a
+    // perforated plate's face has an edge or more for every hole).
+    let mut done: HashMap<u32, Result<Curve2>> = HashMap::new();
     let mut out = Vec::new();
     for (w, l) in loops.iter().enumerate() {
         let mut pcs = Vec::new();
@@ -1228,7 +1230,7 @@ fn each_pcurve(
                     .map_err(|e| Error::Invalid(format!("loop {w} use {i}: {e}")))?));
                 continue;
             }
-            if let Some((_, pc)) = done.iter().find(|(e, _)| *e == u.edge) {
+            if let Some(pc) = done.get(&u.edge) {
                 pcs.push(pc.clone());
                 continue;
             }
@@ -1258,7 +1260,7 @@ fn each_pcurve(
             if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
                 return Err(e);
             }
-            done.push((u.edge, pc.clone()));
+            done.insert(u.edge, pc.clone());
             pcs.push(pc);
         }
         out.push(pcs);
@@ -2073,6 +2075,156 @@ fn move_by(c: &mut Curve2, d: usize, by: f64) {
             }
         }
     }
+}
+
+/// Prove that the entire lifted span from the trim's end to `at` stays within
+/// `reach` of its lift at `at`. Undecidable enclosures are refused.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    overhang_bound(trim, surface, first, at).is_some_and(|b| b.is_finite() && b <= reach)
+}
+
+fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::station::Nurbs as Net;
+    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
+    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred, NurbsCurve};
+
+    let (u, pw): (_, Vec<f64>) = match trim {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            if homogeneous
+                .iter()
+                .any(|&[_, _, w]| !w.is_finite() || w <= 0.0)
+            {
+                return None;
+            }
+            (
+                knots,
+                homogeneous
+                    .iter()
+                    .flat_map(|&[x, y, w]| [x, y, 0.0, w])
+                    .collect(),
+            )
+        }
+    };
+    let n = pw.len() / 4;
+    let p = u.len().checked_sub(n.checked_add(1)?)?;
+    let (&lo, &hi) = (u.get(p)?, u.get(n)?);
+    if !at.is_finite() || at < lo || at > hi {
+        return None;
+    }
+    let end = if first { lo } else { hi };
+    let curve = NurbsCurve {
+        p,
+        n,
+        u: u.clone(),
+        pw,
+    };
+    // Restricted positive-weight controls enclose excursions between coincident ends.
+    let span = curve_control_box(&curve, Ivl::new(end.min(at), end.max(at)))?;
+    let anchor = curve_derivs_over_centred(&curve, Ivl::from(at), 0, None).ok()?;
+    let (b, a) = (&span, anchor.first()?);
+    let magnitude = |x: Ivl| Ivl::from(x.lo.abs().max(x.hi.abs()));
+    let du = magnitude(b.x - a.x);
+    let dv = magnitude(b.y - a.y);
+    let norm = |v: Vec3| {
+        let x = Ivl::from(v.x);
+        let y = Ivl::from(v.y);
+        let z = Ivl::from(v.z);
+        Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+    };
+    let evaluator = SurfaceEval::new(surface).ok()?;
+    let (bu, bv) = match &evaluator {
+        SurfaceEval::Eval(EvalSurface::Plane { du, dv, .. }, _) => (norm(*du), norm(*dv)),
+        SurfaceEval::Cylinder { axes, radius } => (
+            Ivl::from(radius.abs()) * (norm(axes.x) + norm(axes.y)),
+            norm(axes.z),
+        ),
+        SurfaceEval::Cone {
+            axes,
+            radius_at_origin,
+            slope,
+        } => {
+            let r = magnitude(Ivl::from(*radius_at_origin) + Ivl::from(*slope) * b.y);
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, norm(axes.z) + Ivl::from(slope.abs()) * radial)
+        }
+        SurfaceEval::Sphere { axes, radius } => {
+            let r = Ivl::from(radius.abs());
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, r * (radial + norm(axes.z)))
+        }
+        SurfaceEval::Torus {
+            axes, major, minor, ..
+        } => {
+            let radial = norm(axes.x) + norm(axes.y);
+            (
+                (Ivl::from(major.abs()) + Ivl::from(minor.abs())) * radial,
+                Ivl::from(minor.abs()) * (radial + norm(axes.z)),
+            )
+        }
+        SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+            let [p, q] = n.degree();
+            let [nu, nv] = n.count();
+            let [u, v] = n.knots();
+            let mut pw = Vec::new();
+            for i in 0..nu {
+                for j in 0..nv {
+                    pw.extend(*n.ctrl().get(j.checked_mul(nu)?.checked_add(i)?)?);
+                }
+            }
+            let net = Net {
+                p,
+                q,
+                nu,
+                nv,
+                u: u.clone(),
+                v: v.clone(),
+                pw,
+            };
+            // A trim along the patch's boundary has its box past the boundary knot by the
+            // interval arithmetic's own outward rounding. `du` and `dv` keep the whole box.
+            let [u0, u1] = within_knots(b.x, &net.u, p, nu)?;
+            let [v0, v1] = within_knots(b.y, &net.v, q, nv)?;
+            let d = nurbs_partials_over_box(&net, u0, u1, v0, v1, 1, 0).ok()?;
+            let bound = |v: crate::blend::fillet_section::series::V3<Ivl>| {
+                let x = magnitude(v.x);
+                let y = magnitude(v.y);
+                let z = magnitude(v.z);
+                Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+            };
+            (bound(d.at(1, 0)), bound(d.at(0, 1)))
+        }
+        SurfaceEval::Eval(..) => return None,
+    };
+    // Integrate the two partial bounds along the straight segment in the UV box.
+    Some((du * bu + dv * bv).hi)
+}
+
+/// `x` cut to the parameter range of `knots` (degree `p`, `n` control points), where it
+/// runs past an end by no more than the rounding of that end; `None` where it runs farther.
+fn within_knots(
+    x: crate::blend::fillet_section::interval::Ivl,
+    knots: &[f64],
+    p: usize,
+    n: usize,
+) -> Option<[f64; 2]> {
+    let (&lo, &hi) = (knots.get(p)?, knots.get(n)?);
+    let rounding = |knot: f64| 1e-12 * (1.0 + knot.abs());
+    if !(lo <= hi && x.lo >= lo - rounding(lo) && x.hi <= hi + rounding(hi)) {
+        return None;
+    }
+    Some([x.lo.max(lo).min(hi), x.hi.max(lo).min(hi)])
 }
 
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).

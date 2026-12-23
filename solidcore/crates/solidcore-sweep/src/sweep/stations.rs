@@ -97,6 +97,7 @@
 //! `bernstein_roots`'.
 
 use crate::curve::curve::Curve;
+use crate::error::mass::MassFailure;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -310,10 +311,21 @@ impl Piece {
             // Allocate the angular budget over the whole parameter range. Curvature can
             // start at zero: scaling by the integral so far asks for relative accuracy
             // against roundoff there and can exhaust step control on a regular curve.
-            return spline_integral(curve, a, b, Some(1.0 / (b - a)), |span, u| {
-                let (v, d) = spline_derivatives(span, u)?;
-                Ok(v.cross(d).length() / v.length_squared())
-            });
+            let turn = |accuracy| {
+                spline_integral(curve, a, b, accuracy, Some(1.0 / (b - a)), |span, u| {
+                    let (v, d) = spline_derivatives(span, u)?;
+                    Ok(v.cross(d).length() / v.length_squared())
+                })
+            };
+            // Where the curve bends the other way its curvature falls to zero and rises again:
+            // a kink no step reaches [`SPLINE_ACCURACY`] across. The turn only sets how many
+            // stations there are, one a degree, so there it is taken to [`TURN_ACCURACY`].
+            return match turn(SPLINE_ACCURACY) {
+                Err(e) if matches!(e.mass_failure(), Some(MassFailure::StepControl)) => {
+                    turn(TURN_ACCURACY)
+                }
+                turned => turned,
+            };
         }
         Ok(match self.screw() {
             None => 0.0,
@@ -1178,6 +1190,10 @@ fn railed(
 // geometric coincidence tolerance. All integrands evaluate the exact rational curve.
 const SPLINE_ACCURACY: f64 = G1_TANGENTS / (16.0 * MAX_PIECES as f64);
 
+/// The accuracy (radians) of a spline's total turn where its curvature has a zero: far below
+/// the degree a station is given for.
+const TURN_ACCURACY: f64 = 1e-6;
+
 fn spline_derivatives(c: &NurbCurve, u: f64) -> Result<(Vec3, Vec3)> {
     use crate::nurbs::knots::Side;
     let d = c.derivs(u, Side::Right, 2)?;
@@ -1193,6 +1209,7 @@ fn spline_integral(
     c: &NurbCurve,
     a: f64,
     b: f64,
+    accuracy: f64,
     rate: Option<f64>,
     mut f: impl FnMut(&NurbCurve, f64) -> Result<f64>,
 ) -> Result<f64> {
@@ -1207,12 +1224,9 @@ fn spline_integral(
             // mistaken for a zero-length integration domain.
             let width = hi - lo;
             if rate.is_none() {
-                sum += solidcore_kernel::mass::integrator::integrate(
-                    0.0,
-                    1.0,
-                    SPLINE_ACCURACY,
-                    |s| Ok(f(&span, lo + width * s)? * width),
-                )?;
+                sum += solidcore_kernel::mass::integrator::integrate(0.0, 1.0, accuracy, |s| {
+                    Ok(f(&span, lo + width * s)? * width)
+                })?;
                 continue;
             }
             let mut value = [0.0];
@@ -1221,7 +1235,7 @@ fn spline_integral(
                 0.0,
                 1.0,
                 OdeOptions {
-                    accuracy: SPLINE_ACCURACY,
+                    accuracy,
                     initial_step: 0.1,
                     minimum_step: 1.0 / 100_000_000.0,
                     scale: None,
@@ -1244,7 +1258,7 @@ fn spline_integral(
 }
 
 fn spline_length(c: &NurbCurve, a: f64, b: f64) -> Result<f64> {
-    spline_integral(c, a, b, None, |span, u| {
+    spline_integral(c, a, b, SPLINE_ACCURACY, None, |span, u| {
         Ok(spline_derivatives(span, u)?.0.length())
     })
 }
@@ -1477,6 +1491,20 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
 mod tests {
     use super::*;
     use crate::nurbs::math::{CPoint, NOW};
+
+    /// The cubic (0,0) (1,1) (2,-1) (3,0) leaves at 45 degrees, turns to -atan(1/2) at its
+    /// middle, where its curvature is zero, and back to 45: its turn is 2 (atan 1 + atan 1/2).
+    /// The kink there in the curvature's size used to stop the sweep.
+    #[test]
+    fn a_spline_that_bends_the_other_way_has_its_whole_turn() {
+        let net = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, 0.0)]
+            .map(|(x, y)| CPoint::from_point(Vec3::new(x, y, 0.0)));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let piece = Piece::Spline(NurbCurve::new(net.to_vec(), 3, knots).unwrap());
+        let want = 2.0 * (det::atan(1.0) + det::atan(0.5));
+        let turn = piece.tangent_turn().unwrap();
+        assert!((turn - want).abs() < 2e-6, "{turn} vs {want}");
+    }
 
     #[test]
     fn a_tiny_last_spline_span_does_not_repeat_the_frame_rotation() {

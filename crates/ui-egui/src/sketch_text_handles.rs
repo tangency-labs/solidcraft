@@ -77,8 +77,8 @@ struct Drag {
     grab: Grab,
     /// The text as it was when the drag started.
     start: Frame,
-    /// Undo depth at the start: every frame folds into one step.
-    depth: usize,
+    /// The undo history at the start: every frame folds into one step.
+    before: crate::undo_merge::GestureStart,
     /// Where the pointer went down (sketch coordinates).
     press: Vec2,
 }
@@ -211,7 +211,7 @@ pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Ok(result) = app.session.execute("edit.checkpoint", &json!({})) else { return false };
     let Some(checkpoint) = result["checkpoint"].as_u64() else { return false };
     app.viewport.text_drag = Some((checkpoint, start.link.clone()));
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, depth: app.session.undo.len(), press: at }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, before: crate::undo_merge::GestureStart::of(&app.session.undo), press: at }));
     true
 }
 
@@ -274,7 +274,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         params["height"] = json!(height);
     }
     if app.session.execute("sketch.edit_text", &params).is_ok() {
-        app.session.undo.truncate(d.depth + 1);
+        d.before.fold(&mut app.session.undo);
     }
 }
 
@@ -282,7 +282,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     let _ = app.session.execute("sketch.drag_end", &json!({}));
-    app.session.undo.truncate(d.depth + 1);
+    d.before.fold(&mut app.session.undo);
     crate::sketch_text_move::end_drag(app);
 }
 
@@ -341,7 +341,7 @@ mod tests {
     }
 
     fn drag(grab: Grab, start: Frame, press: Vec2) -> Drag {
-        Drag { grab, start, depth: 0, press }
+        Drag { grab, start, before: crate::undo_merge::GestureStart::of(&[]), press }
     }
 
     #[test]

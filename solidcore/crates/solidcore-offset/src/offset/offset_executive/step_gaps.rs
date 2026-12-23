@@ -993,6 +993,10 @@ impl OffsetExecutive {
         let mut gone_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
         let body = notifications.result_brep;
         for &face in &gone_list {
+            let next_to = self.faces_next_to(original, b, face, &gone)?;
+            centre_closed_strip(kernel, b, face, &next_to, notifications)?;
+        }
+        for &face in &gone_list {
             for e in face4::edges(b, face, None, false, None)? {
                 gone_eus.extend(edge::edgeuses(b, e, None, None)?);
             }
@@ -1021,6 +1025,43 @@ impl OffsetExecutive {
         }
         forget_seconds(&mut self.edgeuse_to_edgeuses, &gone_eus, None)?;
         self.forget_faces(&gone)
+    }
+
+    /// The offset faces next to offset face `face`, without those in `gone`: each whose
+    /// original face, or original edge for a step wall, has a vertex in common with `face`'s.
+    /// The offset faces are separate sheets here, so the original tells which ones meet.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn faces_next_to(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        face: FaceId,
+        gone: &BTreeSet<FaceId>,
+    ) -> Result<Vec<FaceId>> {
+        let source_vertices = |f: FaceId| -> Result<BTreeSet<VertexId>> {
+            let mut found = BTreeSet::new();
+            for fu in self.faceuse_to_faces.firsts(f) {
+                if let Some(source) = eu::faceuse_face(original, fu)? {
+                    found.extend(face4::vertices(original, source, None, false, None)?);
+                }
+            }
+            for e in self.edge_to_faces.firsts(f) {
+                found.extend(edge::start_vertex(original, e)?);
+                found.extend(edge::end_vertex(original, e)?);
+            }
+            Ok(found)
+        };
+        let own = source_vertices(face)?;
+        let mut next_to = Vec::new();
+        for f in bp1::faces(b, None)? {
+            if f != face && !gone.contains(&f) && !source_vertices(f)?.is_disjoint(&own) {
+                next_to.push(f);
+            }
+        }
+        Ok(next_to)
     }
 
     /// `CloseLoopGap(pFace, pEdgeuse, bAtStart, crVertexPoint, dTol)`: one gap closed
@@ -2021,9 +2062,12 @@ fn closed_back_across(
     Ok((once && back_edge == edge && back == this_orig).then_some(other))
 }
 
-/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream, #32548) a
-/// flat face each of whose edges is within its tolerance as [`contact_reach`] reads it, which
-/// `IsDegenerate` reads sharply.
+/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream) a flat face that
+/// `IsDegenerate` finds so with its edges' tolerances read as [`contact_reach`] reads them, the
+/// smallest for the whole face: every edge that short (#32548), or the two sides of a strip that
+/// close together (#33059). Read sharply, a face exactly as wide as the tolerance closed or
+/// stayed by the last digits of its place, and one that stayed could fail the body's check, which
+/// measures its own copies of the sides.
 ///
 /// # Errors
 ///
@@ -2037,20 +2081,155 @@ fn closes_to_nothing(kernel: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         .surface
         .as_ref()
         .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
-    let edges = face4::edges(b, f, None, false, None)?;
-    if !flat || edges.is_empty() {
+    if !flat {
         return Ok(false);
     }
-    for e in edges {
-        let (Some(curve), Some(v)) = (edge::curve(b, e)?, edge::start_vertex(b, e)?) else {
+    let mut zone: Option<f64> = None;
+    for e in face4::edges(b, f, None, false, None)? {
+        let Some(v) = edge::start_vertex(b, e)? else {
             return Ok(false);
         };
         let reach = contact_reach(b.edge(e)?.tolerance, b.vertex(v)?.point.max_dimension());
-        if !curve.is_degenerate(kernel, reach, Some(&edge::interval(b, e)?))? {
-            return Ok(false);
+        zone = Some(zone.map_or(reach, |least| least.min(reach)));
+    }
+    let Some(zone) = zone else {
+        return Ok(false);
+    };
+    face3::is_degenerate(kernel, b, f, false, Some(zone))
+}
+
+/// Not upstream (#33059): the faces left round offset face `strip`, which closed to nothing
+/// with its two short sides squeezed out (`next_to`: [`OffsetExecutive::faces_next_to`]), are
+/// made to meet on its middle line. Its two long sides stand up to the tolerance apart, and each neighbour ends
+/// at its own side: left there, the ridge they become is one neighbour's side, and lies the
+/// whole width off the other one, and each end wall's corner is at either side by the order the
+/// sides closed. The ridge's tolerance then grew past its length on a strip as short as
+/// 0.0000149, and two end walls' corners on opposite sides were glued along the ridge. On the
+/// middle line every neighbour is at most half the width off, inside the tolerance.
+///
+/// Every edge of those faces along one of the strip's sides becomes the middle line, and every
+/// vertex of theirs at one of its corners the middle line's end there: at a side or a corner is within a quarter of the
+/// width there, as the stitch reads a vertex standing on another. Nothing is done where the two
+/// sides are one to rounding ([`contact_reach`]), where either is curved, or where the face has
+/// other sides left.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve queries and the curve's setting.
+fn centre_closed_strip(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    strip: FaceId,
+    next_to: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    let sides = face4::edges(b, strip, None, false, None)?;
+    let [one, other] = sides[..] else {
+        return Ok(());
+    };
+    let (Some([a0, a1]), Some([c0, c1])) = (
+        straight_ends(kernel, b, one)?,
+        straight_ends(kernel, b, other)?,
+    ) else {
+        return Ok(());
+    };
+    // the other side's ends in the order of this one's
+    let [c0, c1] = if (a1 - a0).dot(c1 - c0) < 0.0 {
+        [c1, c0]
+    } else {
+        [c0, c1]
+    };
+    let ends = [
+        (a0, c0, a0 + (c0 - a0) * 0.5),
+        (a1, c1, a1 + (c1 - a1) * 0.5),
+    ];
+    let size = [a0, a1, c0, c1]
+        .iter()
+        .fold(0.0, |most, p| max2(most, p.max_dimension()));
+    let one_to_rounding = ends
+        .iter()
+        .all(|(a, c, _)| a.distance(*c) <= contact_reach(0.0, size));
+    if one_to_rounding {
+        return Ok(());
+    }
+    move_to_middle_line(kernel, b, next_to, &ends, size, notifications)
+}
+
+/// The moves of [`centre_closed_strip`] in `faces`: `ends` holds, at each end of the strip, its
+/// two corners and the middle line's end, and `size` is the largest coordinate among them.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve queries and the setting of the curve and the vertex.
+fn move_to_middle_line(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    ends: &[(Point3, Point3, Point3); 2],
+    size: f64,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    let middle = |p: Point3| {
+        ends.iter()
+            .find(|(a, c, _)| p.distance(*a).min(p.distance(*c)) < a.distance(*c) / 4.0)
+            .map(|&(_, _, mid)| mid)
+    };
+    for &f in faces {
+        for e in face4::edges(b, f, None, false, None)? {
+            let Some([start, end]) = straight_ends(kernel, b, e)? else {
+                continue;
+            };
+            let (Some(from), Some(to)) = (middle(start), middle(end)) else {
+                continue;
+            };
+            if from.distance(to) <= EFF_ZERO {
+                continue;
+            }
+            let line = BSplineCurve::create_line_segment(3, from, to)?;
+            let ivl = line.natural_interval();
+            set_edge_curve(kernel, b, e, line, notifications)?;
+            edge::set_interval(b, e, &ivl)?;
+        }
+        for v in face4::vertices(b, f, None, false, None)? {
+            let at = b.vertex(v)?.point;
+            if let Some(mid) = middle(at) {
+                let key_of = notifications.result_key_of;
+                crate::topology::vertex::set_point(
+                    b,
+                    v,
+                    mid,
+                    &mut *notifications.records,
+                    &mut *notifications.attributes,
+                    None,
+                    key_of(EntityRef::Vertex(v)),
+                    &|vu| key_of(EntityRef::Vertexuse(vu)),
+                )?;
+                // a check holds an edge's end within half the vertex's tolerance: the end
+                // walls' edges still end at the strip's corners
+                let holds = 2.0 * contact_reach(at.distance(mid), size);
+                crate::topology::vertex::set_tolerance(b, v, holds, true, true)?;
+            }
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+/// The ends of edge `e`'s curve over its interval, `None` where it is not straight to rounding
+/// or has no curve.
+///
+/// # Errors
+///
+/// Those of the topology and the curve queries.
+fn straight_ends(kernel: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<[Point3; 2]>> {
+    let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
+        return Ok(None);
+    };
+    let ivl = trimmed.natural_interval();
+    let start = trimmed.evaluate_point(kernel, ivl.min())?;
+    let end = trimmed.evaluate_point(kernel, ivl.max())?;
+    let size = max2(start.max_dimension(), end.max_dimension());
+    let straight = squeezes_to_its_vertex(&trimmed, contact_reach(EFF_ZERO, size))?;
+    Ok(straight.then_some([start, end]))
 }
 
 /// (#1126) Whether an edge on `curve` whose two vertices met at a gap may be squeezed into
@@ -3678,6 +3857,11 @@ impl OffsetExecutive {
         let tol = 10.0 * max2(original.tolerance(), approx_tol);
         let mut corners: BTreeMap<VertexId, CornerSplit> = BTreeMap::new();
         for v0 in bp1::vertices(original, None)? {
+            // a corner no face moves at stays one point, and testing it extends its faces, which
+            // a corner patch may not allow (solidcraft#34784)
+            if self.keeps_vertex(original, v0)? {
+                continue;
+            }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {
                 corners.insert(v0, split);
             } else if let Some(split) =
@@ -4531,6 +4715,126 @@ mod tests {
             .unwrap()
             .iter()
             .any(|&v| at(&b, v).distance(inner) < 1e-9));
+    }
+
+    /// Review 6470677437 of #37141: only the faces next to a closed strip are made to meet on its
+    /// middle line. On a box, the faces next to its top are its four sides, not its bottom, and
+    /// not a side that closed too.
+    #[test]
+    fn the_faces_next_to_a_closed_face_are_those_that_met_it_in_the_input() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let original = create_box(&mut kernel, Point3::ZERO, 10.0, 1.0, 10.0).unwrap();
+        let mut exec =
+            OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, original.tolerance());
+        let faces = bp1::faces(&original, None).unwrap();
+        for &f in &faces {
+            let (upper, lower) = face2::faceuses(&original, f).unwrap();
+            for fu in [upper, lower].into_iter().flatten() {
+                exec.relate_faceuse(fu, f);
+            }
+        }
+        let level = |z: f64| {
+            let whole = |f: &FaceId| {
+                face4::vertices(&original, *f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (original.vertex(v).unwrap().point.z - z).abs() < 1e-9)
+            };
+            *faces.iter().find(|f| whole(f)).unwrap()
+        };
+        let (top, bottom) = (level(10.0), level(0.0));
+        let sides: Vec<FaceId> = faces
+            .iter()
+            .copied()
+            .filter(|&f| f != top && f != bottom)
+            .collect();
+        let next_to = |gone: &[FaceId]| {
+            let gone = gone.iter().copied().collect();
+            exec.faces_next_to(&original, &original, top, &gone)
+                .unwrap()
+        };
+        assert_eq!(next_to(&[top]), sides);
+        assert_eq!(next_to(&[top, sides[0]]), sides[1..]);
+    }
+
+    /// Review 6470677437 of #37141: a vertex at a closed strip's corner stays where it is on a
+    /// face that is not next to the strip, and one that moves drops the gaps its uses had stored.
+    #[test]
+    fn only_the_given_faces_move_to_the_middle_line_and_their_stored_gaps_are_dropped() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{vertex, RegionId};
+
+        let mut kernel = Kernel::default();
+        let mut b = create_box(&mut kernel, Point3::ZERO, 10.0, 1.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| dummy;
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        // the box's top as the strip, 1 wide
+        let end = |x: f64| {
+            let at = |y: f64| Point3::new(x, y, 10.0);
+            (at(0.0), at(1.0), at(0.5))
+        };
+        let ends = [end(0.0), end(10.0)];
+        let vertices = bp1::vertices(&b, None).unwrap();
+        let points = |b: &Brep| -> Vec<Point3> {
+            vertices
+                .iter()
+                .map(|&v| b.vertex(v).unwrap().point)
+                .collect()
+        };
+        let start = points(&b);
+        let at = |i: usize| start[i];
+        let corner = (0..start.len())
+            .find(|&i| at(i).distance(ends[0].0) < 1e-9)
+            .unwrap();
+        let uses = vertex::vertexuses(&b, vertices[corner]).unwrap();
+        for &vu in &uses {
+            vertexuse::calc_vertex_face_gap(&kernel, &mut b, vu, false, true).unwrap();
+        }
+        let stored = |b: &Brep| {
+            uses.iter()
+                .filter(|&&vu| b.vertexuse(vu).unwrap().vertex_face_gap.is_init())
+                .count()
+        };
+        assert!(stored(&b) > 0);
+
+        move_to_middle_line(&mut kernel, &mut b, &[], &ends, 10.0, &mut notifications).unwrap();
+        assert_eq!(points(&b), start, "no face next to the strip");
+        assert!(stored(&b) > 0);
+
+        let faces = bp1::faces(&b, None).unwrap();
+        move_to_middle_line(&mut kernel, &mut b, &faces, &ends, 10.0, &mut notifications).unwrap();
+        for (i, p) in points(&b).into_iter().enumerate() {
+            let want = if at(i).z > 9.0 {
+                Point3::new(at(i).x, 0.5, 10.0)
+            } else {
+                at(i)
+            };
+            assert!(p.distance(want) < 1e-9, "{p:?} for {want:?}");
+        }
+        assert_eq!(stored(&b), 0);
     }
 
     fn mapped_gap() -> (

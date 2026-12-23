@@ -126,6 +126,11 @@
 //!   the points' size ([`meridian_rounding`]): upstream's fixed degrees refused a sphere of
 //!   radius 2.5 at 1e5 (180 + 6.7e-10 degrees). Near the origin the default half-meridian
 //!   test widens from `1e-12` to about `1e-12 + 8e-12` degrees for radius 2.5.
+//! - **A patch starting near a pole** (not upstream): `IsNurbSurfaceSphere`,
+//!   `RebuildSTEPFromNURBParameters` and the polar converter take the sphere's axis, longitude
+//!   start and sweep angles from the parallel at the middle of the patch where the first one is
+//!   too narrow for them to hold at the equator (`parallel_is_lost`). Elsewhere the first one,
+//!   as upstream.
 //! - **Parent calls.** `Transform` finishes in `SmSurfOfRevolution::Transform` (status
 //!   ignored), its polar-converter rebuild given the sphere's iso circles as upstream's
 //!   virtual call does; `ReadFromDB` reads the parent record with
@@ -428,7 +433,7 @@ impl Sphere {
         let shape = self.shape();
         self.base
             .make_nurb_with_sweep_params_using(k, None, &|s, k, p, t| {
-                Ok(iso_curve(s, shape, k, p, t, None, false)?.curve)
+                converter_circle(s, shape, k, p, t)
             })
     }
 
@@ -447,7 +452,7 @@ impl Sphere {
         let shape = self.shape();
         self.base
             .reparameterize_using(k, trim_domain, &|s, k, p, t| {
-                Ok(iso_curve(s, shape, k, p, t, None, false)?.curve)
+                converter_circle(s, shape, k, p, t)
             })
     }
 
@@ -466,7 +471,7 @@ impl Sphere {
         let shape = self.shape();
         self.base
             .adjust_step_uv_domain_using(k, new_step_uv_domain, &|s, k, p, t| {
-                Ok(iso_curve(s, shape, k, p, t, None, false)?.curve)
+                converter_circle(s, shape, k, p, t)
             })
     }
 
@@ -485,7 +490,7 @@ impl Sphere {
             k,
             new_nurb_uv_domain,
             &|s, k, uv| convert_uv_from_nurbs_to_step(s, k, uv),
-            &|s, k, p, t| Ok(iso_curve(s, shape, k, p, t, None, false)?.curve),
+            &|s, k, p, t| converter_circle(s, shape, k, p, t),
         )
     }
 
@@ -568,9 +573,8 @@ impl Sphere {
     /// `RebuildPolarConverter` with the sphere's iso circles.
     pub(crate) fn rebuild_polar_converter(&mut self, k: &Kernel) -> Result<()> {
         let shape = self.shape();
-        self.base.rebuild_polar_converter(k, &|s, k, p, t| {
-            Ok(iso_curve(s, shape, k, p, t, None, false)?.curve)
-        })
+        self.base
+            .rebuild_polar_converter(k, &|s, k, p, t| converter_circle(s, shape, k, p, t))
     }
 
     const fn shape(&self) -> Shape {
@@ -2410,10 +2414,11 @@ impl Sphere {
         } else {
             (true, &iso_u, &iso_v)
         };
-        let ref_frame = ref_iso.reference_frame.ok_or_else(missing)?;
         let other_frame = other_iso.reference_frame.ok_or_else(missing)?;
         let rad = other_iso.radius.ok_or_else(missing)?;
-        let sweep_ivl = ref_iso.angles.ok_or_else(missing)?;
+        let (ref_frame, sweep_ivl) =
+            sweep_frame(k, test, swap_uv, ref_iso, (rad, corners), scaled_zero)?
+                .ok_or_else(missing)?;
 
         // don't make negative radius spheres
         if rad <= EFF_ZERO {
@@ -2678,10 +2683,11 @@ impl Sphere {
         } else {
             (true, &iso_u, &iso_v)
         };
-        let ref_frame = ref_iso.reference_frame.ok_or_else(missing)?;
         let other_frame = other_iso.reference_frame.ok_or_else(missing)?;
         let rad = other_iso.radius.ok_or_else(missing)?;
-        let sweep_ivl = ref_iso.angles.ok_or_else(missing)?;
+        let (ref_frame, sweep_ivl) =
+            sweep_frame(k, srf, swap_uv, ref_iso, (rad, corners), scaled_zero)?
+                .ok_or_else(missing)?;
 
         // get sphere orientation and size
         let sphere_origin = other_frame.origin();
@@ -3097,7 +3103,7 @@ impl Sphere {
             k,
             rotate_n_move,
             scale,
-            &|s, k, p, t| Ok(iso_curve(s, shape, k, p, t, None, false)?.curve),
+            &|s, k, p, t| converter_circle(s, shape, k, p, t),
             notify,
         ))?;
 
@@ -3169,6 +3175,90 @@ impl Revolved for Sphere {
             self.convert_uv_from_nurbs_to_step(k, uv)
         })
     }
+}
+
+/// Not upstream: whether a parallel of radius `near` on a sphere of radius `radius`, the points'
+/// coordinates up to `size`, is too narrow for the sphere's frame and sweep angles to be read
+/// off it.
+///
+/// The parallel's normal, fitted to its points, carries their rounding over its radius
+/// (`EPSILON * size / near`). An axis turned that much puts the parallel's centre, `radius` from
+/// the sphere's, that many times `radius` off, so the angles measured about it are off by that
+/// over `near` once more. At the equator they move a point by
+/// `EPSILON * size * (radius / near)^2`. Lost is where that passes the analytic checks'
+/// tolerance there, `10 * EFF_ZERO * (1 + size)` (test 8 of a surface of revolution,
+/// [`crate::surface::surface::assert_valid`]).
+fn parallel_is_lost(near: f64, radius: f64, size: f64) -> bool {
+    let reach = radius / near;
+    near < radius && f64::EPSILON * size * reach * reach > 10.0 * EFF_ZERO * (1.0 + size)
+}
+
+/// The frame and the sweep angles (degrees) a sphere is read with from `srf`: those of `first`,
+/// the first parallel that is not degenerate. Not upstream: where that one is too narrow for
+/// them ([`parallel_is_lost`]), those of the parallel at the middle of the parameter range,
+/// which has at least half the radius of the widest one at the ends and starts on the same
+/// meridian. `None` when `first` has no frame. `(radius, corners)` are the sphere's radius and
+/// its corners' largest coordinate.
+fn sweep_frame(
+    k: &Kernel,
+    srf: &BSplineSurface,
+    swap_uv: bool,
+    first: &IsoCircles,
+    (radius, corners): (f64, f64),
+    tol_3d: f64,
+) -> Result<Option<(Axis2Placement, Extent1d)>> {
+    let (Some(frame), Some(angles), Some(near)) =
+        (first.reference_frame, first.angles, first.radius)
+    else {
+        return Ok(None);
+    };
+    if parallel_is_lost(near, radius, corners + radius) {
+        let middle = srf.natural_uv_domain().evaluate(0.5, 0.5);
+        let (direction, at) = if swap_uv {
+            (SurfParamType::U, middle.x)
+        } else {
+            (SurfParamType::V, middle.y)
+        };
+        let iso = srf.create_iso_parametric_curve(k, direction, at, IsoCurveOptions::default())?;
+        if let Some((wide, r, start, end)) = Curve::from(iso.curve).is_arc(k, 5, tol_3d)? {
+            if r > near {
+                return Ok(Some((wide, Extent1d::from_min_max(start, end))));
+            }
+        }
+    }
+    Ok(Some((frame, angles)))
+}
+
+/// The sweep circle the polar converter measures its angles on: the sphere's iso circle
+/// ([`iso_curve`]) at `iso_parameter`, the generator's start. Not upstream: where that parallel
+/// is too narrow for its angles to hold at the equator ([`parallel_is_lost`]), the one at the
+/// middle of the generator. Every parallel of a sphere has the same angles.
+fn converter_circle(
+    rev: &SurfOfRevolution,
+    shape: Shape,
+    k: &Kernel,
+    surf_param: SurfParamType,
+    iso_parameter: f64,
+) -> Result<Curve> {
+    let own = iso_curve(rev, shape, k, surf_param, iso_parameter, None, false)?.curve;
+    let CurveKind::Ellipse(near) = own.kind() else {
+        return Ok(own);
+    };
+    let (near, radius) = (near.radius().abs(), shape.radius.abs());
+    let size = rev.position.origin().max_dimension() + radius;
+    if parallel_is_lost(near, radius, size) {
+        let middle = rev.base.natural_uv_domain().evaluate(0.5, 0.5);
+        let at = if surf_param == SurfParamType::U {
+            middle.x
+        } else {
+            middle.y
+        };
+        let wide = iso_curve(rev, shape, k, surf_param, at, None, false)?.curve;
+        if matches!(wide.kind(), CurveKind::Ellipse(c) if c.radius().abs() > near) {
+            return Ok(wide);
+        }
+    }
+    Ok(own)
 }
 
 /// `SmSphere::CreateIsoParametricCurve` of the surface of revolution `rev` of a sphere
@@ -3970,6 +4060,74 @@ mod tests {
                 .expect("a sphere");
             assert!(same_nurb(found.base().base(), &nurbs));
             assert!((found.radius() - radius.abs()).abs() < 1e-9 * radius.abs());
+        }
+    }
+
+    /// A sphere patch that starts a hair off a pole is recognised from its own NURB wherever it
+    /// sits, and its formula agrees at the converted parameters with its own NURB (test 8 of the
+    /// surface check) and with the input net, within that test's tolerance. Its first parallel
+    /// is 2e-6 to 2e-2 in radius on a sphere of radius 2; a frame and sweep angles read off that
+    /// one put the formula 668 times that tolerance off at the origin, and left some patches
+    /// unrecognised there and away from it.
+    #[test]
+    fn a_patch_starting_near_a_pole_is_recognised_wherever_it_sits() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        let k = Kernel::default();
+        let radius = 2.0;
+        let orientations = [false, true]
+            .into_iter()
+            .flat_map(|swap_uv| [false, true].map(|i| (swap_uv, i)));
+        let cases = [0.0, 100.0, 1000.0]
+            .into_iter()
+            .flat_map(|at| [1e-6_f64, 1e-5, 1e-4, 1e-3, 1e-2].map(|from_pole| (at, from_pole)));
+        for ((at, from_pole), (swap_uv, inside_out)) in
+            cases.flat_map(|c| orientations.clone().map(move |o| (c, o)))
+        {
+            let case = format!("{at} mm, {from_pole:e} rad, swap {swap_uv}, inside {inside_out}");
+            // the generator runs from the north pole where it is inside out
+            let near = 90.0 - from_pole.to_degrees();
+            let (lo, hi) = if inside_out {
+                (-60.0, near)
+            } else {
+                (-near, 60.0)
+            };
+            let mut s = Sphere::new(
+                &k,
+                Point3::new(-at, -1.05 * at, 0.76 * at),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Extent2d::from_bounds(0.0, lo, 180.0, hi),
+                radius,
+                SphereOptions {
+                    swap_uv,
+                    inside_out,
+                    circle_nurb: None,
+                },
+            )
+            .unwrap();
+            s.make_nurb(&k).unwrap();
+            let net = BSplineSurface::from_gw_nurb(s.base().base().gw_nurb().unwrap());
+            let Some(found) = Sphere::is_nurb_surface_sphere(&k, &net, 1.0).unwrap() else {
+                panic!("{case}: not recognised");
+            };
+            let domain = found.step_uv_domain();
+            let surface = Surface::from(found);
+            for (fu, fv) in [(0.4567, 0.7654), (0.1, 0.05), (0.9, 0.95), (0.5, 0.5)] {
+                let uv = domain.evaluate(fu, fv);
+                let nurb_uv = surface.convert_uv_from_step_to_nurbs(&k, uv).unwrap();
+                let p = surface.evaluate_step_point(&k, uv).unwrap();
+                let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
+                let own = p.distance(surface.evaluate_point(&k, nurb_uv).unwrap());
+                let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
+                assert!(
+                    own <= gate && form <= gate,
+                    "{case} at ({fu}, {fv}): {own:e} from its NURB, {form:e} from the input, \
+                     gate {gate:e}"
+                );
+            }
+            let mut reports = AssertArray::new();
+            let valid = surface.assert_valid(&k, Some(&mut reports), 2, ObjectKey(1));
+            assert!(valid.unwrap(), "{case}: {:?}", reports.reports());
         }
     }
 

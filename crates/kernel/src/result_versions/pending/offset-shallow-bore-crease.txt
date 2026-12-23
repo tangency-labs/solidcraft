@@ -1,0 +1,1 @@
+offset: a round put back beside a moved or offset face, over a hole that reaches only just past its edge, is cut at the hole wall by the closed-form curve, so an Offset Face that was refused builds (#32233)

@@ -338,6 +338,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut overall = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.overall);
     let close = super::inset(ui, |ui| {
         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+        ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
             set_overall(app, overall);
         }
@@ -617,6 +618,36 @@ mod tests {
 
     fn add(app: &mut SolveApp, view: &Value, kind: Value) -> Result<Value, String> {
         app.session.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).map_err(|e| e.to_string())
+    }
+
+    /// The option changes the dimension hover without a mouse move. Other tools
+    /// still pick the cover, and leaving Dimension restores its normal priority.
+    #[test]
+    fn hidden_dimension_priority_is_local_to_the_tool_and_its_hover() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"})).unwrap();
+        let cover = json!({"corner": [15, -10, 0], "length": 45, "width": 5, "height": 20, "body_name": "Cover", "operation": "new"});
+        s.execute("solid.box", &cover).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
+        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
+        let sheet = s.doc.drawings[0].sheets[0].id;
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let point = Vec2::new(100.0, 170.0);
+        let click = |app: &mut SolveApp| pick_with_flat(app, sheet, point, 0.15, true).unwrap().unwrap().1;
+        let hover = |app: &mut SolveApp| hovered_with_flat(app, OnScreen::for_test(), sheet, point, 0.15, true).unwrap().1;
+        assert_eq!(click(&mut app).body, "Cover");
+        assert_eq!(hover(&mut app).body, "Cover");
+        app.drawing_workspace.prefer_hidden_dimension = true;
+        let rear = hover(&mut app);
+        assert_eq!(rear.body, "Plate");
+        assert!(rear.same(&click(&mut app)));
+        assert_eq!(pick(&mut app, sheet, point, 0.15, true).unwrap().unwrap().1.body, "Cover");
+        let kind = kind_for(&app, &[rear], Vec2::new(100.0, 190.0)).unwrap();
+        let dimension = add(&mut app, &view, kind).unwrap();
+        assert!((dimension["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{dimension}");
+        close_panel(&mut app);
+        assert_eq!(click(&mut app).body, "Cover");
     }
 
     /// An edge picked on a part inside a component is dimensioned.

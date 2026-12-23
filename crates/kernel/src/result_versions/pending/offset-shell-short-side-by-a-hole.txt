@@ -1,0 +1,1 @@
+offset: a shell leaves out a short side whose inset is empty between a corner and a hole, and its two neighbours meet; it was kept, turned round, and the wall there came out too thin (#37004)

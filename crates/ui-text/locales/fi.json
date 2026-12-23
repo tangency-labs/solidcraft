@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "Mallin {name} linkkitarkistus saavutti rajansa. Tarkistetuista linkeistä ei löytynyt kehää. Voit jatkaa mallin käyttöä.",
   "policy.set_by_organization": "Organisaatiosi asettama",
   "prefs.anti_aliasing_amd_dx12": "Reunanpehmennys käyttää tasoa 1×, koska käynnistystarkistus ei piirtänyt mitään moninäytteistyksellä ja onnistui tasolla 1×. Voit valita toisen asetuksen yllä; käynnistä uudelleen ottaaksesi sen käyttöön, jos tarkistus onnistuu.",
   "prefs.appearance.colour": "Väri",
@@ -34,6 +35,7 @@
   "prefs.context_menu_ring": "Pikavalikko · pidä painettuna rengasvalikkoa varten",
   "prefs.cpu": "CPU (ohjelmisto)",
   "prefs.curved_surfaces": "Kaarevat pinnat",
+  "prefs.cut_preview_tint_help": "Esikatselu piirtää piirteen leikkaamat pinnat punaisina ja leikkauksen työkalun punaisena läpinäkyvänä haamuna. Pois päältä ollessa pintoja ei piirretä punaisina ja haamu on täysin läpinäkyvä, vain sen ääriviiva piirretään.",
   "prefs.dark_parts_shading_help": "Varjosta näkymä lineaarisessa valossa pehmeällä taivastäytöllä, jotta tummat pinnat säilyttävät liukuvärin eivätkä muutu mustiksi",
   "prefs.design_reopen_views": "Avaa mallin näkymät uudelleen, kun se avataan seuraavan kerran",
   "prefs.design_reopen_views_note": "Malli avautuu niillä näkymillä, jotka sillä oli suljettaessa. Pois: se avautuu vain Malli-näkymällään.",
@@ -259,6 +261,9 @@
   "prefs.zoom_stop_at_model": "Pysäytä zoomaus malliin",
   "prefs.zoom_stop_at_model_tip": "3D-hiiri ja laitesovellus zoomaavat kohti näkymän keskellä olevaa pintaa; vetozoomaus pitää kohdan, josta veto alkoi. Pois: zoomaus voi kulkea mallin läpi. Rulla ja nipistys käyttävät erikseen asetusta Zoomaa kohdistinta kohti",
   "prefs.zoom_toward_cursor": "Zoomaa kohdistinta kohti",
+  "sketch.symmetry_lines_mirrored": "Kahden viivan päät eivät voi peilautua, joten viivat peilataan ja niiden päät voivat liukua vapaasti niitä pitkin",
+  "sketch.tangent_handles_needed": "Taivuttaaksesi kahden pisteen splinin `{spline}` valitse se ja vedä tangenttikahvaa tai suorita `sketch.spline.handles`. Käytä sitten Tangentti uudelleen.",
+  "timeline.redefine_missing_transfer_body": "Piirteen `{feature}` muokkaaminen poistaisi kappaleen `{body}`, jota kappalesiirto `{transfer}` tarvitsee. Ohita tai poista siirto ensin, tai säilytä kappale muokatessasi.",
   "ui.axes": "Akselit",
   "ui.colour_vision": "Värinäkö",
   "ui.colour_vision_bends": "Taivutukset",

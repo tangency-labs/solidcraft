@@ -71,6 +71,6 @@ pub struct PartingDraftFaces {
     pub kept_taper: Vec<String>,
     /// Rounds cut through their axis by the parting plane, which have natural draft.
     pub natural_draft: Vec<String>,
-    /// Planes across the pull (tops, bottoms), left as they were.
+    /// Tops and bottoms (planes that face along the pull), left as they were.
     pub left_alone: Vec<String>,
 }

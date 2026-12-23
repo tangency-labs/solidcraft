@@ -68,9 +68,11 @@ mesh (`.mesh`) may expand to the STEP and import file limit, 512 MiB by default,
 every other part to the design file limit. All declared expanded parts together, and all
 resolved payloads with repeated references counted, are each capped at the two limits
 added, 768 MiB by default. These limits guard opening a file. A save is written in full
-whatever its size. There are at most 10,000 entries. Duplicate/ambiguous entry names,
-path traversal, ZIP64 and multi-disk packages are refused. Entries are read in memory;
-no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
+whatever its size. There are at most 65,534 entries, one for each
+different embedded mesh among them; 0.70 and earlier read at most 10,000. A
+[signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
+Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 
 Saving retains the existing temporary-file/flush/rename protocol and `.bak` backup.
@@ -423,6 +425,10 @@ the container format, the PNG header and size and every mesh blob, but not the c
 build: a stale picture or mesh there only shows an older look. Core Graphics scales the PNG, and
 Metal draws the meshes only when the view changes; nothing evaluates or tessellates the model.
 A design with neither cache keeps the generic icon and card.
+
+`solidcraft-cli thumbnail part.sc --out part.png` writes this picture to a file through the same
+`crates/design-preview` reader, with the same checks. An older design may hold the 240 x 150 picture
+of `solidcraft-thumbnail/1`; the command writes it as it is, and its reply gives the picture's real size.
 
 Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
 in-memory buffer instead; it avoids geometry reconstruction but does not provide

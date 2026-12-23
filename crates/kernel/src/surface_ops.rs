@@ -126,6 +126,15 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     crate::held_kernel::reran("as surface", || adapter::as_surface(body))
 }
 
+/// [`as_surface`] undone: the closed shells of a surface body round material again, its open ones
+/// as they were ([`adapter::fill_closed_shells`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn fill_closed_shells(body: &Body) -> Result<Body> {
+    crate::held_kernel::reran("fill closed shells", || adapter::fill_closed_shells(body))
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
 ///
 /// # Errors

@@ -8835,6 +8835,7 @@
   "ui.plugin_edit_revalidated": "设计已更改。请检查各字段，然后再次点击应用。",
   "ui.plugin_edit_unknown": "此插件命令不可用。",
   "ui.plugin_edit_unset": "取消设置",
+  "ui.plugin_hook_no_answer": "插件未发送自己的值。请检查显示的值，然后再次按下按钮以使用这些值。",
   "ui.plugin_hook_unavailable": "无法更新插件字段。使用已声明的字段。",
   "ui.plugin_hook_waiting": "正在更新插件字段…",
   "ui.plugin_importer_remember": "记住这些选项",

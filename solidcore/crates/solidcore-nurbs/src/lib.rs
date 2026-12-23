@@ -41,6 +41,7 @@ pub mod clamped;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
+pub mod loop_dome;
 pub mod net;
 pub mod ordered_solve;
 pub mod parameter_line;

@@ -398,7 +398,7 @@ fn describe_returns_both_schemas() {
 
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "limit", "measure", "offset", "sketch_counts", "timeline"]);
+    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
@@ -695,6 +695,63 @@ fn document_inspect_replies_match_its_schema() {
     let r = run(&mut s, "document.inspect", json!({}));
     matches::<DocumentInspectResult>("document.inspect", &r, false);
     assert!(r["bodies"].as_array().is_some_and(|b| b.iter().any(|b| b["removed_later"] == true)), "{r}");
+}
+
+/// A parameter's `value` in `document.inspect` means what it means in `parameters.list`: mm
+/// for a length and degrees for an angle, not the radians it is stored in; `display_value` is
+/// in its own unit (#33364).
+#[test]
+fn document_inspect_reports_parameters_as_parameters_list_does() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "parameters.add", json!({"name": "head_phi", "expression": "10 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "2 in", "unit": "in"}));
+    let r = run(&mut s, "document.inspect", json!({}));
+    matches::<DocumentInspectResult>("document.inspect", &r, false);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    for (name, unit, value, shown) in [("head_phi", "deg", 10.0, 10.0), ("width", "in", 50.8, 2.0)] {
+        let p = r["params"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == name)).cloned().unwrap_or_default();
+        assert_eq!(p["unit"], unit, "{r}");
+        assert_eq!(p["value"].as_f64(), Some(value), "{name}: {r}");
+        assert_eq!(p["display_value"].as_f64(), Some(shown), "{name}: {r}");
+        let l = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == name)).cloned().unwrap_or_default();
+        assert_eq!((&p["value"], &p["display_value"]), (&l["value"], &l["display_value"]), "{name}: {listed}");
+    }
+}
+
+/// `history` names the steps `edit.undo` and `edit.redo` would take, the next one first, without
+/// playing them; without it the reply is as it was.
+#[test]
+fn document_inspect_names_the_undo_and_redo_steps_without_playing_them() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Second"}));
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "3 mm"}));
+    let plain = run(&mut s, "document.inspect", json!({}));
+    assert!(plain.get("undo_history").is_none() && plain.get("redo_history").is_none(), "{plain}");
+    let labels = |r: &Value, key: &str| -> Vec<String> {
+        r[key].as_array().map(|a| a.iter().map(|x| x["label"].as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
+    };
+
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    let r = run(&mut s, "document.inspect", json!({"history": true}));
+    matches::<DocumentInspectResult>("document.inspect", &r, false);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "nothing is played");
+    let steps = labels(&r, "undo_history");
+    assert_eq!(steps.len() as u64, r["undo"].as_u64().unwrap(), "{r}");
+    assert!(steps.iter().all(|l| !l.is_empty()), "{r}");
+    assert!(r["undo_history"][0]["steps"].as_u64().is_some_and(|n| n >= 1), "{r}");
+    assert!(r.get("redo_history").is_none(), "no redo step yet: {r}");
+
+    // The first label is the one `edit.undo` answers, and it moves to the redo list.
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], json!(steps[0]), "{undone}");
+    let r = run(&mut s, "document.inspect", json!({"history": true}));
+    assert_eq!(labels(&r, "undo_history"), steps[1..], "{r}");
+    assert_eq!(labels(&r, "redo_history"), [steps[0].clone()], "{r}");
+    assert_eq!(r["redo"], json!(1));
+    // Without `history` the counts are all there is.
+    let r = run(&mut s, "document.inspect", json!({"history": false}));
+    assert!(r.get("undo_history").is_none() && r.get("redo_history").is_none(), "{r}");
 }
 
 /// `timeline` and `bodies` make a large design's reply small (#14162): a summary row has only
@@ -1739,4 +1796,58 @@ fn measure_and_document_inspect_count_and_page() {
         ("document.inspect", json!({"limit": 0})),
         ("document.inspect", json!({"offset": 1.5})),
     ]);
+}
+
+/// The JSON paths of every negative zero in a reply.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(m) => m.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn totals_over_no_bodies_read_plain_zeros_not_negative_zero() {
+    // An empty sum of floats is -0.0: a design with no bodies, or a placement holding none, totalled
+    // area, volume and mass as "-0.0".
+    let mut s = Session::default();
+    let mut found = Vec::new();
+    for (id, params) in [("inspect.measure", json!({})), ("inspect.overhang.report", json!({}))] {
+        let reply = run(&mut s, id, params);
+        negative_zeros(&reply, id, &mut found);
+    }
+    // The same when the design's bodies are all rolled out of the timeline.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "timeline.roll_to_start", json!({}));
+    for id in ["inspect.measure", "inspect.overhang.report"] {
+        let reply = run(&mut s, id, json!({}));
+        negative_zeros(&reply, &format!("rolled back: {id}"), &mut found);
+    }
+    // A placement that holds no bodies, measured together with one that does.
+    let mut s = Session::default();
+    for (name, boxed) in [("Plate", true), ("Empty", false)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        if boxed {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let occurrence = |s: &Session, name: &str| s.doc.find_component(name).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+    let (plate, empty) = (occurrence(&s, "Plate"), occurrence(&s, "Empty"));
+    let reply = run(&mut s, "occurrence.properties", json!({"occurrence": plate, "with": [[empty]]}));
+    assert!(reply["placements"].as_array().is_some_and(|rows| rows.len() == 2), "{reply}");
+    negative_zeros(&reply, "occurrence.properties", &mut found);
+    assert!(found.is_empty(), "negative zero in: {found:?}");
+    // Nothing else changes: a design with a body still totals its real figures.
+    let mut full = Session::default();
+    run(&mut full, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let total = &run(&mut full, "inspect.measure", json!({}))["total"];
+    assert_eq!(total["volume_mm3"].as_f64().map(f64::round), Some(1000.0), "{total}");
+    assert_eq!(total["area_mm2"].as_f64().map(f64::round), Some(600.0), "{total}");
 }

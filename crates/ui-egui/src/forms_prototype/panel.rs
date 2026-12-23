@@ -188,7 +188,9 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     section(app, ui, "forms.diagnostics.details", false, diagnostics::show_check);
     section(app, ui, "forms.prototype.display_section", false, display);
     section(app, ui, "forms.prototype.interchange", false, interchange::show);
-    ui.add(egui::Label::new(if profile { tr!(app, "forms.prototype.surface_short_help") } else { tr!(app, "forms.prototype.short_help") }).wrap());
+    let help = if profile { tr!(app, "forms.prototype.surface_short_help") } else { tr!(app, "forms.prototype.short_help") };
+    let help = crate::tool_modifiers::mac_key_names(ui.ctx(), help).into_owned();
+    ui.add(egui::Label::new(help).wrap());
 }
 fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.repair.retained")).wrap());
@@ -288,7 +290,8 @@ fn section(app: &mut SolveApp, ui: &mut egui::Ui, key: &'static str, open: bool,
     }
 }
 fn selection(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui.label(tr!(app, "forms.prototype.selection_filter")).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+    let region_help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "forms.prototype.region_help")).into_owned();
+    ui.label(tr!(app, "forms.prototype.selection_filter")).backing_on_hover_text(region_help);
     ui.horizontal(|ui| {
         for (mode, key, handle) in [
             (Pick::All, "forms.prototype.all", "forms_pick_all"),

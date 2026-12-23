@@ -1254,6 +1254,7 @@ pub(super) fn tighten_wide_edges(
     b: &mut Brep,
     candidates: impl IntoIterator<Item = EdgeId>,
 ) -> Result<(usize, usize)> {
+    use super::tolerance_defects::{try_width, WidthTarget};
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
@@ -1301,9 +1302,7 @@ pub(super) fn tighten_wide_edges(
         let needed = needed.max(gap);
         if needed < limit {
             let faces = edge::faces(b, e, None)?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &[e], |b| {
-                edge::set_tolerance(b, e, needed, false, false)
-            })? {
+            if try_width(k, b, &faces, &[e], WidthTarget::Edge(e), needed)? {
                 ends.extend(proved);
                 tightened_edges += 1;
             }
@@ -1323,15 +1322,33 @@ pub(super) fn tighten_wide_edges(
         if needed < limit && trim_ends_within(k, b, v, needed)? {
             let edges = vertex::edges(b, v, None)?;
             let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
-                vertex::set_tolerance(b, v, needed, false, false)?;
-                super::tolerance_defects::reset_vertex_gap_caches(b, v)
-            })? {
+            if try_width(k, b, &faces, &edges, WidthTarget::Vertex(v), needed)? {
                 tightened_vertices += 1;
             }
         }
     }
     Ok((tightened_edges, tightened_vertices))
+}
+
+/// Whether the trims checked by [`crate::query::api_queries::edge_trim_gap_bound`]
+/// cover every incident face. Count only the uses that store a trim. A mate
+/// can supply a trim to a loop without that loop storing one itself.
+fn trims_cover_faces(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut uncovered = edge::faces(b, e, None)?;
+    if uncovered.is_empty() {
+        return Ok(false);
+    }
+    for &eu in &b.edge(e)?.edgeuses {
+        if b.edgeuse(eu)?.uv_trim_curve.is_some() {
+            if let Some(face) = eu1::face(b, eu)? {
+                uncovered.retain(|&f| f != face);
+                if uncovered.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The proved width edge `e`'s geometry needs, below `limit`: its trims' gap, twice its
@@ -1354,6 +1371,12 @@ pub(super) fn certified_edge_width(
     let Some((needed, _)) = geometric_needs(k, b, e, limit)? else {
         return Ok(None);
     };
+    // geometric_needs enclosed |C(t) - S(trim(t))| over the whole edge.
+    // Each lifted trim point witnesses dist(C(t), S) <= that distance.
+    // Only a face without such a witness needs a separate projection.
+    if trims_cover_faces(b, e)? {
+        return Ok(Some(needed));
+    }
     let Some(gap) =
         super::heal_data::p2::certified_edge_face_gap_capped(k, b, e, limit / 100.0, Some(needed))?
     else {
@@ -2545,6 +2568,72 @@ mod tests {
     use super::*;
     use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    #[test]
+    fn global_width_pass_tightens_a_body_wider_than_its_thin_faces() {
+        let height = 0.001;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, height)
+                .unwrap();
+        let wide = 0.00105;
+        b.set_tolerance(wide);
+        for f in b.face_list().to_vec() {
+            face::p3::set_tolerance(&mut b, f, wide, false, false).unwrap();
+        }
+        for e in b.edge_list().to_vec() {
+            edge::set_tolerance(&mut b, e, wide, false, true).unwrap();
+            assert!(trims_cover_faces(&b, e).unwrap());
+        }
+        let failures = |k: &mut Kernel, b: &Brep| {
+            b.face_list()
+                .iter()
+                .filter(|&&f| fails_spacing_tests(k, b, f).unwrap())
+                .count()
+        };
+        assert_eq!(failures(&mut k, &b), 4);
+        // No local candidates. Only the global spacing pass can lower the widths.
+        let result = tighten_wide_tolerances(&mut k, &mut b, []).unwrap();
+        assert!(result.body);
+        assert_eq!(result.edges, 12);
+        assert!(b.tolerance() < height);
+        assert_eq!(failures(&mut k, &b), 0);
+    }
+
+    #[test]
+    fn edge_width_reuses_the_proved_trim_bound_on_both_box_faces() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        for e in b.edge_list().to_vec() {
+            assert_eq!(edge::faces(&b, e, None).unwrap().len(), 2);
+            assert!(trims_cover_faces(&b, e).unwrap());
+            let limit = 0.01;
+            let (needed, _) = geometric_needs(&k, &mut b, e, limit).unwrap().unwrap();
+            assert_eq!(
+                certified_edge_width(&k, &mut b, e, limit).unwrap(),
+                Some(needed)
+            );
+        }
+    }
+
+    #[test]
+    fn trims_on_one_face_cannot_certify_the_other_face() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let e = b.edge_list()[0];
+        let f = edge::faces(&b, e, None).unwrap()[0];
+        for eu in b.edge(e).unwrap().edgeuses.clone() {
+            if eu1::face(&b, eu).unwrap() == Some(f) {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        }
+        assert!(!trims_cover_faces(&b, e).unwrap());
+        assert_eq!(certified_edge_width(&k, &mut b, e, 0.01).unwrap(), None);
+    }
 
     #[test]
     fn heals_lifted_edge_and_displaced_vertex_on_box() {

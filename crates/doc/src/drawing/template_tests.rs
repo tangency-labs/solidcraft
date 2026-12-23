@@ -340,6 +340,7 @@ fn a_template_drops_centre_annotations_with_their_views() {
             centre: true,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };

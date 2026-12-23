@@ -8,8 +8,8 @@
 //! tool still in hand; with no set started, Finish puts the tool away. Apply and Enter keep a set
 //! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
 //! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
-//! puts the tool away. One hole is the Center Mark tool's (#25430). A hole is a circle or an arc in
-//! the model seen face on, picked and shaded with the drawing tools' shared pick ([`edge_pick`]).
+//! puts the tool away. One hole is the Center Mark tool's (#25430). Both tools pick face-on
+//! circles and open model arcs, including projected ones ([`super::centre_mark::markable`]).
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
@@ -18,7 +18,7 @@ use solidcraft_kernel::api::record::Vec2;
 use solidcraft_ui_text::tr;
 
 use super::close_panel;
-use super::edge_pick::{self, Picked, Shape};
+use super::edge_pick::{self, Picked};
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, active_sheet},
@@ -87,7 +87,7 @@ pub(crate) fn on_sheet(
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, hole))) if is_hole(app, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
+            Ok(Some((view, hole))) if super::centre_mark::markable(app, view, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
@@ -97,7 +97,7 @@ pub(crate) fn on_sheet(
     // not in the set yet.
     let view = draft.picks.as_ref().map(|picks| picks.view);
     if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && is_hole(app, &hole)
+        && super::centre_mark::markable(app, on, &hole)
         && view.is_none_or(|view| view == on)
         && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
     {
@@ -107,13 +107,6 @@ pub(crate) fn on_sheet(
         edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
-}
-
-/// Whether a pick is a hole: a round edge seen face on with a centre in the model, as the Center
-/// Mark tool asks. A curved face's round outline (a sphere's) is no edge, and a curve round only as
-/// the view sees it has no centre ([`Picked::has_centre`]).
-fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
-    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
 }
 
 /// A click on a hole of view `view` on sheet `sheet`: a hole of the set leaves it, any other joins

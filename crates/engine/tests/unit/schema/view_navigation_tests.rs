@@ -736,14 +736,16 @@ fn call(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Object(p)
 }
 
-/// The four viewport display toggles read their one optional flag the same way
+/// The viewport display toggles read their one optional flag the same way
 /// (`cmd/view_navigation.rs`'s `view_toggle`), so one contract and one result type describe each
 /// of their calls: the flag is a boolean or absent, and the reply is the flag it was given. A
 /// `null` flag is not an omitted one, which is what these handlers have always refused.
 #[test]
 fn the_display_toggles_answer_with_their_own_schemas() {
     let mut s = Session::default();
-    for (id, key) in [("view.grid", "on"), ("view.ground_shadow", "on"), ("view.spin", "on"), ("view.navigation_bar", "visible")] {
+    for (id, key) in
+        [("view.grid", "on"), ("view.ground_shadow", "on"), ("view.quick_measure", "on"), ("view.spin", "on"), ("view.navigation_bar", "visible")]
+    {
         let spec = crate::find_command(id).unwrap();
         assert!(spec.contract.is_some() && spec.output.is_some() && !spec.undoable, "{id}");
         let described = s.execute("engine.describe", &json!({"command": id})).unwrap();

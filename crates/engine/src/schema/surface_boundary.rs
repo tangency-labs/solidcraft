@@ -45,8 +45,8 @@ pub struct BoundaryParams {
     #[serde(default)]
     pub continuity: Option<BoundaryContinuity>,
     /// How full the middle is, without touching a boundary, -0.9 to 3 (default 0). With three or
-    /// four curves it is Patch's crown: the middle raised along the loop plane's normal (its
-    /// largest component positive) by the crown times the loop's size.
+    /// four curves it makes a smooth dome, its highest point the crown times the loop's size along
+    /// the loop plane's normal (its largest component positive).
     #[serde(default, deserialize_with = "crown")]
     #[schemars(schema_with = "crown_schema")]
     pub crown: Option<f64>,

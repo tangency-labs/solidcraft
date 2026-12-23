@@ -94,7 +94,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as edgeuse_p2};
@@ -218,8 +218,15 @@ pub fn find_fillet_tsect_pnt_in(
         None => surf2.natural_uv_domain_with_nurb(k)?,
     };
     for s in [surf1, surf2] {
-        // smsurf_GetSurfaceCache + NER
-        if let Err(e) = get_surface_cache(k, s, None::<NoObject>) {
+        // untrimmed surface cache + NER (point testing is off for the drops below);
+        // during a Boolean or filleting operation match the deferred tree build
+        // instead of building and discarding a subdivision tree before the drops
+        let cache_ok = if k.context.doing_boolean() {
+            cache_tolerances(k, s).map(|_| ())
+        } else {
+            make_surface_cache(k, s, None::<NoObject>).map(|_| ())
+        };
+        if let Err(e) = cache_ok {
             return Err(if e.is_unported_or_cancelled() {
                 e
             } else {
@@ -233,12 +240,13 @@ pub fn find_fillet_tsect_pnt_in(
         }
     }
 
-    // The cache's point test is turned off and its boundary-curve processing on
-    // around the drops: for standalone surfaces this changes nothing (see
-    // `blend.fillet_geom_p1`, "Surface cache flags").
+    // The cache's point test is turned off (`m_bPointTestEnabled = FALSE`) around
+    // the drops below so every solution on the requested domain is kept without
+    // classifying it against a face's trim boundaries (see `blend.fillet_geom_p1`,
+    // "Surface cache flags").
 
     // Drop guess point to cpSurf1
-    let solutions = surf1.global_point_solve::<NoObject>(
+    let solutions = surf1.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain1,
@@ -255,7 +263,7 @@ pub fn find_fillet_tsect_pnt_in(
     let uv1 = Point2::new(first.start.param(0)?, first.start.param(1)?);
 
     // Drop guess point to cpSurf2
-    let solutions = surf2.global_point_solve::<NoObject>(
+    let solutions = surf2.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain2,
@@ -2338,6 +2346,40 @@ mod tests {
         // stored after it
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn find_fillet_tsect_pnt_accepts_face_owned_surfaces() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let (mut s0, mut s1) = floor_and_wall();
+        for (i, s) in [&mut s0, &mut s1].into_iter().enumerate() {
+            s.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(i as u64 + 1),
+            }));
+            s.set_owner_zone_tol_3d(Some(1e-5));
+        }
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let mut fs = TestSolver::new(FilletSolverType::ConstRadius);
+            let mut t = TsectPnt::new();
+            let r = find_fillet_tsect_pnt(
+                &mut fs,
+                &k,
+                None,
+                &s0,
+                &s1,
+                Vec3::new(R, 1.0, R),
+                Vec3::new(0.0, 1.0, 0.0),
+                &mut t,
+            );
+            assert!(r.is_ok(), "doing_boolean={doing_boolean}: {r:?}");
+            assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+        }
     }
 
     #[test]

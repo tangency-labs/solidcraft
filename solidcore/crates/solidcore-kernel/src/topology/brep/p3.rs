@@ -238,17 +238,17 @@ impl Brep {
     /// Removes `f` from the face list (`m_pFaceListHead->Remove`, also what deleting
     /// the face does through `~SmTopology`).
     pub(crate) fn remove_from_face_list(&mut self, f: FaceId) {
-        self.face_list.retain(|&x| x != f);
+        crate::topology::remove_listed(&mut self.face_list, f);
     }
 
     /// Removes `e` from the edge list (`~SmTopology` of a deleted edge).
     pub(crate) fn remove_from_edge_list(&mut self, e: EdgeId) {
-        self.edge_list.retain(|&x| x != e);
+        crate::topology::remove_listed(&mut self.edge_list, e);
     }
 
     /// Removes `v` from the vertex list (`~SmTopology` of a deleted vertex).
     pub(crate) fn remove_from_vertex_list(&mut self, v: VertexId) {
-        self.vertex_list.retain(|&x| x != v);
+        crate::topology::remove_listed(&mut self.vertex_list, v);
     }
 
     /// `PreInsert(pRegion)` on the B-rep's region list: the region joins the list as
@@ -4290,6 +4290,56 @@ fn faceuse_seed_vertex(b: &Brep, fu: FaceuseId) -> Result<Option<VertexId>> {
     Ok(None)
 }
 
+/// Generation-stamped arena-index mask with overflow `BTreeSet` fallback for O(1) membership
+/// and O(1) reset across shells without any out-of-bounds panic risk.
+struct StampMask {
+    stamps: Vec<u32>,
+    gen: u32,
+    overflow: std::collections::BTreeSet<u32>,
+}
+
+impl StampMask {
+    fn new() -> Self {
+        Self {
+            stamps: Vec::new(),
+            gen: 0,
+            overflow: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn clear_for_slots(&mut self, slots: usize) {
+        self.overflow.clear();
+        if self.stamps.len() < slots {
+            self.stamps.resize(slots, 0);
+        }
+        if let Some(next) = self.gen.checked_add(1) {
+            self.gen = next;
+        } else {
+            self.stamps.fill(0);
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, raw: u32) -> bool {
+        let idx = raw as usize;
+        match self.stamps.get(idx) {
+            Some(&s) => s == self.gen,
+            None => self.overflow.contains(&raw),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, raw: u32) {
+        let idx = raw as usize;
+        if let Some(slot) = self.stamps.get_mut(idx) {
+            *slot = self.gen;
+        } else {
+            self.overflow.insert(raw);
+        }
+    }
+}
+
 /// Reconciles every surviving touched shell after a batch deletion: destroys empty
 /// shells, gives surviving isolated vertices their own vertex shells, and splits any
 /// disconnected shell into one shell per connected component in a single pass.
@@ -4338,23 +4388,28 @@ fn reconcile_shells_after_batch(
     }
 
     let mut shell_iso_verts: BTreeMap<ShellId, Vec<VertexuseId>> = BTreeMap::new();
-    for v in p1::vertices(b, None)? {
-        if !vertex::is_shell_vertex(b, v)? {
-            continue;
-        }
-        let Some(vu) = vertex::primary_vertexuse(b, v)? else {
+    let mut iso_candidates: Vec<(VertexuseId, ShellId)> = Vec::new();
+    for &v in b.vertex_list() {
+        let Some(&vu) = b.vertex(v)?.vertexuses.first() else {
             continue;
         };
         if let VertexuseOwner::Shell(Some(raw_s)) = b.vertexuse(vu)?.owner {
-            let s = resolve_merged_shell(merged_into, raw_s);
-            if s != raw_s {
-                b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
-            }
-            if touched_shells.contains(&s) {
-                shell_iso_verts.entry(s).or_default().push(vu);
-            }
+            iso_candidates.push((vu, raw_s));
         }
     }
+    for (vu, raw_s) in iso_candidates {
+        let s = resolve_merged_shell(merged_into, raw_s);
+        if s != raw_s {
+            b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
+        }
+        if touched_shells.contains(&s) {
+            shell_iso_verts.entry(s).or_default().push(vu);
+        }
+    }
+
+    let mut visited_fus = StampMask::new();
+    let mut visited_eus = StampMask::new();
+    let mut comp_fu_mask = StampMask::new();
 
     for &shell in touched_shells {
         if merged_into.contains_key(&shell) {
@@ -4422,8 +4477,11 @@ fn reconcile_shells_after_batch(
         // `lock`'s mark generation on each call.
         let mut lock = MarkLock::new(core::slice::from_mut(&mut k.context), 0, ALL_MARKS)?;
         let mut marks = Marks::default();
-        let mut visited_fus: BTreeSet<FaceuseId> = BTreeSet::new();
-        let mut visited_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
+        visited_fus.clear_for_slots(b.faceuses().slot_count());
+        let track_eus = !wires.is_empty();
+        if track_eus {
+            visited_eus.clear_for_slots(b.edgeuses().slot_count());
+        }
         let mut components: Vec<(Vec<FaceuseId>, Vec<EdgeuseId>, bool)> = Vec::new();
 
         let walk_res: Result<()> = (|| {
@@ -4440,17 +4498,23 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                if comp_fus.iter().any(|fu| visited_fus.contains(fu)) {
+                if comp_fus.iter().any(|fu| visited_fus.contains(fu.index())) {
                     continue;
                 }
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu in &comp_fus {
+                    visited_fus.insert(fu.index());
+                }
+                if track_eus {
+                    for &eu in &comp_eus {
+                        visited_eus.insert(eu.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, true));
                 }
             }
             for &fu in &all_fus {
-                if visited_fus.contains(&fu) {
+                if visited_fus.contains(fu.index()) {
                     continue;
                 }
                 let Some(seed_v) = faceuse_seed_vertex(b, fu)? else {
@@ -4468,14 +4532,20 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                if track_eus {
+                    for &eu_id in &comp_eus {
+                        visited_eus.insert(eu_id.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
             }
             for &eu in &wires {
-                if visited_eus.contains(&eu) {
+                if visited_eus.contains(eu.index()) {
                     continue;
                 }
                 let (_, seed_v) = eu_vertex(b, eu)?;
@@ -4491,8 +4561,12 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                for &eu_id in &comp_eus {
+                    visited_eus.insert(eu_id.index());
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
@@ -4518,7 +4592,7 @@ fn reconcile_shells_after_batch(
                 // Match `wire_split_shell`'s face-use order when a wire split moved this
                 // component out of the wire-bearing shell.
                 for &fu in &all_fus {
-                    if !visited_fus.contains(&fu) {
+                    if !visited_fus.contains(fu.index()) {
                         comp0_fus.push(fu);
                     }
                 }
@@ -4537,26 +4611,32 @@ fn reconcile_shells_after_batch(
             continue;
         };
         if !last_seeded && !last_fus.is_empty() {
-            let comp_set: BTreeSet<FaceuseId> = last_fus.into_iter().collect();
+            comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+            for &fu in &last_fus {
+                comp_fu_mask.insert(fu.index());
+            }
             last_fus = all_fus
                 .iter()
                 .copied()
-                .filter(|fu| comp_set.contains(fu))
+                .filter(|fu| comp_fu_mask.contains(fu.index()))
                 .collect();
         }
         for &fu in &all_fus {
-            if !visited_fus.contains(&fu) {
+            if !visited_fus.contains(fu.index()) {
                 last_fus.push(fu);
             }
         }
 
         for (mut comp_fus, comp_eus, seeded) in components {
             if !seeded && !comp_fus.is_empty() {
-                let comp_set: BTreeSet<FaceuseId> = comp_fus.into_iter().collect();
+                comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+                for &fu in &comp_fus {
+                    comp_fu_mask.insert(fu.index());
+                }
                 comp_fus = all_fus
                     .iter()
                     .copied()
-                    .filter(|fu| comp_set.contains(fu))
+                    .filter(|fu| comp_fu_mask.contains(fu.index()))
                     .collect();
             }
             let new_shell = b.add_shell_record(crate::topology::Shell {

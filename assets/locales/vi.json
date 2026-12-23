@@ -8835,6 +8835,7 @@
   "ui.plugin_edit_revalidated": "Thiết kế đã thay đổi. Hãy xem lại các trường rồi nhấn Áp dụng lần nữa.",
   "ui.plugin_edit_unknown": "Lệnh phần bổ trợ này không khả dụng.",
   "ui.plugin_edit_unset": "Bỏ đặt",
+  "ui.plugin_hook_no_answer": "Phần bổ trợ không gửi các giá trị của nó. Hãy kiểm tra các giá trị đang hiển thị, rồi nhấn lại nút để dùng chúng.",
   "ui.plugin_hook_unavailable": "Không thể cập nhật các trường của phần bổ trợ. Đang dùng các trường đã khai báo.",
   "ui.plugin_hook_waiting": "Đang cập nhật các trường của phần bổ trợ…",
   "ui.plugin_importer_remember": "Ghi nhớ các tuỳ chọn này",

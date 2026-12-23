@@ -617,6 +617,116 @@ pub(super) fn clear_void_side_orientations(
     Ok(())
 }
 
+/// For every face of the offset, whether it comes from the outer skin of a piece the operation
+/// moves a face of, for [`moved_skin_lost`]. The piece is the region of material the moved face
+/// bounds, and its outer skin the source faces of that region whose other side is the region
+/// around the piece ([`around_piece`]): the infinite one, or the hollow of another piece it lies
+/// in. Empty when the operation moves no face of such a piece.
+///
+/// # Errors
+/// Those of the face, face use and shell queries.
+pub(super) fn skin_of_moved(
+    exec: &OffsetExecutive,
+    original: &Brep,
+) -> Result<BTreeMap<FaceId, bool>> {
+    let region = |fu| -> Result<Option<RegionId>> {
+        let Some(shell) = original.faceuse(fu)?.shell else {
+            return Ok(None);
+        };
+        Ok(original.shell(shell)?.region)
+    };
+    // the regions on the material side and on the void side of a source face use
+    let sides = |fu| -> Result<Option<(FaceId, RegionId, Option<RegionId>)>> {
+        let Some(face) = original.faceuse(fu)?.face else {
+            return Ok(None);
+        };
+        let mate = match face_p2::faceuses(original, face)? {
+            (Some(a), Some(b)) if a == fu => b,
+            (Some(a), Some(b)) if b == fu => a,
+            _ => return Ok(None),
+        };
+        let void = region(fu)?;
+        Ok(region(mate)?.map(|material| (face, material, void)))
+    };
+    let mut pieces = BTreeSet::new();
+    for fu in exec.faceuse_to_faces.all_firsts() {
+        if let Some((face, material, _)) = sides(fu)? {
+            if exec.moved_faces.contains(&face) {
+                pieces.insert(material);
+            }
+        }
+    }
+    let mut next_to: BTreeMap<RegionId, BTreeSet<RegionId>> = BTreeMap::new();
+    for face in bp1::faces(original, None)? {
+        let (Some(a), Some(b)) = face_p2::faceuses(original, face)? else {
+            continue;
+        };
+        if let (Some(a), Some(b)) = (region(a)?, region(b)?) {
+            next_to.entry(a).or_default().insert(b);
+            next_to.entry(b).or_default().insert(a);
+        }
+    }
+    let infinite = original.infinite_region();
+    let around: BTreeSet<(RegionId, RegionId)> = pieces
+        .iter()
+        .flat_map(|&piece| {
+            let voids = infinite.map(|outside| around_piece(&next_to, outside, piece));
+            voids.into_iter().flatten().map(move |void| (piece, void))
+        })
+        .collect();
+    let mut skin = BTreeMap::new();
+    for fu in exec.faceuse_to_faces.all_firsts() {
+        let Some((_, material, void)) = sides(fu)? else {
+            continue;
+        };
+        let outer = void.is_some_and(|void| around.contains(&(material, void)));
+        for off_face in exec.faceuse_to_faces.seconds(fu) {
+            *skin.entry(off_face).or_insert(false) |= outer;
+        }
+    }
+    if !skin.values().any(|&outer| outer) {
+        skin.clear();
+    }
+    Ok(skin)
+}
+
+/// The regions beside the region `piece` that `outside` reaches through the faces between regions
+/// (`next_to`) without passing through `piece`: the space around it, not its own hollows, which
+/// are reached through it only.
+fn around_piece(
+    next_to: &BTreeMap<RegionId, BTreeSet<RegionId>>,
+    outside: RegionId,
+    piece: RegionId,
+) -> BTreeSet<RegionId> {
+    let beside = |r: RegionId| next_to.get(&r).into_iter().flatten().copied();
+    let mut reached = BTreeSet::from([outside]);
+    let mut stack = vec![outside];
+    while let Some(r) = stack.pop() {
+        for next in beside(r) {
+            if next != piece && reached.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    beside(piece).filter(|r| reached.contains(r)).collect()
+}
+
+/// Whether the piece whose face moved is gone from `result`: no face is left of its outer skin
+/// (`skin`, from [`skin_of_moved`]).
+///
+/// Where the offset's outer skin does not close, `make_manifold` drops all of it, since both
+/// sides of its faces are one region. A hollow of the body and any other piece are closed on
+/// their own, so they are left, and the body would be the hollow, filled, or the other piece. A
+/// face the operation made itself, not in `skin`, may belong to the skin, so with one the
+/// piece is taken to be there.
+///
+/// # Errors
+/// Those of the face query.
+pub(super) fn moved_skin_lost(result: &Brep, skin: &BTreeMap<FaceId, bool>) -> Result<bool> {
+    let faces = bp1::faces(result, None)?;
+    Ok(!skin.is_empty() && !faces.is_empty() && faces.iter().all(|f| skin.get(f) == Some(&false)))
+}
+
 /// Computes the exact integer winding number `W(R)` of every region of `result` from
 /// `infinite_region` (`W = 0`) using each face's carried [`ids::OFFSET_VOID_ORIENT`] tag, and
 /// returns the regions with `W(R) > 0` (material).

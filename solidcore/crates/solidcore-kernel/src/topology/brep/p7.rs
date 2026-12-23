@@ -1535,6 +1535,35 @@ pub fn make_face_with_curves_transfer(
     )
 }
 
+/// (not upstream) whether the loop has another curve with both ends at `v`: an edge of it
+/// made already starting and ending at `v`, or a curve still to come in `rest` with both ends
+/// within `reach` of it. Two such are a seam's two sides.
+fn seam_partner_at(
+    k: &mut Kernel,
+    b: &Brep,
+    curves: &[Option<Curve>],
+    made: &[EdgeId],
+    rest: std::ops::Range<usize>,
+    v: VertexId,
+    reach: f64,
+) -> Result<bool> {
+    for &e in made {
+        if ed::start_vertex(b, e)? == Some(v) && ed::end_vertex(b, e)? == Some(v) {
+            return Ok(true);
+        }
+    }
+    let at = crate::topology::vertex::point(b, v)?;
+    for curve in curves.get(rest).unwrap_or_default().iter().flatten() {
+        let ivl = curve.natural_interval();
+        let start = curve.evaluate_point(k, ivl.min())?;
+        let end = curve.evaluate_point(k, ivl.max())?;
+        if at.distance(start) < reach && at.distance(end) < reach {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn make_face_with_curves_transfer_impl(
     k: &mut Kernel,
@@ -1739,6 +1768,7 @@ fn make_face_with_curves_transfer_impl(
         // (not upstream) the end vertex of the last edge made, which the next curve starts
         // at when a vertex slot stands between them
         let mut last_end: Option<VertexId> = None;
+        let loop_edges_from = edges.len();
         let is_vertex_slot = |i: usize| vertex_slots.contains(&i);
         for jj in 0..n {
             let slot = curve_total + jj;
@@ -1856,6 +1886,37 @@ fn make_face_with_curves_transfer_impl(
                 }
                 if !me.found {
                     return Err(SolidError::invalid_input(OP, "loop does not close"));
+                }
+            }
+            // (not upstream) an open curve whose ends lie more than the zone tolerance apart
+            // is not an edge from a vertex to itself: an edge made so would have no face
+            // across it and leave the body open. The search above reaches twice the zone
+            // tolerance, so the end of a curve between the zone tolerance and twice it long
+            // (a fillet's rail crossing a crease a few tolerances before the section it ends
+            // at) finds the vertex the curve starts at. Its end is then matched by the
+            // vertex's own tolerance only, as `strict_vertex_tol` matches every end, and
+            // where no vertex is that near the curve ends at a new vertex of its own. Not
+            // for the curve that closes the loop, nor where another curve of the loop has
+            // both ends at that vertex too: a short seam the face lies on both sides of (a
+            // cylinder a few tolerances high) is one edge at one vertex.
+            if !strict_vertex_tol && me.found && found_start && jj + 1 < n && !closes_at_vertex {
+                let end_vertex = *at(&vertices, me.index)?;
+                if end_vertex == start_vertex
+                    && start_pt.distance(end_pt) > zone_tol
+                    && !seam_partner_at(
+                        k,
+                        b,
+                        &curves_3d,
+                        edges.get(loop_edges_from..).unwrap_or_default(),
+                        slot + 1..curve_total + n,
+                        end_vertex,
+                        2.0 * zone_tol,
+                    )?
+                {
+                    let strict = find_first_vertex_within_tol_to_pnt(b, &vertices, end_pt, 0.0)?;
+                    if !(strict.found && *at(&vertices, strict.index)? == start_vertex) {
+                        me = strict;
+                    }
                 }
             }
 
@@ -2350,7 +2411,11 @@ pub(crate) fn glue_edges_general_searching(
             eu1::set_orientation(b, deu2, o1)?;
         }
 
-        let surv_eus = ed::edgeuses(b, surv, None, None)?;
+        let surv_eus = if surv_wire {
+            ed::edgeuses(b, surv, None, None)?
+        } else {
+            Vec::new()
+        };
         ed::add_oriented_eu_pair(b, surv, deu1, deu2, Some(sector))?;
         // The moved edge uses now reference `surv`'s curve, interval and orientation, so
         // any gaps cached against `del` are stale (#21432).
@@ -2405,8 +2470,9 @@ pub(crate) fn glue_edges_general_searching(
 
         // Upstream destroys the deleted edge once its last pair has moved
         // (`delete pDeleteEdge`: its destruction notification and attribute cleanup).
+        // `del` was already unlinked from `b.edge_list` above via `remove_from_edge_list`.
         if b.edge(del)?.edgeuses.is_empty() {
-            ed::destroy(k, b, del, env)?;
+            ed::destroy_unlisted(k, b, del, env)?;
         }
         jj -= 2;
     }

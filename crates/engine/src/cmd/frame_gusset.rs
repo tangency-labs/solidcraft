@@ -16,7 +16,7 @@ pub static COMMANDS:&[CommandSpec]=&[
 /// Capture both exact picks and their member identities without changing either producer.
 fn gusset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.gusset";
-    let args: GussetParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: GussetParams = crate::schema::read(cmd, p)?;
     let allowed = CONTRACT.allowed_keys();
     if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
         return Err(bad(cmd, format!("unknown parameter `{key}`")));

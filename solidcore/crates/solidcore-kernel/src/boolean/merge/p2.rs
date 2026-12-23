@@ -103,6 +103,8 @@
 //!   and not ported. `SM_USE_OLDTOL` is the reference build's setting.
 //! - **Recursion.** None.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::boolean::merge::p1::{self, MergeOptions, MergeState, VertexCopy};
 use crate::boolean::topology_intersector::p1::{IntersectorBrep, Relations, TopologyIntersector};
 use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
@@ -1767,11 +1769,33 @@ pub struct MergedTopology {
 
 const OP_ADDED: &str = "boolean::merge::p2::merge_added_topology";
 
-/// `SmTArray::FindElement` + `AddUnique`.
-fn add_unique<O: PartialEq>(list: &mut Vec<O>, item: O) {
-    if !list.contains(&item) {
+/// `SmTArray::FindElement` + `AddUnique`, backed by a deterministic membership set so
+/// insertion stays O(log n) while preserving exact `Vec` order.
+fn add_unique<O: Ord + Copy>(list: &mut Vec<O>, seen: &mut BTreeSet<O>, item: O) {
+    if seen.insert(item) {
         list.push(item);
     }
+}
+
+/// Remove the first matching occurrence in `list` for each entry in `deleted` in a single
+/// linear pass, preserving the exact order of all remaining elements.
+fn remove_first_occurrences<O: Ord + Copy>(list: &mut Vec<O>, deleted: &[O]) {
+    if deleted.is_empty() {
+        return;
+    }
+    let mut counts: BTreeMap<O, usize> = BTreeMap::new();
+    for &item in deleted {
+        *counts.entry(item).or_insert(0) += 1;
+    }
+    list.retain(|item| {
+        if let Some(remaining) = counts.get_mut(item) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                return false;
+            }
+        }
+        true
+    });
 }
 
 /// `if (list.FindElement(item, lIdx)) list[lIdx] = NULL;` (the first occurrence).
@@ -1897,9 +1921,10 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
             edges.to_vec()
         } else {
             let mut list = Vec::new();
+            let mut seen = BTreeSet::new();
             for &f in &added_faces {
                 for e in brep.face_edges(f)? {
-                    add_unique(&mut list, e);
+                    add_unique(&mut list, &mut seen, e);
                 }
             }
             list
@@ -1909,14 +1934,15 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
         } else {
             // Collect from both Faces and Edges.
             let mut list = Vec::new();
+            let mut seen = BTreeSet::new();
             for &f in &added_faces {
                 for v in brep.face_vertices(f)? {
-                    add_unique(&mut list, v);
+                    add_unique(&mut list, &mut seen, v);
                 }
             }
             for &e in &added_edges {
                 for v in brep.edge_vertices(e)? {
-                    add_unique(&mut list, v);
+                    add_unique(&mut list, &mut seen, v);
                 }
             }
             list
@@ -2230,15 +2256,21 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
         glued_edges.extend(efc.imprinted_edges.into_iter().map(Some));
         let mut imprinted_faces = efc.processed_faces;
         // If a face was split, add the new face to sMasterFaces or sAddedFaces.
-        for (ii, split_face) in efc.split_faces.iter().enumerate() {
-            let new_face = *efc
-                .new_faces
-                .get(ii)
-                .ok_or(dangling(OP_ADDED, "fewer new than split faces"))?;
-            if master_faces.contains(split_face) {
-                master_faces.push(new_face);
-            } else if added_faces.contains(split_face) {
-                added_faces.push(new_face);
+        if !efc.split_faces.is_empty() {
+            let mut master_face_set: BTreeSet<O> = master_faces.iter().copied().collect();
+            let mut added_face_set: BTreeSet<O> = added_faces.iter().copied().collect();
+            for (ii, split_face) in efc.split_faces.iter().enumerate() {
+                let new_face = *efc
+                    .new_faces
+                    .get(ii)
+                    .ok_or(dangling(OP_ADDED, "fewer new than split faces"))?;
+                if master_face_set.contains(split_face) {
+                    master_faces.push(new_face);
+                    master_face_set.insert(new_face);
+                } else if added_face_set.contains(split_face) {
+                    added_faces.push(new_face);
+                    added_face_set.insert(new_face);
+                }
             }
         }
 
@@ -2268,8 +2300,9 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
         // Any new intersection edges go into sGluedEdges.
         glued_edges.extend(new_edges);
         // Add intersected faces to ImprintedFaces list.
+        let mut imprinted_face_set: BTreeSet<O> = imprinted_faces.iter().copied().collect();
         for &f in processed_faces.iter().chain(&new_faces) {
-            add_unique(&mut imprinted_faces, f);
+            add_unique(&mut imprinted_faces, &mut imprinted_face_set, f);
         }
 
         // ****    Face-Face Coinc:    ****
@@ -2291,20 +2324,21 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
         out.max_edge_gap = max2(out.max_edge_gap, gap);
         out.min_unstitched_edge_gap = min2(out.min_unstitched_edge_gap, min_unstitched);
         for &f in &surviving {
-            add_unique(&mut imprinted_faces, f);
+            add_unique(&mut imprinted_faces, &mut imprinted_face_set, f);
         }
         // Also remove deleted faces from that list.
-        for f in &deleted {
-            if let Some(i) = imprinted_faces.iter().position(|x| x == f) {
-                imprinted_faces.remove(i);
-            }
-        }
+        remove_first_occurrences(&mut imprinted_faces, &deleted);
         // Update mapping: if the deleted and surviving sizes differ, skip the loop
         // (upstream asserts).
         let num_deleted = if deleted.len() == surviving.len() {
             deleted.len()
         } else {
             0
+        };
+        let mut processed_face_set: BTreeSet<O> = if num_deleted > 0 {
+            processed_faces.iter().copied().collect()
+        } else {
+            BTreeSet::new()
         };
         for (&del, &survivor) in deleted.iter().zip(&surviving).take(num_deleted) {
             if let Some(this_f) = other_mate_of_kind(&self.intersector, del, ClassObjectKind::Face)
@@ -2315,7 +2349,7 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
                     .relate(k, brep, Some(survivor), Some(this_f))?;
             }
             // Also while we're here, add to ProcessedFace list.
-            add_unique(&mut processed_faces, survivor);
+            add_unique(&mut processed_faces, &mut processed_face_set, survivor);
         }
 
         // Done with combining topology. Fix up region nesting.
@@ -2752,5 +2786,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r, None);
+    }
+
+    #[test]
+    fn add_unique_and_remove_first_occurrences_preserve_exact_order() {
+        let mut list = vec![3u32, 1, 4, 1, 5];
+        let mut seen: BTreeSet<u32> = list.iter().copied().collect();
+        for x in [2, 1, 9, 4, 2, 6] {
+            add_unique(&mut list, &mut seen, x);
+        }
+        assert_eq!(list, vec![3, 1, 4, 1, 5, 2, 9, 6]);
+
+        let deleted = [1u32, 9, 99, 3, 1];
+        let mut expected = list.clone();
+        for f in &deleted {
+            if let Some(i) = expected.iter().position(|x| x == f) {
+                expected.remove(i);
+            }
+        }
+        remove_first_occurrences(&mut list, &deleted);
+        assert_eq!(list, expected);
+        assert_eq!(list, vec![4, 5, 2, 6]);
     }
 }

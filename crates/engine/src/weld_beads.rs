@@ -250,6 +250,8 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect();
     let bead_boxes: Vec<Aabb3> = beads.iter().filter_map(|b| b.body.exact_bounds().ok()).collect();
     let left_standing = |b: &&ModelBody| !parts.contains(b.name.as_str()) && !changed_names.contains(b.name.as_str());
+    // nor may one stand where the beads go: a build says that they run into it (#24180 W60)
+    let bead_boxes: Vec<Aabb3> = bead_boxes.iter().flat_map(|b| [*b, moved_box(b, &m)]).collect();
     if now.bodies.iter().filter(left_standing).any(|b| b.body.exact_bounds().ok().is_none_or(|c| bead_boxes.iter().any(|r| !apart(r, &c, 0.0)))) {
         return None;
     }

@@ -9,7 +9,8 @@
 //!
 //! The caller gives each face's analytic surface ([`Analytic`], `None` for any other) with
 //! the plane and the pull ([`Pull`]). [`faces_on_side`] reads the body too, [`faces_on_plane`]
-//! its box; [`lie`] and [`full_round`] read the surfaces alone.
+//! its box; [`lie`] and [`full_round`] read the surfaces alone. [`normals_past`] asks, face by
+//! face, whether a face's normals truly turn past an angle from the pull somewhere on it.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -17,6 +18,7 @@
 //! |------|----------|
 //! | [`faces_on_side`], [`FaceFacts`], [`Catch`], [`Tangent`], [`Pull`], [`Face`] | (none) |
 //! | [`lie`], [`Lie`], [`Shape`], [`faces_on_plane`], [`faces_in_plane`], [`InPlane`], [`full_round`] | (none) |
+//! | [`normals_past`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -27,7 +29,9 @@ use crate::query::api_queries::{
     brep_bounding_box, closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{face_hits, Ray};
-use crate::query::face_normal_angle::normal_angle_interval_on_arc;
+use crate::query::face_normal_angle::{
+    normal_angle_interval_on_arc, normal_angle_past, NormalPast,
+};
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::topology_traverser::face_edges;
@@ -297,6 +301,44 @@ impl InPlane {
     pub const fn count(&self) -> usize {
         self.along + self.against + self.unread
     }
+}
+
+/// Whether each face of `faces` has an outward normal that turns more than `angle` (radians,
+/// within `0..=pi`) from `direction` anywhere on it, with a point where it does, in order
+/// ([`normal_angle_past`]): for telling a face that truly leans back past a threshold (a point
+/// of it does, proved) from one whose proved interval only reaches past it. `None` for a face
+/// where neither is proved or whose outer use is unknown. A cancel stops it between faces.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a direction with no length, an angle outside `0..=pi` or
+/// a number that is not finite; a cancel, and those of [`normal_angle_past`].
+pub fn normals_past(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    direction: Vec3,
+    angle: f64,
+) -> Result<Vec<Option<NormalPast>>> {
+    // any length, however small: only its sense counts ([`normal_angle_past`] scales it)
+    let finite = direction.x.is_finite() && direction.y.is_finite() && direction.z.is_finite();
+    let some = direction.x != 0.0 || direction.y != 0.0 || direction.z != 0.0;
+    if !(finite && some && angle.is_finite() && (0.0..=core::f64::consts::PI).contains(&angle)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a direction with no length, an angle outside a half turn, or a number not finite",
+        ));
+    }
+    let mut out = Vec::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let Some(fu) = answer(outer_faceuse(b, f))?.flatten() else {
+            out.push(None);
+            continue;
+        };
+        out.push(normal_angle_past(k, b, f, fu, direction, angle)?);
+    }
+    Ok(out)
 }
 
 /// The faces of `faces` (a body's, with their surfaces) in the plane `pull` starts from, as

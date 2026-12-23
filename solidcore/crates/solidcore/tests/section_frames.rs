@@ -702,3 +702,158 @@ fn closed_or_malformed_sections_are_not_turned() {
         vec![false, false]
     );
 }
+
+#[test]
+fn outward_frames_read_material_span_at_interior_knot_on_trimmed_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    // C1 join at u = 0 between a flat trimmed-away span u in [-1, 0] (z = 0)
+    // and the material span u in [0, 1] (z = x^2 + x^3).
+    let rows = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (mut sheet, edge) = positive_u_sheet(&mut k, net);
+    let frames =
+        section_frames_outward(&k, &mut sheet, &[edge], Vec3::new(-1.0, 0.0, 0.0), 3).unwrap();
+    assert_eq!(frames.len(), 3);
+    for f in &frames {
+        assert!(
+            near(f.leave, Vec3::new(-1.0, 0.0, 0.0), 1e-12),
+            "{:?}",
+            f.leave
+        );
+        assert!((f.bend.z - 2.0).abs() < 1e-9, "{:?}", f.bend);
+        assert!(
+            (f.bend_change.z - (-6.0)).abs() < 1e-9,
+            "{:?}",
+            f.bend_change
+        );
+    }
+
+    // C0 fold z = |x| trimmed to u in [0, 1].
+    let fold_rows = [-1.0_f64, 0.0, 1.0]
+        .into_iter()
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .collect();
+    let fold_net = Net::new(
+        fold_rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut fold_sheet, fold_edge) = positive_u_sheet(&mut k, fold_net);
+    let fold_frames = section_frames_outward(
+        &k,
+        &mut fold_sheet,
+        &[fold_edge],
+        Vec3::new(-1.0, 0.0, 0.0),
+        3,
+    )
+    .unwrap();
+    let expected_leave = Vec3::new(-1.0, 0.0, -1.0).unitize().unwrap();
+    assert_eq!(fold_frames.len(), 3);
+    for f in &fold_frames {
+        assert!(near(f.leave, expected_leave, 1e-12), "{:?}", f.leave);
+        assert!(f.bend.length() < 1e-9, "{:?}", f.bend);
+        assert!(f.bend_change.length() < 1e-9, "{:?}", f.bend_change);
+    }
+
+    // Sheared corner: S(u, v) = (u + v, v, f(v)) with f(v) = 0 for v < 0 and
+    // f(v) = v^2 + v^3 for v >= 0, trimmed to [0, 1]^2. At the lower endpoint
+    // (0, 0) of edge u = 0, outward leave = (-1, 1, 0) / sqrt(2) gives du < 0
+    // and dv > 0; endpoint selection must follow the edge's inward tangent
+    // (+v) so it reads the retained v >= 0 span instead of the discarded v < 0 span.
+    let v_pts = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ];
+    let sheared_rows = [0.0, 1.0]
+        .into_iter()
+        .map(|u| {
+            v_pts
+                .into_iter()
+                .map(|(v, z)| CPoint::new(u + v, v, z, NOW))
+                .collect()
+        })
+        .collect();
+    let sheared_net = Net::new(
+        sheared_rows,
+        1,
+        3,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut sheared_sheet, sheared_edge) = {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::geom::tol::USE_DEFAULT;
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::surface::surface::Surface;
+        use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+        let surface = Surface::from(BSplineSurface::from_nurb(sheared_net, false));
+        let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let trim = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+        let edge = pick(&k, &sheet, [0.5, 0.5, 0.375]);
+        (sheet, edge)
+    };
+    let sheared_frames = section_frames_outward(
+        &k,
+        &mut sheared_sheet,
+        &[sheared_edge],
+        Vec3::new(-1.0, 1.0, 0.0),
+        3,
+    )
+    .unwrap();
+    assert_eq!(sheared_frames.len(), 3);
+    let corner = sheared_frames
+        .iter()
+        .find(|f| f.p.distance(Point3::ZERO) < 1e-9)
+        .expect("sheared corner endpoint frame");
+    assert!(
+        near(
+            corner.leave,
+            Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap(),
+            1e-12
+        ),
+        "{:?}",
+        corner.leave
+    );
+    assert!((corner.bend.z - 1.0).abs() < 1e-9, "{:?}", corner.bend);
+    assert!(
+        (corner.bend_change.z - 3.0 / 2.0_f64.sqrt()).abs() < 1e-9,
+        "{:?}",
+        corner.bend_change
+    );
+}

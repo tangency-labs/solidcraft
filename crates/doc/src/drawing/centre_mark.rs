@@ -73,6 +73,14 @@ impl Record for CentreMark {
     }
 }
 
+/// A resolved circular edge, with the two distances to its projected rim before scaling.
+pub(super) struct MarkCircle {
+    pub centre: Vec3,
+    pub radius: f64,
+    pub projected_radii: [f64; 2],
+    pub exact: bool,
+}
+
 /// Current model geometry, not saved in the drawing. The centre is in the design frame and the
 /// radius is in model millimetres. A missing or ambiguous edge keeps its status and no geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,22 +88,30 @@ pub struct Resolved {
     pub status: Status,
     pub centre: Option<Vec3>,
     pub radius_mm: Option<f64>,
+    /// Distances along sheet x and y to the projected rim, in model mm before view scale.
+    pub projected_radii_mm: Option<[f64; 2]>,
     pub exact: bool,
 }
 
 impl Document {
-    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions.
+    /// Resolve a named rim or open arc, including an oblique projection of the arc's centre.
     pub fn resolve_centre_marks(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
         wanted
             .iter()
             .map(|id| {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
-                let basis = drawing.resolve_view(mark.view)?.basis;
-                let found = lookup.whole_arc(&mark.edge, &basis).map(|(radius, points, exact)| (radius, points[0], exact));
+                let basis = drawing.resolve_view(mark.view)?.drawn();
+                let found = lookup.mark_circle(&mark.edge, &basis);
                 Ok(match found {
-                    Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact },
-                    Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false },
+                    Ok(mark) => Resolved {
+                        status: Status::Ok,
+                        centre: Some(mark.centre),
+                        radius_mm: Some(mark.radius),
+                        projected_radii_mm: Some(mark.projected_radii),
+                        exact: mark.exact,
+                    },
+                    Err(status) => Resolved { status, centre: None, radius_mm: None, projected_radii_mm: None, exact: false },
                 })
             })
             .collect()

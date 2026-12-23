@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
@@ -138,7 +138,12 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
-        let found = doc.annotation_plane_frame(&vals, &state, plane).ok();
+        // A face's plane is kept as found on the model; a plane on a construction plane or a view
+        // is in its component's frame.
+        let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
+            PlaneSource::Face { .. } => f,
+            PlaneSource::Plane { .. } => placed_frame(app, plane.component, f),
+        });
         if let Some(frame) = &found {
             LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
         }
@@ -185,6 +190,17 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
+}
+
+/// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in
+/// that component's own frame (its dimensions are projected there, as a sketch of the component's
+/// is), placed where the component stands in the design (#33815): the frame the projection reads
+/// ([`crate::dialogs::feature_frame`]), as [`crate::canvas::profile_plane`] places a sketch.
+pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane) -> cad_values::Plane {
+    if component == 0 {
+        return f;
+    }
+    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(&app.session, component), &f).unwrap_or(f)
 }
 
 /// Every shown annotation, worked out again only when the design or the model changed.

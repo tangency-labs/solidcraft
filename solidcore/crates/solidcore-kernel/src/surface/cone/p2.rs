@@ -3948,6 +3948,54 @@ mod tests {
         assert!(trunc.top_radius().abs() < 1e-12);
     }
 
+    /// tangency-labs/solidcraft#34135: the inner cone of a hollowed r 20000 cylinder, its rim
+    /// chamfered 3000 by 4000, 100 m from the origin and seamed at 0.6131 rad. The cone r
+    /// 20000 at height 26000 and 17000 at 30000 (0.75 in per unit up, its unit normal 0.8 out
+    /// and 0.6 up), offset 5999.99 inwards and trimmed to a band 0.004 high, is the cone of
+    /// radius `20000 - 0.8 * 5999.99 - 0.75 (h - (26000 - 0.6 * 5999.99))` at height `h`. The
+    /// move of its generator rounded the line's direction in far coordinates, and the band's
+    /// form, rebuilt from that line, was 1.9e-8 off.
+    #[test]
+    fn issue_34135_far_offset_cone_trimmed_to_a_band_stays_on_its_cone() {
+        let k = kernel();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for base in [Vec3::ZERO, Vec3::new(100_000.0, -200_000.0, 50_000.0)] {
+            for seam in [0.0, 0.6131] {
+                let x = Vec3::new(det::cos(seam), det::sin(seam), 0.0);
+                let frame = Axis2Placement::new(base + 26_000.0 * z, x, z.cross(x));
+                let cone =
+                    Cone::create_canonical(&k, &frame, 20_000.0, 17_000.0, 4_000.0, false, false)
+                        .unwrap();
+                let mut offset = cone
+                    .create_offset_surface(&k, -5_999.99, 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let whole = offset.rev().base().natural_uv_domain();
+                let (lo, span) = (whole.min(), whole.v_interval().length());
+                let band = Extent2d::from_bounds(
+                    lo.x,
+                    lo.y + 0.4 * span,
+                    whole.max().x,
+                    lo.y + 0.400_001 * span,
+                );
+                offset.trim_with_domain(&k, &band).unwrap();
+                // the net's points on the surface: those of weight 1 (the arcs' ends)
+                let mut on = 0;
+                for p in offset.rev().base().gw_nurb().unwrap().rows().flatten() {
+                    if p.w == 1.0 {
+                        let d = Vec3::new(p.x, p.y, p.z) - base;
+                        let want =
+                            20_000.0 - 0.8 * 5_999.99 - 0.75 * (d.z - (26_000.0 - 0.6 * 5_999.99));
+                        let off = Vec3::new(d.x, d.y, 0.0).length() - want;
+                        assert!(off.abs() < 1e-9, "base {base:?} seam {seam}: {off:e} off");
+                        on += 1;
+                    }
+                }
+                assert!(on >= 4, "base {base:?} seam {seam}: {on} points");
+            }
+        }
+    }
+
     /// The offset of a cone truncated at its new apex is reparameterised to the matching
     /// part of this NURB domain, anchored at the end that survives (an inside-out cone's
     /// NURB runs the generator backwards), so a point of the kept cone keeps its

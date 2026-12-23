@@ -272,15 +272,13 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
+                // Move/Copy on the components: the panel, on a jointed part too (its Joint Handles
+                // button shows the handles for one move).
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
                 let paths = crate::browser::selected_occurrence_paths(app, &path);
-                if paths.len() > 1 {
-                    crate::joint_handles::close(app);
-                } else if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
+                crate::joint_handles::close(app);
                 crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
@@ -436,6 +434,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p.clone()),
         "body.remove_history" => remove_history(app, p.clone()),
+        // Repair Part checks and heals the whole part: off the window thread when it takes a while.
+        crate::refused_part::REPAIR if item.params.is_some() => match p.get("body").and_then(Value::as_str) {
+            Some(body) => crate::refused_part::repair(app, body),
+            None => return false,
+        },
         _ => return false,
     }
     true

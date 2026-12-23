@@ -107,7 +107,7 @@ impl Shared {
     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        super::meshes::buffer_bytes(&self.mesh)
+        super::meshes::kept_buffer_bytes(&self.mesh)
             + self.tree.nodes.capacity() * size_of::<Node>()
             + self.tree.ids.capacity() * size_of::<usize>()
             + self.edges.capacity() * size_of::<Edge>()
@@ -637,7 +637,7 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
-    let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
+    let bytes = scene.meshes.iter().map(|m| super::meshes::kept_buffer_bytes(m)).fold(0usize, usize::saturating_add);
     kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
     Ok(Index { eps, shared })
 }

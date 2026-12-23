@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends across a cylinder seam moves a seam proved inside the rolling-ball band off the chain, as the blend does (coupled with blend-turn-swallowed-join-seam, #34107)

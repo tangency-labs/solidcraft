@@ -6,9 +6,7 @@
 
 use super::cadir_out::{add_meshes, export_model};
 use crate::Format;
-
-/// Why a FreeCAD file is not written.
-pub(crate) const FREECAD_REFUSED: &str = solidcraft_cadmpeg::FREECAD_REFUSED;
+use crate::formats::Cadmpeg;
 
 /// The bodies of `world` (all when `bodies` is empty) as a `format` file called `file`, written by
 /// cadmpeg, with what the file could not carry: the design's components and placements when no
@@ -26,13 +24,10 @@ pub(super) fn from_design(
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
     let write = solidcraft_cadmpeg::ExportOptions { name: file.to_string(), physics: options.physics, meshes_only: options.meshes_only };
-    let (to, needs) = match format {
-        Format::Usd => (Some(solidcraft_cadmpeg::Format::Usd), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Usd, &write)),
-        Format::Rhino => (Some(solidcraft_cadmpeg::Format::Rhino), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Rhino, &write)),
-        Format::FreeCad => (Some(solidcraft_cadmpeg::Format::FreeCad), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::FreeCad, &write)),
-        Format::Iges => (Some(solidcraft_cadmpeg::Format::Iges), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Iges, &write)),
-        Format::Step => (None, solidcraft_cadmpeg::staged::step_needs(&write)),
-        other => return Err(format!("{name}: {other:?} is not written through cadmpeg")),
+    let (to, needs) = match format.cadmpeg() {
+        Some(Cadmpeg::As(to)) => (Some(to), solidcraft_cadmpeg::needs(to, &write)),
+        Some(Cadmpeg::Step) => (None, solidcraft_cadmpeg::staged::step_needs(&write)),
+        None => return Err(format!("{name}: {format:?} is not written through cadmpeg")),
     };
     let mut export = export_model(doc, model, world, bodies, options, quality, needs);
     let send = |m: &solidcraft_cadmpeg::ExportModel| match to {

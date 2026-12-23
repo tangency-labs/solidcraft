@@ -402,3 +402,38 @@ fn nothing_without_3d_wires() {
     sk.view.three_d = true;
     assert!(find_planar_3d_profiles(&sk, Plane::XY).is_empty());
 }
+
+/// #36574: a saved Patch keeps its loops by number, so exact arcs must not move their loop ahead
+/// of the loops drawn before it.
+#[test]
+fn loops_of_exact_arcs_are_listed_in_drawing_order() {
+    let v = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    let draw_square = |sk: &mut Sketch| {
+        let c = [v(-20.0, -20.0), v(20.0, -20.0), v(20.0, 20.0), v(-20.0, 20.0)];
+        for k in 0..4 {
+            sk.add_drawn_wire_in(&[c[k], c[(k + 1) % 4]], WireSpace::Component).unwrap();
+        }
+    };
+    let draw_circle = |sk: &mut Sketch| {
+        sk.add_drawn_arc_in(&[v(5.0, 0.0), v(0.0, 5.0), v(-5.0, 0.0)], WireSpace::Component).unwrap();
+        sk.add_drawn_arc_in(&[v(-5.0, 0.0), v(0.0, -5.0), v(5.0, 0.0)], WireSpace::Component).unwrap();
+    };
+    let areas = |square_first: bool| {
+        let mut sk = Sketch::new();
+        sk.view.three_d = true;
+        if square_first {
+            draw_square(&mut sk);
+            draw_circle(&mut sk);
+        } else {
+            draw_circle(&mut sk);
+            draw_square(&mut sk);
+        }
+        find_planar_3d_profiles(&sk, Plane::XY).iter().map(|p| p.area).collect::<Vec<_>>()
+    };
+    // The hole is the disc of radius 5, 25π, and the square is 40 × 40.
+    let disc = 25.0 * std::f64::consts::PI;
+    for (got, want) in [(areas(true), [1600.0 - disc, disc]), (areas(false), [disc, 1600.0 - disc])] {
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?}, expected {want:?}");
+    }
+}

@@ -200,6 +200,28 @@ fn renamed_text(text: &str, map: &BTreeMap<String, Option<String>>) -> Option<St
     (mapped != baseline).then_some(mapped)
 }
 
+/// Move the names `map` holds of `body`'s faces wherever the features of `doc` after `base`, its
+/// joints and its face appearances name them.
+pub(super) fn move_faces(doc: &mut Document, base: u64, body: &str, map: &BTreeMap<String, Option<String>>) -> Result<()> {
+    let rename = |text: &str| renamed_text(text, map);
+    let at = doc.feature_index(base).unwrap_or(usize::MAX);
+    for f in doc.features.iter_mut().skip(at.saturating_add(1)) {
+        moved(f, &rename)?;
+    }
+    for joint in &mut doc.assembly.joints {
+        moved(joint, &rename)?;
+    }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
+    }
+    for face in doc.appearances.faces.iter_mut().filter(|face| face.body == body) {
+        if let Some(new) = face.name.as_deref().and_then(rename) {
+            face.name = Some(new);
+        }
+    }
+    Ok(())
+}
+
 /// Whether a string in `v` may name a face `map` moves: one the renaming rewrites (in any spelling
 /// it reads, an older design's included), one an attachment finds by name or unsplit stem, or one
 /// the renaming cannot read (an error with this map says nothing about a smaller one).
@@ -437,6 +459,7 @@ fn trial(
             FeatureKind::Import { file, .. } => file.clone(),
             _ => name.to_string(),
         };
+        f.closed_surface_models = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
@@ -529,7 +552,7 @@ fn trial(
         m
     };
     let probe_state = || probe.get_or_init(evaluate_probe).state();
-    let notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
+    let mut notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
     let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
@@ -539,6 +562,9 @@ fn trial(
     }
     for joint in &mut doc.assembly.joints {
         moved(joint, &rename)?;
+    }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
     }
     for face in doc.appearances.faces.iter_mut().filter(|face| face.body == name) {
         if let Some(new) = face.name.as_deref().and_then(rename) {
@@ -594,8 +620,20 @@ fn trial(
     if doc.model_body_component(body) != want.1 {
         return Err(bad(CMD, format!("{name} would move to another component")));
     }
+    if let Some(was) = s.model.state().body(name) {
+        notes.extend(lost_looks((&s.doc, was), (&doc, body)));
+    }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// What to say when faces painted on a body `before` are no longer found on it `after`.
+pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after: (&Document, &solidcraft_doc::ModelBody)) -> Option<String> {
+    match before.0.painted_faces_found(before.1).saturating_sub(after.0.painted_faces_found(after.1)) {
+        0 => None,
+        1 => Some("the appearance of one face could not be kept".into()),
+        lost => Some(format!("the appearance of {lost} faces could not be kept")),
+    }
 }
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and

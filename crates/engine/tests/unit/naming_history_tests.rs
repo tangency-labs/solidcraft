@@ -1132,6 +1132,42 @@ fn a_design_saved_before_pieces_were_numbered_by_place_opens_marked_and_names_al
     assert_eq!(listed(&mut saved_with, "Disc"), kept);
 }
 
+/// #34710: `fillet-tube-rim-pieces-0.69.0.sc` is `fillet-tube-rim-auto-0.56.0.sc` (a 100 x 100 x 50
+/// square tube, walls 10, its rims rounded 5) with two copied faces the 0.69.0 release CLI added:
+/// `T` and `U`, each `surface.offset` at distance 0 of one of the top round's four turns at the
+/// tube's inside corners. The four are told apart only by the number along their spread, which is
+/// as long in x as in y, so the last bits of their centres choose the axis, and saved `#2` and `#3`
+/// mean the numbers the mesh's centres give. The turn at the corner (90, 10) sweeps the round about
+/// that corner, so it fills x 90 to 95, y 5 to 10, z 45 to 50, and the one at (10, 90) mirrors it.
+/// With the tube's sides taken from 100 to 40 mm those corners are (30, 10) and (10, 30).
+#[test]
+fn pieces_numbered_by_0_69_0_are_the_faces_they_were_picked_on() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-tube-rim-pieces-0.69.0.sc");
+    let at_corners = |s: &mut Session, far: f64, when: &str| {
+        for (body, x, y) in [("T", far, 5.0), ("U", 5.0, far)] {
+            let m = run(s, "inspect.measure", json!({"bodies": [body]}));
+            assert_eq!(m["bodies"][0]["faces"], 1, "{when}: {m}");
+            let bbox = &m["bodies"][0]["bbox"];
+            for (i, low) in [x, y, 45.0].into_iter().enumerate() {
+                let (min, max) = (bbox["min"][i].as_f64().unwrap(), bbox["max"][i].as_f64().unwrap());
+                assert!((min - low).abs() < 1e-6 && (max - low - 5.0).abs() < 1e-6, "{when}: {body} is on another corner: {bbox}");
+            }
+        }
+    };
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    for (feature, number) in [("OffsetSurface1", 2), ("OffsetSurface2", 3)] {
+        let saved = &opened.doc.features.iter().find(|f| f.name == feature).unwrap().face_names;
+        assert_eq!(*saved, [format!("F8:blend(F6:side:l4|F6:top)#[F6:top]#{number}")]);
+    }
+    at_corners(&mut opened, 90.0, "opened");
+    let _ = opened.settle_recheck(true);
+    at_corners(&mut opened, 90.0, "rebuilt beside the window");
+    change(&mut opened, "d2", "40 mm");
+    change(&mut opened, "d3", "40 mm");
+    at_corners(&mut opened, 30.0, "with 40 mm sides");
+}
+
 /// The lid of `script` (#22230): its centre of mass's z, and the z of the centres of its four
 /// round cylinders (the rounds along the outline's lines) as `model.faces` gives them, the command
 /// the issue measured with, after checking it is one shell of 8 sides, 2 caps and 8 rounds (18
@@ -1168,22 +1204,28 @@ fn lid_round_at(script: &Value, edge_name: &str, pick: [f64; 3]) -> Value {
 /// round 0.47.0 saved on the lid's top edge, `F44:side:l1|F44:top#1` with its pick on that edge,
 /// rounded the bottom edge: the number found the other cap, and the pick was not looked at. On the
 /// body the pick was made on, the pick decides between edges told apart only by that number.
-/// Expected values are 0.47.0's, from the issue: the rounds' cylinders centred at z 22.21, the
-/// lid's centre of mass at z 20.347; at the bottom edge they are at z 40.8 - 22.21 = 18.59.
+/// The lid's centre of mass at z 20.347 is 0.47.0's, from the issue. The rounds' z is the closed
+/// form: the lid spans z 17.4 to 23.4, so a 3 mm round of its top edge is a quarter cylinder whose
+/// axis lies at z 23.4 - 3 = 20.4, and the area centroid of a quarter circle of radius r lies 2r/pi
+/// from its axis along each leg, so z 20.4 + 6/pi = 22.3099; at the bottom edge 40.8 - 22.3099 =
+/// 18.4901. (The issue's 22.21 was the mesh's: two chords per quarter circle give
+/// 20.4 + 3 cos(pi/8) (sin(pi/8) + sin(3pi/8)) / 2 = 22.2107.)
 #[test]
 fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on() {
     let script: Value =
         serde_json::from_str(include_str!("../../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
     let at_z = |zs: &[f64], z: f64| zs.iter().all(|c| (c - z).abs() < 5e-3);
+    let top_round = 20.4 + 6.0 / std::f64::consts::PI;
+    let bottom_round = 40.8 - top_round;
     let (com, cylinders) = lid_rounds(&script, &[]);
     assert!((com - 20.347).abs() < 1e-3, "centre of mass z {com}");
-    assert!(at_z(&cylinders, 22.21), "{cylinders:?}");
+    assert!(at_z(&cylinders, top_round), "{cylinders:?}");
 
     // A pick on an edge named otherwise (the upright where line l1 meets arc a1) does not decide:
     // the name finds its edge, `top#1` the bottom cap now, as without the pick.
     let upright = lid_round_at(&script, "F44:side:l1|F44:top#1", [12.35, -37.1, 20.4]);
     let (_, cylinders) = lid_rounds(&upright, &[]);
-    assert!(at_z(&cylinders, 18.59), "{cylinders:?}");
+    assert!(at_z(&cylinders, bottom_round), "{cylinders:?}");
 
     // A round named on the top edge as builds name it now (`top#2`), then the lid raised 6 mm: the
     // pick, not updated, lies on the bottom edge of the raised lid, an edge named alike but for its
@@ -1192,7 +1234,7 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     let named_now = lid_round_at(&script, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4]);
     let (com, cylinders) = lid_rounds(&named_now, &[("parting_z", "wall + pcb_below + pcb_above + 9 mm")]);
     assert!((com - 26.347).abs() < 1e-3, "centre of mass z {com}");
-    assert!(at_z(&cylinders, 28.21), "{cylinders:?}");
+    assert!(at_z(&cylinders, top_round + 6.0), "{cylinders:?}");
 
     // The same round, the lid turned half a turn about the y axis through its box's centre by a
     // Move before it: the box is the one the pick was made on, but the pick, not updated, lies on
@@ -1207,7 +1249,7 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     commands.insert(at, turn);
     let (com, cylinders) = lid_rounds(&turned, &[]);
     assert!((com - 20.453).abs() < 1e-3, "centre of mass z {com}");
-    assert!(at_z(&cylinders, 18.59), "{cylinders:?}");
+    assert!(at_z(&cylinders, bottom_round), "{cylinders:?}");
 }
 
 /// #23819: a placement of another body cannot change which saved lid edge is rounded.

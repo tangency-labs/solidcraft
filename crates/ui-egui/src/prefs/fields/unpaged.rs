@@ -55,6 +55,11 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();

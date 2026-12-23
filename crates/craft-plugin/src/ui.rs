@@ -11,7 +11,9 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
-/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
+/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
+/// a `controls` widget, so none of such a panel's entries would run (#36013).
 pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;

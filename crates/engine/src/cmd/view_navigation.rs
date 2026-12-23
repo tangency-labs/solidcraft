@@ -134,6 +134,10 @@ CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
+CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("view.quick_measure", quick_measure))
+    .icon("measure").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; show measurements for the current selection in the bottom right corner of the view"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
     .icon("style").noundo().doc_only()
     .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
@@ -467,6 +471,9 @@ fn wireframe(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn grid(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.grid", "on")
+}
+fn quick_measure(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.quick_measure", "on")
 }
 fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(mode) = p.get("mode") {
@@ -884,6 +891,7 @@ mod tests {
             ("view.spin", "on"),
             ("view.wireframe", "on"),
             ("view.grid", "on"),
+            ("view.quick_measure", "on"),
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
@@ -910,6 +918,7 @@ mod tests {
             "view.visual_style",
             "view.wireframe",
             "view.grid",
+            "view.quick_measure",
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",

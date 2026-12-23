@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
+    CheckedLinearSweepProfile, CornerRefusal, OffsetCornerType, TaperExtrude, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -607,6 +607,13 @@ fn carried(k: &Kernel, profile: &[Curve], m: &Rigid) -> solidcore::Result<Vec<Cu
 /// profile carried from each to the next, and the walls sewn along the sections they share; with
 /// the motions to the first section, the one half-way along and the last.
 fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> solidcore::Result<Out<(Brep, [Affine; 3])>> {
+    // Every section is a rigid copy of this profile; crossing is invariant under
+    // those motions. Check once, before any segment construction.
+    let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+    let checked = match CheckedLinearSweepProfile::check(k, &refs) {
+        Ok(checked) => checked,
+        Err(e) => return Ok(Err(status(e))),
+    };
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let mut m = Rigid::IDENTITY;
     let mut starts = Vec::with_capacity(segs.len());
@@ -619,7 +626,7 @@ fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> 
         let piece = if g.arc {
             create_rotational_sweep(k, &refs, g.c, g.k, g.angle * 180.0 / PI, false)
         } else {
-            create_linear_sweep(k, &refs, g.dir, g.length, false)
+            checked.sweep(k, &refs, g.dir, g.length, false)
         };
         let mut piece = match piece {
             Ok(p) => p,
@@ -684,7 +691,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
         };
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         if let Some((dir, distance)) = straight(k, &along)? {
-            let r = match create_linear_sweep(k, &refs, dir, distance, cap) {
+            let r = match CheckedLinearSweepProfile::check(k, &refs).and_then(|checked| checked.sweep(k, &refs, dir, distance, cap)) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(status(e))),
             };
@@ -778,16 +785,16 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
 }
 
 /// `smlib_loft`: a skin through `sections` (`SmApiCreateSkinPrimitive`), `degree` across them:
-/// solidcore's loft ([`solidcore_ops::sweep::loft`]), which builds two sections of lines whose
+/// solidcore's loft ([`solidcore_ops::sweep::loft_with`]), which builds two sections of lines whose
 /// sides are all flat as planar faces (the skin would make each side a B-spline surface, which
 /// nothing downstream takes for the plane it is, solidcraft#13331), and a side whose two lines
 /// are one (sections sharing an edge on their planes' common line, T-156) as no side.
-pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<Body> {
+pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
     let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
-    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft(&curves, degree, cap))
+    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft_with(&curves, degree, cap, options))
 }
 
 /// `one_loop`: whether the curves, in order, run end to end round one closed loop (within `tol`).

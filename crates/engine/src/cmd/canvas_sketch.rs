@@ -324,10 +324,13 @@ pub struct TracePlacement {
 }
 
 impl TracePlacement {
-    /// Anchored images use their displayed frame; other images use the canvas transform.
+    /// Anchored images use their displayed frame; an image stretched to an explicit height
+    /// (`Canvas::height`) uses its own corners, which carry the stretch; other images use the
+    /// canvas transform at their pixels' aspect.
     pub fn new(canvas: &Canvas, frame: Option<[Vec2; 4]>, [w, h]: [usize; 2]) -> Self {
         let (sin, cos) = canvas.angle.det_sin_cos();
         let width = w as f64;
+        let frame = frame.or_else(|| canvas.height.map(|_| canvas.corners()));
         Self { frame, center: canvas.center, flip: canvas.flip, sin, cos, scale: canvas.width / width, width, height: h as f64 }
     }
 
@@ -1290,6 +1293,31 @@ mod tests {
     /// upright (#19112): [`drawing`] stored 200 x 100 with orientation 6 shows 100 x 200, the ring
     /// above the square, so the outlines run taller than wide. The region preview reads the same
     /// upright pixels.
+    /// [`drawing`] 100 mm wide at (10, 5), stretched to 100 mm high (its pixels' aspect gives
+    /// 50): its square, pixels x 120..180 and y 20..80, shows at x 20..50 and y -25..35. A pick
+    /// on it traces it there, where the stretched image is drawn, not at the pixels' aspect (y
+    /// -10..20).
+    #[test]
+    fn a_stretched_picture_is_traced_where_it_is_drawn() {
+        let mut s = Session::default();
+        s.execute("canvas.insert", &json!({"path": picture(), "plane": "XY", "width": 100, "center": [10, 5], "name": "Pic"})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": "Pic", "height": 100})).unwrap();
+        let [bl, _, tr, _] = s.doc.canvases[0].corners();
+        assert!((bl.y + 45.0).abs() < 1e-9 && (tr.y - 55.0).abs() < 1e-9, "{bl:?} {tr:?}");
+        let r = s.execute("canvas.to_sketch", &json!({"at": [30.0, 5.0], "tolerance": 20})).unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{r}");
+        let ss = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
+        // the first point is the sketch origin
+        let xs: Vec<f64> = ss.sketch.points.iter().skip(1).map(|p| p.pos.x).collect();
+        let ys: Vec<f64> = ss.sketch.points.iter().skip(1).map(|p| p.pos.y).collect();
+        let lo = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // within a pixel: 0.5 mm across, 1 mm up
+        let near = |got: f64, want: f64, pixel: f64| (got - want).abs() <= pixel;
+        assert!(near(lo(&xs), 20.0, 0.5) && near(hi(&xs), 50.0, 0.5), "x {} .. {}", lo(&xs), hi(&xs));
+        assert!(near(lo(&ys), -25.0, 1.0) && near(hi(&ys), 35.0, 1.0), "y {} .. {}", lo(&ys), hi(&ys));
+    }
+
     #[test]
     fn a_turned_picture_is_traced_as_its_canvas_shows_it() {
         let img = drawing();

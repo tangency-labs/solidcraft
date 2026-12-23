@@ -335,17 +335,24 @@ impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
     pub fn sketch_geometry(&self) -> Result<Vec<Geom2>> {
-        project(self)
+        project(self, true)
+    }
+
+    /// As [`Self::sketch_geometry`], but a SPLINE past the sketch's point cap is thinned to the cap
+    /// as it was before #10875 (never split): for a drawing whose split splines would not fit the
+    /// sketch's size limit.
+    pub fn sketch_geometry_thinned(&self) -> Result<Vec<Geom2>> {
+        project(self, false)
     }
 }
 
-pub(super) fn project(file: &DxfFile<DxfShape>) -> Result<Vec<Geom2>> {
+pub(super) fn project(file: &DxfFile<DxfShape>, split_long: bool) -> Result<Vec<Geom2>> {
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), 0, &mut out, &mut work)?;
+    project_records(file, file.entities(), 0, &mut out, &mut work, split_long)?;
     Ok(out)
 }
 
@@ -355,6 +362,7 @@ fn project_records(
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
+    split_long: bool,
 ) -> Result<()> {
     for entity in records {
         visit(work, 1)?;
@@ -366,7 +374,7 @@ fn project_records(
                     continue;
                 }
                 let mut inner = Vec::new();
-                project_records(file, block.entities(), depth + 1, &mut inner, work)?;
+                project_records(file, block.entities(), depth + 1, &mut inner, work, split_long)?;
                 if inner.is_empty() {
                     continue;
                 }
@@ -447,7 +455,7 @@ fn project_records(
                 // The file's own knots and weights give its exact curve (#9355): kept whenever they
                 // are valid and differ from the evenly spaced, unweighted spline a sketch draws
                 // over the points anyway. Anything else imports as before.
-                if let Some(pieces) = knotted_pieces(*degree, ctrl, knots, weights, work) {
+                if let Some(pieces) = knotted_pieces(*degree, ctrl, knots, weights, fit.len() < 2, split_long, work) {
                     for piece in pieces {
                         push(out, piece)?;
                     }
@@ -478,9 +486,21 @@ fn project_records(
 /// clamped to its domain exactly, by knot insertion) and split where an interior knot repeats
 /// more than the degree (a gap or a break the sketch's splines can't hold). `None` when the
 /// curve is the evenly spaced, unweighted spline the old import draws over the points anyway,
-/// or when the knots or weights are not a valid spline: the caller imports it as before. (A
-/// piece too big for a sketch spline is left to the sketch import, which draws it as before.)
-fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], work: &mut usize) -> Option<Vec<Geom2>> {
+/// or when the knots or weights are not a valid spline: the caller imports it as before.
+///
+/// A spline with more control points than a sketch spline holds is split further, at its knots,
+/// into pieces that each fit one; one with no valid knots of its own (and no fit points to draw
+/// instead) is the evenly spaced spline the sketch draws over its points, and is split as that
+/// (#10875: thinning it to the cap moved the outline off the file's curve).
+fn knotted_pieces(
+    degree: f64,
+    ctrl: &[Vec2],
+    knots: &[f64],
+    weights: &[f64],
+    no_fit: bool,
+    split_long: bool,
+    work: &mut usize,
+) -> Option<Vec<Geom2>> {
     use cad_values::Vec3;
     use solidcraft_geom::bspline::{self, HPoint};
     let (n, max) = (ctrl.len(), cad_values::MAX_BEZIER_DEGREE);
@@ -488,36 +508,77 @@ fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], wo
         return None;
     }
     let p = degree as usize;
-    if n <= p || knots.len() != n + p + 1 || !(weights.is_empty() || weights.len() == n) {
+    let cap = solidcraft_sketch::MAX_SPLINE_POINTS;
+    if n <= p {
         return None;
     }
-    if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w[1] < w[0]) || weights.iter().any(|w| !(w.is_finite() && *w > 0.0)) {
+    let weights_ok = (weights.is_empty() || weights.len() == n) && weights.iter().all(|w| w.is_finite() && *w > 0.0);
+    let even: Vec<f64>;
+    let mut weights = weights;
+    // Knots that never rise over the domain are no more a curve than decreasing ones.
+    let rising = knots.get(p).zip(knots.get(n)).is_some_and(|(lo, hi)| hi > lo);
+    let knots = if knots.len() == n + p + 1 && knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1]) && rising {
+        if !weights_ok {
+            return None;
+        }
+        knots
+    } else if split_long && n > cap && no_fit {
+        // The sketch's own knots for these points: clamped, evenly spaced over [0, 1].
+        visit(work, n + p + 1).ok()?;
+        // The sketch draws these points unweighted; weights the file gave without valid knots
+        // describe no curve, so they are left out too.
+        weights = &[];
+        even = (0..n + p + 1)
+            .map(|i| {
+                if i <= p {
+                    0.0
+                } else if i >= n {
+                    1.0
+                } else {
+                    (i - p) as f64 / (n - p) as f64
+                }
+            })
+            .collect();
+        &even
+    } else {
         return None;
-    }
+    };
     let (min_w, max_w) = weights.iter().fold((f64::INFINITY, 0.0f64), |(a, b), w| (a.min(*w), b.max(*w)));
     let rational = !weights.is_empty() && max_w - min_w > 1e-12 * max_w;
-    let (lo, hi) = (knots[p], knots[n]);
+    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
     if !(hi > lo) || (hi - lo).is_infinite() {
         return None;
     }
-    // Already what the old import draws: clamped, evenly spaced, unweighted.
+    // Already what the old import draws: clamped, evenly spaced, unweighted. Past the cap it is
+    // split all the same, unless the file gives fit points: the caller draws those, as before.
     let spans = n - p;
     let uniform = knots[..=p].iter().all(|k| *k == lo)
         && knots[n..].iter().all(|k| *k == hi)
         && (0..=spans).all(|i| (knots[p + i] - (lo + (hi - lo) * i as f64 / spans as f64)).abs() <= 1e-9 * (hi - lo));
-    if uniform && !rational {
+    if uniform && !rational && (n <= cap || !split_long || !no_fit) {
         return None;
     }
     visit(work, knots.len() + n).ok()?;
-    let ctrl_h: Vec<HPoint> =
-        ctrl.iter().enumerate().map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), if rational { weights[i] } else { 1.0 })).collect();
-    // Break points: the domain's ends, and every interior knot repeated more than the degree.
+    let ctrl_h: Vec<HPoint> = ctrl
+        .iter()
+        .enumerate()
+        .map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), if rational { weights.get(i).copied().unwrap_or(1.0) } else { 1.0 }))
+        .collect();
+    // Break points: the domain's ends, every interior knot repeated more than the degree, and
+    // where a piece would pass the cap (#10875). A piece between two cuts has p + 1 control
+    // points plus one per knot strictly inside it, so it is cut at the knot that would take it over.
+    let inside_max = if split_long { cap.checked_sub(p + 1).filter(|m| *m > 0)? } else { usize::MAX };
     let mut cuts = vec![lo];
-    let mut i = p + 1;
+    let (mut i, mut inside) = (p + 1, 0usize);
     while i < n {
         let run = knots[i..].iter().take_while(|k| **k == knots[i]).count();
-        if knots[i] > lo && knots[i] < hi && run > p {
-            cuts.push(knots[i]);
+        if knots[i] > lo && knots[i] < hi {
+            if run > p || inside + run > inside_max {
+                cuts.push(knots[i]);
+                inside = 0;
+            } else {
+                inside += run;
+            }
         }
         i += run;
     }
@@ -525,6 +586,7 @@ fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], wo
     let mut pieces = Vec::new();
     for w in cuts.windows(2) {
         let (k, c) = bspline::segment(p, knots, &ctrl_h, w[0], w[1]).ok()?;
+        visit(work, c.len()).ok()?;
         let mut pts = Vec::with_capacity(c.len());
         let mut ws = Vec::with_capacity(c.len());
         for h in &c {

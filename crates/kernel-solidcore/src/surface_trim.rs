@@ -1193,6 +1193,107 @@ mod tests {
         }
     }
 
+    /// The profile `segs`, drawn x to the right and y up in the XZ plane, turned all the way about
+    /// the z axis: a surface that closes on itself. The revolve makes it a solid;
+    /// [`crate::as_surface`] empties it, as the model hands a closed surface body to a trim.
+    fn turned(segs: Vec<Seg2>) -> Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let made = crate::revolve_sheet(&xz, &[segs], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI).unwrap();
+        assert!(!made.is_surface(), "it closes on itself");
+        crate::as_surface(&made).unwrap()
+    }
+
+    /// The closed can of radius `r` about the z axis, from z = `z0` to `z1`.
+    fn can(r: f64, z0: f64, z1: f64) -> Body {
+        let at = [Vec2::new(0.0, z0), Vec2::new(r, z0), Vec2::new(r, z1), Vec2::new(0.0, z1)];
+        turned(at.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect())
+    }
+
+    /// The flat square of side 30 across the z axis at height `z`.
+    fn knife(z: f64) -> Body {
+        rect(&Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap(), -15.0, -15.0, 15.0, 15.0)
+    }
+
+    /// A sheet of two faces across the z axis: z = 5 for x < 0, rising as 5 + 0.2x for x > 0.
+    fn bent_knife() -> Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let roof =
+            vec![Seg2::Line { a: Vec2::new(-15.0, 5.0), b: Vec2::new(0.0, 5.0) }, Seg2::Line { a: Vec2::new(0.0, 5.0), b: Vec2::new(15.0, 8.0) }];
+        extrude_sheet(&xz, &[roof], -15.0, 15.0).unwrap()
+    }
+
+    /// A surface that closes on itself is trimmed by a whole sheet as an open one is (#35984). The
+    /// can of radius 10 and height 20 is 100π top and bottom and 2π·10 round. Cut flat at z = 8 it
+    /// leaves 100π + 160π = 260π below and 340π above, two faces each and one open rim. The bent
+    /// sheet's cut is at z = 5 + 0.2·max(x, 0): the wall below it is 10·∫(5 + 2·max(cos θ, 0))dθ =
+    /// 100π + 40, so 200π + 40 with the bottom. The sphere of radius 10 cut at z = 5 leaves a cap
+    /// of 2π·10·5 = 100π, and the ring of radii 20 and 5 cut at z = 0 half of its 4π²·20·5.
+    #[test]
+    fn whole_sheet_trim_cuts_a_surface_that_closes_on_itself() {
+        let tank = can(10.0, 0.0, 20.0);
+        let ball = turned(vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -PI / 2.0, sweep: PI }]);
+        let ring = turned(vec![Seg2::Arc { center: Vec2::new(20.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }]);
+        let wide = rect(&Plane::XY, -40.0, -40.0, 40.0, 40.0);
+        let (low, high) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 20.0));
+        for (name, x, cutter, keep, want, faces) in [
+            ("can, below", &tank, knife(8.0), low, 260.0 * PI, 2),
+            ("can, above", &tank, knife(8.0), high, 340.0 * PI, 2),
+            ("can, below the bent sheet", &tank, bent_knife(), low, 200.0 * PI + 40.0, 2),
+            ("can, above the bent sheet", &tank, bent_knife(), high, 400.0 * PI - 40.0, 2),
+            ("ball", &ball, knife(5.0), Vec3::new(0.0, 0.0, 10.0), 100.0 * PI, 1),
+            ("ring", &ring, wide, Vec3::new(20.0, 0.0, 5.0), 200.0 * PI * PI, 1),
+        ] {
+            let cut = trim_sheet_keep(x, &cutter, TrimKeep::Side(keep)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(rel(area(&cut), want) < 1e-9, "{name}: {} vs {want}", area(&cut));
+            assert_eq!(cut.face_count(), faces, "{name}");
+            assert!(cut.is_surface(), "{name}: an open surface body");
+            let history = cut.history().unwrap();
+            assert_eq!(history.operands, 1, "{name}");
+            assert!(history.faces.iter().all(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }])), "{name}");
+        }
+        // Both sides picked: the whole can, its wall in two.
+        let both = trim_sheet_keep(&tank, &knife(8.0), TrimKeep::Regions(&[low, high])).unwrap();
+        assert!(rel(area(&both), 600.0 * PI) < 1e-9 && both.face_count() == 4, "{}", area(&both));
+        let says = |r: Result<Body>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let missed = says(trim_sheet_keep(&tank, &knife(25.0), TrimKeep::Side(low)));
+        assert!(missed.contains("does not part this surface"), "{missed}");
+        let solid = crate::box_solid(Vec3::new(-15.0, -15.0, 8.0), Vec3::new(15.0, 15.0, 30.0)).unwrap();
+        let by_solid = says(trim_sheet_keep(&knife(9.0), &solid, TrimKeep::Side(low)));
+        assert!(by_solid.contains("takes two surface bodies"), "{by_solid}");
+    }
+
+    /// Two surfaces trim each other where one or both close on themselves (#35984), the closed one
+    /// named first or second. The can and the flat square at z = 8 keep the can's 260π and the disc
+    /// inside it, 100π, or 340π and the 900 - 100π round it. The bent sheet inside the can is half
+    /// the disc flat and half tilted: 50π(1 + √1.04). The ball at z = 5 keeps its 100π cap and the
+    /// disc of radius √75. A can of radius 5 from z = 10 to 30 goes through the first one's top:
+    /// outside it are its own top and 10 of its wall, 125π, and the first keeps all but that hole,
+    /// 575π.
+    #[test]
+    fn mutual_trim_cuts_a_surface_that_closes_on_itself() {
+        let tank = can(10.0, 0.0, 20.0);
+        let ball = turned(vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -PI / 2.0, sweep: PI }]);
+        let low = Vec3::new(5.0, 0.0, 0.0);
+        for (name, x, y, keep_x, keep_y, want_x, want_y) in [
+            ("inside", &tank, knife(8.0), low, Vec3::new(1.0, 1.0, 8.0), 260.0 * PI, 100.0 * PI),
+            ("outside", &tank, knife(8.0), Vec3::new(5.0, 0.0, 20.0), Vec3::new(14.0, 14.0, 8.0), 340.0 * PI, 900.0 - 100.0 * PI),
+            ("bent", &tank, bent_knife(), low, Vec3::new(-1.0, 1.0, 5.0), 200.0 * PI + 40.0, 50.0 * PI * (1.0 + 1.04_f64.sqrt())),
+            ("ball", &ball, knife(5.0), Vec3::new(0.0, 0.0, 10.0), Vec3::new(1.0, 1.0, 5.0), 100.0 * PI, 75.0 * PI),
+            ("two cans", &tank, can(5.0, 10.0, 30.0), low, Vec3::new(1.0, 0.0, 30.0), 575.0 * PI, 125.0 * PI),
+        ] {
+            let (kx, ky) = (TrimKeep::Side(keep_x), TrimKeep::Side(keep_y));
+            let (a, b) = mutual_trim(x, &y, kx, ky, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (d, c) = mutual_trim(&y, x, ky, kx, false).unwrap_or_else(|e| panic!("{name}, turned about: {e}"));
+            for (got, want) in [(&a, want_x), (&c, want_x), (&b, want_y), (&d, want_y)] {
+                assert!(rel(area(got), want) < 1e-9, "{name}: {} vs {want}", area(got));
+                assert!(got.is_surface(), "{name}: an open surface body");
+            }
+        }
+        // The can has no edge to extend up to a sheet beside it.
+        let above = mutual_trim(&tank, &knife(25.0), TrimKeep::Side(low), TrimKeep::Side(Vec3::new(1.0, 1.0, 25.0)), true);
+        assert!(matches!(above, Err(KernelError::Invalid(_))), "{:?}", above.err());
+    }
+
     /// The cubic continuation has x=4+12u, y=3+12u²-8u³ and is tangent to the line.
     /// At x=10, u=1/2, so the lower area is 4*3 +
     /// 12*[3u+4u³-2u⁴] from 0 to 1/2 = 34.5; the complement is 65.5.

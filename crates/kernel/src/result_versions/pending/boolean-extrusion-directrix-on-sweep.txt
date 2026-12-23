@@ -1,0 +1,1 @@
+boolean: a plane along an extruded non-planar generator (a helix swept along its axis) meets it in the rulings through each pass of the generator, not only the first pass (extrusion-directrix-on-sweep)

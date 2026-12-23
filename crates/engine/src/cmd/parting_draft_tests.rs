@@ -774,8 +774,11 @@ fn a_side_within_the_threshold_of_square_is_refused_with_what_to_do() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused").to_string();
+    // #31696 reworded this refusal; it read "is within 0.01° of square to the pull, but not exactly"
     assert!(
-        e.contains("within 0.01° of square") && e.contains("make them exactly along the pull where they're made") && !e.contains("undercut"),
+        e.contains("almost, but not exactly, along the pull (within 0.01°)")
+            && e.contains("make them exactly along the pull where they're made")
+            && !e.contains("undercut"),
         "{e}"
     );
 }
@@ -820,6 +823,24 @@ fn enlarge_past_a_flush_tapered_wall_suggests_shrink() {
         let e = e.to_string();
         assert!(e.contains("Try Shrink") && e.contains("from Wall") && !e.contains("offset_executive"), "{e}");
     }
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
+}
+
+/// The same wall, held to its outcome: Enlarge is refused, never built, and the refusal names
+/// Shrink and the tapered wall; Shrink builds.
+#[test]
+fn enlarge_past_a_flush_tapered_wall_is_refused_and_shrink_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 4, "center": [0, 0, 2], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "WallSk"}));
+    let top = 20.0 - 25.0 * 3.0_f64.to_radians().det_tan();
+    run(&mut s, "sketch.line", json!({"points": [[17, 4], [20, 4], [top, 29], [17, 29], [17, 4]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 60, "direction": "symmetric", "operation": "join", "targets": ["Plate"], "name": "Wall"}));
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("Enlarge is refused").to_string();
+    assert!(e.contains("Try Shrink") && e.contains("from Wall") && !e.contains("offset_executive"), "{e}");
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
 }
 
@@ -871,7 +892,13 @@ fn a_kept_round_tangent_to_a_drafted_wall_is_refused() {
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 5, "name": "Corner"}));
     let at = [20.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [at]})).expect_err("refused").to_string();
-    assert!(e.contains("kept undrafted but is tangent") && e.contains("Keep undrafted"), "{e}");
+    // #31696 reworded this refusal; it read "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn",
+    // with the advice "take them out of Keep undrafted, or keep the walls they touch too"
+    assert!(
+        e.contains("is tangent to a drafted wall and cannot be kept undrafted")
+            && e.contains("remove the listed face from Keep undrafted, or add the walls next to the listed face to Keep undrafted"),
+        "{e}"
+    );
 }
 
 /// A Keep undrafted pick on no face of the body is refused.
@@ -976,6 +1003,16 @@ fn a_tiny_angle_never_reads_upright_walls_as_already_drafted() {
     if let Ok(r) = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "0.00000001 deg"})) {
         assert!(r["faces"]["kept_taper"].as_array().is_none_or(Vec::is_empty), "{r}");
     }
+}
+
+/// The same tiny angle, held to its outcome: the draft builds, and the block's four upright
+/// sides are listed as drafted, none as already having the draft.
+#[test]
+fn a_tiny_angle_drafts_upright_walls() {
+    let mut s = block(0.0, 10.0);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "0.00000001 deg"}));
+    assert!(r["faces"]["kept_taper"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!(listed(&r, "drafted").len(), 4, "{r}");
 }
 
 /// Split body's two sides are pieces of the body: they take its material, as Split Body's do.

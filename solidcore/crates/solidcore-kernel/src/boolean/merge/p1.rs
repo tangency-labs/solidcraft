@@ -1916,6 +1916,15 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// Magnitude of the world-coordinate origin shift applied to the operands, or `0.0`
+    /// when no shift was applied.
+    #[must_use]
+    pub fn shift_scale(&self) -> f64 {
+        self.inverse
+            .as_ref()
+            .map_or(0.0, |xfm| xfm.origin().max_dimension())
+    }
+
     /// The inverse placement that maps points from the temporarily shifted frame back to the
     /// caller's model frame, if a shift was applied.
     #[must_use]
@@ -2009,11 +2018,23 @@ pub fn temporary_brep_transform(
     let bbox1 = qbrep::calculate_bounding_box(primary_kernel, brep, BoundingBoxOptions::default())?;
     let bbox2 = qbrep::calculate_bounding_box(other_kernel, other, BoundingBoxOptions::default())?;
     let bbox = bbox1.union(&bbox2);
+    Ok(TemporaryBrepShift {
+        shift: temporary_shift_of_box(&bbox),
+    })
+}
 
-    // when bbox is very large - translate its center to the origin
+/// The translation [`temporary_brep_transform`] picks for operands whose boxes' union is
+/// `bbox`: `-center` when the box's center is farther from the origin than the
+/// `MIN_SHIFT_CENTER_LENGTH_SQ` threshold (upstream: "when bbox is very large - translate its
+/// center to the origin"), else `None`.
+///
+/// Not upstream as a function of its own (#33598): a caller that merges many operands into
+/// one body (the offset construction's arrangement) moves them all once by the same rule, so
+/// that no merge in between has to move the whole accumulated body to the origin and back.
+#[must_use]
+pub fn temporary_shift_of_box(bbox: &crate::geom::extent3d::Extent3d) -> Option<Vec3> {
     let center = bbox.evaluate(0.5, 0.5, 0.5);
-    let shift = (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center);
-    Ok(TemporaryBrepShift { shift })
+    (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center)
 }
 
 /// The translation [`temporary_brep_transform`] decided on (`m_bNeedsTranslation`,

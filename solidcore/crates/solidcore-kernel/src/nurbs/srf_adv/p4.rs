@@ -71,7 +71,7 @@ use crate::nurbs::bezier::{srf_extend_4d, ExtendAt};
 use crate::nurbs::crv_adv::p1::BARE_FLAG_REASON;
 use crate::nurbs::crv_adv::p2::SumDiff;
 use crate::nurbs::crv_basic::{curves_are_compatible, Boundary, Curve};
-use crate::nurbs::crv_fit::p1::approx_knots;
+use crate::nurbs::crv_fit::p1::{approx_knots, DataDir, Homogeneous, ParamMethod};
 use crate::nurbs::crv_tool::p2::make_compatible;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::{
@@ -82,6 +82,7 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{combine2_pts, float_op_is_bad, CPoint, FloatOp, MODEL_TOL};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_common::{corner_pts, extrude_crv, ruled_srf};
+use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
 
 const OP_BVEC: &str = "nurbs::srf_adv::p4::create_b_vectors";
@@ -1417,6 +1418,16 @@ pub fn create_cross_boundary_deriv_crv(
     Ok(der)
 }
 
+/// The chord-length parameters of the compatible sections `cur` as they were before #33625: by
+/// the distances between their homogeneous control points.
+pub(crate) fn homogeneous_params(cur: &[Curve]) -> Result<Vec<f64>> {
+    let net: Vec<Vec<Homogeneous>> = cur
+        .iter()
+        .map(|c| c.cpts().iter().copied().map(Homogeneous).collect())
+        .collect();
+    interp_params(&net, ParamMethod::ChordLength, DataDir::U)
+}
+
 /// Evaluates each compatible rational cross-section curve at its Greville abscissae and
 /// midpoints between consecutive abscissae, producing a Euclidean point grid for skin
 /// parametrisation.
@@ -1669,7 +1680,7 @@ mod tests {
             None,
             None,
             true,
-            crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            ParamMethod::ChordLength,
         )
         .unwrap()
         .nurb

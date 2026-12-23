@@ -1244,23 +1244,28 @@ pub(super) fn add_link(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<String> {
-    add_link_unless_present(s, doc, id, sk, kind, src, placement, false).map(|added| match added {
-        Added::Link(link) => link,
-        Added::Present(_) => String::new(),
-    })
+    match add_link_unless_present(s, doc, id, sk, kind, src, placement, false)? {
+        Added::Link(link) => Ok(link),
+        Added::Present(_) => Ok(String::new()),
+        Added::NoTrace(e) => Err(e),
+    }
 }
 
-/// What [`add_link_unless_present`] did.
+/// What [`add_link_unless_present`] did with one reference.
 enum Added {
     /// A new link, by id.
     Link(String),
     /// Nothing: everything the reference resolves to is in the sketch already, shown by these
     /// links (see [`Sketch::links_showing`]).
     Present(Vec<String>),
+    /// Nothing: a plane parallel to the sketch plane (its own plane among them) has no line on
+    /// it (#34442). The error is the one its resolve gives.
+    NoTrace(EngineError),
 }
 
-/// [`add_link`], or [`Added::Present`] (nothing added) when `skip_present` and everything `src`
-/// resolves to is linked into the sketch already.
+/// [`add_link`]. With `skip_present`, nothing is added for a reference everything of which is
+/// linked into the sketch already ([`Added::Present`]), nor for a plane with no line on the
+/// sketch plane ([`Added::NoTrace`]).
 fn add_link_unless_present(
     s: &Session,
     doc: &Document,
@@ -1306,7 +1311,13 @@ fn add_link_unless_present(
     };
     let plane = sketch_plane_with(&doc, &vals, id, &st)?;
     let frame = sketch_frame(s, &doc, id);
-    let r = resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref())?;
+    let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
+        Ok(r) => r,
+        Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
+            return Ok(Added::NoTrace(e.into()));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let present = match kind {
         LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, None),
         _ => sk.link_geometry_present(&r.geom),
@@ -1404,7 +1415,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
     };
     // `sketch` names the sketch (an annotation plane's too, RFC 0025); else the one being edited.
     let id = sketch_store::target(s, p, cmd)?;
-    let (out, present) = sketch_store::update(s, id, |s, doc, sk| {
+    let (out, present, projects_to_nothing) = sketch_store::update(s, id, |s, doc, sk| {
         let picks: Vec<(LinkSource, Option<LinkPlacement>)> =
             refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict, PickedIn::Component)).collect::<Result<_>>()?;
         refresh(s, doc, id, sk);
@@ -1415,8 +1426,13 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         let mut present = Vec::new();
         // The same, each with the references that already show it, for the refusal (#34593).
         let mut shown = Vec::new();
+        // A plane parallel to the sketch plane (the sketch's own plane, picked with the faces to
+        // project) has no line on it: left out of a selection with others, refused alone (#34442).
+        let mut no_trace = Vec::new();
         for (src, placement) in picks {
             let what = src.describe();
+            // As the user names it: a construction plane by its name, not its id.
+            let named = src.describe_with(&|f| doc.feature_label(f));
             match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
                 Ok(Added::Link(l)) => {
                     let (curves, points) = link_parts(sk, &l);
@@ -1434,17 +1450,24 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
                     shown.push(shown_as(sk, &what, &links));
                     present.push(what);
                 }
+                Ok(Added::NoTrace(e)) => no_trace.push((what, named, e.to_string())),
                 Err(e) => return Err(bad(cmd, format!("{what}: {e}"))),
             }
         }
         // Nothing new: the sketch is kept as it was.
+        if out.is_empty()
+            && present.is_empty()
+            && let Some((what, _, e)) = no_trace.first()
+        {
+            return Err(bad(cmd, format!("{what}: {e}")));
+        }
         if out.is_empty() {
             let verb = if kind == LinkKind::Intersect { "intersected" } else { "projected" };
             return Err(bad(cmd, format!("already {verb} into this sketch: {}", shown.join(", "))));
         }
-        Ok((out, present))
+        Ok((out, present, no_trace.into_iter().map(|(_, named, _)| named).collect::<Vec<String>>()))
     })?;
-    reply(cmd, ProjectResult { links: out, already_projected: present, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, created: None, param_warnings: Vec::new() })
 }
 
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the

@@ -711,79 +711,231 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
     }
 }
 
-/// #9088: through-all counterbore `cb_depth` and countersink `head_clearance` at or past the far
-/// exit face are refused on `solid.hole` and hole edits.
+/// A through hole whose counterbore or head clearance is as deep as the plate, or deeper, is a
+/// plain hole as wide as that recess, from `solid.hole` and from every edit that makes it so
+/// (#32267; #9088 refused it).
 #[test]
-fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused() {
+fn through_all_counterbore_and_countersink_head_clearance_past_exit_build_the_wide_hole() {
+    let plate_volume = 60.0 * 40.0 * 10.0;
+    let wide = |d: f64| std::f64::consts::PI * d * d / 4.0 * 10.0;
+    let volume = |s: &Session| s.model.state().body("Plate").unwrap().volume().unwrap();
+    let cbore = |depth: f64| json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": depth});
+    let csink = |depth: f64| json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": depth});
+    for (hole, key, name, d) in
+        [(&cbore as &dyn Fn(f64) -> Value, "hole.cb_depth", "Counterbore", 6.0), (&csink, "hole.head_clearance", "Countersink", 7.0)]
+    {
+        let want = plate_volume - wide(d);
+        for deep in [10.0, 20.0, 5000.0] {
+            let check = |s: &Session, how: &str| {
+                let v = volume(s);
+                assert!((v - want).abs() < 1e-6, "{name} {deep} by {how}: {v}, not {want}");
+            };
+            let mut s = crate::session();
+            plate(&mut s);
+            run(&mut s, "solid.hole", hole(deep));
+            check(&s, "solid.hole");
+
+            let mut s = crate::session();
+            plate(&mut s);
+            let mut p = hole(4.0);
+            p["name"] = json!("H");
+            run(&mut s, "solid.hole", p);
+            assert!(volume(&s) > want + 1.0, "{name}: a shallow recess leaves the narrow bore");
+            run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: deep}}));
+            check(&s, "timeline.edit");
+            run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: 4}}));
+            run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole(deep)}));
+            check(&s, "timeline.redefine");
+        }
+        // A set depth cleared to through all.
+        let mut s = crate::session();
+        plate(&mut s);
+        let mut p = hole(10.0);
+        p["name"] = json!("H");
+        p["depth"] = json!(12);
+        run(&mut s, "solid.hole", p);
+        run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"depth": null}}));
+        assert!((volume(&s) - want).abs() < 1e-6, "{name}: clearing the depth: {}", volume(&s));
+    }
+}
+
+/// A 60 x 40 x 25 block at `scale`, and the parameters of a hole of diameter 10 right through it
+/// from the middle of its top (#32267).
+fn scaled_block(scale: f64, hole: Value) -> (Session, Value) {
     let mut s = crate::session();
-    plate(&mut s);
+    run(&mut s, "solid.box", json!({"length": 60.0 * scale, "width": 40.0 * scale, "height": 25.0 * scale, "corner": [0, 0, 0]}));
+    let mut p = json!({"position": [30.0 * scale, 20.0 * scale, 25.0 * scale], "direction": [0, 0, -1], "diameter": 10.0 * scale});
+    p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+    (s, p)
+}
 
-    for bad_cb in [10, 20] {
-        let err = s
-            .execute("solid.hole", &json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": bad_cb}))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("shallower than it"), "cb_depth {bad_cb}: {err}");
+/// A counterbore as deep as a through hole, or deeper, builds the plain hole of its own width, 60 *
+/// 40 * 25 - 25 * 64 pi, at every size of part: rounding doesn't decide it (#32267). So does a
+/// countersink's head clearance. One a little shallower keeps its floor.
+#[test]
+fn a_counterbore_as_deep_as_a_through_hole_builds_the_wide_hole_at_every_size() {
+    let pi = std::f64::consts::PI;
+    for scale in [0.01, 1.0, 1000.0] {
+        let want = (60_000.0 - 1600.0 * pi) * scale * scale * scale;
+        for depth in [25.0, 30.0] {
+            for hole in [
+                json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": depth * scale}),
+                json!({"type": "countersink", "cs_diameter": 16.0 * scale, "head_clearance": depth * scale}),
+            ] {
+                let (mut s, p) = scaled_block(scale, hole);
+                s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale} {p}: {e}"));
+                let m = run(&mut s, "inspect.measure", json!({}));
+                let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((volume - want).abs() <= 1e-9 * want, "scale {scale} {p}: {volume}, not {want}");
+                assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale} {p}: {m}");
+            }
+        }
     }
-    for bad_hc in [10, 20] {
-        let err = s
-            .execute(
-                "solid.hole",
-                &json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": bad_hc}),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("shallower than the hole"), "head_clearance {bad_hc}: {err}");
+    // The floor lies 2e-5 mm above the exit in both, clear of the bodies' tolerance.
+    for (scale, short) in [(0.01, 0.002), (1.0, 0.00002)] {
+        let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - short) * scale}));
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = (60_000.0 - 1600.0 * pi + (64.0 - 25.0) * pi * short) * scale * scale * scale;
+        assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}: {volume}, not {want}");
     }
-    assert!(holes(&run(&mut s, "inspect.holes", json!({}))).is_empty());
+}
 
-    // Valid through-all counterbore and countersink succeed, and edits pushing them to/past the
-    // exit face are refused via both `timeline.edit` and `timeline.redefine`.
-    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": 4, "name": "CB"}));
-    run(
-        &mut s,
-        "solid.hole",
-        json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": 4, "name": "CS"}),
-    );
-    for bad in [10, 20] {
-        let e1 = s.execute("timeline.edit", &json!({"feature": "CB", "set": {"hole.cb_depth": bad}})).unwrap_err().to_string();
-        assert!(e1.contains("shallower than it"), "edit cb_depth {bad}: {e1}");
-        let e2 = s
-            .execute(
-                "timeline.redefine",
-                &json!({"feature": "CB", "command": "solid.hole", "params": {"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": bad}}),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(e2.contains("shallower than it"), "redefine cb_depth {bad}: {e2}");
-        let e3 = s.execute("timeline.edit", &json!({"feature": "CS", "set": {"hole.head_clearance": bad}})).unwrap_err().to_string();
-        assert!(e3.contains("shallower than the hole"), "edit head_clearance {bad}: {e3}");
-        let e4 = s
-            .execute(
-                "timeline.redefine",
-                &json!({"feature": "CS", "command": "solid.hole", "params": {"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": bad}}),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(e4.contains("shallower than the hole"), "redefine head_clearance {bad}: {e4}");
+/// Thin plates from a STEP file that states an accuracy of 0.001 mm build the full-depth
+/// counterbore too, where a point near a face counts as on it (#32267).
+#[test]
+fn a_full_depth_counterbore_builds_in_a_coarse_step_plate() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-coarse-plate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for height in [0.02, 0.1, 1.0, 3.0] {
+        let path = dir.join(format!("plate-{height}.step"));
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0]}));
+        run(&mut s, "file.export_step", json!({"path": path.to_str().unwrap()}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let at = text.find("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(").unwrap() + "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(".len();
+        let end = at + text[at..].find(')').unwrap();
+        std::fs::write(&path, format!("{}1.E-3{}", &text[..at], &text[end..])).unwrap();
+        for deeper in [1.0, 1.5] {
+            let mut s = crate::session();
+            run(&mut s, "file.insert_step", json!({"path": path.to_str().unwrap()}));
+            assert!(s.model.state().bodies[0].body.tolerance() > 9e-4, "the file's accuracy is the body's");
+            let hole = json!({"position": [30, 20, height], "direction": [0, 0, -1], "diameter": 10, "type": "counterbore", "cb_diameter": 16, "cb_depth": height * deeper});
+            run(&mut s, "solid.hole", hole);
+            let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let want = (2400.0 - 64.0 * std::f64::consts::PI) * height;
+            assert!((volume - want).abs() <= 1e-9 * want, "{height} thick, {deeper} times as deep: {volume}, not {want}");
+        }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
 
-    // Turning a blind counterbore or countersink with recess >= plate thickness into through-all
-    // via `timeline.edit` is also refused.
-    run(
-        &mut s,
-        "solid.hole",
-        json!({"position": [30, 10, 10], "diameter": 3, "depth": 12, "type": "counterbore", "cb_diameter": 6, "cb_depth": 10, "name": "BlindCB"}),
-    );
-    let err = s.execute("timeline.edit", &json!({"feature": "BlindCB", "set": {"depth": null}})).unwrap_err().to_string();
-    assert!(err.contains("shallower than it"), "clearing depth on BlindCB: {err}");
-    run(
-        &mut s,
-        "solid.hole",
-        json!({"position": [30, 30, 10], "diameter": 3, "depth": 12, "type": "countersink", "cs_diameter": 7, "head_clearance": 10, "name": "BlindCS"}),
-    );
-    let err = s.execute("timeline.edit", &json!({"feature": "BlindCS", "set": {"depth": null}})).unwrap_err().to_string();
-    assert!(err.contains("shallower than the hole"), "clearing depth on BlindCS: {err}");
+/// The hole keeps its counterbore's values while they reach through the part, so the counterbore
+/// is there again once the block is thicker than it is deep (#32267).
+#[test]
+fn a_full_depth_counterbore_comes_back_when_the_block_gets_thicker() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "25 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": "H", "corner": [0, 0, 0]}));
+    let hole = json!({"position": [30, 20, 0], "direction": [0, 0, 1], "diameter": 10, "type": "counterbore", "cb_diameter": 16, "cb_depth": 25});
+    run(&mut s, "solid.hole", hole);
+    for (height, removed) in [(25.0, 1600.0), (20.0, 1280.0), (40.0, 64.0 * 25.0 + 25.0 * 15.0), (25.0, 1600.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{height} mm")}));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 2400.0 * height - removed * pi;
+        assert!((volume - want).abs() <= 1e-9 * want, "height {height}: {volume}, not {want}");
+    }
+}
+
+/// A counterbore as deep as the plate cuts only the bodies it names, also with another one lying
+/// right under it. One as deep as a part with a slanted exit is on the hole's axis keeps to its
+/// depth: the part is deeper beside the axis (#32267).
+#[test]
+fn a_full_depth_counterbore_leaves_what_lies_beyond_it() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, -5], "operation": "new", "body_name": "Under"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "operation": "new", "body_name": "Top"}));
+    let hole = json!({"position": [30, 20, 25], "direction": [0, 0, -1], "diameter": 10, "targets": ["Top"], "type": "counterbore", "cb_diameter": 16, "cb_depth": 25});
+    run(&mut s, "solid.hole", hole);
+    let volume = |name: &str| s.model.state().body(name).unwrap().volume().unwrap();
+    assert!((volume("Under") - 12_000.0).abs() < 1e-6, "{}", volume("Under"));
+    assert!((volume("Top") - (60_000.0 - 1600.0 * pi)).abs() < 1e-5, "{}", volume("Top"));
+
+    // The underside rises 10 over the 60 of its length: 25 thick at one end, 15 at the other, 20
+    // on the axis. The floor at 20 leaves the wedge between the two circles on the thick side, and
+    // past the exit the counterbore's half circle on the thin side is cut short by its own wedge.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, -10], [60, -25], [0, -25]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 40, "direction": "symmetric"}));
+    let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let hole = json!({"position": [30, 0, 25], "direction": [0, 0, -1], "diameter": 10, "type": "counterbore", "cb_diameter": 16, "cb_depth": 20});
+    run(&mut s, "solid.hole", hole);
+    let removed = before - run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    // A wedge of slope 1/6 over half a circle of radius r holds 2/3 r^3 / 6.
+    let wedge = |r: f64| 2.0 / 3.0 * r * r * r / 6.0;
+    let want = 64.0 * pi * 20.0 - wedge(8.0) + wedge(5.0);
+    assert!((removed - want).abs() < 1e-5, "{removed}, not {want}");
+}
+
+/// A countersink exactly as wide as its hole cuts nothing beside it, so the part is the plain
+/// hole's, 60 * 40 * 25 - 25 * 25 pi, at every size, at the entry and on the far side (#32267).
+/// A narrower one is refused.
+#[test]
+fn a_countersink_as_wide_as_its_hole_builds_the_plain_hole() {
+    for scale in [0.01, 1.0, 1000.0] {
+        let want = (60_000.0 - 625.0 * std::f64::consts::PI) * scale * scale * scale;
+        let same = 10.0 * scale;
+        for hole in [
+            json!({"type": "countersink", "cs_diameter": same}),
+            json!({"type": "countersink", "cs_diameter": same, "head_clearance": 5.0 * scale}),
+            json!({"far": {"type": "countersink", "cs_diameter": same}}),
+            json!({"type": "countersink", "cs_diameter": same, "far": "same"}),
+        ] {
+            let (mut s, p) = scaled_block(scale, hole);
+            s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale} {p}: {e}"));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - want).abs() <= 1e-9 * want, "scale {scale} {p}: {volume}, not {want}");
+            assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale} {p}: {m}");
+        }
+        for hole in
+            [json!({"type": "countersink", "cs_diameter": 0.999 * same}), json!({"far": {"type": "countersink", "cs_diameter": 0.999 * same}})]
+        {
+            let (mut s, p) = scaled_block(scale, hole);
+            let err = s.execute("solid.hole", &p).unwrap_err().to_string();
+            assert!(err.contains("at least as wide as the hole"), "scale {scale} {p}: {err}");
+        }
+    }
+}
+
+/// A countersink as wide as its hole has no depth that could meet the seat at the other end: the
+/// other seat alone is cut (#32267).
+#[test]
+fn a_countersink_that_cuts_nothing_does_not_meet_the_other_seat() {
+    let pi = std::f64::consts::PI;
+    let same = json!({"type": "countersink", "cs_diameter": 10});
+    for (height, hole, removed) in [
+        (
+            25.0,
+            json!({"type": "countersink", "cs_diameter": 10, "head_clearance": 24, "far": {"type": "counterbore", "cb_diameter": 16, "cb_depth": 2}}),
+            (25.0 * 25.0 + (64.0 - 25.0) * 2.0) * pi,
+        ),
+        (25.0, json!({"type": "counterbore", "cb_diameter": 16, "cb_depth": 24.9995, "far": same}), (64.0 * 24.9995 + 25.0 * 0.0005) * pi),
+        (0.001, json!({"far": same}), 25.0 * 0.001 * pi),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0]}));
+        let mut p = json!({"position": [30, 20, height], "direction": [0, 0, -1], "diameter": 10});
+        p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 2400.0 * height - removed;
+        assert!((volume - want).abs() <= 1e-9 * want, "{p}: {volume}, not {want}");
+    }
 }
 
 /// #9088: saved 0.55 documents holding out-of-range tip angles or full-depth through-all recesses

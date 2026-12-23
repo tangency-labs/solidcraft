@@ -268,6 +268,12 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                         NodeGeomType::Default,
                     )?;
                 }
+                let edge_slots = b
+                    .edges()
+                    .ids()
+                    .next_back()
+                    .map_or(0, |id| id.index() as usize + 1);
+                let mut edge_boxes: Vec<Option<Extent3d>> = vec![None; edge_slots];
                 for e in brep_edges(b)? {
                     let data = b.edge(e)?;
                     let curve = data.curve.as_ref().ok_or_else(|| {
@@ -292,6 +298,9 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                                      asks for it and every curve kind fills the boxes it is asked for",
                                 )
                             })?;
+                        if let Some(slot) = edge_boxes.get_mut(e.index() as usize) {
+                            *slot = Some(bbox);
+                        }
                         bbox.expand_absolute(data.tolerance);
                         curves.add_to_spatial_tree(
                             &bbox,
@@ -306,7 +315,12 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                         SolidError::topology(OP, TopologyFailure::FaceWithoutSurface)
                     })?;
                     if surface.owner() == Some(keys(CacheObject::Face(f))) {
-                        bbox = face_bounding_box(k, b, f)?;
+                        bbox = crate::query::face::p1::calculate_bounding_box_with_edge_slice(
+                            k,
+                            b,
+                            f,
+                            &edge_boxes,
+                        )?;
                         bbox.expand_absolute(data.tolerance);
                         surfaces.add_to_spatial_tree(
                             &bbox,

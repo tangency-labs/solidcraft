@@ -1020,7 +1020,25 @@ fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body)
 /// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
 /// be told, with why.
 fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
-    let floor = shared_volume_floor(a, b);
+    parts_share_volume(std::slice::from_ref(a), b)
+}
+
+/// [`shares_volume`] of the solid the `parts` make up together. What each shares is added before
+/// it is held against the floor: a contact where several parts meet is split between them.
+fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+    let floor = parts.iter().map(|a| shared_volume_floor(a, b)).fold(0.0, f64::max);
+    let mut shared = 0.0;
+    for a in parts {
+        shared += shared_volume(a, b, floor)?;
+        if shared > floor {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The volume (mm³) `a` and `b` share; one the kernel could not check counts only above `floor`.
+fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
     match super::interference::measure_overlap(
         a,
         b,
@@ -1030,8 +1048,8 @@ fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> st
         true,
         || false,
     ) {
-        super::interference::OverlapOutcome::Empty => Ok(false),
-        super::interference::OverlapOutcome::Measured(m) => Ok(m.volume > floor),
+        super::interference::OverlapOutcome::Empty => Ok(0.0),
+        super::interference::OverlapOutcome::Measured(m) => Ok(m.volume),
         super::interference::OverlapOutcome::Unchecked { reason, .. } => Err(reason),
     }
 }
@@ -1058,6 +1076,8 @@ fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result:
 /// within those `t` mm exactly when that volume shares volume with it, or comes closer than the
 /// clearance. That grows with `t`, so the first contact is found by halving `t` until the last
 /// clear length and the first one in contact are `tolerance` apart; the stop is the clear one.
+/// Where the kernel does not join that volume directly ([`solidcraft_kernel::swept_volume_direct`];
+/// a ring on its edge moved a little), its parts are tested one by one ([`solidcraft_kernel::swept_parts`]): together they are the same.
 /// No part is passed through, however thin, and no contact is missed between samples.
 ///
 /// Where it starts, a pair that overlaps is left out (a plug partly in its socket is pushed on);
@@ -1169,6 +1189,9 @@ pub(super) fn seat(
     }
     // The first followed pair met over the first `t` mm, if any.
     let mut sweeps = 0usize;
+    // The moving bodies whose sweep did not join: over the next lengths their parts are asked for
+    // at once, not after another union that fails.
+    let mut apart = vec![false; moving.len()];
     let mut met = |t: f64| -> Result<Option<usize>> {
         if cancelled() {
             return Err(bad(cmd, "cancelled"));
@@ -1178,20 +1201,33 @@ pub(super) fn seat(
             return Err(bad(cmd, "the stop was not found within the halvings allowed: raise `until_contact.tolerance`"));
         }
         let motion = solidcraft_kernel::api::sweep::SolidMotion::Slide { by: direction * t };
-        let mut swept: Vec<Option<solidcraft_kernel::Body>> = vec![None; moving.len()];
+        let mut swept: Vec<Option<Vec<solidcraft_kernel::Body>>> = vec![None; moving.len()];
         for (k, f) in kept.iter().enumerate() {
             let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
-            let Some(slot) = swept.get_mut(f.moving) else { continue };
+            let (Some(slot), Some(apart)) = (swept.get_mut(f.moving), apart.get_mut(f.moving)) else { continue };
             if slot.is_none() {
-                let volume = solidcraft_kernel::swept_volume(&a.body, &motion)
-                    .map_err(|e| bad(cmd, format!("{} could not be swept along the move to find where it stops: {e}", a.name)))?;
-                *slot = Some(volume);
+                let refused = |e| bad(cmd, format!("{} could not be swept along the move to find where it stops: {e}", a.name));
+                let joined = if *apart { None } else { Some(solidcraft_kernel::swept_volume_direct(&a.body, &motion)) };
+                let parts = match joined {
+                    Some(Ok(volume)) => vec![volume],
+                    Some(Err(_)) if cancelled() => return Err(bad(cmd, "cancelled")),
+                    Some(Err(e)) => {
+                        let parts = solidcraft_kernel::swept_parts(&a.body, &motion).map_err(|_| refused(e))?;
+                        *apart = true;
+                        parts
+                    }
+                    None => solidcraft_kernel::swept_parts(&a.body, &motion).map_err(refused)?,
+                };
+                *slot = Some(parts);
             }
-            let Some(volume) = slot.as_ref() else { continue };
+            let Some(parts) = slot.as_deref() else { continue };
             let hit = match f.meets {
-                Meets::Overlap => shares_volume(volume, &b.body),
+                Meets::Overlap => parts_share_volume(parts, &b.body),
                 // Within the clearance, or sharing volume: one holding the other is no gap.
-                Meets::Within(limit) => gap(volume, &b.body).and_then(|d| if d < limit { Ok(true) } else { shares_volume(volume, &b.body) }),
+                Meets::Within(limit) => parts
+                    .iter()
+                    .try_fold(false, |near, part| Ok(near || gap(part, &b.body)? < limit))
+                    .and_then(|near| if near { Ok(true) } else { parts_share_volume(parts, &b.body) }),
             }
             .map_err(|why| bad(cmd, format!("whether {} meets {} on the way could not be measured: {why}", a.name, b.name)))?;
             if hit {

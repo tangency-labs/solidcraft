@@ -38,15 +38,15 @@
 //! parameters to its domain, so a foot past the domain is not a surface point: the point
 //! at the clamped parameters is, at most `du su |X| + dv sv |Y|` from it on a plane (`du`,
 //! `dv` how far the box's coordinates reach past the domain, `su`, `sv` the scales) and
-//! `dv (|Z| + |T|)` on a cone (its height past the domain; the angular domain must be a
-//! whole turn, else nothing is proved).
+//! `dv (|Z| + |T| (1 + r))` on a cone (its height past the domain, `r` its frame's residual,
+//! below: the angular domain must be a whole turn, else nothing is proved).
 //!
 //! **Cone frames** (the slack). The cone is taken about its stored `Z` (its height
 //! `v = (x - O) . Z / |Z|^2`), its circles of radius `R(v)` across it. The placement's
 //! `X`, `Y`, `Z` are enclosed off orthonormal by a residual `r` (the magnitudes of their
-//! dot products and squared lengths less 1), refused past [`FRAME_ULPS`] ulps. The
+//! dot products and squared lengths less 1), refused past [`MAX_FRAME_RESIDUAL`]. The
 //! allowance added is `8 r (|R| + |v| + |x - O|)`, enclosed with outward rounding; it holds
-//! for every residual `r <= 1e-3` (far above the ulps allowed), with no term dropped:
+//! for every residual `r <= 1e-3`, with no term dropped:
 //!
 //! - `F` measures `x` against the ideal point `Q = O + v Z + R(v) w` at the same height
 //!   (`v Z` is `x`'s exact projection on the axis), `w` the unit direction of `x`'s part
@@ -60,6 +60,8 @@
 //!   `c_p(u) = lambda w`, `lambda > 0`. Then `|lambda^2 - 1| <= 2 r + 4 r^2 / (1 - r)` and
 //!   `|lambda - 1| <= |lambda^2 - 1|`, so `|c(u) - w| <= |c . Zh| + |lambda - 1| <=
 //!   (2 / sqrt(1 - r) + 2 + 4 r / (1 - r)) r < 5 r` for `r <= 1e-3`.
+//! - A height clamped `dv` away moves `P(u)` by `dv (Z + T c(u))`, and `|c| <= sqrt(1 + 2 r)
+//!   <= 1 + r`: at most `dv (|Z| + |T| (1 + r))`.
 //! - So `x` is within `|F(x)| + 5 r |R(v)|` of the surface, and `8 r (|R| + |v| + |x -
 //!   O|)` (with `|R|` enclosed over the box) is at least `5 r |R(v)|`.
 //!
@@ -93,9 +95,13 @@ pub(super) enum Path<'c> {
     Segment([IV3; 2]),
 }
 
-/// The most a cone's frame may be off orthonormal, in units of `f64::EPSILON`: each
-/// enclosed `X . Y`, `X . Z`, `Y . Z`, `|X|^2 - 1`, `|Y|^2 - 1`, `|Z|^2 - 1`.
-const FRAME_ULPS: f64 = 4.0;
+/// The most a cone's frame may be off orthonormal: each enclosed `X . Y`, `X . Z`, `Y . Z`,
+/// `|X|^2 - 1`, `|Y|^2 - 1`, `|Z|^2 - 1`. It is the largest residual the allowance's
+/// derivation holds for (module docs), not a share of rounding: the allowance grows with the
+/// residual, so a frame far off is refused by the distance it adds. A frame read back from
+/// rounded points is several ulps off, more so far from the origin (solidcraft#36774: a limit
+/// of 4 ulps refused a plain cylinder at x = 550, 4.000000000000001 ulps off).
+const MAX_FRAME_RESIDUAL: f64 = 1e-3;
 
 /// A plane or cone the check bounds in closed form (module docs).
 pub(super) enum Analytic {
@@ -124,7 +130,7 @@ pub(super) enum Analytic {
         /// The STEP heights the cone clamps its heights to; `None` when it evaluates out
         /// of bounds.
         heights: Option<Extent1d>,
-        /// The frame's largest residual off orthonormal (at most [`FRAME_ULPS`] ulps).
+        /// The frame's largest residual off orthonormal (at most [`MAX_FRAME_RESIDUAL`]).
         frame: f64,
     },
 }
@@ -210,8 +216,7 @@ impl Analytic {
                     return None;
                 }
                 let frame = frame_residual(&[v3(pos.x_axis()), v3(pos.y_axis()), z]);
-                // (the allowance's derivation needs `r <= 1e-3`; this is far below it)
-                if frame.is_nan() || frame > FRAME_ULPS * f64::EPSILON {
+                if frame.is_nan() || frame > MAX_FRAME_RESIDUAL {
                     return None;
                 }
                 // within two ulps of the libm tangent
@@ -291,10 +296,10 @@ impl Analytic {
                     Some(h) => past(v, *h)?,
                     None => 0.0,
                 };
-                // a clamped height moves the point `dv (|Z| + |T|)` at most; the frame's
+                // a clamped height moves the point `dv (|Z| + |T| (1 + r))` at most; the frame's
                 // residual `r` puts the surface within `5 r |R|` of the ideal cone's
                 // point, bounded above by `8 r (|R| + |v| + |x - O|)` (module docs)
-                let zt = round_up(zz.sqrt().hi + t.mag());
+                let zt = round_up(zz.sqrt().hi + round_up(t.mag() * round_up(1.0 + frame)));
                 let r = (*r0 + *t * v).mag();
                 let size = round_up(round_up(r + v.mag()) + norm_up(q));
                 round_up(round_up(dv * zt) + round_up(8.0 * frame * size))

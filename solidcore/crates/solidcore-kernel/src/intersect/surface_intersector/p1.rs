@@ -2813,7 +2813,11 @@ pub(super) fn surface_local_point_solve(
 }
 
 /// `crSurface.GlobalPointSolve(domain, SM_SO_MINIMIZE, point, tol, NULL, SM_SR_ALL,
-/// ..)`: the solutions' start parameters.
+/// ..)` without trim-boundary point testing: the solutions' start parameters.
+/// Only called by [`SurfaceIntersector::step_back_from_singularity_points`] as a
+/// fallback when [`surface_local_point_solve`] misses a Hermite point stepped back
+/// from a surface pole; `SurfaceIntersector` holds no face context and the local
+/// solve does not classify against face trim boundaries either.
 fn surface_global_point_solve(
     k: &Kernel,
     surface: &Surface,
@@ -2821,18 +2825,21 @@ fn surface_global_point_solve(
     point: Point3,
     tol: f64,
 ) -> Result<Vec<[f64; 2]>> {
-    let starts = crate::surface::surface::p4::global_point_solve_starts(
-        k,
-        surface,
-        domain,
-        SolverOperation::Minimize,
-        point,
-        tol,
-        SolutionRequested::All,
-    )?;
-    starts
+    let solutions = surface
+        .global_point_solve_point_test_off::<crate::surface::surface::p4::NoObject>(
+            k,
+            Some(crate::surface::surface::p4::NoObject),
+            domain,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::All,
+        )?;
+    solutions
+        .as_slice()
         .iter()
-        .map(|s| Ok([s.param(0)?, s.param(1)?]))
+        .map(|s| Ok([s.start.param(0)?, s.start.param(1)?]))
         .collect()
 }
 
@@ -3755,6 +3762,39 @@ mod tests {
                 is_point_on_tsect_curve(&k, &disjoint, &prev, &next, 1.0e-3),
                 Ok(false)
             );
+        }
+    }
+
+    #[test]
+    fn surface_global_point_solve_accepts_face_owned_surface() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let mut surface = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        surface.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        surface.set_owner_zone_tol_3d(Some(1e-5));
+
+        let point = Vec3::new(1.5, -2.5, 0.0);
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let sols = surface_global_point_solve(&k, &surface, &dom, point, 1e-4)
+                .expect("step-back point solve must not require SmFace");
+            assert_eq!(sols.len(), 1);
+            assert!((sols[0][0] - 1.5).abs() < 1e-12);
+            assert!((sols[0][1] + 2.5).abs() < 1e-12);
         }
     }
 }

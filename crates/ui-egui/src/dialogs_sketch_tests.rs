@@ -1531,6 +1531,30 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     assert!(!error && text.contains("8 curves"), "{text}");
 }
 
+#[test]
+fn project_tangent_chain_stops_at_a_corner_in_the_source_sketch() {
+    let mut h = Harness::new();
+    let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["base"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"end":[30,10],"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,10],[30,30],[50,30]],"ids":["rise","corner"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let target = h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.start("sketch.project");
+    h.settle();
+    let pick = Sel::ExternalSketchCurve { sketch: source, id: "bend".into() };
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
+    h.frames(2);
+    assert_eq!(external_curves(&h, source), ["bend"]);
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.frames(2);
+    assert_eq!(external_curves(&h, source), ["base", "bend", "rise"]);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.sketch(target).unwrap().curves.len(), 3);
+}
+
 /// When the Sketch Palette is in Construction mode, Project starts with Construction ticked.
 /// Unticking it projects normal geometry without changing the palette's Construction mode.
 #[test]

@@ -9002,3 +9002,64 @@ fn needed_curves_past_their_budget_still_draw_the_same_lines() {
     }
     assert!(gave_up > 0, "no choice ran past its budget");
 }
+
+/// Two curves seen nearly on each other cross again and again within their sag; when they stay
+/// together between every two consecutive crossings only the outermost two cut them, and when
+/// they part once, even three thousand crossings along, every crossing does.
+#[test]
+fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    let n = 3 * 1024;
+    // A zigzag 0.001 either side of a straight run, both sampled at every whole x.
+    let zigzag = |apart: Option<usize>| -> C3 {
+        C3::Polyline(
+            (0..=n)
+                .map(|i| {
+                    let y = if Some(i) == apart {
+                        1.
+                    } else if i % 2 == 0 {
+                        0.001
+                    } else {
+                        -0.001
+                    };
+                    Vec3::new(i as f64, y, 0.)
+                })
+                .collect(),
+        )
+    };
+    let straight = C3::Polyline((0..=n).map(|i| Vec3::new(i as f64, 0., 0.)).collect());
+    let splits_of = |zig: &C3| -> Vec<usize> {
+        let mut tracks: Vec<Track> = [zig, &straight]
+            .into_iter()
+            .map(|curve| Track {
+                placement: 0,
+                curve,
+                range: [0., n as f64],
+                source: Source::Edge {
+                    edge: 0,
+                    tangent: false,
+                },
+                acc: CurveAccuracy::Analytic,
+                own: Vec::new(),
+                bound: 0.,
+                own_eps: 1e-6,
+                samples: (0..=n)
+                    .map(|k| (k as f64, view.screen(curve.at(k as f64))))
+                    .collect(),
+                sags: vec![0.01; n],
+                splits: Vec::new(),
+            })
+            .collect();
+        crossings_past(&mut tracks, &ctx, CROWDED, false).unwrap();
+        tracks.iter().map(|t| t.splits.len()).collect()
+    };
+    // Together all the way: the outermost two.
+    assert_eq!(splits_of(&zigzag(None)), vec![2, 2]);
+    // Apart once, two long runs in: every crossing (about one per unit) cuts both.
+    let apart = splits_of(&zigzag(Some(2 * 1024 + 7)));
+    assert!(apart.iter().all(|&s| s + 10 >= n), "{apart:?}");
+}

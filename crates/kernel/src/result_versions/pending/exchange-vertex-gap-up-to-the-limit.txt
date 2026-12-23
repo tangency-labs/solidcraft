@@ -1,0 +1,1 @@
+exchange: a STEP vertex between 0.67 and 1 mm off its curve is covered by its tolerance instead of leaving the faces there out

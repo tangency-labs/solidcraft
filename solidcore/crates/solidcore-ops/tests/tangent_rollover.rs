@@ -6456,6 +6456,35 @@ const CEILING: f64 = 45.0;
 /// that hangs from it, across each inner corner. `cut_at` at the thickness or more is a window
 /// with whole corners.
 fn wall_with_window(m: f64, cut_at: f64) -> Body {
+    wall_with_windows(m, &[cut_at])
+}
+
+/// [`wall_with_window`] with a window for each of `cuts_at`, the `i`-th's middle at y = 60 i,
+/// in a wall 60 long a window (y from -30 to 60 n - 30).
+fn wall_with_windows(m: f64, cuts_at: &[f64]) -> Body {
+    let length = 60.0 * cuts_at.len() as f64;
+    let mut wall = make_box([0.0, -30.0, 0.0], [WALL, length, 60.0]).unwrap();
+    for (i, &cut_at) in cuts_at.iter().enumerate() {
+        let window = window_cutter(m, cut_at, 60.0 * i as f64);
+        wall = boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    wall
+}
+
+/// [`wall_with_window`]'s wall with such a window centred at each y of `centres` (rising), the
+/// wall reaching 30 past the first and the last.
+fn wall_with_close_windows(m: f64, cut_at: f64, centres: &[f64]) -> Body {
+    let (first, last) = (centres[0], centres[centres.len() - 1]);
+    let mut wall = make_box([0.0, first - 30.0, 0.0], [WALL, last - first + 60.0, 60.0]).unwrap();
+    for &y in centres {
+        let window = window_cutter(m, cut_at, y);
+        wall = boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    wall
+}
+
+/// The prism [`wall_with_window`] cuts its window with, its middle at y = `middle`.
+fn window_cutter(m: f64, cut_at: f64, middle: f64) -> Body {
     use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
     let side = |x: f64| 15.0 + m * x;
     let mut half = vec![[-1.0, side(-1.0)]];
@@ -6465,15 +6494,15 @@ fn wall_with_window(m: f64, cut_at: f64) -> Body {
     } else {
         half.push([3.5, side(3.5)]);
     }
-    let mut points: Vec<[f64; 3]> = half.iter().map(|p| [p[0], -p[1], 15.0]).collect();
-    points.extend(half.iter().rev().map(|p| [p[0], p[1], 15.0]));
+    let mut points: Vec<[f64; 3]> = half.iter().map(|p| [p[0], middle - p[1], 15.0]).collect();
+    points.extend(half.iter().rev().map(|p| [p[0], middle + p[1], 15.0]));
     let outline: Vec<Curve> = (0..points.len())
         .map(|i| Curve::Line {
             start: points[i],
             end: points[(i + 1) % points.len()],
         })
         .collect();
-    let window = extrude(
+    extrude(
         &outline,
         [0.0, 0.0, 1.0],
         CEILING - 15.0,
@@ -6481,9 +6510,7 @@ fn wall_with_window(m: f64, cut_at: f64) -> Body {
         DraftCorner::default(),
         true,
     )
-    .unwrap();
-    let wall = make_box([0.0, -30.0, 0.0], [WALL, 60.0, 60.0]).unwrap();
-    boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap()
+    .unwrap()
 }
 
 /// What an equal chamfer `d` of the window's outer top edge (x = 0, z = 45) takes from
@@ -6574,27 +6601,137 @@ fn window_blend_refusal(m: f64, cut_at: f64, kind: Blend, size: f64) -> (f64, Fi
     }
 }
 
+/// The half-width of [`wall_with_window`]'s window `x` in from the outer face, the planes of its
+/// sides and of its corner cuts carried on: `15 + m x` up to `cut_at`, then less 1.05 per unit
+/// of x past it.
+fn window_half_width(m: f64, cut_at: f64, x: f64) -> f64 {
+    let side = 15.0 + m * x.min(cut_at);
+    if x <= cut_at {
+        side
+    } else {
+        side - 1.05 * (x - cut_at)
+    }
+}
+
+/// What a blend of the window's outer top edge (x = 0, z = 45) takes from [`wall_with_window`]
+/// when it is cut off by the window's walls carried on up through the ceiling: the integral
+/// over x of its section's height above the ceiling, `height(x)` (zero past `reach`), times
+/// the window's width there, [`window_half_width`] twice. Simpson's rule over x = t^2, on each
+/// side of `cut_at` (where the width bends): the height of a round has a square-root end at the
+/// edge (x = 0), smooth in t, and the width is linear in x on each piece. 2000 panels a piece
+/// leave an error far below the tests'.
+fn window_blend_cut_off_removed(
+    m: f64,
+    cut_at: f64,
+    reach: f64,
+    height: impl Fn(f64) -> f64,
+) -> f64 {
+    let f = |t: f64| {
+        let x = t * t;
+        2.0 * t * height(x) * 2.0 * window_half_width(m, cut_at, x)
+    };
+    let simpson = |lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        let mut sum = f(lo) + f(hi);
+        for i in 1..n {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * f(lo + f64::from(i) * h);
+        }
+        sum * h / 3.0
+    };
+    if reach <= cut_at {
+        simpson(0.0, reach.sqrt())
+    } else {
+        simpson(0.0, cut_at.sqrt()) + simpson(cut_at.sqrt(), reach.sqrt())
+    }
+}
+
+/// What an equal chamfer `d` of the window's outer top edge takes when cut off by the window's
+/// walls carried on: section height `d - x`. In closed form: the wedge over the window's
+/// sides, [`window_chamfer_removed`], less what lies past the planes of the corner cuts where
+/// `d` passes `cut_at`, the width there short by `2 (m + 1.05) (x - cut_at)`:
+/// `(m + 1.05) (d - cut_at)^3 / 3`. (Checked against [`window_blend_cut_off_removed`].)
+fn window_chamfer_cut_off_removed(m: f64, cut_at: f64, d: f64) -> f64 {
+    let past = (d - cut_at).max(0.0);
+    window_chamfer_removed(m, d) - (m + 1.05) * det::powi(past, 3) / 3.0
+}
+
+/// The blend `size` of kind `kind` of the window's outer top edge builds, valid and closed (as
+/// many shells as before, one solid), taking `expected` to within `tolerance`.
+fn assert_window_blend_cut_off(
+    m: f64,
+    cut_at: f64,
+    kind: Blend,
+    size: f64,
+    expected: f64,
+    tolerance: f64,
+) {
+    let what = format!("m {m} cut_at {cut_at} {kind:?} {size}");
+    let b = wall_with_window(m, cut_at);
+    let before = b.volume(1e-10).unwrap();
+    let shells = common::kernel_copy(&b).1.shells().len();
+    let e = edge_at(&b, [0.0, 0.0, CEILING]);
+    // without the caller's last try for square walls, refused as before
+    // (`BlendOptions::square_wall_runs`), the part untouched
+    let refused = blend(&b, kind, &[e], &[size], &[], Corners::Filled);
+    assert!(
+        matches!(
+            refused,
+            Err(Error::TooLarge {
+                why: Some(RoomReason::RunsIntoMaterial),
+                ..
+            })
+        ),
+        "{what}: {refused:?}"
+    );
+    assert!(
+        (b.volume(1e-10).unwrap() - before).abs() < 1e-9,
+        "{what}: touched"
+    );
+    let last_try = BlendOptions {
+        square_wall_runs: true,
+        ..BlendOptions::default()
+    };
+    blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, last_try)
+        .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}: solids");
+    assert_eq!(
+        common::kernel_copy(&b).1.shells().len(),
+        shells,
+        "{what}: shells"
+    );
+    let removed = before - b.volume(1e-10).unwrap();
+    assert!(
+        (removed - expected).abs() < tolerance,
+        "{what}: removed {removed}, expected {expected}"
+    );
+}
+
 /// #27668: a hair past the depth of the corner cuts (within about a thousandth of a millimetre)
 /// the shelf the chamfer would leave on each filled corner is smaller than the tolerance its
 /// pieces are sewn to. It was refused as a leaking trim (2.6001, 2.6005) and as "Corner
-/// Geometry Computation Failure" (2.601). Where the shelf still sews the chamfer builds (from
-/// 2.6005 on the window that widens, from 2.601 on the square one); below that it is refused
-/// naming the size at which its rail reaches the corner cut, less the fit margin (a thousand
-/// of the edge's tolerances, 1e-5), which builds.
+/// Geometry Computation Failure" (2.601). Where the shelf still sews the chamfer builds as if
+/// the ceiling went on (from 2.6005 on the window that widens, from 2.601 on the square one).
+/// Below that it was refused, naming the size at which its rail reaches the corner cut less
+/// the fit margin. It now builds cut off by the window's walls carried on up through the
+/// ceiling, as a blend running into an open run of walls standing on its face does
+/// (tangency-labs/solidcore#3466): valid and closed, taking
+/// [`window_chamfer_cut_off_removed`]. Past the corner cuts by at most 0.0005, that differs from
+/// the wedge as if the ceiling went on by under 1e-10, so both readings agree with it here.
 #[test]
-fn a_window_chamfer_a_hair_past_its_filled_corners_names_the_size_that_fits() {
+fn a_window_chamfer_a_hair_past_its_filled_corners_builds() {
     fixes();
     for (m, d) in [(0.2, 2.6001), (0.0, 2.6001), (0.0, 2.6005)] {
-        let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Chamfer, d);
-        assert_eq!(
-            (kind, why),
-            (FitKind::Distance, RoomReason::RunsIntoMaterial)
-        );
+        let expected = window_chamfer_cut_off_removed(m, CORNER_CUT_AT, d);
+        let integrated = window_blend_cut_off_removed(m, CORNER_CUT_AT, d, |x| d - x);
         assert!(
-            (fit - (CORNER_CUT_AT - 0.01)).abs() < 1e-6,
-            "m {m} d {d}: fit {fit}"
+            (integrated - expected).abs() < 1e-9,
+            "m {m} d {d}: closed form {expected}, integrated {integrated}"
         );
-        assert_window_chamfer_builds(m, CORNER_CUT_AT, fit, 13);
+        assert_window_blend_cut_off(m, CORNER_CUT_AT, Blend::Chamfer, d, expected, 1e-6);
     }
     for (m, d) in [(0.2, 2.6005), (0.2, 2.601), (0.0, 2.601)] {
         assert_window_chamfer_builds(m, CORNER_CUT_AT, d, 15);
@@ -6614,29 +6751,410 @@ fn a_window_chamfer_past_filled_corners_between_the_edge_s_ends_builds() {
     }
 }
 
-/// #27668: a round of the same edge past the depth of the corner cuts is not built: its face
-/// would meet the ceiling's continuation, the shelf, tangentially, leaving a crevice of no
-/// angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
+/// #27668: a round of the same edge past the depth of the corner cuts is not built as if the
+/// ceiling went on: its face would meet the ceiling's continuation, the shelf, tangentially,
+/// leaving a crevice of no angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
 /// Rollover" where its rail leaves the ceiling past the edge's end (m = 0.2), naming no size.
-/// It is refused as running into the material, naming a radius under the one at which its
-/// rail reaches the corner cut, which builds (as the round whose rail leaves the ceiling
-/// between the edge's ends already was, m = 0): the size next under that bound that a search
-/// for the largest takes (its steps are 0.001 for these rounds), inside the fit margin (0.01)
-/// the kernel's estimate keeps (#27832).
+/// It was then refused as running into the material, naming a radius under the one at which
+/// its rail reaches the corner cut. It now builds cut off by the window's walls carried on up
+/// through the ceiling (the planes of its sides and of its corner cuts), as a blend running
+/// into an open run of walls standing on its face does (tangency-labs/solidcore#3466), so no
+/// crevice is left: valid and closed. What it takes, [`window_blend_cut_off_removed`]: the
+/// round's section `x` in from the outer face rises `r - sqrt(r^2 - (r - x)^2)` above the
+/// ceiling (the square of side r at the edge less the quarter disc of the ball, centred r in
+/// from the face and r above the ceiling), out to the rail at x = r, over the window's width
+/// there. Past the corner cuts the planes of the cuts take it in, by `2 (m + 1.05) (x - 2.6)`,
+/// so this is not the wedge as if the ceiling went on: at r 2.95 the two differ by about 5e-4,
+/// well over the tolerance of 1e-6.
 #[test]
-fn a_window_round_past_its_filled_corners_names_the_radius_that_fits() {
+fn a_window_round_past_its_filled_corners_builds_cut_off_by_the_window_s_walls() {
     fixes();
     for m in [0.2, 0.0] {
         for r in [2.61, 2.8, 2.95] {
-            let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Round, r);
-            assert_eq!((kind, why), (FitKind::Radius, RoomReason::RunsIntoMaterial));
-            let step = solidcore_ops::fit_step(r);
+            let expected = window_blend_cut_off_removed(m, CORNER_CUT_AT, r, |x: f64| {
+                r - (r * r - (r - x) * (r - x)).max(0.0).sqrt()
+            });
+            assert_window_blend_cut_off(m, CORNER_CUT_AT, Blend::Round, r, expected, 1e-6);
+        }
+    }
+}
+
+/// The edges at `mids` of `b` blended with the last try for square walls, in one feature or
+/// one feature each; the volume taken, the result valid, one solid, its shells as before.
+fn window_blends_removed(
+    b: &Body,
+    mids: &[[f64; 3]],
+    kind: Blend,
+    size: f64,
+    together: bool,
+    what: &str,
+) -> Result<f64, Error> {
+    let before = b.volume(1e-10).unwrap();
+    let shells = common::kernel_copy(b).1.shells().len();
+    let features: Vec<&[[f64; 3]]> = if together {
+        vec![mids]
+    } else {
+        mids.chunks(1).collect()
+    };
+    for picks in features {
+        let last_try = BlendOptions {
+            square_wall_runs: true,
+            ..BlendOptions::default()
+        };
+        let edges: Vec<usize> = picks.iter().map(|m| edge_at(b, *m)).collect();
+        let sizes = vec![size; edges.len()];
+        blend_with(b, kind, &edges, &sizes, &[], Corners::Filled, last_try)?;
+    }
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}: solids");
+    assert_eq!(
+        common::kernel_copy(b).1.shells().len(),
+        shells,
+        "{what}: shells"
+    );
+    Ok(before - b.volume(1e-10).unwrap())
+}
+
+/// The windows' top and bottom edges blended in ONE feature take what each edge takes alone,
+/// [`window_blend_cut_off_removed`] each (the bottom edge is the top's mirror image), whatever
+/// order they are picked in, and what a feature per edge takes: on one window, and on two with
+/// 4 or 1 of wall between them. The blends lie clear of each other, so their volumes add. Built
+/// together, the walls' material given back at one edge undid the blend of the other, and the
+/// solid was wrong without a word (found in the review of solidcraft#34873).
+#[test]
+fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
+    fixes();
+    let r = 2.8;
+    let round = |x: f64| r - (r * r - (r - x) * (r - x)).max(0.0).sqrt();
+    // (a chamfer deeper than a hair past the corner cuts builds without the walls)
+    let d = 2.6001;
+    for (kind, size, each) in [
+        (
+            Blend::Round,
+            r,
+            window_blend_cut_off_removed(0.0, CORNER_CUT_AT, r, round),
+        ),
+        (
+            Blend::Chamfer,
+            d,
+            window_chamfer_cut_off_removed(0.0, CORNER_CUT_AT, d),
+        ),
+    ] {
+        // (31 from the first window's middle, the walls between two are 1 thick)
+        for centres in [&[0.0][..], &[-17.0, 17.0], &[0.0, 31.0]] {
+            // the chamfer a hair past the corner cuts on a second window is refused, as a
+            // feature an edge is (the test below)
+            if kind == Blend::Chamfer && centres.len() > 1 {
+                continue;
+            }
+            let mut mids: Vec<[f64; 3]> = Vec::new();
+            for &y in centres {
+                mids.push([0.0, y, CEILING]);
+                mids.push([0.0, y, 15.0]);
+            }
+            let expected = each * f64::from(u32::try_from(mids.len()).unwrap());
+            let mut turned = mids.clone();
+            turned.reverse();
+            for (picks, together) in [(&mids, true), (&turned, true), (&mids, false)] {
+                let what = format!("{kind:?} windows {centres:?} together {together} {picks:?}");
+                let b = wall_with_close_windows(0.0, CORNER_CUT_AT, centres);
+                let removed = window_blends_removed(&b, picks, kind, size, together, &what)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                println!("{what}: {removed}, expected {expected}");
+                assert!(
+                    (removed - expected).abs() < 1e-6,
+                    "{what}: removed {removed}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// Two windows' top and bottom edges chamfered in one feature. At 2.8 the chamfers build as if
+/// the ceilings went on, and take [`window_chamfer_removed`] each. At 2.6001, a hair past the
+/// corner cuts, the second window's chamfer is refused once the first's are built, in one
+/// feature as in a feature an edge: in one feature the part is then untouched, never a wrong
+/// solid.
+#[test]
+fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
+    fixes();
+    for centres in [[-17.0, 17.0], [0.0, 31.0]] {
+        let mids: Vec<[f64; 3]> = centres
+            .iter()
+            .flat_map(|&y| [[0.0, y, CEILING], [0.0, y, 15.0]])
+            .collect();
+        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
+        let removed = window_blends_removed(&b, &mids, Blend::Chamfer, 2.8, true, "2.8").unwrap();
+        let expected = 4.0 * window_chamfer_removed(0.0, 2.8);
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{centres:?}: {removed}, expected {expected}"
+        );
+        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
+        let before = b.volume(1e-10).unwrap();
+        let got = window_blends_removed(&b, &mids, Blend::Chamfer, 2.6001, true, "2.6001");
+        assert!(got.is_err(), "{centres:?}: {got:?}");
+        assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+    }
+}
+
+/// A box from x = 0 and y = -35 and z = 0 of `size`, with a window cut along z for each of
+/// `windows`: its outline in (x, y) and the z it runs between.
+fn wall_with_outlines(size: [f64; 3], windows: &[(&[[f64; 2]], [f64; 2])]) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let mut wall = make_box([0.0, -35.0, 0.0], size).unwrap();
+    for (outline, [low, high]) in windows {
+        let lines: Vec<Curve> = (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                Curve::Line {
+                    start: [a[0], a[1], *low],
+                    end: [b[0], b[1], *low],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let tool = extrude(&lines, up, high - low, 0.0, DraftCorner::default(), true).unwrap();
+        wall = boolean(wall, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    wall
+}
+
+/// What a round `r` of a window's edge on x = 0 takes, cut off by the window's walls carried
+/// on: `width(x)` is the window's width at depth x. At x = r (1 - sin t) the round's section is
+/// r (1 - cos t) tall. Midpoint rule on 200000 points.
+fn round_between_walls(r: f64, width: impl Fn(f64) -> f64) -> f64 {
+    let n = 200_000_u32;
+    let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * step;
+            let (sin, cos) = (det::sin(t), det::cos(t));
+            r * (1.0 - cos) * width(r * (1.0 - sin)) * r * cos * step
+        })
+        .sum()
+}
+
+/// Three windows in a row at one height, 0.5 and 3.141 of wall between them, the tops of the
+/// first two rounded in one feature: each takes its own round and the third window's top, which
+/// nobody picked, stays sharp. The walls between the windows, taken away and given back for the
+/// first round, had left the third's top with the mark of the second's, and it was rounded too
+/// (found in the review of solidcraft#34873).
+#[test]
+fn a_window_s_top_nobody_picked_stays_sharp_beside_two_that_are_rounded() {
+    fixes();
+    let r = 3.49;
+    let (low, high) = (11.212, 17.862);
+    let first = [
+        [-1.0, -20.0],
+        [3.4, -20.0],
+        [5.1, -18.759],
+        [5.1, -16.301],
+        [3.4, -15.06],
+        [-1.0, -15.06],
+    ];
+    let second = [
+        [-1.0, -14.56],
+        [3.56, -14.56],
+        [5.1, -14.329],
+        [5.1, -10.261],
+        [3.56, -10.03],
+        [-1.0, -10.03],
+    ];
+    let third = [
+        [-1.0, -6.889],
+        [3.55, -6.889],
+        [5.1, -5.3855],
+        [5.1, -4.0025],
+        [3.55, -2.499],
+        [-1.0, -2.499],
+    ];
+    let expected = round_between_walls(r, |x| 4.94 - 2.0 * (x - 3.4).max(0.0) * 1.241 / 1.7)
+        + round_between_walls(r, |_| 4.53);
+    let mids = [[0.0, -17.53, high], [0.0, -12.295, high]];
+    let turned = [mids[1], mids[0]];
+    for (picks, together) in [(&mids, true), (&turned, true), (&mids, false)] {
+        let what = format!("together {together} {picks:?}");
+        let b = wall_with_outlines(
+            [4.1, 47.501, 40.0],
+            &[
+                (&first, [low, high]),
+                (&second, [low, high]),
+                (&third, [low, high]),
+            ],
+        );
+        let removed = window_blends_removed(&b, picks, Blend::Round, r, together, &what)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        println!("{what}: {removed}, expected {expected}");
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{what}: removed {removed}, expected {expected}"
+        );
+        // the third window's top, whole and sharp
+        edge_at(&b, [0.0, -4.694, high]);
+    }
+}
+
+/// A window's top and the bottom of the window above it, `web` of wall between them, rounded in
+/// one feature. With less wall than the round's size each round takes the other's edge: refused,
+/// the part untouched. With more, the feature is what a feature per edge is, or refused. The
+/// second round was built on what the first had left of its edge, and was missing where the
+/// first one ran (found in the review of solidcraft#34873).
+#[test]
+fn two_window_rounds_across_a_thin_web_are_refused_not_built_in_part() {
+    fixes();
+    let r = 3.01;
+    let top = 13.505;
+    let lower = [
+        [-1.0, -20.0],
+        [2.31, -20.0],
+        [4.8, -18.1823],
+        [4.8, -17.3477],
+        [2.31, -15.53],
+        [-1.0, -15.53],
+    ];
+    let upper = [
+        [-1.0, -20.0],
+        [1.14, -20.0],
+        [4.8, -20.9882],
+        [4.8, -11.7918],
+        [1.14, -12.78],
+        [-1.0, -12.78],
+    ];
+    for web in [1.806, 2.9, 3.2, 5.0, 6.5] {
+        let make = || {
+            wall_with_outlines(
+                [3.8, 37.22, 42.5],
+                &[
+                    (&lower, [top - 3.19, top]),
+                    (&upper, [top + web, top + web + 3.19]),
+                ],
+            )
+        };
+        let mids = [[0.0, -17.765, top], [0.0, -16.39, top + web]];
+        let turned = [mids[1], mids[0]];
+        for picks in [&mids, &turned] {
+            let what = format!("web {web} {picks:?}");
+            let b = make();
+            let before = b.volume(1e-10).unwrap();
+            let got = window_blends_removed(&b, picks, Blend::Round, r, true, &what);
+            println!("{what}: {got:?}");
+            let Ok(removed) = got else {
+                assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9, "{what}");
+                continue;
+            };
+            assert!(web > r, "{what}: built, removed {removed}");
+            let apart: Vec<f64> = [&mids, &turned]
+                .iter()
+                .filter_map(|p| {
+                    window_blends_removed(&make(), *p, Blend::Round, r, false, &what).ok()
+                })
+                .collect();
+            println!("{what}: apart {apart:?}");
             assert!(
-                (fit - (CORNER_CUT_AT - step)).abs() < 1e-6,
-                "m {m} r {r}: fit {fit}"
+                apart.iter().any(|a| (a - removed).abs() < 1e-6),
+                "{what}: removed {removed}, a feature per edge {apart:?}"
             );
         }
     }
+}
+
+/// [`wall_with_window`] with straight sides, its outer face waving by about `wave` along y with
+/// a period of 30 (x = wave sin(pi y / 15)), so the middle of the window's top edge lies on the
+/// line between its ends.
+fn waving_wall_with_window(wave: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    // a cubic whose points stand at their own knots' averages: y runs evenly along it
+    let spans = 24_u32;
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=spans).map(|i| f64::from(i) / f64::from(spans)));
+    knots.extend([1.0; 3]);
+    let points: Vec<[f64; 4]> = (0..knots.len() - 4)
+        .map(|i| {
+            let y = -30.0 + 60.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+            let x = wave * det::sin(PI * y / 15.0);
+            [x, y, 0.0, 1.0]
+        })
+        .collect();
+    let ends = [points[0], points[points.len() - 1]].map(|[x, y, z, _]| [x, y, z]);
+    let far = [[WALL, 30.0, 0.0], [WALL, -30.0, 0.0]];
+    let line = |start, end| Curve::Line { start, end };
+    let outline = [
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        },
+        line(ends[1], far[0]),
+        line(far[0], far[1]),
+        line(far[1], ends[0]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&outline, up, 60.0, 0.0, DraftCorner::default(), true).unwrap();
+    let window = window_cutter(0.0, CORNER_CUT_AT, 0.0);
+    boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The outer top edge of a window in a face that waves is no straight edge, though its middle
+/// lies on the line between its ends: its round is refused, as without the build between square
+/// walls, and the part untouched. Taken for straight, the round stopped short of one of the
+/// window's sides (found in the review of solidcraft#34873). With no wave the same wall's round
+/// builds, cut off by the window's walls.
+#[test]
+fn a_round_along_a_waving_edge_is_not_built_as_a_straight_one() {
+    fixes();
+    let r = 2.8;
+    for wave in [0.0, 0.01, 0.05] {
+        let b = waving_wall_with_window(wave);
+        let before = b.volume(1e-10).unwrap();
+        let mids = [[0.0, 0.0, CEILING]];
+        let what = format!("wave {wave}");
+        let got = window_blends_removed(&b, &mids, Blend::Round, r, true, &what);
+        println!("{what}: {got:?}");
+        if wave > 0.0 {
+            assert!(got.is_err(), "{what}: {got:?}");
+            assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9, "{what}");
+            continue;
+        }
+        let expected = window_blend_cut_off_removed(0.0, CORNER_CUT_AT, r, |x: f64| {
+            r - (r * r - (r - x) * (r - x)).max(0.0).sqrt()
+        });
+        let removed = got.unwrap();
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{what}: {removed}, expected {expected}"
+        );
+    }
+}
+
+/// The window's whole rim, top, bottom and both sides, 2.8 on each edge. Chamfered in one
+/// feature it takes the ring's closed form: `120 d^2 / 2` over the four edges' 120 and
+/// `4 d^3 / 3` at the four corners, where the chamfers meet in a mitre. Rounded in one feature
+/// it is refused, the part untouched: a feature an edge does build, but the corners then depend
+/// on the order of the features, and none of them is the mitre that one feature means.
+#[test]
+fn a_window_s_whole_rim_is_chamfered_exactly_and_never_rounded_wrong() {
+    fixes();
+    let d = 2.8;
+    let rim = [
+        [0.0, 0.0, CEILING],
+        [0.0, 0.0, 15.0],
+        [0.0, 15.0, 30.0],
+        [0.0, -15.0, 30.0],
+    ];
+    let b = wall_with_window(0.0, CORNER_CUT_AT);
+    let removed = window_blends_removed(&b, &rim, Blend::Chamfer, d, true, "rim").unwrap();
+    let expected = 60.0 * d * d + 4.0 * det::powi(d, 3) / 3.0;
+    assert!(
+        (removed - expected).abs() < 1e-6,
+        "{removed}, expected {expected}"
+    );
+    let b = wall_with_window(0.0, CORNER_CUT_AT);
+    let before = b.volume(1e-10).unwrap();
+    let got = window_blends_removed(&b, &rim, Blend::Round, d, true, "rim");
+    assert!(got.is_err(), "{got:?}");
+    assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
 }
 
 /// #27668: a chamfer of the wall's thickness or more is still refused: its rail leaves the
@@ -6803,6 +7321,216 @@ fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
             }
             other => panic!("{kind:?} {size}: {other:?}"),
         }
+    }
+}
+
+/// The kernel's own call (`fillet_edges_per_edge`, which SolidCraft's ops do not make with
+/// blends of two kinds) on the outer top edges of the windows of `b` whose middles are at
+/// `middles`, each blend of `kinds` (linear, a chamfer, or circular, a round) of `sizes`, under
+/// `token`; with the kernel's edges blended.
+fn kernel_window_blends(
+    b: &Body,
+    middles: &[f64],
+    kinds: &[solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType],
+    sizes: &[f64],
+    token: Option<solidcore::kernel::CancelToken>,
+) -> (solidcore::Result<()>, Vec<solidcore::EdgeId>) {
+    use solidcore::blend::fillet_executive::api::fillet_edges_per_edge;
+    let indices: Vec<usize> = middles
+        .iter()
+        .map(|&y| edge_at(b, [0.0, y, CEILING]))
+        .collect();
+    let (mut k, mut brep) = common::kernel_copy(b);
+    if let Some(token) = token {
+        k.set_cancel_token(token);
+    }
+    let edges: Vec<_> = indices.iter().map(|&i| brep.edge_list()[i]).collect();
+    let result = fillet_edges_per_edge(&mut k, &mut brep, &edges, sizes, kinds, 1, 1.0);
+    (result, edges)
+}
+
+/// #27668, a cancellation: the refusal of a window round past its filled corners
+/// ([`a_window_round_past_its_filled_corners_names_the_radius_that_fits`]) sizes the round after
+/// its build has failed, and the sizing polls the kernel at each of its drops. Cancelled at any
+/// of the call's last 64 polls (the sizing's), the kernel's call returns the cancellation, not the
+/// build's failure. (SolidCraft's ops return `Cancelled` for any call the token stopped, so the
+/// kernel's own call is made.)
+#[test]
+fn a_window_round_cancelled_while_its_refusal_is_sized_is_cancelled() {
+    use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType as Kind;
+    use solidcore::kernel::CancelToken;
+    let b = wall_with_window(0.2, CORNER_CUT_AT);
+    let round = |token: CancelToken| {
+        kernel_window_blends(&b, &[0.0], &[Kind::Circular], &[2.8], Some(token)).0
+    };
+    let counting = CancelToken::after_polls(u64::MAX);
+    let refused = round(counting.clone()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            solidcore::SolidError::FilletRefused {
+                reason: Some(solidcore::blend::fillet_executive::NoRoomReason::RoundIntoMaterial),
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let total = counting.polls().unwrap();
+    let wrong: Vec<(u64, String)> = (total.saturating_sub(63)..=total)
+        .filter_map(|n| match round(CancelToken::after_polls(n)) {
+            Err(e) if e.is_cancelled() => None,
+            other => Some((n, format!("{other:?}"))),
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "of {total} polls, not cancelled at {:?}: {:?}",
+        wrong.iter().map(|w| w.0).collect::<Vec<_>>(),
+        wrong.first()
+    );
+}
+
+/// #27668, two windows in one wall, chamfered in one call: the first window's corners cut at
+/// 2.4, so its chamfer 2.8 builds past them; the second's at 2.6, so its chamfer 2.6001 is a hair
+/// past them, where the shelf it would leave is smaller than the tolerance it is sewn to and
+/// their trim does not sew. The trim's failure is on the second window's edge: the refusal names
+/// that edge and its size, 2.6 less the fit margin, which builds with the first window's 2.8.
+/// It named the first window's edge, which builds, and its 2.39.
+#[test]
+fn of_two_window_chamfers_the_one_a_hair_past_its_corners_is_named() {
+    use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType as Kind;
+    let b = wall_with_windows(0.2, &[2.4, CORNER_CUT_AT]);
+    let chamfers = |sizes: &[f64]| {
+        kernel_window_blends(&b, &[0.0, 60.0], &[Kind::Linear, Kind::Linear], sizes, None)
+    };
+    let (refused, edges) = chamfers(&[2.8, 2.6001]);
+    let Err(solidcore::SolidError::FilletRefused {
+        reason: Some(solidcore::blend::fillet_executive::NoRoomReason::RailRunsPastFaceIntoMaterial),
+        fit,
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(fit.edge, Some(edges[1]), "{fit:?}");
+    assert!((fit.size - (CORNER_CUT_AT - 0.01)).abs() < 1e-6, "{fit:?}");
+    chamfers(&[2.8, fit.size]).0.unwrap();
+}
+
+/// #27668, two windows in one wall, chamfered in one call: the first window's corners cut at
+/// 2.4, so its chamfer 2.8 builds past them, built as if its ceiling went on; the second window
+/// has whole corners, and its chamfer 3.2, past the wall's thickness, has its rail leave the
+/// ceiling out of the body, where its build fails. The refusal is the second window's: its rail
+/// leaves its face, naming its edge and the thickness less the fit margin, which builds with the
+/// first window's 2.8. It named the first window's edge, which builds, as running into the
+/// material.
+#[test]
+fn of_two_window_chamfers_the_one_past_the_wall_is_named() {
+    use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType as Kind;
+    let b = wall_with_windows(0.2, &[2.4, WALL]);
+    let chamfers = |sizes: &[f64]| {
+        kernel_window_blends(&b, &[0.0, 60.0], &[Kind::Linear, Kind::Linear], sizes, None)
+    };
+    let (refused, edges) = chamfers(&[2.8, 3.2]);
+    let Err(solidcore::SolidError::FilletRefused {
+        reason: Some(solidcore::blend::fillet_executive::NoRoomReason::RailLeavesFace),
+        fit,
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(fit.edge, Some(edges[1]), "{fit:?}");
+    assert!((fit.size - (WALL - 0.01)).abs() < 1e-6, "{fit:?}");
+    chamfers(&[2.8, fit.size]).0.unwrap();
+}
+
+/// The block of the kernel case `report-chamfer-wider-than-a-round-the-edge-ends-on` (its body
+/// `b2`, 14448), whose top edge through (14, 7.906, 29) ends on a 5 mm cove and a 5 mm round, joined
+/// with [`wall_with_window`] (m 0.2, corners cut at `cut_at`) moved 200 along y, clear of it; with
+/// the block's edge and the window's outer top edge.
+fn block_beside_window_wall(cut_at: f64) -> (Body, usize, usize) {
+    use solidcore::query::api_queries::edge_closest_point;
+    use std::io::Read;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "report-chamfer-wider-than-a-round-the-edge-ends-on.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: solidcore_record::brep::Brep =
+        serde_json::from_value(records["b2"].take()).unwrap();
+    let (block, _) = Body::from_record(&record, true).unwrap();
+    let wall = wall_with_window(0.2, cut_at);
+    let mut by = [[0.0; 4]; 4];
+    for (i, row) in by.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    by[3][1] = 200.0;
+    wall.transform(&by).unwrap();
+    let b = boolean(block, wall, BooleanOp::Union).unwrap().unwrap();
+    let (k, brep) = common::kernel_copy(&b);
+    let q = solidcore::Vec3::new(14.0, 7.906_404_014_109_142_5, 29.0);
+    let distance = |i: usize| {
+        edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let block_edge = (0..brep.edge_list().len())
+        .min_by(|&a, &c| distance(a).total_cmp(&distance(c)))
+        .unwrap();
+    let window_edge = edge_at(&b, [0.0, 200.0, CEILING]);
+    (b, block_edge, window_edge)
+}
+
+/// #27668, a trim failure noted on no edge: one call chamfers the block's edge 1.9, whose trim
+/// does not cut the body (alone, SolidCraft's run-out builds it), and a window's edge 2.8 past
+/// its corners cut at 2.4, which builds alone. Their trim fails with no edge noted, so the
+/// failure is no blend's: the call fails with the trim's failure. It was refused as the
+/// window's chamfer running into the material, naming 2.39, which the window does not need.
+#[test]
+fn a_trim_failure_on_no_edge_names_no_window_chamfer() {
+    fixes();
+    let chamfer = |edges: &[usize], sizes: &[f64]| {
+        let (b, block_edge, window_edge) = block_beside_window_wall(2.4);
+        let edges: Vec<usize> = edges
+            .iter()
+            .map(|&i| [block_edge, window_edge][i])
+            .collect();
+        let before = common::volume(&b);
+        let made = blend_with(
+            &b,
+            Blend::Chamfer,
+            &edges,
+            sizes,
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        (made.map(drop), before - common::volume(&b))
+    };
+    // alone, each builds: the block's chamfer takes 25.8 * 1.9^2 / 2, the window's its wedge
+    let (made, removed) = chamfer(&[0], &[1.9]);
+    made.unwrap();
+    assert!((removed - 25.8 * 1.9 * 1.9 / 2.0).abs() < 1e-6, "{removed}");
+    let (made, removed) = chamfer(&[1], &[2.8]);
+    made.unwrap();
+    assert!(
+        (removed - window_chamfer_removed(0.2, 2.8)).abs() < 1e-6,
+        "{removed}"
+    );
+    for (edges, sizes) in [([0, 1], [1.9, 2.8]), ([1, 0], [2.8, 1.9])] {
+        let (made, removed) = chamfer(&edges, &sizes);
+        assert!(
+            matches!(made, Err(Error::BlendFailed { .. })),
+            "{edges:?} {sizes:?}: {made:?}"
+        );
+        assert!(removed.abs() < 1e-9, "{edges:?}: {removed}");
     }
 }
 
@@ -8126,5 +8854,131 @@ mod strip_step {
                 "radius {r}"
             );
         }
+    }
+}
+
+/// Sphere R=32 cut at `y <= 18, x >= 0` joined to a tangent cylinder R=32 along `-Z` (or `+Z`
+/// when `tail_sign > 0`), with an R4 convex rim round along both rim edges (producing a smooth
+/// cylinder-fillet | sphere-torus seam at `z = 0`) and a concentric R30 spherical boss (`x >= 0`).
+/// Along the concave boss-to-plane semicircle (`y = 18`), the rail starts inside the `y = 18`
+/// plane on the tail side, crosses the smooth cylinder-fillet edge, then hops across the smooth
+/// seam onto the sphere torus before terminating on the `x = 0` end plane.
+fn chained_sphere_torus_boss(tail_sign: f64) -> Body {
+    use solidcore_ops::make_sphere;
+
+    let s32 = make_sphere([0.0, 0.0, 0.0], 32.0).unwrap();
+    let half = make_box([0.0, -40.0, -50.0], [40.0, 58.0, 100.0]).unwrap();
+    let sphere_half = boolean(s32, half, BooleanOp::Intersect).unwrap().unwrap();
+    let cyl_z0 = if tail_sign < 0.0 { -40.0 } else { 0.0 };
+    let cyl = make_cylinder([0.0, 0.0, cyl_z0], 32.0, 40.0).unwrap();
+    let half2 = make_box([0.0, -40.0, -50.0], [40.0, 58.0, 100.0]).unwrap();
+    let cyl_half = boolean(cyl, half2, BooleanOp::Intersect).unwrap().unwrap();
+    let base = boolean(sphere_half, cyl_half, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+
+    let rim_sphere = edge_at(
+        &base,
+        [
+            (32.0_f64 * 32.0 - 18.0 * 18.0 - 400.0).sqrt(),
+            18.0,
+            -20.0 * tail_sign,
+        ],
+    );
+    let rim_cyl = edge_at(
+        &base,
+        [
+            (32.0_f64 * 32.0 - 18.0 * 18.0).sqrt(),
+            18.0,
+            20.0 * tail_sign,
+        ],
+    );
+    blend(
+        &base,
+        Blend::Round,
+        &[rim_sphere, rim_cyl],
+        &[4.0, 4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let s30 = make_sphere([0.0, 0.0, 0.0], 30.0).unwrap();
+    let xpos = make_box([0.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+    let boss = boolean(s30, xpos, BooleanOp::Intersect).unwrap().unwrap();
+    boolean(base, boss, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// Multi-face chained partway tangent rollover: a concave round starts inside a planar face,
+/// crosses a smooth edge onto an intermediate cylindrical round, hops across a second smooth
+/// edge onto a toroidal round, and terminates cleanly on the end plane. Tested in both mirror
+/// orientations so both `first` (rollover at rail start) and `last` (rollover at rail end)
+/// directions are exercised and verified against each other.
+#[test]
+fn partway_chained_tangent_rollover_builds_both_orientations() {
+    fixes();
+    let neg_base = chained_sphere_torus_boss(-1.0);
+    let pos_base = chained_sphere_torus_boss(1.0);
+    let e_neg = edge_at(&neg_base, [24.0, 18.0, 0.0]);
+    let e_pos = edge_at(&pos_base, [24.0, 18.0, 0.0]);
+
+    let mut prev_vol = neg_base.volume(1e-6).unwrap();
+    for &r in &[0.5_f64, 1.0, 2.0, 4.0] {
+        let b_neg = neg_base.copy().unwrap();
+        let res_neg = blend(&b_neg, Blend::Round, &[e_neg], &[r], &[], Corners::Filled).unwrap();
+        let report_neg = b_neg.check(CheckLevel::All).unwrap();
+        assert!(report_neg.is_valid(), "neg r={r}: {report_neg}");
+
+        let b_pos = pos_base.copy().unwrap();
+        let res_pos = blend(&b_pos, Blend::Round, &[e_pos], &[r], &[], Corners::Filled).unwrap();
+        let report_pos = b_pos.check(CheckLevel::All).unwrap();
+        assert!(report_pos.is_valid(), "pos r={r}: {report_pos}");
+
+        let v_neg = b_neg.volume(1e-6).unwrap();
+        let v_pos = b_pos.volume(1e-6).unwrap();
+        assert!(
+            v_neg > prev_vol,
+            "r={r}: concave round must add volume ({v_neg} <= {prev_vol})"
+        );
+        assert!(
+            (v_neg - v_pos).abs() < 1e-3,
+            "r={r}: mirrored orientations must agree in volume ({v_neg} vs {v_pos})"
+        );
+        assert_eq!(
+            res_neg.made.len(),
+            res_pos.made.len(),
+            "r={r}: mirrored orientations must produce the same blend face count"
+        );
+        if r >= 1.0 {
+            assert!(
+                res_neg.made.len() >= 3,
+                "r={r}: chained 2-hop rollover must produce at least 3 faces (plane, cyl fillet, sphere torus), got {}",
+                res_neg.made.len()
+            );
+        }
+        prev_vol = v_neg;
+    }
+}
+
+/// Negative control for chained partway tangent rollover: when the requested radius rolls past
+/// the torus onto the concentric outer sphere where no rolling ball fits, the blend is still
+/// cleanly refused as `TooLarge` rather than failing with a defect or building invalid geometry.
+#[test]
+fn partway_chained_tangent_rollover_refuses_too_large() {
+    fixes();
+    for tail_sign in [-1.0_f64, 1.0] {
+        let b = chained_sphere_torus_boss(tail_sign);
+        let e = edge_at(&b, [24.0, 18.0, 0.0]);
+        let err = blend(&b, Blend::Round, &[e], &[50.0], &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TooLarge {
+                    kind: FitKind::Radius,
+                    ..
+                }
+            ),
+            "tail_sign={tail_sign}: expected TooLarge(Radius), got {err:?}"
+        );
     }
 }

@@ -229,12 +229,17 @@ impl Brep {
     /// A loft (skin) through `sections` (at least two closed loops), `degree` (1 ruled, 2 or 3)
     /// across them.
     pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Brep> {
-        let r = core::sweep::loft(sections, degree, cap).map(Brep::made_core);
+        Self::loft_with(sections, degree, cap, solidcore_ops::sweep::LoftOptions::default())
+    }
+
+    /// [`Brep::loft`] with solidcore's `options`.
+    pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Brep> {
+        let r = core::sweep::loft(sections, degree, cap, options).map(Brep::made_core);
         trace::made(
             "loft",
             &[],
             &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap}),
+            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing}),
         );
         r
     }

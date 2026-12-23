@@ -791,17 +791,22 @@ fn a_body_edge_pick_is_numbered_where_it_was_picked() {
     h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 20.0);
     h.app.cam.distance = 200.0;
     h.settle();
-    h.app.start("sketch.constraint.coincident");
-    // The box's top edge at x = 40, away from its middle, picked first: Coincident waits for q.
-    click_world(&mut h, [40.0, 5.0, 20.0]);
-    h.frames(2);
-    assert_eq!(held_picks(&h), 1, "the edge is held as the first pick: {:?}", h.app.status);
-    // Beside the place on the edge the pick holds, which is where its highlight ring is drawn.
-    let pick: serde_json::Value = serde_json::from_str(&h.app.tool.as_ref().unwrap().picks[0]).unwrap();
-    let want = h.call("ui.at", json!({"world": pick["edge"]}))["result"].clone();
-    let want = [want[0].as_f64().unwrap(), want[1].as_f64().unwrap()];
-    let one = number_centre(1);
-    assert!((one[0] - want[0]).det_hypot(one[1] - want[1]) < 40.0, "1 is beside the edge where it was picked: {one:?} vs {want:?} ({pick})");
+    // The box's top edge at x = 40, away from its middle (y = 15) and at it, picked first:
+    // Coincident waits for q.
+    for y in [5.0, 15.0] {
+        h.app.start("sketch.constraint.coincident");
+        click_world(&mut h, [40.0, y, 20.0]);
+        h.frames(2);
+        assert_eq!(held_picks(&h), 1, "the edge is held as the first pick: {:?}", h.app.status);
+        // Beside the place on the edge the pick holds, which is where its highlight ring is drawn.
+        let pick: serde_json::Value = serde_json::from_str(&h.app.tool.as_ref().unwrap().picks[0]).unwrap();
+        assert_eq!(pick.get("midpoint").is_some(), y == 15.0, "{pick}");
+        let edge = pick.get("midpoint").unwrap_or(&pick)["edge"].clone();
+        let want = h.call("ui.at", json!({ "world": edge }))["result"].clone();
+        let want = [want[0].as_f64().unwrap(), want[1].as_f64().unwrap()];
+        let one = number_centre(1);
+        assert!((one[0] - want[0]).det_hypot(one[1] - want[1]) < 40.0, "1 is beside the edge where it was picked: {one:?} vs {want:?} ({pick})");
+    }
 }
 
 /// #28169: a pick the view no longer shows suppresses the numbers for the whole set. Numbering only
@@ -858,7 +863,7 @@ fn a_picks_number_takes_the_first_free_place_around_the_pick_or_none() {
     let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
     // Where the number's middle is from the pick: [right, down].
     let spot = |x: f32, y: f32, taken: &dyn Fn(egui::Rect) -> bool| {
-        super::chip_spot(egui::pos2(x, y), view, taken).map(|r| [r.center().x - x, r.center().y - y])
+        super::chip_spot(egui::pos2(x, y), 1, view, taken).map(|r| [r.center().x - x, r.center().y - y])
     };
     let (under, over, right, left) = ([0.0, 16.0], [0.0, -16.0], [20.0, 0.0], [-20.0, 0.0]);
     assert_eq!(spot(100.0, 100.0, &|_| false), Some(under));
@@ -888,4 +893,126 @@ fn the_numbers_of_two_picks_with_one_middle_do_not_cover_each_other() {
     let [one, two] =
         [1, 2].map(|n| crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).unwrap_or_else(|| panic!("pick {n} is numbered")));
     assert!(!one.intersects(two), "1 at {one:?} and 2 at {two:?} cover each other");
+}
+
+/// Starts `tool` and clicks the sketch at `points`, in that order; the picks it then holds are drawn.
+fn hold(h: &mut Harness, tool: &'static str, points: &[[f64; 2]]) {
+    h.app.start(tool);
+    for xy in points {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+    h.frames(2);
+}
+
+/// Pick `n`'s number is beside the place `xy` of the sketch.
+fn assert_numbered_at(h: &mut Harness, n: usize, xy: [f64; 2]) {
+    let (got, want) = (number_centre(n), h.at(&json!({ "sketch": xy })).unwrap());
+    assert!((got[0] - want[0]).det_hypot(got[1] - want[1]) < 40.0, "{n} is beside the pick at {xy:?}: {got:?} vs {want:?}");
+}
+
+fn numbered(n: usize) -> bool {
+    crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).is_some()
+}
+
+/// #28169: Horizontal and Vertical wait for a second point as the other constraints do, and number
+/// the first; the number goes when the second point places the constraint.
+#[test]
+fn horizontal_and_vertical_number_the_point_they_hold() {
+    for tool in ["sketch.constraint.horizontal", "sketch.constraint.vertical", "sketch.constraint.horizontal_vertical"] {
+        let mut h = two_points_picked();
+        hold(&mut h, tool, &[[10.0, 5.0]]);
+        assert_numbered_at(&mut h, 1, [10.0, 5.0]);
+        assert!(!numbered(2), "{tool}: the pick not yet made is not numbered");
+        let at = h.call("ui.at", json!({"sketch":[-12, -3]}))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(2);
+        assert!(!numbered(1), "{tool}: the number goes once the constraint is placed");
+    }
+}
+
+/// #28169: a line's middle held as a point is numbered there: Horizontal's with Shift held, and
+/// Coincident's (#26244).
+#[test]
+fn a_lines_middle_held_as_a_point_is_numbered_there() {
+    let mut h = between_two_lines();
+    h.app.start("sketch.constraint.horizontal");
+    let at = h.call("ui.at", json!({"sketch":[3, 10]}))["result"].clone();
+    h.step(&json!({ "click": at, "shift": true })).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().unwrap().point_picks, [json!({"midpoint":"mid"})]);
+    assert_numbered_at(&mut h, 1, [3.0, 10.0]);
+
+    let mut h = between_two_lines();
+    hold(&mut h, "sketch.constraint.coincident", &[[3.0, 10.0]]);
+    assert_eq!(h.app.tool.as_ref().unwrap().picks, [json!({"midpoint":"mid"}).to_string()]);
+    assert_numbered_at(&mut h, 1, [3.0, 10.0]);
+}
+
+/// #28169: an infinite construction line's middle is held and numbered as any line's is.
+#[test]
+fn an_infinite_lines_middle_is_numbered_there() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.construction_line", json!({"at":[5, 0], "through":[15, 10]})).unwrap();
+    h.app.cam.distance = 80.0;
+    h.settle();
+    let far = {
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        sk.curves.iter().find(|c| c.infinite).expect("the line is infinite").id.clone()
+    };
+    let middle = (point(&h, &format!("{far}.start")) + point(&h, &format!("{far}.end"))) * 0.5;
+    h.app.start("sketch.constraint.vertical");
+    let at = h.call("ui.at", json!({"sketch":[middle.x, middle.y]}))["result"].clone();
+    h.step(&json!({ "click": at, "shift": true })).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().unwrap().point_picks, [json!({ "midpoint": far })]);
+    assert_numbered_at(&mut h, 1, [middle.x, middle.y]);
+}
+
+/// #28169: Curvature, Constrainer and Polygon number their picks too, and Escape clears the
+/// numbers. A dimension's pick is not numbered.
+#[test]
+fn curvature_constrainer_and_polygon_number_their_picks() {
+    let lines = [[0.0, 14.0], [10.0, 14.0]];
+    for (tool, held) in [("sketch.constraint.curvature", 1), ("sketch.constrainer", 2), ("sketch.constraint.polygon", 2)] {
+        let mut h = between_two_lines();
+        hold(&mut h, tool, &lines[..held]);
+        assert_eq!(held_picks(&h), held, "{tool}: {:?}", h.app.status);
+        for (n, line) in (1..).zip(&lines[..held]) {
+            assert_numbered_at(&mut h, n, [line[0], 10.0]);
+        }
+        assert!(!numbered(held + 1), "{tool}: only the picks taken so far are numbered");
+        h.step(&json!({ "key": "Escape" })).unwrap();
+        h.frames(2);
+        assert!(!numbered(1), "{tool}: Escape clears the numbers");
+    }
+    let mut h = two_points_picked();
+    hold(&mut h, "sketch.dimension", &[[10.0, 5.0]]);
+    assert_eq!(held_picks(&h), 1, "the dimension holds the point");
+    assert!(!numbered(1), "a dimension's pick is not numbered");
+}
+
+/// #28169: Constrainer takes any number of picks, so a number can have two digits: it takes a wider
+/// place, and points just far enough apart for one digit still have numbers that do not overlap.
+#[test]
+fn two_digit_numbers_of_close_picks_do_not_cover_each_other() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.cam.distance = 160.0;
+    h.settle();
+    // 19 px apart: wider than a one-digit number, narrower than a two-digit one.
+    let (a, b) = (h.at(&json!({"sketch":[0.0, 0.0]})).unwrap(), h.at(&json!({"sketch":[10.0, 0.0]})).unwrap());
+    let step = 190.0 / (b[0] - a[0]).abs();
+    let points: Vec<[f64; 2]> = (0..12).map(|i| [(f64::from(i) - 6.0) * step, 5.0]).collect();
+    for p in &points {
+        h.app.run("sketch.point", json!({ "point": p })).unwrap();
+    }
+    h.settle();
+    hold(&mut h, "sketch.constrainer", &points);
+    assert_eq!(held_picks(&h), 12, "{:?}", h.app.status);
+    let chips: Vec<_> = (1..=12).map(|n| crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).unwrap()).collect();
+    for (i, one) in chips.iter().enumerate() {
+        assert!(chips[i + 1..].iter().all(|other| !one.intersects(*other)), "{} is covered by a later number: {chips:?}", i + 1);
+    }
 }

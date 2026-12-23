@@ -688,6 +688,31 @@ fn ctrl_f_opens_a_bar_that_waits() {
     assert_eq!(h.app.tree.search.text, "web");
 }
 
+/// On a Mac the field's hover text names Cmd+F, the key that opens the search there.
+#[test]
+fn the_search_tip_names_cmd_f_on_a_mac() {
+    let mut h = assembly();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let row = handle_at("row:Document Settings").unwrap();
+    h.call("ui.move", json!({"x": row.x, "y": row.y}));
+    h.frames(1);
+    h.call("ui.key", json!({"key": "F", "cmd": true}));
+    h.frames(2);
+    let field = handle_at("browser:search").unwrap();
+    h.call("ui.move", json!({"x": field.x, "y": field.y}));
+    h.frames(60);
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.text().to_string());
+            }
+        });
+    }
+    let tip = texts.iter().find(|t| t.contains("by name")).unwrap_or_else(|| panic!("the search's hover text: {texts:?}"));
+    assert!(tip.ends_with("Cmd+F"), "{tip}");
+}
+
 /// Ctrl+F isn't the app's own key: a command given it before the search keeps it, saved or
 /// bound now, and the magnifier opens the search instead.
 #[test]

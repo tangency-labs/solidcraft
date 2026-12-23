@@ -69,6 +69,13 @@ impl Brep {
         core::mass_properties(self.core(), relative_accuracy)
     }
 
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Brep::mass_properties`]' work and leaving on the body what that leaves. `false` says
+    /// nothing (a thin shell, a body turned inside out): [`Brep::mass_properties`] then decides.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        core::clearly_encloses_volume(self.core())
+    }
+
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
     /// and face on its exact curve or surface, not grown by tolerances or control hulls.
     pub fn bounds(&self) -> Result<([f64; 3], [f64; 3])> {

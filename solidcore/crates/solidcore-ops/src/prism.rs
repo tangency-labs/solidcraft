@@ -1138,6 +1138,14 @@ pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, 
     convert::region2(region).extent_along(convert::vec2(d), eps)
 }
 
+/// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its least
+/// coordinate along `d` ([`region_extent_along`], within `eps`; [`kp::Region2::reach_behind`]).
+/// `None` where [`region_extent_along`] is, or for a `p` that is not finite.
+#[must_use]
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    convert::region2(region).reach_behind(convert::vec2(p), convert::vec2(d), eps)
+}
+
 /// Where a point lies against a planar region ([`region_place`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionPlace {

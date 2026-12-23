@@ -885,21 +885,30 @@ fn drive_with_contact_within(
         let finest = 1.0 / required.max(1) as f64;
         let mut spent = contact_sweep::Spent::default();
         // `s` still stands at t = 0, where it was placed before the geometry was made.
-        let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
-        {
-            Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
-                *ran = contact_sweep::ran_out(&e);
-                Ok(None)
+        let overlaps = |s: &Session, clear: Option<&[Mat]>, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| {
+            let found = match clear {
+                Some(clear) => cache.overlaps_past(s, clear, spent, all),
+                None => cache.overlaps(s, spent, all),
+            };
+            match found {
+                Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
+                    *ran = contact_sweep::ran_out(&e);
+                    Ok(None)
+                }
+                r => r.map(Some),
             }
-            r => r.map(Some),
         };
         // Keep the existing recovery behaviour: an initially overlapping assembly may move
         // out of its invalid placement. Sweeps constrain motions that start collision-free.
-        if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
+        if overlaps(s, None, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
             // Where the last position checked has the bodies and the joints' values.
             let (mut at, mut was) = (cache.frames(s)?, joint_values(s));
+            // Where every pair was decided and found clear, kept for the whole drive: a pair that stands as it
+            // stood there is still clear. Not the last clear position, where a pair may itself have been left
+            // out: a pair creeping by less than the tolerance between positions would never be decided.
+            let clear = at.clone();
             // How far on the next position goes: guessed from the whole move, then from the last stretch.
             let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)], 1.0 / finest);
             let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
@@ -915,6 +924,8 @@ fn drive_with_contact_within(
             // even spacing's first position is checked first, and where it passes in too the drive stops there
             // at once (closing in would measure them again and not advance).
             let mut rest_at: Option<f64> = None;
+            // Whether the pairs `bad` holds are the ones found at rest at `rest_at`: they are not measured again.
+            let mut rest_known = false;
             let grid = required.max(1) as f64;
             // Where the bodies stand: the last position checked.
             let mut stands = 0.0;
@@ -931,7 +942,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &cache.frames(s)?, &hits)?;
+                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits)?);
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1000,12 +1011,14 @@ fn drive_with_contact_within(
                 #[cfg(test)]
                 contact_sweep::counts::checked();
                 stands = hi;
-                let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
+                // A pair that stands as it stood at the start, where every pair was decided clear, still is.
+                let Some(hits) = overlaps(s, Some(&clear), &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    if bad.is_none() && cache.at_rest(&at, &frames, &hits)? {
+                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits)?;
+                    if rest_known {
                         rest_at = Some(lo);
                     }
                     bad = Some((hi, hits));

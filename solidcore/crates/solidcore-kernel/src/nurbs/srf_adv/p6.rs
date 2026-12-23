@@ -932,6 +932,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
             let s2 = skin_sweep_stations(&mut sects1, &mut o1)?;
             let mut o2 = SkinBoundaryOptions {
@@ -945,6 +946,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
             let s3 = skin_sweep_stations(&mut sects2, &mut o2)?;
             join(&s2, &s3, Direction::U, MODEL_TOL)?
@@ -998,6 +1000,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts,
                 kns: None,
+                homogeneous_spacing: false,
             };
             skin_sweep_stations(&mut sects1, &mut o)?
         };

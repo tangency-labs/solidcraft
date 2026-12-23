@@ -1,5 +1,5 @@
-//! Paper geometry for a centre mark on a face-on circle. The caller projects the circle into
-//! the view first; both the radius and overshoot given here are paper millimetres. Styling,
+//! Paper geometry for a centre mark. The caller projects the circle into the view first.
+//! Both the radii and overshoot given here are paper millimetres. Styling,
 //! reference resolution and gaps against other annotations belong to the scene builder.
 
 use std::cell::Cell;
@@ -29,16 +29,21 @@ pub fn strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: f64) -> Result<[Se
 /// the sheet sets them. The first stroke runs from the -x end to the +x end, the second from the -y
 /// end to the +y end. With every overshoot the same, the strokes are [`strokes`]'s to the bit.
 pub fn strokes_ends(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4]) -> Result<[Seg2; 2], Invalid> {
+    projected_strokes(centre_mm, [radius_mm; 2], overshoot_mm)
+}
+
+/// As [`strokes_ends`], with the distance to the projected rim along each sheet axis.
+pub fn projected_strokes(centre_mm: Vec2, radii_mm: [f64; 2], overshoot_mm: [f64; 4]) -> Result<[Seg2; 2], Invalid> {
     if !centre_mm.is_finite() {
         return Err(Invalid("the centre must be finite"));
     }
-    if !radius_mm.is_finite() || radius_mm <= 0.0 {
+    if !radii_mm.iter().all(|r| r.is_finite() && *r > 0.0) {
         return Err(Invalid("the paper radius must be finite and above zero"));
     }
     if !overshoot_mm.iter().all(|o| o.is_finite() && (0.0..=MAX_SIDE_MM).contains(o)) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    crate::ops::paper_gaps::centre_cross_ends([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
+    paper_gaps::projected_centre_cross([centre_mm.x, centre_mm.y], radii_mm, overshoot_mm)
         .map(|strokes| strokes.map(|[a, b]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }))
         .ok_or(Invalid("the mark must have length and fit within the paper scene's coordinate limit"))
 }

@@ -390,3 +390,100 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
     );
     assert_eq!(taken, made, "the same result");
 }
+
+/// A 0.5 mm riser below a tread from x = 11.03 to 12: the ordinary workflow refuses unit rounds.
+/// The coupled pair's tread contact, 13-sqrt(7)/2 = 11.677, lies on that tread.
+#[test]
+fn a_paired_riser_is_built_only_where_it_is_asked_for() {
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+    let mut k = Kernel::default();
+    let vertices: Vec<_> = [
+        (11.03, 0.0),
+        (20.0, 0.0),
+        (20.0, 3.0),
+        (12.0, 3.0),
+        (12.0, 3.5),
+        (11.03, 3.5),
+    ]
+    .into_iter()
+    .map(|(x, y)| Point2::new(x, y))
+    .collect();
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vertices
+                .iter()
+                .zip(vertices.iter().cycle().skip(1))
+                .map(|(&a, &b)| Seg2::Line { a, b })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let brep = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+    let picks: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &edge)| {
+            let (Some(a), Some(b)) = edge::start_end_vertices(&brep, edge).unwrap() else {
+                return None;
+            };
+            let a = brep.vertex(a).unwrap().point;
+            let b = brep.vertex(b).unwrap().point;
+            ((a.x - 12.0).abs() < 1e-10
+                && (a.z - b.z).abs() > 9.0
+                && ((a.y - 3.0).abs() < 1e-10 || (a.y - 3.5).abs() < 1e-10))
+                .then_some(i)
+        })
+        .collect();
+    assert_eq!(picks.len(), 2);
+    let body = Body::new(brep);
+    let options = BlendOptions::default();
+    let invalid = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            chamfer_corner: ChamferCorner::Facet,
+            ..options
+        },
+    );
+    assert!(matches!(invalid, Err(Error::Argument)), "{invalid:?}");
+    // The ordinary blend refuses by itself: the pair is never its answer.
+    let ordinary = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        options,
+    );
+    assert!(
+        ordinary.is_err(),
+        "ordinary workflow unexpectedly built: {ordinary:?}"
+    );
+    let coupled = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            paired_riser: true,
+            ..options
+        },
+    );
+    assert!(coupled.is_ok(), "{coupled:?}");
+}

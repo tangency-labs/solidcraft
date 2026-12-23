@@ -339,6 +339,7 @@ mod tests {
             outputs: vec!["offset".into()],
             distance: 1.,
             closed: true,
+            free_ends: false,
             topology: None,
         });
         let mut document = Document::new("legacy offset circles");

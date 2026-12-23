@@ -727,7 +727,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {

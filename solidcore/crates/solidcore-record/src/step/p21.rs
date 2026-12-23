@@ -35,6 +35,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::num::IntErrorKind;
 
+use super::short_names::SHORT_NAMES;
+
 /// Largest STEP text [`parse`] and [`parse_with`] read. A caller whose user raised the limit
 /// passes its own to [`parse_with_max_bytes`] (SolidCraft's Preferences › General › Largest file
 /// to open, #13329).
@@ -790,56 +792,15 @@ impl Lexer<'_> {
     }
 }
 
-/// Part 21 short entity names (the short-name form ISO 10303-21 allows, which some AP203 writers
-/// use, STEP Tools' among them) of the entities a B-rep, its representation, product and units
-/// are read from, with their long names. Every pair is as ISO's short-names file gives it
-/// (<http://standards.iso.org/iso/10303/tech/short_names/short-names.txt>), checked entry by entry.
-/// `step-import`'s table (#2582) mapped `CMCRSG` to `COMPOSITE_CURVE`; it is
+/// An entity name as its long form where it is a short name of ISO's short-names file
+/// ([`SHORT_NAMES`]). `step-import`'s table (#2582) mapped `CMCRSG` to `COMPOSITE_CURVE`; it is
 /// `COMPOSITE_CURVE_SEGMENT`, and `COMPOSITE_CURVE` is `CMPCRV`.
-const SHORT_NAMES: [(&str, &str); 36] = [
-    ("A2PL3D", "AXIS2_PLACEMENT_3D"),
-    ("ADVFC", "ADVANCED_FACE"),
-    ("BSCWK", "B_SPLINE_CURVE_WITH_KNOTS"),
-    ("BSSWK", "B_SPLINE_SURFACE_WITH_KNOTS"),
-    ("CLSSHL", "CLOSED_SHELL"),
-    ("CMCRSG", "COMPOSITE_CURVE_SEGMENT"),
-    ("CMPCRV", "COMPOSITE_CURVE"),
-    ("CNBSUN", "CONVERSION_BASED_UNIT"),
-    ("CRTPNT", "CARTESIAN_POINT"),
-    ("DMNEXP", "DIMENSIONAL_EXPONENTS"),
-    ("DRCTN", "DIRECTION"),
-    ("EDGCRV", "EDGE_CURVE"),
-    ("EDGLP", "EDGE_LOOP"),
-    ("FBSR", "FACETED_BREP_SHAPE_REPRESENTATION"),
-    ("FCBND", "FACE_BOUND"),
-    ("FCOTBN", "FACE_OUTER_BOUND"),
-    ("FCSRF", "FACE_SURFACE"),
-    ("FCTBR", "FACETED_BREP"),
-    ("GMRPCN", "GEOMETRIC_REPRESENTATION_CONTEXT"),
-    ("GMTST", "GEOMETRIC_SET"),
-    ("LMWU", "LENGTH_MEASURE_WITH_UNIT"),
-    ("LNGUNT", "LENGTH_UNIT"),
-    ("MNSLBR", "MANIFOLD_SOLID_BREP"),
-    ("NMDUNT", "NAMED_UNIT"),
-    ("ORNEDG", "ORIENTED_EDGE"),
-    ("PAMWU", "PLANE_ANGLE_MEASURE_WITH_UNIT"),
-    ("PLYLP", "POLY_LOOP"),
-    ("PRDCT", "PRODUCT"),
-    ("PRDDFN", "PRODUCT_DEFINITION"),
-    ("PRDFSH", "PRODUCT_DEFINITION_SHAPE"),
-    ("SHDFRP", "SHAPE_DEFINITION_REPRESENTATION"),
-    ("SHPRPR", "SHAPE_REPRESENTATION"),
-    ("SHRPRL", "SHAPE_REPRESENTATION_RELATIONSHIP"),
-    ("TRMCRV", "TRIMMED_CURVE"),
-    ("UMWU", "UNCERTAINTY_MEASURE_WITH_UNIT"),
-    ("VRTPNT", "VERTEX_POINT"),
-];
-
-/// An entity name as its long form where it is one of [`SHORT_NAMES`].
 fn long_name(name: String) -> String {
-    match SHORT_NAMES.iter().find(|(short, _)| *short == name) {
-        Some((_, long)) => (*long).to_string(),
-        None => name,
+    match SHORT_NAMES.binary_search_by(|(short, _)| (*short).cmp(name.as_str())) {
+        Ok(i) => SHORT_NAMES
+            .get(i)
+            .map_or(name, |(_, long)| (*long).to_string()),
+        Err(_) => name,
     }
 }
 
@@ -1456,6 +1417,66 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(name(5).as_deref(), Some("FACE_BOUND"));
         // A name outside the table is kept as written.
         assert_eq!(name(3).as_deref(), Some("SOME_SHRT"));
+    }
+
+    /// The table is ISO's short-names file in short-name order, each short and each long name
+    /// once, which the binary search in [`long_name`] needs.
+    #[test]
+    fn the_short_names_are_sorted_and_each_name_is_once() {
+        assert!(
+            SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by short name, no repeats"
+        );
+        let longs: std::collections::BTreeSet<_> =
+            SHORT_NAMES.iter().map(|(_, long)| *long).collect();
+        assert_eq!(
+            longs.len(),
+            SHORT_NAMES.len(),
+            "a long name given two short names"
+        );
+        for (short, long) in SHORT_NAMES {
+            assert_eq!(long_name(short.to_string()), long);
+        }
+    }
+
+    /// #36579's names: the representation, the units of a complex instance and a cylinder's
+    /// surface, written short, read as their long names.
+    #[test]
+    fn the_short_names_of_an_nx_ap203_file_read_as_their_long_names() {
+        let ex = parse(&data(
+            "#1=ABSR('',(#2),#3);#2=CYLSRF('',#4,5.);#3=(GMRPCN(3)GUAC((#5))RPRCNT('',''));\
+             #5=(LNGUNT()NMDUNT(*)SUNT(.MILLI.,.METRE.));",
+        ))
+        .unwrap();
+        let name = |id: u64| ex.get(id).map(|e| e.name().to_string());
+        assert_eq!(
+            name(1).as_deref(),
+            Some("ADVANCED_BREP_SHAPE_REPRESENTATION")
+        );
+        assert_eq!(name(2).as_deref(), Some("CYLINDRICAL_SURFACE"));
+        let parts = |id: u64| {
+            let e = ex.get(id).unwrap();
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT",
+                "LENGTH_UNIT",
+                "NAMED_UNIT",
+                "SI_UNIT",
+            ]
+            .into_iter()
+            .filter(|n| e.has(n))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts(3),
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT"
+            ]
+        );
+        assert_eq!(parts(5), ["LENGTH_UNIT", "NAMED_UNIT", "SI_UNIT"]);
     }
 
     #[test]

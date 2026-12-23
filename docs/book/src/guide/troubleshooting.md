@@ -107,6 +107,11 @@ a design with hundreds of bodies.
 - **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
   other version saved and rebuilds it in the background once the app is idle. If a body comes
   out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
+  says so. To see it as it was saved, open the file again before you save over it. Later edits
+  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  **Use Rebuilt Body** in the message,
+  or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
   When it can't work from the saved model, it shows it view only until the rebuild is done.
   If there is no saved model it can read, you have to wait for the rebuild.

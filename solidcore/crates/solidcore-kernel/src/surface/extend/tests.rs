@@ -3920,6 +3920,33 @@ fn a_ball_side_is_met_only_within_the_bisections_stop() {
     assert!(!solved_length_met(&far, 3.36e-10, far_goal, 0.0, false));
 }
 
+/// A parameter solved on one measure of a length is settled on another that differs from it a
+/// little: the root of `2 e + d` near `e = 1` for the length 2, worked by hand as `1 - d / 2`,
+/// from either side; none where the other measure is past the length at the least step already,
+/// where it stops growing short of it, or where an ask cannot be made.
+#[test]
+fn a_solved_parameter_is_settled_on_the_measured_length() {
+    use super::ball::{settle, Probe};
+    for d in [1.2e-10, -1.2e-10, 3e-7] {
+        let f = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + d)) };
+        let e = settle(&f, 2.0, 1.0, 1e-8).unwrap().unwrap();
+        assert!((2.0 * e + d - 2.0).abs() <= 2.1e-12, "{d}: {e}");
+        assert!((e - (1.0 - 0.5 * d)).abs() <= 1.1e-12, "{d}: {e}");
+    }
+    let past = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + 1.2e-10)) };
+    assert_eq!(settle(&past, 2.0, 1.0, 1.0).unwrap(), None);
+    let flat = |_: f64| -> Result<Probe> { Ok(Probe::Value(1.5)) };
+    assert_eq!(settle(&flat, 2.0, 1.0, 1e-8).unwrap(), None);
+    let ends = |e: f64| -> Result<Probe> {
+        Ok(if e > 1.0 {
+            Probe::WeightVanishes
+        } else {
+            Probe::Value(1.9 * e)
+        })
+    };
+    assert_eq!(settle(&ends, 2.0, 1.0, 1e-8).unwrap(), None);
+}
+
 /// The bilinear sheet of the goldens case `extend_bilinear_huge_scale`, its corners 1e9
 /// apart, extended 1e7 on every side, against its closed form: a degree-1 net continued is
 /// the same bilinear polynomial, so the result evaluates as `S(u, v)` over the whole new

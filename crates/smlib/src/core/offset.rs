@@ -68,6 +68,8 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::BlendsNotFollowed { exact, why } => Error::BlendsNotFollowed { exact, why },
         Ops::DraftCutsThrough { at, depth } => Error::DraftCutsThrough { at, depth },
         Ops::Status(code) => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}"))),
+        // named by ops, still the generic failure it was as a bare status
+        Ops::NoSectorForNewEdgeuse => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {}", solidcore_ops::error::FAILED))),
         e => refused(e, detail.unwrap_or_default()),
     }
 }
@@ -121,20 +123,21 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
         return Err(Error::Argument);
     }
     let open = picked_faces("smlib_shell", body, points, tolerance)?;
-    shell_faces(body, &open, thickness)
+    shell_faces(body, &open, thickness).map(|(made, _)| made)
 }
 
-/// Open faces identified in the operand's own order, carrying that order through the copy.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<Body> {
+/// Open faces identified in the operand's own order, carrying that order through the copy. With
+/// the shell, the walls it left thicker than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
     }) {
-        Ok(()) => Ok(w),
+        Ok(walls) => Ok((w, walls)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
         Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {

@@ -4178,7 +4178,7 @@
   "plugin_error.guest_time_exhausted": "ha usado todo el {seconds} s de tiempo de invitado que solicita y se ha detenido. Pide a su autor que aumente runtime.limits.deadline_ms; si es necesario, aumenta Tiempo máximo de invitado del plugin (ms) en Preferencias › Plugins (en solidcraft-cli, max_deadline_ms en el archivo --plugin-limits).",
   "plugin_error.host_calls_ceiling": "solicita {requested} llamadas al host, y los plugins pueden usar {allowed}. Aumenta Máximo de llamadas al host del plugin en Preferencias › Plugins (en solidcraft-cli, max_host_calls en el archivo --plugin-limits).",
   "plugin_error.layout_file": "No se ha podido leer el archivo de diseño {file}: {reason}",
-  "plugin_error.limit_request": "Solicita {requested}.",
+  "plugin_error.limit_request": " Solicita {requested}.",
   "plugin_error.memory_ceiling": "pide {requested} MiB de memoria y los complementos pueden usar {allowed} MiB. Instala de nuevo el complemento y permite su solicitud de memoria, o sube la Memoria máxima del complemento (MiB) en Preferencias › Complementos (en solidcraft-cli, max_memory_mib en el archivo --plugin-limits).",
   "plugin_error.memory_request_stopped": "Este plugin necesitaba más de los {allowed} MiB de memoria permitidos.{request} Pide al autor del plugin que aumente runtime.limits en su manifiesto, reinstala el plugin y aprueba la nueva petición.",
   "plugin_error.memory_stopped": "Este plugin ha necesitado más de los {allowed} MiB de memoria permitidos.{request} Aumenta Preferencias › Plugins › Memoria máxima del plugin (MiB), o aprueba su solicitud al instalarlo.",

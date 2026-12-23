@@ -298,6 +298,10 @@ pub trait Queries: Backend {
         radius: f64,
         accept: f64,
     ) -> (Option<(f64, usize, Vec3)>, Vec<usize>);
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn query_sharp_edge_side(&self, query: &Self::Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool>;
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn query_sharp_convex_edges(&self, query: &Self::Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])>;

@@ -77,6 +77,10 @@ impl PointPiece {
     }
 }
 
+/// How far apart (mm) the ends of two sketch curves of a path may be and still meet: a projected
+/// or linked curve is only that close to the one it meets.
+pub const PATH_JOIN: f64 = 1e-3;
+
 /// A sweep path through 3D sketch curves: its pieces end to end.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointPath {

@@ -51,6 +51,11 @@ pub(super) fn named(r: &Row) -> bool {
     r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
+/// Naming a driving dimension keeps it in its sketch as well as in Named.
+pub(super) fn in_dimensions(r: &Row) -> bool {
+    r.source == "sketch" || !named(r)
+}
+
 /// A user parameter nothing reads: the "Used by" column shows 0 for it (#34311).
 pub(super) fn unused(r: &Row) -> bool {
     r.source == "user" && r.unnamed.is_none() && !r.read_only && r.readers.is_empty()
@@ -64,7 +69,8 @@ impl ParamsDialog {
     }
 }
 
-fn auto_name(name: &str) -> bool {
+/// Whether `name` is one the design gave (`d7`), which says nothing about what it sets.
+pub(crate) fn auto_name(name: &str) -> bool {
     name.strip_prefix('d').is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -214,7 +220,8 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     }
     let filter = d.filter.to_ascii_lowercase();
     let counts = all.iter().filter(|r| d.lists(r, &filter)).fold([0usize; 2], |mut counts, r| {
-        counts[usize::from(!named(r))] += 1;
+        counts[0] += usize::from(named(r));
+        counts[1] += usize::from(in_dimensions(r));
         counts
     });
     let mut selected = usize::from(d.redesign.view == View::Dimensions);
@@ -1222,7 +1229,10 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
 }
 
 pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], filtered: &[&Row]) {
-    let visible = filtered.iter().any(|r| named(r) == (d.redesign.view == View::Named));
+    let visible = filtered.iter().any(|r| match d.redesign.view {
+        View::Named => named(r),
+        View::Dimensions => in_dimensions(r),
+    });
     if !visible {
         let key = match (d.redesign.view, d.filter.is_empty() && !d.redesign.unused_only) {
             (View::Named, true) => "parameters.redesign.empty_named",

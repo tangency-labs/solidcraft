@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces on a slanted edge of a round part has its set size wherever the seam of the round wall lies (#36895)

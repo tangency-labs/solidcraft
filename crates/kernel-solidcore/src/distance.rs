@@ -712,7 +712,8 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 
 impl Body {
     /// Whether any pair of exact trimmed faces lies within `tol`.
-    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// Face boxes and analytic cylinder radius bands reject faces with no possible partner
+    /// within `tol`; the faces left are solved in one
     /// exact closest-face query. `None` means bounds are unavailable and the caller must use
     /// the full exact closest-face query.
     ///
@@ -723,13 +724,26 @@ impl Body {
             return Ok(None);
         }
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        let cylinders = |body: &Body, count: usize| {
+            (0..count)
+                .map(|i| {
+                    let form = body.ops_body()?;
+                    let (ops, order) = &*form;
+                    ops.face_cylinder_band(order, i, tol).ok()?
+                })
+                .collect::<Vec<_>>()
+        };
+        let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
+        let rejects = |cylinder: Option<&Option<cad_geom::cylinder::RadiusBand>>, bounds: &Aabb3| {
+            cylinder.and_then(Option::as_ref).is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
+        };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
         // copies both bodies once and searches the selections together.
         let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
         for (a, ba) in boxes_a.iter().enumerate() {
             for (b, bb) in boxes_b.iter().enumerate() {
-                if ba.distance_to_box(bb) <= tol {
+                if ba.distance_to_box(bb) <= tol && !rejects(cylinders_a.get(a), bb) && !rejects(cylinders_b.get(b), ba) {
                     if let Some(x) = near_a.get_mut(a) {
                         *x = true;
                     }

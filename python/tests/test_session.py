@@ -104,6 +104,53 @@ def test_connect_passes_the_allowed_folders_on(monkeypatch):
     assert seen == [["--connect", "127.0.0.1:1", "--allow-path", "/a", "--allow-path", "/b", "--compact"]]
 
 
+@pytest.mark.parametrize("mode", ["pinned", "package"])
+def test_client_headless_and_connect_resolve_pinned_cli(monkeypatch, mode):
+    launched = []
+
+    def fake_popen(argv, **kwargs):
+        launched.append(argv)
+        process = Mock(stdin=StringIO(), stdout=StringIO('{"id":1,"result":{}}\n'))
+        process.poll.return_value = None
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sc._mcp, "find_cli", lambda pinned=False: "/pinned/solidcraft-cli" if pinned else "/default/solidcraft-cli")
+    monkeypatch.setattr(sc._session, "Session", lambda client, report=False: client)
+
+    sc.headless(cli=mode).close()
+    sc.connect("127.0.0.1:1", cli=mode).close()
+    Client([], cli="./package").close()
+
+    assert launched[0][0] == "/pinned/solidcraft-cli"
+    assert launched[1][0] == "/pinned/solidcraft-cli"
+    assert launched[2][0] == "./package"
+
+
+def test_find_cli_pinned_honors_bundled_binary_and_reports_missing_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc._mcp, "__file__", str(tmp_path / "_mcp.py"))
+    monkeypatch.setenv("SOLIDCRAFT_CLI", "/some/override/solidcraft-cli")
+
+    bundled = tmp_path / "bin" / sc._download.EXE
+    bundled.parent.mkdir()
+    bundled.write_text("bundled")
+    assert sc.find_cli(pinned=True) == str(bundled)
+
+    bundled.unlink()
+    monkeypatch.setattr(sc._download, "package_version", lambda: "")
+    with pytest.raises(sc.SolidCraftError, match="no generated bindings"):
+        sc.find_cli(pinned=True)
+    monkeypatch.setenv("SOLIDCRAFT_CLI", "package")
+    with pytest.raises(sc.SolidCraftError, match="no generated bindings"):
+        sc.find_cli()
+
+    monkeypatch.setattr(sc._download, "package_version", lambda: "99.99.99")
+    monkeypatch.setattr(sc._download, "cached", lambda version: None)
+    monkeypatch.setenv("SOLIDCRAFT_NO_DOWNLOAD", "1")
+    with pytest.raises(sc.SolidCraftError, match="99.99.99.*SOLIDCRAFT_NO_DOWNLOAD"):
+        sc.find_cli(pinned=True)
+
+
 def test_describe_gives_a_commands_schemas(d):
     about = d.describe("solid.hole")
     assert about["id"] == "solid.hole" and "input" in about, about

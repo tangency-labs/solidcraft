@@ -1,0 +1,1 @@
+offset: shell, thicken, and offset booleans preserve step 7 region void flags in put_outer_shells_first (#33520)

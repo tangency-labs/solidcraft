@@ -2479,4 +2479,19 @@ mod tests {
     fn curves(s: &Session, sk: u64) -> Vec<String> {
         s.model.state().sketch(sk).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
     }
+
+    /// #34091: deleting every face of a body says how to delete the body instead.
+    #[test]
+    fn deleting_every_face_of_a_body_says_to_delete_the_body() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 20}));
+        let faces: Vec<Value> = [[50, 50, 20], [50, 100, 10], [0, 50, 10], [50, 0, 10], [100, 50, 10], [50, 50, 0]]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({"type": "face", "body": "Body1", "index": i, "point": p}))
+            .collect();
+        let refused = s.execute("selection.delete", &json!({"items": faces})).unwrap_err().to_string();
+        assert!(refused.contains("select the body itself"), "{refused}");
+        assert_eq!(bodies(&s), 1);
+    }
 }

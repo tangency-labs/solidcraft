@@ -8,7 +8,8 @@
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{
-    Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal, MAX_STRENGTH, MIN_STRENGTH,
+    Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, MAX_STRENGTH,
+    MIN_STRENGTH,
 };
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
@@ -256,6 +257,21 @@ pub fn boundary_surface(
     cross: f64,
     fit: f64,
 ) -> Result<Surface> {
+    boundary_surface_with_sides(u, v, cross, fit).map(|(s, _)| s)
+}
+
+/// [`boundary_surface`] with the curves the kernel placed at the surface's sides, and whether it
+/// is closed round ([`NetworkSides`]): the curves a caller proves the sides on, as the kernel
+/// ordered them, so that caller and kernel agree on which curves are rings.
+///
+/// # Errors
+/// As [`boundary_surface`].
+pub fn boundary_surface_with_sides(
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+    cross: f64,
+    fit: f64,
+) -> Result<(Surface, NetworkSides)> {
     run("network::boundary_surface", |k| {
         let k: &Kernel = k;
         let mut nets = [Vec::new(), Vec::new()];
@@ -265,10 +281,10 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(k, nu, nv, net::Tolerances { cross, fit })? {
-            Ok(s) => {
-                Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
-            }
+        match net::network_surface_with_sides(k, nu, nv, net::Tolerances { cross, fit })? {
+            Ok((s, sides)) => Ok(record_surface(spline_record(&s)?)
+                .map(|record| (record, sides))
+                .map_err(|e| Error::Record(e.0.to_owned()))),
             Err(r) => Ok(Err(Error::Boundary(r))),
         }
     })?
@@ -448,6 +464,57 @@ mod tests {
             assert!((p.z - p.y / 2.0).abs() < 1e-9, "{p:?}");
             assert!((-1e-9..=10.0 + 1e-9).contains(&p.x), "{p:?}");
         }
+    }
+
+    /// The kernel's sides pass through: a loft of two lines is open, its sides the two lines and
+    /// no curve across; a loft of rings of points round the z-axis at z = 0, 10 and 20 (each 64
+    /// points of the circle of radius 10, its last point its first again) closes round, the
+    /// tube's ends the first and last ring.
+    #[test]
+    fn the_sides_the_kernel_placed_pass_through() {
+        let (_, open) = boundary_surface_with_sides(
+            &[
+                points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        )
+        .unwrap();
+        let u = |index: usize| CurveId {
+            family: Family::U,
+            index,
+        };
+        assert_eq!(
+            open,
+            NetworkSides {
+                closed: false,
+                u_ends: [u(0), u(1)],
+                v_ends: None
+            }
+        );
+        let ring = |z: f64| {
+            BoundaryCurve::Points(
+                (0..=64)
+                    .map(|k| {
+                        let a = std::f64::consts::TAU * f64::from(k) / 64.0;
+                        [10.0 * a.cos(), 10.0 * a.sin(), z]
+                    })
+                    .collect(),
+            )
+        };
+        let (_, tube) =
+            boundary_surface_with_sides(&[ring(0.0), ring(10.0), ring(20.0)], &[], 0.01, 1e-4)
+                .unwrap();
+        assert_eq!(
+            tube,
+            NetworkSides {
+                closed: true,
+                u_ends: [u(0), u(2)],
+                v_ends: None
+            }
+        );
     }
 
     /// A network whose last cross curve passes 2 mm above the last curve is refused as the

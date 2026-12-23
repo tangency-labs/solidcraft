@@ -136,6 +136,47 @@ fn a_field_follows_the_surface_after_its_net_changes_upstream() {
     }
 }
 
+/// A field added to the same surface on other knots, by hand. The surface is degree 2 along u
+/// with the points (0, ·, 0), (5, ·, 4), (10, ·, 0), so x = 10u and z = 8u(1 - u), and linear
+/// along v with y = 20v. The field moves the first row by -1 in x, so D = (-(1 - u)^2, 0, 0).
+/// With a knot put in at u = 0.5 and v raised to degree 2 the surface is the same on another
+/// net, and the sum is (10u - (1 - u)^2, 20v, 8u(1 - u)) at every point.
+#[test]
+fn a_field_and_a_surface_on_other_knots_add_point_by_point() {
+    let net: Vec<Vec<CPoint>> = [(0.0, 0.0), (5.0, 4.0), (10.0, 0.0)]
+        .iter()
+        .map(|&(x, z)| {
+            [0.0, 20.0]
+                .iter()
+                .map(|&y| CPoint::new(x, y, z, NOW))
+                .collect()
+        })
+        .collect();
+    let s = Surface::new(
+        net,
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let by = Vec3::new(-1.0, 0.0, 0.0);
+    let field =
+        OffsetField::from_moves(&s, &[((0, 0), by), ((0, 1), by)], Locks::default()).unwrap();
+    let other = insert_knots(&s, &[0.5], Direction::U).unwrap();
+    let other = elevate_degree(&other, 1, Direction::V).unwrap();
+    assert!(!field.on_net(&other));
+    let out = field.apply(&other).unwrap();
+    for (u, v) in grid() {
+        let expected = Vec3::new(
+            10.0 * u - (1.0 - u) * (1.0 - u),
+            20.0 * v,
+            8.0 * u * (1.0 - u),
+        );
+        assert!(at(&out, u, v).distance(expected) < 1e-12, "({u}, {v})");
+    }
+}
+
 /// Locked sides keep the surface's boundary curves and its continuity with the faces beyond
 /// them: with every side held to G2, the edges, the cross-boundary tangents and the second
 /// cross-boundary derivatives are unchanged along all four sides, while the inside moved.

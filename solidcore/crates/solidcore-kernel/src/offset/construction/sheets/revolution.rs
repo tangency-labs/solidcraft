@@ -30,9 +30,9 @@ pub(super) use joint::MAX_ORDER;
 use super::{
     breakpoints, greville_of, interpolate_1d_held, invalid, joint_meets, judge_patches,
     offset_patches, patch_evals, patches, point_and_normal_in, positive, prove_patches,
-    record_bound, sampled_patch_bound, smooth_pole_boundary, span_of, strip_of, Binomials,
-    CertifiedOffset, PatchEval, PatchProof, PoleSide, ProofJob, DEGREE, MAX_REGULARITY_PATCHES,
-    MAX_ROUNDS, MAX_SPANS, OP,
+    record_bound, sample_tables, sampled_patch_bound, smooth_pole_boundary, span_of, strip_of,
+    Binomials, CertifiedOffset, PatchEval, PatchProof, PoleSide, ProofJob, DEGREE,
+    MAX_REGULARITY_PATCHES, MAX_ROUNDS, MAX_SPANS, OP,
 };
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -642,8 +642,9 @@ fn turned(
         }
         if sampling {
             sampled_rounds += 1;
+            let tables = sample_tables(gpatches.iter().flatten());
             let judged = match judge_patches(k, &jobs, |j| {
-                sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
+                sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid, &tables)
                     .map(|(bound, _)| (bound, j.mid))
             }) {
                 Ok(judged) => Some(judged),
