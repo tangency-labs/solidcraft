@@ -1,1 +1,1 @@
-make: a Surface Patch or planar surface extension edge picked by a point near the end of its edge takes the edge the point lies on, not the one that shares the corner (#37541)
+make: an edge picked by a point near its end is the edge the point lies on, not the one sharing the corner, for Surface Patch, planar surface extension, Ruled, Boundary, Match and Blend surfaces, loft blends, and sweep, pipe and pattern paths along a body (#37541)

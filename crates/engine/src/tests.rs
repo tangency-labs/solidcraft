@@ -2326,6 +2326,7 @@ mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod surface_offset_apart_saved;
+mod surface_pick_near_edge_end_saved;
 mod sweep_into_itself;
 mod thickened_loft_steps_saved;
 mod thin_lens_saved;
