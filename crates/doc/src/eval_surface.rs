@@ -348,7 +348,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -356,8 +356,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // As Fillet builds it, so the round's face is named after the two faces it replaces.
             // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
             // mitre, which carries that edge on through them: the edge is not rounded.
-            let round =
-                |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
+            // A chord or curvature-continuous round is Fillet's own of that type.
+            let section = *section;
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
+                let edges = seams.concat();
+                Ok(match section {
+                    crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
+                    crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
+                    crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
+                })
+            };
             round_seam(doc, st, f, [a, b], *trim, *extend, &round)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
@@ -443,13 +451,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 std::borrow::Cow::Borrowed(&*st)
             };
+            // What the trimmed faces are pieces of: the body, or its closed surface emptied for the cut.
+            let mut source = mb.traced();
             let trimmed = match (tool_body, tool, curves) {
                 (Some(name), None, None) => {
                     if name == body {
                         return Err(DocError::Invalid("the cutting sheet must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-                    kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
+                    let emptied = emptied_where_closed(&mb, sheet)?;
+                    if let Some(empty) = &emptied {
+                        source = Traced::step(empty.clone(), &[&source]);
+                    }
+                    kernel::trim_sheet_keep(emptied.as_ref().unwrap_or(sheet), &tb.body, keeps)?
                 }
                 (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
@@ -487,7 +501,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     kernel::trim_keep(sheet, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
                 }
             };
-            let made = Traced::step(trimmed, &[&mb.traced()]);
+            let made = Traced::step(trimmed, &[&source]);
+            let made = if tool_body.is_some() { filled_where_still_closed(&mb, made)? } else { made };
             // The move back is a step of its own: it records the faces against the trim's, not
             // against the sheet's.
             let made = match placed {
@@ -686,11 +701,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
-            // A crown raises its middle as Patch's crown raises a fitted patch's, on the same edges
-            // and flat along them, so every order still holds (#34060).
+            // A crown raises it to a smooth dome on the same edges, keeping the plane along them to
+            // the highest order asked for, so every order still holds (#34060, #37200).
             let body = if curves.len() >= 3 {
                 let flat = loop_patch(&ss, curves)?;
-                if *crown == 0.0 { flat } else { kernel::crown_loop_sheet(&flat, *crown)? }
+                if *crown == 0.0 { flat } else { kernel::crown_loop_sheet(&flat, *crown, orders)? }
             } else {
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
@@ -1129,6 +1144,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             crown,
             rails,
             rail_fit,
+            centerline,
             faced,
             stays_surface,
             connectors,
@@ -1147,8 +1163,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
+            // Connectors on sections drawn in 3D sketches (#34055) pair as on planar ones: both
+            // ends g0, no rails and no end angles there yet.
+            let space_connected = !planar && sketch_only && !leaving && rails.is_empty() && *continuity == [G0, G0];
             if !connectors.is_empty() || leaving {
-                if !planar {
+                if !planar && !space_connected {
                     return Err(DocError::Invalid(
                         "not supported yet: connectors, end angles or strengths on a surface loft through 3D sketch curves or a body's edges".into(),
                     ));
@@ -1168,6 +1187,27 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             .into(),
                     ));
                 }
+            }
+            // A centerline (#7754): the walls of the solid loft along it, without its two ends.
+            if let Some(line) = centerline {
+                // The command refuses these together, so only a file edited by hand holds both:
+                // said, not built without the connectors.
+                if !connectors.is_empty() || leaving {
+                    return Err(DocError::Invalid(
+                        "a surface loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
+                    ));
+                }
+                return surface_loft_along_centerline(doc, st, f, sections, line, planar, rails, *continuity, *stays_surface, homogeneous_spacing);
+            }
+            if space_connected && !connectors.is_empty() {
+                let (secs, joins) = space_loft_sections(doc, st, f, sections)?;
+                let points = space_connector_points(doc, st, f, sections, connectors)?;
+                let body =
+                    kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing).map_err(space_connected_failure)?;
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, body, f.id));
+                stays_a_surface(st, *stays_surface);
+                return Ok(());
             }
             let plain = planar && *continuity == [G0, G0];
             // Ends above g0 through planar sketch sections are square to the sections' planes,
@@ -2415,6 +2455,40 @@ fn round_to_faces(
     Ok(true)
 }
 
+/// `shown` (the body `b`, or a copy of it placed elsewhere) with nothing inside
+/// ([`kernel::as_surface`]) where `b` is a surface with a shell that closes on itself, alone or
+/// beside open ones, as a trim by a whole surface needs it; `None` where every shell is open or
+/// empty already, or it is a mesh, which the kernel answers for itself. A surface feature's closed
+/// result is a surface body by the model's word alone ([`ModelBody::sheet`]): the kernel holds it
+/// as a solid. A body that is a solid to the model too is refused: Trim makes no open shell of it.
+fn emptied_where_closed(b: &ModelBody, shown: &kernel::Body) -> Result<Option<kernel::Body>> {
+    if shown.is_mesh() || shown.material_region_count() == 0 {
+        return Ok(None);
+    }
+    if !b.is_surface() {
+        return Err(DocError::Invalid(format!("`{}` is a solid: Trim takes a surface body (Split Body cuts a solid)", b.name)));
+    }
+    Ok(Some(kernel::as_surface(shown)?))
+}
+
+/// `shown`, `b` as a mutual trim cuts it, as [`emptied_where_closed`] gives it.
+fn trimmed_as_a_surface(b: &ModelBody, shown: Traced) -> Result<Traced> {
+    Ok(match emptied_where_closed(b, &shown.body)? {
+        Some(empty) => Traced::step(empty, &[&shown]),
+        None => shown,
+    })
+}
+
+/// `made`, what a trim kept of `b`, where `b` was emptied for it ([`emptied_where_closed`]): the
+/// shells of it that still close (one the cut missed, or one with every piece kept) held round
+/// material again, as `b`'s were.
+fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
+    if b.body.is_mesh() || b.body.material_region_count() == 0 || made.body.topology().open_face_shells().len() == made.body.shell_count() {
+        return Ok(made);
+    }
+    Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of.
@@ -2445,8 +2519,9 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb) = kernel::mutual_trim(&a.body, &shown.body, keeps, keeps_with, extend)?;
-    let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
+    let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
+    let (ta, tb) = kernel::mutual_trim(&first.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
         // Sewn is an edge between a face of one and a face of the other. Counting edges misses
@@ -2474,10 +2549,10 @@ fn mutual_trim(
             None => tb,
         };
         if let Some(slot) = st.bodies.get_mut(i) {
-            *slot = ModelBody::traced_new(a.name, ta, a.feature);
+            *slot = ModelBody { sheet: a.sheet, ..ModelBody::traced_new(a.name, ta, a.feature) };
         }
         if let Some(slot) = st.bodies.get_mut(j) {
-            *slot = ModelBody::traced_new(b.name, tb, b.feature);
+            *slot = ModelBody { sheet: b.sheet, ..ModelBody::traced_new(b.name, tb, b.feature) };
         }
     }
     Ok(())
@@ -2504,7 +2579,7 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
     let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // Every surface: its slot, the body, where it is shown from the first (none: in place), the
     // body as shown, and its points to keep.
-    let mut members = vec![(i, a.clone(), None, a.traced(), keep)];
+    let mut members = vec![(i, a.clone(), None, trimmed_as_a_surface(&a, a.traced())?, keep)];
     for (name, picks) in others {
         let j = st.bodies.iter().position(|b| b.name == *name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
         if members.iter().any(|m| m.0 == j) {
@@ -2519,6 +2594,7 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
             Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
             None => b.traced(),
         };
+        let shown = trimmed_as_a_surface(&b, shown)?;
         members.push((j, b, placed, shown, *picks));
     }
     let mut trimmed = Vec::with_capacity(members.len());
@@ -2542,6 +2618,7 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
         return Ok(());
     }
     for ((j, b, placed, _, _), cut) in members.into_iter().zip(trimmed) {
+        let cut = filled_where_still_closed(&b, cut)?;
         let cut = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))?;
@@ -2550,7 +2627,7 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
             None => cut,
         };
         if let Some(slot) = st.bodies.get_mut(j) {
-            *slot = ModelBody::traced_new(b.name, cut, b.feature);
+            *slot = ModelBody { sheet: b.sheet, ..ModelBody::traced_new(b.name, cut, b.feature) };
         }
     }
     Ok(())
@@ -2828,6 +2905,69 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A
+/// loft the kernel fails on is blended when it has no connectors ([`space_loft_blend_note`]), but
+/// the blend takes none, so what failed and what to do is said here. Its refusals, which say so
+/// themselves, and a stop are passed on.
+fn space_connected_failure(e: kernel::KernelError) -> DocError {
+    let refused = e.failed_words().is_none_or(|why| why.starts_with("not supported yet"));
+    DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
+        e
+    } else {
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+    })
+}
+
+/// A Surface Loft along a centerline (#7754): the walls of the solid loft through `sections`
+/// along the centerline `line` (as [`FeatureKind::Loft`]'s centerline builds it, #20229), without
+/// its two ends, each wall named as a loft's. The sections are closed planar sketch chains and
+/// both ends `g0`; anything else is refused, saying which (a centerline is new to a surface loft,
+/// so no design main builds is refused). `homogeneous_spacing` as
+/// [`kernel::LoftShape::homogeneous_spacing`].
+#[allow(clippy::too_many_arguments)]
+fn surface_loft_along_centerline(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    line: &crate::SweepRail,
+    planar: bool,
+    rails: &[crate::SweepRail],
+    continuity: [kernel::Continuity; 2],
+    stays_surface: bool,
+    homogeneous_spacing: bool,
+) -> Result<()> {
+    if !planar {
+        return Err(DocError::Invalid("not supported yet: a centerline on a surface loft through 3D sketch curves or a body's edges".into()));
+    }
+    if !rails.is_empty() {
+        return Err(DocError::Invalid("not supported yet: a surface loft with both a centerline and guide rails".into()));
+    }
+    if continuity != [kernel::Continuity::G0; 2] {
+        return Err(DocError::Invalid("not supported yet: a surface loft along a centerline whose ends are above g0".into()));
+    }
+    let mut sketches = Vec::with_capacity(sections.len());
+    let mut outlines: Vec<(Plane, cad_values::Loop2)> = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+        if !kernel::loft_section_closed(&chain) {
+            return Err(DocError::Invalid("not supported yet: an open section in a surface loft along a centerline".into()));
+        }
+        outlines.push((ss.plane, cad_values::Loop2 { segs: chain }));
+        sketches.push(ss);
+    }
+    // The centerline runs from its end nearest the first section, as a solid loft's does.
+    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+    // A 3D sketch's curves as they are, not the polyline through their points (a centerline is
+    // new to a surface loft, so no design main builds changes).
+    let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
+    let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
+    let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
+    push_sheet(st, f, traced);
+    stays_a_surface(st, stays_surface);
+    Ok(())
+}
+
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
 fn stopped(e: &DocError) -> bool {
@@ -2999,6 +3139,101 @@ fn space_loft_sections(
         }
     }
     Ok((secs, joins))
+}
+
+/// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
+/// frame of `component`: the path of its curves end to end, and for each piece of the path the
+/// curve it is and whether the path runs against that curve's drawn direction (the one a
+/// connector's point on it is stored in).
+///
+/// # Errors
+/// A section that is not one chain of curves meeting end to end, or names a curve its sketch
+/// does not have.
+pub(super) fn space_section_path(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sec: &SheetSection,
+) -> Result<(kernel::PointPath, Vec<(String, bool)>)> {
+    if sec.profiles.is_some() {
+        return Err(loft_section_chain_error());
+    }
+    let raw = loft_section_sketch(doc, st, sec)?;
+    let mapped = path_in_frame(doc, raw, component)?;
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
+    let curves = from.into_iter().filter_map(|(c, reversed)| Some((sec.curves.get(c)?.clone(), reversed))).collect();
+    Ok((path, curves))
+}
+
+/// Each of a surface loft's `connectors` as a point on every section (#34055), in space and as the
+/// piece of the section it is on and the fraction of that piece (#36244), for
+/// [`kernel::loft_sheet_space_connected`]: on a section drawn in a 3D sketch, the point of its
+/// curve at the fraction `at` of that curve's parameter, in the curve's drawn direction (each
+/// span of the curve an equal share, as on a planar curve of several pieces); on a sketch curve
+/// drawn on its plane, whether the rest of its section is or not, as a planar loft places it.
+///
+/// # Errors
+/// A connector without one point a section or a point outside 0 to 1;
+/// [`DocError::LoftConnectorLost`] for a point whose curve the section no longer has.
+fn space_connector_points(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    connectors: &[crate::LoftConnector],
+) -> Result<Vec<Vec<kernel::SpaceLoftPoint>>> {
+    let mut out = Vec::with_capacity(connectors.len());
+    for (c, connector) in connectors.iter().enumerate() {
+        if connector.points.len() != sections.len() {
+            return Err(DocError::Invalid(format!(
+                "loft connector {} has {} points: it needs one on each of the {} sections, in order",
+                c + 1,
+                connector.points.len(),
+                sections.len()
+            )));
+        }
+        let mut points = Vec::with_capacity(sections.len());
+        for (s, (point, sec)) in connector.points.iter().zip(sections).enumerate() {
+            if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
+                return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
+            }
+            let id = &point.curve;
+            let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
+            if !sec.curves.iter().any(|k| k == id) {
+                return Err(lost());
+            }
+            let raw = loft_section_sketch(doc, st, sec)?;
+            let on_plane = |ss: &SolvedSketch| {
+                let ci = ss.sketch.curve_index(id).ok_or_else(lost)?;
+                let p = super::loft_shape::on_curve(&super::loft_shape::curve_pieces(ss, ci), point.at).ok_or_else(lost)?;
+                Ok::<_, DocError>(ss.plane.to_world(p))
+            };
+            let placed = if section_in_space(st, sec) {
+                let mapped = path_in_frame(doc, raw, f.component)?;
+                // A section in space can run on over curves drawn on its sketch's own plane.
+                let at = if mapped.sketch.wire_index(id).is_some() {
+                    let path = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                        .ok_or_else(lost)?;
+                    kernel::space_loft_curve_point(&path, point.at)?.ok_or_else(lost)?
+                } else {
+                    on_plane(mapped.as_ref())?
+                };
+                let (_, curves) = space_section_path(doc, st, f.component, sec)?;
+                let piece = curves.iter().position(|(k, _)| k == id).ok_or_else(lost)?;
+                let against = curves.get(piece).is_some_and(|(_, against)| *against);
+                kernel::SpaceLoftPoint { at, piece, fraction: if against { 1.0 - point.at } else { point.at } }
+            } else {
+                let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
+                let at = on_plane(&ss)?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs })?;
+                kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
+            };
+            points.push(placed);
+        }
+        out.push(points);
+    }
+    Ok(out)
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
