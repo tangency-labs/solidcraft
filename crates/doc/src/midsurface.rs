@@ -44,7 +44,7 @@ use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
     planar_regions_boolean, reverse_faces, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
 use crate::{DocError, Result};
@@ -1665,7 +1665,10 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
 
 /// [`analyze`], with the root fillets between walls bridged to their sharp corners when `bridge`;
 /// otherwise each wall ends where its fillet starts and the fillets are faces in no pair.
-fn analyze_with(body: &Body, opts: &Options, bridge: bool) -> Result<Analysis> {
+///
+/// # Errors
+/// As [`analyze`].
+pub fn analyze_with(body: &Body, opts: &Options, bridge: bool) -> Result<Analysis> {
     let bad = |m: &str| DocError::Invalid(format!("midsurface: {m}"));
     check(opts)?;
     if body.is_mesh() {
@@ -5725,8 +5728,8 @@ pub struct Built {
     pub bodies: Vec<Body>,
     /// What the sheets leave out, in words ([`report_chosen`]).
     pub notes: Vec<String>,
-    /// The number of each face of the one sewn body, where it is not its place in it: later steps
-    /// keep a sheet by its number ([`as_without_bridging`]).
+    /// The number of each face of the one body, where it is not its place in it: later steps keep a
+    /// sheet by its number ([`by_wall`]).
     pub numbers: Option<Vec<usize>>,
 }
 
@@ -5735,17 +5738,18 @@ pub struct Built {
 /// ([`pairs_at`]), their sheets built as `build` says ([`sheets_with`]) and sewn when `sew`
 /// ([`surface_bodies`]).
 ///
-/// Bridging a root fillet makes the walls beside it meet, and some of those joints cannot be sewn (a
-/// rib that stops short of its plate's edge ends inside the plate's sheet). Sheets that cannot be made
-/// or joined with the root fillets bridged are built without bridging, each wall ending at its fillet,
-/// and the words say so. The one body sewn from bridged sheets has each sheet numbered and facing as
-/// without bridging ([`as_without_bridging`]); one whose sheets cannot be told apart is built without
-/// bridging too. Work that was stopped ([`stopped`]) is passed on, never built again.
+/// With `bridge`, walls joined by a root fillet are carried to the sharp corner behind it, where their
+/// sheets meet. Some of those joints cannot be sewn (a rib that stops short of its plate's edge ends
+/// inside the plate's sheet): sheets that cannot be made or joined with the root fillets bridged are
+/// built without bridging, each wall ending at its fillet, and the words say so. Either way the sheets
+/// of one body are numbered by their walls ([`by_wall`]), as an edit can change which of the two is
+/// built. Work that was stopped ([`stopped`]) is passed on, never built again. Without `bridge`, as a
+/// Midsurface saved before root fillets were bridged asks, each wall ends at its fillet.
 ///
 /// # Errors
 /// As [`analyze`], [`pairs_at`], [`sheets_with`] and [`surface_bodies`]; [`DocError::Invalid`] when there
 /// is no sheet to build ([`something_built`]).
-pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool) -> Result<Built> {
+pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool, bridge: bool) -> Result<Built> {
     let made = |analysis: &Analysis| -> Result<(Built, Vec<Patch>)> {
         let chosen = pairs_at(body, analysis, points)?;
         let sheets = sheets_with(body, &chosen, build)?;
@@ -5754,61 +5758,40 @@ pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &B
         let (bodies, patches) = bodies_and_patches(&sheets, sew)?;
         Ok((Built { bodies, notes, numbers: None }, patches))
     };
-    let analysis = analyze(body, opts)?;
+    let analysis = analyze_with(body, opts, bridge)?;
     let fillets: Vec<usize> = analysis.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).map(|l| l.face).collect();
     if fillets.is_empty() {
         return Ok(made(&analysis)?.0);
     }
-    let unbridged = || made(&analyze_with(body, opts, false)?);
-    let not_bridged = |mut built: Built, why: &str| {
-        built.notes.push(format!("{} root fillet faces {fillets:?} were not bridged: {why}", fillets.len()));
-        built
-    };
     // The kernel's check of the sewn sheets is what refuses such a joint. An evaluation leaves it to
     // the end of the feature, past the choice made here, so it runs with the sewing.
-    let (mut built, patches) = match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(&analysis)).0 {
+    let (built, patches) = match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(&analysis)).0 {
         Ok(made) => made,
         Err(e @ DocError::Kernel(KernelError::Stopped(_))) => return Err(e),
-        Err(_) => return Ok(not_bridged(unbridged()?.0, "the sheets extended to the sharp corners could not be joined")),
+        Err(_) => {
+            let (mut built, patches) = made(&analyze_with(body, opts, false)?)?;
+            built.notes.push(format!(
+                "{} root fillet faces {fillets:?} were not bridged: the sheets extended to the sharp corners could not be joined",
+                fillets.len()
+            ));
+            (built, patches)
+        }
     };
-    // Unsewn sheets are a body each, as they are without bridging.
-    let [body] = built.bodies.as_slice() else { return Ok(built) };
-    let (before, before_patches) = match unbridged() {
-        Ok(made) => made,
-        Err(e @ DocError::Kernel(KernelError::Stopped(_))) => return Err(e),
-        // No design was saved with these sheets: there is nothing to keep.
-        Err(_) => return Ok(built),
-    };
-    let [old] = before.bodies.as_slice() else { return Ok(built) };
-    let Some(kept) = as_without_bridging(body, &patches, old, &before_patches)? else {
-        return Ok(not_bridged(before, "the sheets joined at the sharp corners could not be told apart"));
-    };
-    if !kept.other_way.is_empty() {
-        built.notes.push(format!(
-            "{} sheets, of faces {:?}, face the other way than with their root fillets not bridged, as the sheets they join do: a later offset of one goes to its other side",
-            kept.other_way.len(),
-            kept.other_way
-        ));
-    }
-    built.numbers = kept.numbers;
-    if let Some(turned) = kept.turned {
-        built.bodies = vec![turned];
-    }
-    Ok(built)
+    by_wall(built, &patches)
 }
 
 /// One sheet's patch of a surface body, before it is sewn.
 struct Patch {
-    /// The pair of faces the sheet lies between.
-    wall: [usize; 2],
+    /// The number of the sheet, of those asked for.
+    sheet: usize,
     body: Body,
 }
 
 /// A face of a body sewn from patches ([`sewn_sheets`]).
 #[derive(Clone, Copy)]
 struct SewnSheet {
-    /// The pair of faces its sheet lies between.
-    wall: [usize; 2],
+    /// The number of its sheet, of those asked for.
+    sheet: usize,
     /// A point of it, clear of its edges.
     at: Vec3,
     /// Whether the sewing turned it over: its patch faces the other way.
@@ -5845,76 +5828,47 @@ fn sewn_sheets(body: &Body, patches: &[Patch]) -> Result<Option<Vec<SewnSheet>>>
             }
         }
         let Some((cosine, slot)) = along.and_then(|(cosine, face)| Some((cosine, sheets.get_mut(face)?))) else { return Ok(None) };
-        if slot.replace(SewnSheet { wall: patch.wall, at, turned: cosine < 0.0 }).is_some() {
+        if slot.replace(SewnSheet { sheet: patch.sheet, at, turned: cosine < 0.0 }).is_some() {
             return Ok(None);
         }
     }
     Ok(sheets.into_iter().collect())
 }
 
-/// How the one body sewn from bridged sheets is kept as it was without bridging
-/// ([`as_without_bridging`]).
-struct KeptSheets {
-    /// The body with some of its faces turned over, where any had to be.
-    turned: Option<Body>,
-    /// [`Built::numbers`].
-    numbers: Option<Vec<usize>>,
-    /// The pairs of faces of the sheets that still face the other way.
-    other_way: Vec<[usize; 2]>,
-}
-
-/// `body`, sewn from `patches` whose root fillets were bridged, with each sheet numbered and facing as
-/// in `old`, sewn from `old_patches` without bridging. A design saved before fillets were bridged keeps
-/// a sheet by its number there and offsets it to the side it faced, and sewing sheets that meet puts
-/// them in another order, and turns some over, than sheets that lie apart. A sheet with no counterpart
-/// there is numbered after those. Sheets joined two to an edge must face one way: they are turned
-/// together, the way most of them faced, and the others are named. `None` where the sheets of either
-/// body cannot be told apart.
+/// `built` with each face of its one body numbered by the wall its sheet is of (the walls in the order
+/// asked for, a further piece of a wall's sheet after them all), and facing the way the sheet was made
+/// where it can. The sewing puts the sheets in an order, and turns some over, by which of them it joins
+/// first, which a change of a dimension can change; a later step keeps a sheet by its number and builds
+/// to the side it faces. Sheets joined two to an edge must face one way: they are turned together, the
+/// way most of them were made, or the first of them where as many were made each way. Several bodies are
+/// a sheet each, and keep their places; so does a body whose sheets cannot be told apart.
 ///
 /// # Errors
 /// Stopped work.
-fn as_without_bridging(body: &Body, patches: &[Patch], old: &Body, old_patches: &[Patch]) -> Result<Option<KeptSheets>> {
-    let (Some(now), Some(before)) = (sewn_sheets(body, patches)?, sewn_sheets(old, old_patches)?) else { return Ok(None) };
-    // Each face's number, and whether it faces the other way than the face of that number did.
-    let numbered = |now: &[SewnSheet]| -> Vec<(usize, bool)> {
-        let mut places: BTreeMap<[usize; 2], VecDeque<(usize, bool)>> = BTreeMap::new();
-        for (place, sheet) in before.iter().enumerate() {
-            places.entry(sheet.wall).or_default().push_back((place, sheet.turned));
-        }
-        let mut more = before.len()..;
-        now.iter()
-            .map(|sheet| match places.get_mut(&sheet.wall).and_then(VecDeque::pop_front) {
-                Some((place, turned)) => (place, turned != sheet.turned),
-                None => (more.next().unwrap_or(usize::MAX), false),
-            })
-            .collect()
-    };
-    let numbers = numbered(&now);
-    let mut other_way: Vec<[usize; 2]> = Vec::new();
+fn by_wall(mut built: Built, patches: &[Patch]) -> Result<Built> {
+    let [body] = built.bodies.as_slice() else { return Ok(built) };
+    let Some(mut sheets) = sewn_sheets(body, patches)? else { return Ok(built) };
+    // A closed body is a solid, whose faces face out of it.
     let mut turn: Vec<Vec3> = Vec::new();
-    for group in facing_together(body) {
-        let mut faces: Vec<(usize, bool, SewnSheet)> =
-            group.iter().filter_map(|f| numbers.get(*f).zip(now.get(*f)).map(|((number, over), sheet)| (*number, *over, *sheet))).collect();
-        faces.sort_by_key(|(number, ..)| *number);
-        let over = faces.iter().filter(|(_, over, _)| *over).count();
-        let first = faces.first().is_some_and(|(_, over, _)| *over);
-        // A solid's faces face out of it, whatever they did before.
-        let together = body.is_surface() && (2 * over > faces.len() || (2 * over == faces.len() && first));
-        if together {
-            turn.extend(faces.iter().map(|(_, _, sheet)| sheet.at));
+    for group in facing_together(body).into_iter().filter(|_| body.is_surface()) {
+        let faces: Vec<SewnSheet> = group.iter().filter_map(|f| sheets.get(*f).copied()).collect();
+        let over = faces.iter().filter(|s| s.turned).count();
+        let first = faces.iter().min_by_key(|s| s.sheet).is_some_and(|s| s.turned);
+        if 2 * over > faces.len() || (2 * over == faces.len() && first) {
+            turn.extend(faces.iter().map(|s| s.at));
         }
-        other_way.extend(faces.iter().filter(|(_, over, _)| *over != together).map(|(_, _, sheet)| sheet.wall));
     }
-    if turn.is_empty() {
-        let numbers: Vec<usize> = numbers.into_iter().map(|(number, _)| number).collect();
-        let moved = numbers.iter().enumerate().any(|(place, number)| place != *number);
-        return Ok(Some(KeptSheets { turned: None, numbers: moved.then_some(numbers), other_way }));
+    if !turn.is_empty() {
+        let turned = reverse_faces(body, &turn).map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: turning the sheets: {e}"))))?;
+        // Read again: the turned body may have its faces in another order.
+        let Some(now) = sewn_sheets(&turned, patches)? else { return Ok(built) };
+        sheets = now;
+        built.bodies = vec![turned];
     }
-    let turned = reverse_faces(body, &turn).map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: turning the sheets: {e}"))))?;
-    // Read again: the turned body may have its faces in another order.
-    let Some(now) = sewn_sheets(&turned, patches)? else { return Ok(None) };
-    let numbers = numbered(&now).into_iter().map(|(number, _)| number).collect();
-    Ok(Some(KeptSheets { turned: Some(turned), numbers: Some(numbers), other_way }))
+    let mut taken: HashSet<usize> = HashSet::new();
+    let mut more = patches.iter().map(|p| p.sheet + 1).max().unwrap_or(0)..;
+    built.numbers = sheets.iter().map(|s| if taken.insert(s.sheet) { Some(s.sheet) } else { more.next() }).collect();
+    Ok(built)
 }
 
 /// The faces of `body` in groups that must face one way: joined along edges only two faces meet on.
@@ -5962,9 +5916,9 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 fn bodies_and_patches(sheets: &[Sheet], sew: bool) -> Result<(Vec<Body>, Vec<Patch>)> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<Patch> = Vec::with_capacity(sheets.len());
-    for sheet in sheets.iter().filter(|s| !s.collapsed) {
+    for (number, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.collapsed) {
         if let Some(made) = &sheet.body {
-            patches.push(Patch { wall: sheet.faces, body: made.clone() });
+            patches.push(Patch { sheet: number, body: made.clone() });
             continue;
         }
         // A polygon has three corners at least; a curved outline may be one arc (a full circle).
@@ -5993,7 +5947,7 @@ fn bodies_and_patches(sheets: &[Sheet], sew: bool) -> Result<(Vec<Body>, Vec<Pat
         let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
         for r in &regions {
             let body = patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))))?;
-            patches.push(Patch { wall: sheet.faces, body });
+            patches.push(Patch { sheet: number, body });
         }
     }
     let bodies = match patches.as_slice() {
@@ -10456,7 +10410,7 @@ mod tests {
             let part = plate_with_a_filleted_rib(length);
             let a = analyze(&part, &opts(7.0)).unwrap();
             let picks: Vec<[[f64; 3]; 2]> = confident(&a).iter().map(|p| p.points).collect();
-            let made = build_at(&part, &opts(7.0), &picks, &Build::default(), true);
+            let made = build_at(&part, &opts(7.0), &picks, &Build::default(), true, true);
             (part, picks, made)
         };
         let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
@@ -10482,7 +10436,7 @@ mod tests {
 
         let mut spent = 0;
         for polls in [1, 10, 100, 1000, 10_000, 100_000] {
-            match solidcraft_kernel::within_polls(polls, || build_at(&part, &opts(7.0), &picks, &Build::default(), true)) {
+            match solidcraft_kernel::within_polls(polls, || build_at(&part, &opts(7.0), &picks, &Build::default(), true, true)) {
                 (Err(e), true) => {
                     assert!(matches!(e, DocError::Kernel(KernelError::Stopped(_))), "{polls}: {e:?}");
                     spent += 1;

@@ -369,6 +369,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         stitch,
         remove_original,
         tolerance,
+        ..
     } = kind
     else {
         return None;

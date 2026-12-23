@@ -966,6 +966,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let carry_holes = optional_flag(p, "carry_holes", true, cmd)?;
     let stitch = optional_flag(p, "stitch", true, cmd)?;
     let keep_original = optional_flag(p, "keep_original", true, cmd)?;
+    let bridge_root_fillets = optional_flag(p, "bridge_root_fillets", true, cmd)?;
     let suppress = optional_expr(p, "suppress_holes_below", cmd)?;
     if let Some(e) = &suppress {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
@@ -978,7 +979,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: 0.0,
         mid_tolerance: input.tolerance,
     };
-    let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
+    let analysis = mid::analyze_with(&input.body, &opts, bridge_root_fillets).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
         None => analysis.pairs.iter().filter(|x| review || x.confidence == mid::Confidence::High).cloned().collect(),
@@ -1020,6 +1021,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         stitch,
         remove_original: !keep_original,
         tolerance: input.tolerance_expr,
+        bridge_root_fillets,
     };
     add_feature(s, p, kind)
 }

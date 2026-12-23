@@ -106,6 +106,13 @@ pub struct MidsurfaceParams {
     /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Carry walls joined by a root fillet to the sharp corner behind it, where their sheets meet
+    /// (sheets that cannot be joined there end at the fillet, and the `warning` says so). False: each
+    /// wall's sheet ends at its fillet. Default: true. A redefine that leaves it out keeps what the
+    /// feature has: a midsurface saved before this has false. Changing it there can move the steps made
+    /// from its sheets to other sheets.
+    #[serde(default)]
+    pub bridge_root_fillets: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

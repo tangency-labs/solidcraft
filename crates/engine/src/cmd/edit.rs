@@ -5603,6 +5603,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
+    // A midsurface keeps how it treats its root fillets: the steps made from its sheets rely on it.
+    if let FeatureKind::SurfaceMidsurface { bridge_root_fillets, .. } = &old.kind
+        && cid == "surface.midsurface"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("bridge_root_fillets").or_insert_with(|| json!(bridge_root_fillets));
+    }
     if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
         && cid == "surface.sweep"
         && let Some(parameters) = params.as_object_mut()

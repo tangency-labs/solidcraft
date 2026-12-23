@@ -1373,6 +1373,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            bridge_root_fillets,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1418,7 +1419,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 ..defaults
             };
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let mid::Built { bodies, notes, numbers } = mid::build_at(&mb.body, &opts, &points, &build, *stitch)?;
+            let mid::Built { bodies, notes, numbers } = mid::build_at(&mb.body, &opts, &points, &build, *stitch, *bridge_root_fillets)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
