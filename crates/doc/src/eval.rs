@@ -6191,7 +6191,22 @@ fn chain_fingerprint(
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+    let fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
+    // A feature saved before format 14 names its pieces in the kernel's shell order, ranked by
+    // the exact face distance to its picks now, where the display mesh ranked them before
+    // (#33079). Its saved state holds the old ranking's names, which no saved digest tells
+    // apart, so a saved one rebuilds once and says where its pieces came out differently.
+    if !rolled_back && !f.suppressed && f.shell_piece_order { fp ^ legacy_piece_order_salt() } else { fp }
+}
+
+/// The salt a feature that keeps the kernel's shell order for its pieces adds to its fingerprint
+/// (a saved model's old fingerprint is the new one XOR this; a test of a saved design reads it).
+#[doc(hidden)]
+pub fn legacy_piece_order_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "legacy-piece-order-exact-33079".hash(&mut h);
+    h.finish()
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -6961,6 +6976,11 @@ fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u6
     };
     if replays || f.kind.has_feature_body_inputs() {
         chain_fp.hash(&mut h);
+    }
+    // Its pieces are ranked by the exact face now (#33079): a state another build saved, whose
+    // names the display mesh ranked, is not this evaluation's, so Undo builds it anew.
+    if f.shell_piece_order {
+        legacy_piece_order_salt().hash(&mut h);
     }
     h.finish()
 }
