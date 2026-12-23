@@ -252,7 +252,7 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
 }
 
 /// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the solid
-/// `Gaping`'s walls gape at their edges, that of `Kinked` has a kink, `Inside out` has no volume
+/// `Gaping`'s walls gape at their edges, and those of `Sharp`, which meet at a shallow angle, that of `Kinked` has a kink, `Inside out` has no volume
 /// (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each is then
 /// made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
 /// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
@@ -261,7 +261,7 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
 #[test]
 fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     type Section = (f64, &'static [[f64; 2]]);
-    let lofts: [(&str, &[Section], f64); 2] = [
+    let lofts: [(&str, &[Section], f64); 3] = [
         (
             "Gaping",
             &[
@@ -271,6 +271,15 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
                 (2.61, &[[37.88, -21.44], [54.15, -3.28], [37.88, 14.88]]),
             ],
             290.15148666096314,
+        ),
+        (
+            "Sharp",
+            &[
+                (0.0, &[[482.4, -6.7], [512.0, -0.9], [482.4, 5.0]]),
+                (10.0, &[[514.8, -5.6], [515.3, -1.6], [514.8, 2.4]]),
+                (20.0, &[[495.8, -3.7], [510.7, -0.5], [495.8, 2.7]]),
+            ],
+            2057.489316998236,
         ),
         (
             "Sheet",

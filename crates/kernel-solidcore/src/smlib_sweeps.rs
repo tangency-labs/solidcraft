@@ -2982,12 +2982,12 @@ mod imp {
         }))
     }
 
-    /// Whether the faces of `body` pass through each other or themselves, as a mesh within a ten
-    /// thousandth of its size shows it: ten times closer than the display's, in which walls that
-    /// cross by a few tenths of a millimetre do not.
+    /// Whether the faces of `body` pass through each other or themselves by more than a ten
+    /// thousandth of its size. The mesh that shows it lies within half of that of them: two
+    /// faces that meet at a sharp edge don't cross in their meshes by more than both are off.
     fn passes_through_itself(body: &Body) -> Result<bool> {
-        let chord = (body.size() * 1e-4).max(1e-4);
-        Ok(body.mesh(&crate::MeshTolerance { chord, angle: None })?.crosses_itself(chord))
+        let depth = (body.size() * 1e-4).max(1e-4);
+        Ok(body.mesh(&crate::MeshTolerance { chord: 0.5 * depth, angle: None })?.crosses_itself(depth))
     }
 
     /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a
