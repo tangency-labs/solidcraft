@@ -401,11 +401,9 @@ fn below(
         return Ok(Vec::new());
     };
     let on_other = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
-    let step = island.off.length();
-    if step <= 0.0 {
+    let Some(out) = drilled_along(k, b, island, rim)? else {
         return Ok(Vec::new());
-    }
-    let out = island.off * (1.0 / step);
+    };
     let fall = out.dot(normal);
     if fall.abs() < RUNS_TO {
         return Ok(Vec::new());
@@ -414,7 +412,7 @@ fn below(
     for &r in rim {
         let Some(wall) = edge::faces(b, r, None)?
             .into_iter()
-            .find(|f| island.faces.contains(f) && *f != island.far)
+            .find(|f| island.faces.contains(f))
         else {
             continue;
         };
@@ -431,6 +429,10 @@ fn below(
             let Some(void) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? else {
                 continue;
             };
+            // (a wall of the cut, not its flat end)
+            if void.value.dot(out).abs() > ALONG_WALL {
+                continue;
+            }
             let aside = ((p - island.at).length() * AROUND_STEP).max(2.0 * zone);
             let p = p - void.value * aside;
             let far = (on_other - p).dot(normal) / fall;
@@ -444,6 +446,61 @@ fn below(
     }
     Ok(points)
 }
+
+/// The direction out of the flat-bottomed cut `island` is, along its walls: the normal of the flat
+/// face of it that most of the walls at its `rim` run along, toward the rim. `None` where it has
+/// no flat face, or no wall runs so.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn drilled_along(
+    k: &Kernel,
+    b: &mut Brep,
+    island: &BandIsland,
+    rim: &[EdgeId],
+) -> Result<Option<Vec3>> {
+    let mut walls = Vec::new();
+    for &r in rim {
+        let Some(wall) = edge::faces(b, r, None)?
+            .into_iter()
+            .find(|f| island.faces.contains(f))
+        else {
+            continue;
+        };
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+            continue;
+        };
+        let Some(curve) = b.edge(r)?.curve.as_ref() else {
+            continue;
+        };
+        let p = curve.evaluate_point(k, edge::interval(b, r)?.evaluate(0.5))?;
+        if let Some(normal) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? {
+            walls.push(normal.value);
+        }
+    }
+    let mut best: Option<(usize, Vec3)> = None;
+    for &f in &island.faces {
+        let Some(normal) = super::carried_face::plane_normal(k, b, f, b.tolerance())? else {
+            continue;
+        };
+        let along = walls
+            .iter()
+            .filter(|w| w.dot(normal).abs() <= ALONG_WALL)
+            .count();
+        if along == 0 || best.is_some_and(|(most, _)| along <= most) {
+            continue;
+        }
+        let toward = (island.at - face_internal_point(k, b, f)?).dot(normal);
+        if toward != 0.0 {
+            best = Some((along, normal * toward.signum()));
+        }
+    }
+    Ok(best.map(|(_, out)| out))
+}
+
+/// How far from square a cut's wall may be to its flat end, as the cosine of the angle between
+/// their normals.
+const ALONG_WALL: f64 = 1e-6;
 
 /// The least part of a cut's direction along the normal of a face for the cut to run to it.
 const RUNS_TO: f64 = 0.1;

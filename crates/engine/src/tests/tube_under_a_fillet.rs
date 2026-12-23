@@ -67,24 +67,65 @@ fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
     }
 }
 
-/// A tube 0.5 high under a wall leaning 50° over it, its bore closed 0.5 below the floor. The
-/// bore's cut ends 1 above the tube, so it nicks the wall. A chamfer of 3 covers the tube, its bore
-/// and the nick: the part is the chamfered one with no tube. Taken for a hole to
-/// keep, the nick left an empty space as wide as the tube inside the part (3.12 mm³).
+/// Low tubes under a wall leaning 50° over them, their bores closed 0.5 below the floor. The bore's
+/// cut ends 1 above the tube, so it nicks the wall, in the second by a sliver. The chamfer covers
+/// the tube, its bore and the nick: the part is the chamfered one with no tube. Taken for a hole to
+/// keep, the nick left an empty space as wide as the tube inside the part (3.12 and 3.11 mm³).
 #[test]
 fn a_chamfer_over_a_tube_whose_bore_nicks_the_wall_leaves_no_space() {
-    let chamfered = |tube: bool| {
-        let mut s = Session::default();
-        leaning(&mut s, 50.0);
-        if tube {
-            run(&mut s, "solid.cylinder", json!({"radius": 0.9, "height": 1.5, "base": [12, -1.3, -1], "axis": [0, 0, 1], "operation": "join"}));
-            run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 2, "base": [12, -1.3, -0.5], "axis": [0, 0, 1], "operation": "cut"}));
-        }
-        run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 3}));
-        volume(&mut s)
-    };
-    let (built, plain) = (chamfered(true), chamfered(false));
-    assert!((built - plain).abs() < 1e-6, "{built} against {plain}");
+    for (d, r, bore, h, off) in [(3.0, 0.9, 0.4, 0.5, 1.3), (3.54, 0.87, 0.38, 0.23, 1.17)] {
+        let chamfered = |tube: bool| {
+            let mut s = Session::default();
+            leaning(&mut s, 50.0);
+            if tube {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": r, "height": 1.0 + h, "base": [12, -off, -1], "axis": [0, 0, 1], "operation": "join"}),
+                );
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": bore, "height": 1.5 + h, "base": [12, -off, -0.5], "axis": [0, 0, 1], "operation": "cut"}),
+                );
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": d}));
+            volume(&mut s)
+        };
+        let (built, plain) = (chamfered(true), chamfered(false));
+        assert!((built - plain).abs() < 1e-6, "{d}: {built} against {plain}");
+    }
+}
+
+/// A tube 0.5 high at a square wall's foot, under a chamfer of 3 that covers its bore's mouth and
+/// all of its top but the far side. It is never left with an empty space over it: the part has the
+/// chamfer, the sliver of the tube that stands out of it, and the bore, closed under the chamfer or
+/// run on up through it.
+#[test]
+fn a_chamfer_over_part_of_a_low_tube_leaves_no_space_over_it() {
+    let mut s = Session::default();
+    leaning(&mut s, 90.0);
+    let block = volume(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.9, "height": 1.5, "base": [12, -1.8, -1], "axis": [0, 0, 1], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 3.5, "base": [12, -1.8, -3], "axis": [0, 0, 1], "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 3}));
+    // the sliver: what of the tube's top lies past the chamfer's slope, `t` past its height there
+    let strips = 20_000_u32;
+    let wide = 0.4 / f64::from(strips);
+    let sliver: f64 = (0..strips)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * wide;
+            // (past the chamfer's own foot at 3 the tube does not reach: 1.8 + 0.9 = 2.7)
+            let y = 2.5 + t;
+            if y >= 2.7 { 0.0 } else { 2.0 * (0.81 - (y - 1.8) * (y - 1.8)).max(0.0).sqrt() * t * wide }
+        })
+        .sum();
+    let bore = PI * 0.16;
+    let chamfered = block + 0.5 * 9.0 * 30.0 + sliver;
+    let built = volume(&mut s);
+    // below the floor and in the tube 3.5, and on through the chamfer to its slope, 1.2 high there
+    let (closed, open) = (chamfered - bore * 3.5, chamfered - bore * 4.2);
+    assert!((built - closed).abs() < 1e-4 || (built - open).abs() < 1e-4, "{built}: closed {closed}, open {open}");
 }
 
 /// `chamfer-filled-tube-bore-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
