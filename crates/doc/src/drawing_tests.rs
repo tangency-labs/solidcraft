@@ -2980,9 +2980,15 @@ fn a_view_sketch_keeps_its_view_edges_to_the_edge_references_rules() {
     }
     let long = |n: usize| "e".repeat(n);
     assert_eq!(why(&source(|name, _, _| *name = long(1))), "kept");
-    assert_eq!(why(&source(|name, _, _| *name = long(512))), "kept");
-    assert!(why(&source(|name, _, _| *name = long(513))).contains("1 to 512 bytes"));
-    assert!(why(&source(|name, _, _| name.clear())).contains("1 to 512 bytes"));
+    let rule = format!("1 to {} bytes", dimension::MAX_REFERENCE_EDGE_NAME_BYTES);
+    let longest = source(|name, _, _| *name = long(dimension::MAX_REFERENCE_EDGE_NAME_BYTES));
+    assert_eq!(why(&longest), "kept");
+    assert!(why(&source(|name, _, _| *name = long(dimension::MAX_REFERENCE_EDGE_NAME_BYTES + 1))).contains(&rule));
+    assert!(why(&source(|name, _, _| name.clear())).contains(&rule));
+    // What is saved opens again: an edge's name can be longer than a sketch's own texts.
+    let mut named = d.clone();
+    longest(&mut Arc::make_mut(named.sketches.iter_mut().find(|r| r.id == VIEW_SKETCH).unwrap()).sketch);
+    assert!(Drawing::from_json(&named.to_json().unwrap()).unwrap().sketches == named.sketches, "the longest name reads back");
     assert!(why(&source(|_, feature, _| *feature = 0)).contains("names the feature that made its body"));
     assert_eq!(why(&source(|_, _, path| *path = vec![7; crate::MAX_PLACEMENT_DEPTH])), "kept");
     assert!(why(&source(|_, _, path| *path = vec![7; crate::MAX_PLACEMENT_DEPTH + 1])).contains("occurrence path"));

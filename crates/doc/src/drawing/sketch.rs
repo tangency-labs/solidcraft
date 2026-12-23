@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Link, LinkKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, MAX_REFERENCE_EDGE_NAME_BYTES, ModelEdge, Status, check_edge};
 use super::{Drawing, MAX_DRAWING_BYTES, check_name, require};
 use crate::{DocError, Result};
 
@@ -167,7 +167,9 @@ fn raw_tree(value: &Value, depth: usize, nodes: &mut usize, bytes: &mut usize) -
     charge(nodes, 1, MAX_ENTITIES * 16, "raw node")?;
     match value {
         Value::String(s) => {
-            require(s.len() <= MAX_STORED_TEXT_BYTES, || "sheet sketch stored text too long".into())?;
+            // A link's edge name is the longest text a sketch holds; each other field keeps its own
+            // shorter limit once read ([`check_payload`]).
+            require(s.len() <= MAX_REFERENCE_EDGE_NAME_BYTES, || "sheet sketch stored text too long".into())?;
             charge(bytes, s.len(), MAX_DRAWING_BYTES, "stored text")?;
         }
         Value::Array(array) => {
