@@ -5165,7 +5165,7 @@ mod tests {
     /// `with_caps`. The bodies' edges are not related to each other. Returns the cap and the
     /// other body's keep and delete lists.
     fn a_cap_against_the_wall_it_closes(
-        (frame, r, h): (&crate::geom::axis2_placement::Axis2Placement, f64, f64),
+        (frame, r, h): (&Axis2Placement, f64, f64),
         with_caps: bool,
         operation: BooleanOperation,
     ) -> (FaceId, Vec<FaceId>, Vec<FaceId>) {
@@ -5228,7 +5228,6 @@ mod tests {
     /// error. Where the primary holds the disc itself, it still isn't added a second time.
     #[test]
     fn a_disc_whose_one_edge_the_primary_holds_is_kept() {
-        use crate::geom::axis2_placement::Axis2Placement;
         let (s, c) = det::sin_cos(0.6131);
         let level = |origin| Axis2Placement::new(origin, Vec3::X, Vec3::Y);
         let tilted = Axis2Placement::new(
