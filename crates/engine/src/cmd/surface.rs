@@ -2228,7 +2228,7 @@ mod tests {
         );
         let state = s.model.state();
         let body = &state.body("L").unwrap().body;
-        let (sin, cos) = 0.2_f64.sin_cos();
+        let (sin, cos) = 0.2_f64.det_sin_cos();
         let target = Vec3::new(20.0 + 6.5 * sin, 10.0 - 6.5 * cos, 0.0);
         let miss = (0..body.edge_count()).filter_map(|i| solidcraft_kernel::edge_distance(body, i, target).unwrap()).fold(f64::INFINITY, f64::min);
         assert!(miss < 1e-5, "floor contact missed by {miss} mm");

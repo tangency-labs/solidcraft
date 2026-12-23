@@ -1940,7 +1940,7 @@ fn law_by_law(
                 made
             }
             // A circular round on just the pick would lose the requested order or move a measured station.
-            Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+            Some(Err(e @ (kernel::KernelError::Internal(_) | kernel::KernelError::Stopped(_)))) => return Err(e.into()),
             Some(Err(e)) if continuity.is_some() || matches!(law, RadiusLaw::Measured { .. }) => return Err(e.into()),
             Some(Err(e)) => {
                 let made = kernel::fillet_variable_spline(&b.body, p, start, &resolved)?;

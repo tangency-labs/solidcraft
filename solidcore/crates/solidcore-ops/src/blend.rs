@@ -10019,7 +10019,16 @@ fn variable_chain_impl(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
+    // Only a smooth rolling-ball chain with an interior knot can need
+    // the previous fit. Keep the station splits for successful rounds and
+    // for the sections specified normal to a surface seam.
+    let retry = (edges.len() > 1
+        && degree > 1
+        && radii.len() > degree + 1
+        && continuity.is_none()
+        && section == RoundSection::RollingBall)
+        .then(|| body.edits_now());
+    let build = |trim: &ConcaveTrim, split_stations: bool| {
         with_body("fillet_variable_chain", body, |k, b| {
             let list = b.edge_list();
             let mut ids = Vec::new();
@@ -10062,7 +10071,10 @@ fn variable_chain_impl(
             };
             let laws = laws
                 .into_iter()
-                .map(|law| law.with_section(section))
+                .map(|mut law| {
+                    law.split_stations = split_stations;
+                    law.with_section(section)
+                })
                 .collect();
             let expect = blend_expect(k, b, contract)?;
             let (r0, r1) = (
@@ -10091,6 +10103,22 @@ fn variable_chain_impl(
             }
             done(k, b, expect, contract)
         })?
+    };
+    let run = |split| ConcaveTrim::run_or_retry(|trim| build(trim, split));
+    match (run(true), retry) {
+        // with_body rolled the failed edit back. Use the same edges, direction
+        // and radii on that input and apply the same solid check to the retry.
+        // Cancellation, exhausted fuel and stale edits never enter this arm.
+        (Err(Error::NotSolid | Error::NotSolidBecause(crate::SolidTest::Invalid)), Some(edits)) => {
+            crate::body::expecting_unchanged(body, edits, || run(false))
+        }
+        (result, _) => result,
+    }
+    .map_err(|mut error| {
+        if let (true, Error::BlendFailed { phrase, .. }) = (corner_not_computed(&error), &mut error) {
+            *phrase = "The variable fillet could not join the rounds where the edges meet. Try smaller radii or a tangent join.".into();
+        }
+        error
     })
 }
 

@@ -98,6 +98,9 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Split the arc-length fit at smooth stations. A rolling-ball chain
+    /// that cannot close with these pieces can use the original fit.
+    pub split_stations: bool,
 }
 
 impl FilletLaw {
@@ -111,6 +114,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            split_stations: true,
         }
     }
 

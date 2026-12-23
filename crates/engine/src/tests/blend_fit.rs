@@ -13,6 +13,49 @@ use solidcraft_kernel::api::DisplayPlan as _;
 use super::{rel, run, volume};
 use crate::Session;
 
+/// The three edges are 42 mm of straight, a quarter circle of radius 8,
+/// and 22 mm of straight. With a smooth station near the bend, a failed
+/// chain can silently leave a perfectly valid eight-face, single-edge round.
+fn check_smooth_chain(s: &mut Session, expected: f64) {
+    let v = volume(s);
+    assert_eq!(s.model.state().body("P").unwrap().body.face_count(), 10);
+    assert!((v - expected).abs() < 1e-3, "{v} vs {expected}");
+    assert!(warning(s, "Fillet2").is_empty(), "{}", warning(s, "Fillet2"));
+}
+
+#[test]
+fn smooth_variable_radius_keeps_both_legs_of_the_chain() {
+    // Measured with the 0.69.0 release CLI, before the fit split at stations.
+    for (r, end, at, mid, expected) in [
+        (3.18, 3.38, 0.615, 0.8, 29661.677502),
+        (3.2, 3.4, 0.653, 0.8, 29661.353371),
+        (3.2, 3.4, 0.703, 0.8, 29661.771484),
+        (2.5, 2.5, 0.703, 1.0, 29678.735995),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":50, "width":30, "height":20, "operation":"new", "body_name":"P"}));
+        run(&mut s, "solid.fillet", json!({"edges":[[0,0,10]], "radius":8}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges":[[25,0,20]], "type":"variable", "smooth":true, "radius":r, "radius2":end, "start":[50,0,20], "mid":[[at,mid]]}),
+        );
+        check_smooth_chain(&mut s, expected);
+    }
+}
+
+/// The first case above saved with the release CLI's `run --save`. Check
+/// the saved body and the re-evaluation, including a rebuild without its cache.
+#[test]
+fn smooth_variable_chain_saved_by_0_69_0_keeps_all_three_rounds() {
+    let (mut s, said) = opened_as_saved("smooth-chain-0.69.0.sc");
+    let expected = 29661.677502;
+    assert!(!said.contains("differently"), "{said}");
+    check_smooth_chain(&mut s, expected);
+    let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_smooth_chain(&mut fresh, expected);
+}
+
 #[test]
 fn fillet_continuity_preserves_each_patterned_posts_section() {
     let mut s = Session::default();

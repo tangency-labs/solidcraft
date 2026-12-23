@@ -524,7 +524,8 @@ impl FilletLaw {
         // halving budget and leave the law on the curve's native parameter.
         // Split at the inverse images of the law's knots, including the run-on.
         let mut stations = Vec::new();
-        if let FilletLawKind::BSpline { law_curve, .. } = &self.kind {
+        if let (true, FilletLawKind::BSpline { law_curve, .. }) = (self.split_stations, &self.kind)
+        {
             let (knots, _) = law_curve.knots(None)?;
             let domain = law_curve.natural_interval();
             for knot in knots {
@@ -631,6 +632,7 @@ impl FilletLaw {
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
             section: self.section,
+            split_stations: self.split_stations,
         }))
     }
 }
