@@ -1055,6 +1055,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// updated for an edge that was split. The classification's object is restored
     /// afterwards (for B-rep 2 only when the update succeeded, as upstream).
     ///
+    /// Not upstream: a definition whose resolution put its position on a seam edge of one
+    /// B-rep (`resolve_vertex_definition`) keeps the vertex an edge split makes in the other
+    /// B-rep at that position too, when that B-rep is on no seam of its own there
+    /// (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`). The
+    /// merge there would put the vertex between the position and the split point, beside
+    /// the seam, and the two B-reps' vertices become one vertex of the result. A definition
+    /// that was not resolved, or with a seam on both sides, is imprinted as upstream.
+    ///
     /// # Errors
     ///
     /// Those of [`ProtoBrep::merge_point_class_into_brep`]; `SM_ERR` when a merge
@@ -1067,6 +1075,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         brep: &mut impl ProtoBrep<O>,
         vd: VertexDefId,
     ) -> Result<()> {
+        // Not upstream: the B-rep whose merge keeps its vertex at the position, which the
+        // definition's resolution put on a seam edge of the other B-rep
+        // (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`).
+        let kept_in = self.vd_ref(vd)?.kept_on_seam_in();
         for which in [1, 2] {
             // If we're on an Edge, save that Edge for checking splits, after merge.
             let v = self.vd_ref(vd)?;
@@ -1079,11 +1091,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let position = v.position();
 
             let v = self.vd_mut(vd)?;
-            let outputs = match brep.merge_point_class_into_brep(
-                k,
-                v.brep_point_classif_mut(which),
-                position,
-            ) {
+            let held = kept_in == Some(which);
+            v.brep_point_classif_mut(which).set_src_on_seam(held);
+            let merged =
+                brep.merge_point_class_into_brep(k, v.brep_point_classif_mut(which), position);
+            v.brep_point_classif_mut(which).set_src_on_seam(false);
+            let outputs = match merged {
                 Ok(outputs) => outputs,
                 Err(err) => {
                     self.mark_vd_index_dirty();

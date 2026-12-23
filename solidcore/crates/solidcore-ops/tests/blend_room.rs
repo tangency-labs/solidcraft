@@ -664,6 +664,142 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
     }
 }
 
+/// SolidCraft #32172: a boss of radius 5 hangs 0.5 over one side of a plate and stands 0.5 from
+/// the side beside it, which its foot's blend runs past. Where the boss's seam (at +x) splits
+/// what is left of the foot, the blend was refused; over +x, where the seam is off the plate, it
+/// was built. The blend is cut off at both sides: what it adds is the integral, over the distance
+/// rho from the boss's axis, of the section's height times rho and the angle of the circle of
+/// radius rho over the plate, by midpoints. The two sides' parts of that circle do not meet
+/// below rho = 7.1. The boss flush with the side (`over` 0) is refused in pieces only at +x,
+/// where its seam ends on that side.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_boss_foot_blend_past_two_sides_builds_whichever_side_the_boss_hangs_over() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const N: u32 = 100_000;
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let past = |side: f64, rho: f64| {
+        if rho > side {
+            2.0 * det::acos(side / rho)
+        } else {
+            0.0
+        }
+    };
+    // how far the blend reaches along the plate and up the boss
+    for (kind, size, up) in [
+        (Blend::Round, 1.0, 1.0),
+        (Blend::Round, 2.0, 2.0),
+        (Blend::Round, 0.8, 0.8),
+        (Blend::Round, 1.5, 1.5),
+        (Blend::Chamfer, 0.8, 0.8),
+        (Blend::Chamfer, 1.5, 1.5),
+        (Blend::Chamfer, 1.0, 1.5),
+    ] {
+        for over in [0.5, 0.0] {
+            let step = size / f64::from(N);
+            let want: f64 = (0..N)
+                .map(|i| {
+                    let d = (f64::from(i) + 0.5) * step;
+                    let height = if kind == Blend::Round {
+                        size - det::sqrt(size * size - (size - d) * (size - d))
+                    } else {
+                        up * (1.0 - d / size)
+                    };
+                    let rho = 5.0 + d;
+                    height * rho * (2.0 * pi - past(5.0 - over, rho) - past(5.5, rho)) * step
+                })
+                .sum();
+            let out = 25.0 + over;
+            for (x, y) in [(out, -24.5), (-out, -24.5), (24.5, out), (24.5, -out)] {
+                let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+                let boss = make_cylinder([x, y, 20.0], 5.0, 10.0).unwrap();
+                let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+                // the foot over the plate: one edge, or the seam's two pieces
+                let mut foot: Vec<usize> = [(0.8, 0.6), (-0.8, 0.6), (0.8, -0.6), (-0.8, -0.6)]
+                    .into_iter()
+                    .map(|(c, s)| [x + 5.0 * c, y + 5.0 * s, 20.0])
+                    .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 30.0)
+                    .map(|p| edge_at(&b, p))
+                    .collect();
+                foot.sort_unstable();
+                foot.dedup();
+                let before = volume(&b);
+                let case = format!("{kind:?} {size} x {up} at {x}, {y}");
+                if size == up {
+                    let sizes = vec![size; foot.len()];
+                    blend(&b, kind, &foot, &sizes, &[], Corners::Filled).map(|_| ())
+                } else {
+                    let up = ChamferSecond::Distance(up);
+                    chamfer_sides_facing(&b, &foot, size, up, [0.0, 0.0, 1.0])
+                }
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let added = volume(&b) - before;
+                assert!((added - want).abs() < 1e-5, "{case}: {added} vs {want}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            }
+        }
+    }
+}
+
+/// SolidCraft #32172's cone boss: radius 5 at its foot to 3 at its top, 10 high, in the same four
+/// places, its foot rounded at 1.5. The wall leans in by `lean` = 0.2 per unit of height, so the
+/// round's centre is r (sqrt(1 + lean^2) - lean) out from the foot and it leaves the wall inside
+/// the foot's circle, r / sqrt(1 + lean^2) in from its centre. What it adds is the same integral
+/// with the section's height taken between the round and the wall or the plate, whichever is
+/// higher. The section starts 4.76 from the axis and ends 6.23 from it, so it is past the near
+/// side (4.5) throughout and the two sides' parts of the circle do not meet (below 7.1).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_cone_boss_foot_round_past_two_sides_builds_whichever_side_the_boss_hangs_over() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const N: u32 = 100_000;
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let past = |side: f64, rho: f64| {
+        if rho > side {
+            2.0 * det::acos(side / rho)
+        } else {
+            0.0
+        }
+    };
+    let (r, lean) = (1.5, (5.0 - 3.0) / 10.0);
+    let slant = det::sqrt(1.0 + lean * lean);
+    let centre = 5.0 + r * (slant - lean);
+    let start = centre - r / slant;
+    let step = (centre - start) / f64::from(N);
+    let want: f64 = (0..N)
+        .map(|i| {
+            let rho = start + (f64::from(i) + 0.5) * step;
+            let round = r - det::sqrt(r * r - (centre - rho) * (centre - rho));
+            let height = round - ((5.0 - rho) / lean).max(0.0);
+            height * rho * (2.0 * pi - past(4.5, rho) - past(5.5, rho)) * step
+        })
+        .sum();
+    for (x, y) in [(25.5, -24.5), (-25.5, -24.5), (24.5, 25.5), (24.5, -25.5)] {
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+        let boss = make_cone([x, y, 20.0], 5.0, 3.0, 10.0).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        // the foot over the plate: one edge, or the seam's two pieces
+        let mut foot: Vec<usize> = [(0.8, 0.6), (-0.8, 0.6), (0.8, -0.6), (-0.8, -0.6)]
+            .into_iter()
+            .map(|(c, s)| [x + 5.0 * c, y + 5.0 * s, 20.0])
+            .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 30.0)
+            .map(|p| edge_at(&b, p))
+            .collect();
+        foot.sort_unstable();
+        foot.dedup();
+        let before = volume(&b);
+        let case = format!("cone boss, round {r} at {x}, {y}");
+        let sizes = vec![r; foot.len()];
+        blend(&b, Blend::Round, &foot, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let added = volume(&b) - before;
+        assert!((added - want).abs() < 1e-5, "{case}: {added} vs {want}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+    }
+}
+
 /// The area two circles of radii `a` and `b`, their centres `d` apart, have in common, the
 /// first not round the second.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
@@ -1047,6 +1183,7 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
                 &picked_ids,
                 &sizes,
                 &[],
+                solidcore::blend::seam_pieces::PieceLength::Short,
             )
             .unwrap();
             seam_tok.polls().unwrap()
