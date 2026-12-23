@@ -354,6 +354,7 @@ fn thread_round_trims_in_domain(
 
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
+use crate::offset::offset_faces::SharpInside;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
@@ -481,6 +482,9 @@ pub struct ShellOutcome {
     pub result: Result<Brep>,
     /// Input still owned separately by the caller, including on early errors.
     pub retained_input: Option<Brep>,
+    /// The outer rounds whose inside corner the result has sharp for want of a round big enough
+    /// to build (not upstream, solidcraft#30027); none with an error.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 impl ShellOutcome {
@@ -2083,6 +2087,7 @@ impl OffsetExecutive {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
         let mut input: Option<Brep> = None;
+        let mut sharp_inside = Vec::new();
         // (not upstream) the Boolean difference leaves `doing_boolean` set on its error
         // exits (SmMerge.cpp:2551, 3114, 4148); a refused shell hands the kernel back as
         // it came, as `with_doing_boolean` does, so a reused kernel carries no stale flag.
@@ -2141,8 +2146,9 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
+            let (mut shell, sharp) =
                 run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            sharp_inside = sharp;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2157,6 +2163,8 @@ impl OffsetExecutive {
                     shell_cutting_necks(kernel, source, options, faces, notifications)?
                 {
                     shell = again;
+                    // that cavity is made without taking a round off
+                    sharp_inside.clear();
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -2345,9 +2353,13 @@ impl OffsetExecutive {
             shell.refresh_cached_topology();
             Ok(shell)
         });
+        if result.is_err() {
+            sharp_inside.clear();
+        }
         ShellOutcome {
             result,
             retained_input: input,
+            sharp_inside,
         }
     }
 
@@ -5277,9 +5289,11 @@ pub fn api_shell_brep_full(
         notifications,
         OpenSplits::Joined,
     )
+    .map(|(shell, _)| shell)
 }
 
-/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says.
+/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says, and
+/// the shell's [`ShellOutcome::sharp_inside`].
 fn api_shell_brep_full_as(
     kernel: &mut Kernel,
     original: Option<BrepRef<'_, BrepId>>,
@@ -5288,7 +5302,7 @@ fn api_shell_brep_full_as(
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
     validate_shell_faces(original, faces)?;
@@ -5375,7 +5389,7 @@ fn api_shell_brep_full_as(
     // (not upstream, #2136 / #2372: a cancel a status-ignoring helper absorbed still
     // ends the shell as `Cancelled`, never `Ok`)
     kernel.check_cancelled(OP_API_SHELL)?;
-    Ok(result)
+    Ok((result, outcome.sharp_inside))
 }
 
 /// Full-offset API: guard native null with 1007, then call the static executive.
@@ -5542,9 +5556,9 @@ pub(crate) fn copy_local_sweep_attributes(
     attributes::write_back_attributes(target, &attributes::result_key, &store)
 }
 
-/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
-/// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report: a seam turn that
+/// failed moves no point of the body (`shell_seams`), and a caller that has inside corners to
+/// speak of ([`SimpleShell::sharp_inside`]) asks for the report.
 ///
 /// # Errors
 ///
@@ -5558,7 +5572,8 @@ pub fn shell_brep_simple(
     shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
 }
 
-/// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
+/// A shell of [`shell_brep_simple_reporting`]: the body, the seam turns that failed, and the
+/// inside corners left sharp.
 #[derive(Debug)]
 pub struct SimpleShell {
     /// The shell.
@@ -5566,6 +5581,9 @@ pub struct SimpleShell {
     /// The faces whose seam was not turned clear of their holes before the shell, or not
     /// turned back after it, each with its cause ([`SeamReport`]).
     pub seams: SeamReport,
+    /// The outer rounds whose inside corner this very body has sharp, for want of a round big
+    /// enough to build (solidcraft#30027): of the attempt that made it, not of a refused one.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 /// (not upstream) [`api_shell_brep_full`] with notification identities of its own,
@@ -5766,7 +5784,7 @@ fn shell_of_cleared(
         merge_identities: Some(&attributes::SimpleIdentities),
     };
     let selections: Vec<Option<FaceKey>> = faces.iter().map(|&f| Some((source_id, f))).collect();
-    let mut shell = api_shell_brep_full_as(
+    let (mut shell, sharp_inside) = api_shell_brep_full_as(
         kernel,
         Some(BrepRef {
             brep: source,
@@ -5789,6 +5807,7 @@ fn shell_of_cleared(
             not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
+        sharp_inside,
     })
 }
 
@@ -5980,6 +5999,8 @@ fn shell_cutting_necks(
     }
 }
 
+/// The offset [`OffsetExecutive::shell_brep`] combines with `original`, and the outer rounds
+/// whose inside corner it has sharp ([`SharpInside`]).
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -5987,7 +6008,8 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
+    let mut corners = Vec::new();
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
@@ -6006,7 +6028,7 @@ fn run_shell_offset(
         if let Some(cavity) =
             super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
-            return Ok(cavity);
+            return Ok((cavity, corners));
         }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
@@ -6018,9 +6040,10 @@ fn run_shell_offset(
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
+        corners = sharpened.corners;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
+        (was_clipped || joined || sharpened.changed || seams || triangles)
             .then_some((source, open, triangles))
     } else {
         None
@@ -6039,21 +6062,23 @@ fn run_shell_offset(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
+        let shell = executive.do_solid_offset(
             kernel,
             Some(original),
             SolidOffsetOptions::default(),
             notifications,
-        );
+        )?;
+        return Ok((shell, corners));
     };
-    super::isolated::shell_offset(
+    let shell = super::isolated::shell_offset(
         kernel,
         &mut source,
         options,
         &open,
         triangles,
         notifications,
-    )
+    )?;
+    Ok((shell, corners))
 }
 
 fn shell_difference(

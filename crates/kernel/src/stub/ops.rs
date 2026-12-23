@@ -1625,11 +1625,11 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
-/// [`shell`], with each place where it left the wall thicker than asked.
+/// [`shell`], with what it made otherwise than asked.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+pub fn shell_noted(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, crate::ShellNotes)> {
     refused("shell")
 }
 

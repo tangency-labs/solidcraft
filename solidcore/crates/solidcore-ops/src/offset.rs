@@ -45,7 +45,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
-use solidcore::offset::thin_features::shell_brep_with_walls;
+use solidcore::offset::thin_features::shell_brep_noted;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
@@ -563,37 +563,68 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
-    shell_brep_full_with_walls(k, b, distance, open).map(|(made, _)| made)
+    shell_brep_full_noted(k, b, distance, open).map(|(made, _)| made)
 }
 
-/// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
-fn shell_brep_full_with_walls(
+/// [`shell_brep_full`], with what it made otherwise than asked ([`ShellNotes`]).
+fn shell_brep_full_noted(
     k: &mut Kernel,
     b: &Brep,
     distance: f64,
     open: &[FaceId],
-) -> solidcore::Result<(Brep, Vec<ThickWall>)> {
+) -> solidcore::Result<(Brep, ShellNotes)> {
     let options = ShellOptions {
         offset: offset_options(distance),
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
-    let (made, walls) = match shell_by_shell(k, b, options, open)? {
+    let (made, notes) = match shell_by_shell(k, b, options, open)? {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
-        None => shell_brep_with_walls(k, b, options, open)?,
+        None => shell_brep_noted(k, b, options, open)?,
     };
-    let walls = walls.into_iter().map(|w| ThickWall {
+    let walls = notes.walls.into_iter().map(|w| ThickWall {
         at: [w.at.x, w.at.y, w.at.z],
         outside: [w.outside.x, w.outside.y, w.outside.z],
         thickness: w.thickness,
     });
-    Ok((made, walls.collect()))
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| SharpInside {
+        at: [c.at.x, c.at.y, c.at.z],
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = ShellNotes {
+        walls: walls.collect(),
+        sharp_inside: sharp_inside.collect(),
+    };
+    Ok((made, notes))
+}
+
+/// What a shell made otherwise than asked, for the caller to say beside the body
+/// ([`shell_noted`]): nothing for most shells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where a feature the shell left solid leaves the wall thicker than asked.
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner the shell left sharp.
+    pub sharp_inside: Vec<SharpInside>,
+}
+
+/// An outer round a hair larger than the wall, whose inside corner a shell left sharp: the round
+/// left inside is smaller than any the kernel builds ([`shell_noted`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the round, on a face of the body shelled.
+    pub at: [f64; 3],
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius the kernel builds a round with on the body.
+    pub least: f64,
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
-/// faces cannot be offset by the wall ([`shell_with_walls`], solidcraft#36479).
+/// faces cannot be offset by the wall ([`shell_noted`], solidcraft#36479).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThickWall {
     /// The point of the hollow's wall where the wall was measured.
@@ -732,25 +763,24 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    shell_with_walls(body, order, open, thickness, contract).map(|_| ())
+    shell_noted(body, order, open, thickness, contract).map(|_| ())
 }
 
-/// [`shell_with`], with each place where a feature it left solid leaves the wall thicker than
-/// asked: none for most shells.
+/// [`shell_with`], with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
 /// Those of [`shell_with`].
-pub fn shell_with_walls(
+pub fn shell_noted(
     body: &Body,
     order: &Order,
     open: &[usize],
     thickness: f64,
     contract: Contract,
-) -> Result<Vec<ThickWall>> {
+) -> Result<ShellNotes> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    let mut thick = Vec::new();
+    let mut notes = ShellNotes::default();
     with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         let open = match faces_of(b, order, open) {
             Ok(f) => f,
@@ -794,14 +824,14 @@ pub fn shell_with_walls(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
-        match shell_brep_full_with_walls(k, b, thickness, &open) {
+        match shell_brep_full_noted(k, b, thickness, &open) {
             Ok((made, _)) if closed_inset && made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok((made, walls)) => {
-                thick = walls;
+            Ok((made, said)) => {
+                notes = said;
                 match contract {
                     Contract::Proved => replace_keeping(k, b, made, expect, kept),
                     Contract::Closed => replace_closed(k, b, made, expect),
@@ -810,7 +840,7 @@ pub fn shell_with_walls(
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     })??;
-    Ok(thick)
+    Ok(notes)
 }
 
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's

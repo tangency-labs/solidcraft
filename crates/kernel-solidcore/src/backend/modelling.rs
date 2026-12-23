@@ -4,7 +4,7 @@
 use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::assembly::Assembly;
-use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep};
+use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, ShellNotes, Taper, TrimKeep};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 use crate::SplitTool;
@@ -98,8 +98,8 @@ impl Modelling for Solidcore {
         crate::polyhedron::shell(body, open, thickness)
     }
 
-    fn shell_with_walls(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
-        crate::polyhedron::shell_with_walls(body, open, thickness)
+    fn shell_noted(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, ShellNotes)> {
+        crate::polyhedron::shell_noted(body, open, thickness)
     }
 
     fn thicken(&self, sheet: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
