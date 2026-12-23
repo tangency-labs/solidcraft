@@ -1055,10 +1055,16 @@ What the port does today:
   whose own two faces look parallel (a zero sector), and a classified face that looks coincident
   with a face the definitions show to lie on another surface (`query/face/p1.rs`,
   `faces_on_other_surfaces`: two different analytic kinds, or two quadrics of one kind that
-  `Surface::same_analytic_surface` tells apart). A tangent pair with no definitions to compare (a
-  B-spline on a plane) is still read as coincident once its relative radius passes about 1.7e7
-  times the sum of the two edges' tolerances, 330 mm at 1e-5 each (`query/edge.rs`, the 0.01°
-  rule over eight rounds).
+  `Surface::same_analytic_surface` tells apart). A tangent pair with no definitions to compare is
+  still read as coincident once its relative radius passes about 1.7e7 times the sum of the two
+  edges' tolerances, 330 mm at 1e-5 each (`query/edge.rs`, the 0.01° rule over eight rounds),
+  except a curved face on a plane: where the curved face's own edges prove that it leaves the
+  plane, the side of the first point proved past the tolerance decides (`leaves_plane_towards`,
+  `query/face/p1.rs`). A plate's spline side that starts flush with a box's top, y = c x⁴ with
+  c = 2.2e-6, is 1.5e-15 off it at the step the eight rounds end at, 0.005, and 0.0016 at its
+  highest (#37415); it was read as lying on the top over its whole length. A side whose first
+  Bézier piece is the plane to rounding, and turns away in a later one, is still coincident at
+  this edge.
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each

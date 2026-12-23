@@ -18628,3 +18628,129 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }
+
+/// A plate 9 long, 4 high and 3 thick, its corner at the origin, whose lower side is
+/// y = `a` xᵐ (x − `p`) (y = `a` xᵐ without a `p`) for x from 0 to 9: it starts on y = 0 with
+/// `m` − 1 derivatives 0 and passes through y = 0 at `p` only. One Bézier span: with x = 9 t, the
+/// power tʲ has the coefficients C(i, j) / C(n, j) in degree n.
+fn plate_with_a_flush_side(a: f64, m: u32, p: Option<f64>) -> Body {
+    let n = m + u32::from(p.is_some());
+    // C(i, j) / C(n, j) = Π (i − q) / (n − q) for q < j, 0 where i < j
+    let power = |i: u32, j: u32| {
+        (0..j).fold(1.0, |c, q| {
+            c * 9.0 * f64::from(i.saturating_sub(q)) / f64::from(n - q)
+        })
+    };
+    let points: Vec<[f64; 4]> = (0..=n)
+        .map(|i| {
+            let y = match p {
+                Some(p) => a * (power(i, n) - p * power(i, m)),
+                None => a * power(i, n),
+            };
+            [power(i, 1), y, 0.0, 1.0]
+        })
+        .collect();
+    let end = points[points.len() - 1];
+    let degree = points.len() - 1;
+    let mut knots = vec![0.0; degree + 1];
+    knots.extend(vec![1.0; degree + 1]);
+    let line = |start, end| Curve::Line { start, end };
+    let plate = extrude(
+        &[
+            Curve::Nurbs {
+                degree,
+                points,
+                knots,
+            },
+            line([end[0], end[1], 0.0], [9.0, 4.0, 0.0]),
+            line([9.0, 4.0, 0.0], [0.0, 4.0, 0.0]),
+            line([0.0, 4.0, 0.0], [0.0, 0.0, 0.0]),
+        ],
+        [0.0, 0.0, 1.0],
+        3.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    assert!(plate.check(CheckLevel::All).unwrap().is_valid());
+    plate
+}
+
+/// A plate whose side leaves the tool's flat side flush, dips (or bulges) by a few µm and
+/// crosses it at p = 5 is cut, joined and overlapped along the whole of that dip. The side
+/// y = a xᵐ (x − p) has the integral F(x) = a (xᵐ⁺² / (m + 2) − p xᵐ⁺¹ / (m + 1)); from 0 to p
+/// that is −a pᵐ⁺² / ((m + 1)(m + 2)), and the deepest point, at x = m p / (m + 1), is
+/// a mᵐ (p / (m + 1))ᵐ⁺¹ from y = 0: 0.0026 mm for m = 4 and a = 1e-5, a hundred times the
+/// tolerance. The tool is the box below y = 0, 2 deep, and past the plate at both ends and both
+/// faces.
+#[test]
+fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
+    all_fixes();
+    let p = 5.0_f64;
+    for (m, a) in [
+        (4u32, 1e-5),
+        (4, -1e-5),
+        (4, 2e-6),
+        (4, -2e-6),
+        (3, 1e-4),
+        (3, -1e-4),
+        (3, 2e-5),
+    ] {
+        let name = format!("m = {m}, a = {a}");
+        let power = |x: f64, n: u32| (0..n).fold(1.0, |c, _| c * x);
+        let integral = |x: f64| {
+            a * (power(x, m + 2) / f64::from(m + 2) - p * power(x, m + 1) / f64::from(m + 1))
+        };
+        let (first, second) = (integral(p), integral(9.0) - integral(p));
+        // the area of the plate below y = 0: its dip, or what follows its bulge
+        let below = -first.min(second);
+        let plate_volume = 3.0 * (9.0 * 4.0 - first - second);
+        let tool_volume = 11.0 * 2.0 * 5.0;
+        let overlap = 3.0 * below;
+        let made = |op| {
+            let plate = plate_with_a_flush_side(a, m, Some(p));
+            assert!((volume(&plate) - plate_volume).abs() < 1e-7, "{name}");
+            let tool = make_box([-1.0, -2.0, -1.0], [11.0, 2.0, 5.0]).unwrap();
+            let b = boolean(plate, tool, op)
+                .unwrap_or_else(|e| panic!("{name}, {op:?}: {e:?}"))
+                .unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}, {op:?}: {}", report.text);
+            volume(&b)
+        };
+        let cut = made(BooleanOp::Subtract);
+        let common = made(BooleanOp::Intersect);
+        let joined = made(BooleanOp::Union);
+        for (what, got, want) in [
+            ("cut", cut, plate_volume - overlap),
+            ("intersect", common, overlap),
+            ("join", joined, plate_volume + tool_volume - overlap),
+            ("cut and intersect", cut + common, plate_volume),
+        ] {
+            assert!(
+                (got - want).abs() < 2e-5,
+                "{name}, {what}: {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// A plate whose side y = a x⁴ only touches the tool's flat side, flush at x = 0, loses
+/// nothing to it: 3 (9 · 4 − a 9⁵ / 5).
+#[test]
+fn a_side_that_only_touches_the_tool_stays_whole() {
+    all_fixes();
+    for a in [1e-5, 2e-6] {
+        let plate = plate_with_a_flush_side(a, 4, None);
+        let tool = make_box([-1.0, -2.0, -1.0], [11.0, 2.0, 5.0]).unwrap();
+        let cut = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let want = 3.0 * (36.0 - a * 59049.0 / 5.0);
+        assert!(
+            (volume(&cut) - want).abs() < 1e-7,
+            "{a}: {} not {want}",
+            volume(&cut)
+        );
+    }
+}

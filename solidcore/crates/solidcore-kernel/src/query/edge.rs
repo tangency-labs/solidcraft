@@ -52,7 +52,9 @@
 //!   definitions show to lie on different surfaces
 //!   ([`crate::query::face::p1::faces_on_other_surfaces`]), or on surfaces of different kinds
 //!   (a blend and a cylinder in G2 contact) once the steps show them part by more than
-//!   rounding, is held back likewise. Where the
+//!   rounding, is held back likewise. A plane and a curved face that leaves it flush may be
+//!   one to rounding at every step: the side the curved face's edges leave the plane to
+//!   decides (`leaves_plane_towards` in `query/face/p1.rs`). Where the
 //!   faces part by more than the tolerance the sector decides; where a step leaves a face
 //!   or the rounds run out first, the class is returned. A step that leaves only one face of
 //!   the sector while the classified face is held to the other, tangent to it at the edge
@@ -1094,6 +1096,72 @@ fn inside_by_steps(
     side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
 }
 
+/// Whether the classified face is inside the sector, for a classified face and a face of the
+/// sector (`partner`; the sector edge use's own when `on_sector`, else its radial partner's) that
+/// leave the edge together, one on a plane and the other proved to leave that plane from this
+/// edge (`leaves_plane_towards` in `query/face/p1.rs`, not upstream). `binormals` are the
+/// sector face's, its radial partner's and the classified face's, `tangent` the sector edge
+/// use's. The curved face's direction is the plane's turned a degree to the side it leaves to:
+/// only the order round the edge is read, and the sector's third direction stands at least
+/// [`SECTOR_CLEAR_ANGLE`] off, else `None`; `None` too where neither or both are planes or the
+/// curved face is not proved to leave.
+fn inside_by_leaving(
+    k: &Kernel,
+    (brep, partner, on_sector): (&Brep, EdgeuseId, bool),
+    (classify_brep, classify_eu): (&Brep, EdgeuseId),
+    [bin1, bin2, bin3]: [Vec3; 3],
+    tangent: Vec3,
+) -> Result<Option<bool>> {
+    let (beside, third) = if on_sector {
+        (bin1, bin2)
+    } else {
+        (bin2, bin1)
+    };
+    if !third
+        .angle_between(beside)
+        .is_ok_and(|angle| angle >= SECTOR_CLEAR_ANGLE)
+    {
+        return Ok(None);
+    }
+    let partner_on_plane = on_plane(brep, partner)?;
+    if partner_on_plane == on_plane(classify_brep, classify_eu)? {
+        return Ok(None);
+    }
+    let ((curved_brep, curved), (plane_brep, plane), along) = if partner_on_plane {
+        ((classify_brep, classify_eu), (brep, partner), beside)
+    } else {
+        ((brep, partner), (classify_brep, classify_eu), bin3)
+    };
+    let face = |b: &Brep, eu: EdgeuseId| {
+        eu1::face(b, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))
+    };
+    let Some(from) = eu1::edge(curved_brep, curved)? else {
+        return Ok(None);
+    };
+    let Some(towards) = crate::query::face::p1::leaves_plane_towards(
+        k,
+        curved_brep,
+        face(curved_brep, curved)?,
+        from,
+        plane_brep,
+        face(plane_brep, plane)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    let leaving = along.unitize_or_z() + towards * deg2rad(1.0);
+    let (bound1, bound2, classified) = match (partner_on_plane, on_sector) {
+        (true, _) => (bin1, bin2, leaving),
+        (false, true) => (leaving, bin2, bin3),
+        (false, false) => (bin1, leaving, bin3),
+    };
+    Ok(Some(classified.is_inside_sector(
+        bound1,
+        tangent.cross(bound1),
+        bound2,
+    )))
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
@@ -1518,6 +1586,33 @@ fn sector_classify(
             // else when ang3 (RadialMateFaceuse/ClassifyFaceuse angle) is small and less
             // than ang2
             let on_radial = ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0;
+            // (not upstream, #37415) A plane and a curved face that leaves it flush are one within
+            // rounding far past these steps, so their gap here shows nothing; where the curved
+            // face's edges prove it leaves the plane, the side it leaves to decides.
+            if (on_sector || on_radial) && !lamina_edge {
+                let (partner, known) = if on_sector {
+                    (sector_eu, &mut other_than_sector)
+                } else {
+                    (eu_radial, &mut other_than_radial)
+                };
+                if on_other_surfaces(k, brep, partner, classify_brep, classify_eu, known)?
+                    == Surfaces::Kinds
+                {
+                    if let Some(inside) = inside_by_leaving(
+                        k,
+                        (&*brep, partner, on_sector),
+                        (classify_brep, classify_eu),
+                        [s1.binormal, s2.binormal, bin3],
+                        s1.tangent,
+                    )? {
+                        return Ok(Some(if inside {
+                            RadialSectorClass::Inside
+                        } else {
+                            RadialSectorClass::Outside
+                        }));
+                    }
+                }
+            }
             if on_sector
                 && (done
                     || !holds_coincidence(

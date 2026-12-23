@@ -58,6 +58,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{ClassGeometry, PointClassType, PointClassification};
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -184,6 +185,116 @@ pub fn faces_on_other_surfaces(
     }
     let (tol, region) = surface_comparison_extent(k, brep, face, other, other_face)?;
     Ok(a.same_analytic_surface(b, tol, &region) == Some(false))
+}
+
+/// Not upstream (#37415): the direction, a unit normal of the plane of `plane_face`, in which
+/// the curved face `face` leaves that plane from their common edge `from` (an edge of `face`).
+///
+/// A side that runs into a plane flush, its first derivatives there 0, stays within rounding of
+/// the plane for some distance from the edge, whatever it does beyond, so steps off the edge
+/// show the two as one. The edges of `face` that start at the ends of `from` show where it goes:
+/// each is read from there on, in its Bézier pieces, until a point of it is proved past the
+/// coincidence tolerance of the two faces and the edge's own tolerance ([`edge_parts`]' bounds),
+/// with no point before it proved possible past that band on the other side. The side of the
+/// first such point is the side `face` lies on next to `from`: nearer the edge the two are one
+/// place within the tolerance.
+///
+/// `None`, so that the caller's own reading stands, where `plane_face` is not planar; where the
+/// first piece of such an edge lies on the plane to rounding ([`EFF_ZERO`]: the wall is the
+/// plane along `from` and turns away elsewhere, which says nothing of this edge); where no edge
+/// is proved to leave the plane (a face within the tolerance of it throughout); and where two
+/// edges leave to different sides.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; unported or cancelled calls of the B-splines'
+/// cutting.
+pub(crate) fn leaves_plane_towards(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    from: EdgeId,
+    plane_brep: &Brep,
+    plane_face: FaceId,
+) -> Result<Option<Vec3>> {
+    let Some(SurfaceKind::Plane(plane)) = fp2::surface(plane_brep, plane_face)?.map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let Some(level) = PlaneLevel::of_plane(plane) else {
+        return Ok(None);
+    };
+    let zone = zone_tol3d(k, fp2::tolerance(b, face)?);
+    let plane_zone = zone_tol3d(k, fp2::tolerance(plane_brep, plane_face)?);
+    let coincidence = coincidence_tol_3d(k, zone, plane_zone);
+    let ends = edge::vertices(b, from, None)?;
+    let mut side: Option<bool> = None;
+    for e in topology_traverser::face_edges(b, face)? {
+        if e == from {
+            continue;
+        }
+        let rec = b.edge(e)?;
+        let Some(curve) = rec.curve.as_ref() else {
+            continue;
+        };
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let at_start = start.is_some() && ends.contains(&start);
+        let at_end = end.is_some() && ends.contains(&end);
+        if at_start == at_end {
+            // away from `from`, or from one of its ends to the other
+            continue;
+        }
+        let Some(mut pieces) = gap_pieces(curve, &rec.interval, &level)? else {
+            continue;
+        };
+        if at_end {
+            pieces = pieces.into_iter().rev().map(GapPiece::reversed).collect();
+        }
+        let flush = pieces
+            .first()
+            .is_none_or(|first| first.hull_within(EFF_ZERO + first.d_err));
+        if flush {
+            return Ok(None);
+        }
+        let band = (coincidence + zone_tol3d(k, edge::tolerance(b, e)?)) * (1.0 + gamma(4));
+        match (side, first_side(pieces, band)) {
+            (_, None) => {}
+            (None, found) => side = found,
+            (Some(known), Some(found)) if known == found => {}
+            _ => return Ok(None),
+        }
+    }
+    let [x, y, z] = level.a;
+    let normal = Vec3::new(x, y, z);
+    Ok(side.map(|positive| if positive { normal } else { -normal }))
+}
+
+/// The side of the first point of `pieces` proved past `band`, no point before it possibly past
+/// the band on the other side ([`leaves_plane_towards`]). `None` where none is proved within the
+/// halvings [`edge_parts`] takes.
+fn first_side(mut pieces: Vec<GapPiece>, band: f64) -> Option<bool> {
+    if !band.is_finite() {
+        return None;
+    }
+    pieces.reverse();
+    let mut halvings = 0;
+    while let Some(piece) = pieces.pop() {
+        if piece.hull_within(band) {
+            continue;
+        }
+        if let Some(positive) = piece.side_beyond(band) {
+            return Some(positive);
+        }
+        // not enclosed: which side comes first is not known
+        if piece.depth >= PLANE_GAP_DEPTH || halvings >= PLANE_GAP_HALVINGS {
+            return None;
+        }
+        halvings += 1;
+        let (left, right) = piece.halves();
+        pieces.push(right);
+        pieces.push(left);
+    }
+    None
 }
 
 /// The most halvings of Bézier pieces while one edge's gap to a plane is enclosed
@@ -328,6 +439,28 @@ impl PlaneLevel {
         })
     }
 
+    /// The signed distance from `plane` itself, along its normal: `a` the unit normal and
+    /// `c = a . o`. `None` as for [`Self::new`].
+    fn of_plane(plane: &crate::surface::plane::Plane) -> Option<Self> {
+        let pos = plane.position();
+        let (o, z) = (pos.origin(), pos.z_axis());
+        let len = (z.x * z.x + z.y * z.y + z.z * z.z).sqrt();
+        if !(above(len, 0.0) && len.is_finite()) {
+            return None;
+        }
+        let a = [z.x / len, z.y / len, z.z / len];
+        let c = a[0] * o.x + a[1] * o.y + a[2] * o.z;
+        // the unit normal within `gamma_6` per component, the product and the sum once more each
+        let c_err = gamma(40) * (o.x.abs() + o.y.abs() + o.z.abs());
+        (c.is_finite() && c_err.is_finite()).then_some(Self {
+            a,
+            a_err: gamma(40),
+            c,
+            c_err,
+            sin_phi: 1.0 + gamma(40),
+        })
+    }
+
     /// `a . x - c w` for the homogeneous point `(x, w)` (`x` the weighted coordinates), and a
     /// bound on its rounding with the coordinates and the weight within `err` each.
     fn homogeneous(&self, x: [f64; 3], w: f64, err: f64) -> (f64, f64) {
@@ -390,74 +523,13 @@ fn edge_parts(curve: &Curve, ivl: &Extent1d, level: &PlaneLevel, band: f64) -> R
     if !band.is_finite() {
         return Ok(false);
     }
-    let base = match curve.kind() {
-        CurveKind::Line(line) => return Ok(line_parts(line, ivl, level, band)),
-        CurveKind::BSpline(c) => c,
-        CurveKind::Ellipse(c) => c.base(),
-        CurveKind::Hyperbola(c) => c.base(),
-        CurveKind::Parabola(c) => c.base(),
-        _ => return Ok(false),
-    };
-    let Some(nurb) = base.nurb.as_ref() else {
+    if let CurveKind::Line(line) = curve.kind() {
+        return Ok(line_parts(line, ivl, level, band));
+    }
+    let Some(mut stack) = gap_pieces(curve, ivl, level)? else {
         return Ok(false);
     };
-    let (u0, um) = nurb.param_bounds();
-    let (t0, t1) = (ivl.min(), ivl.max());
-    if !(u0 <= t0 && t0 < t1 && t1 <= um) {
-        return Ok(false);
-    }
-    let mut most = 0.0_f64;
-    let mut w_min = f64::INFINITY;
-    for cp in nurb.cpts() {
-        if cp.z == NOZ {
-            return Ok(false);
-        }
-        let w = if cp.w == NOW { 1.0 } else { cp.w };
-        most = most
-            .max(cp.x.abs())
-            .max(cp.y.abs())
-            .max(cp.z.abs())
-            .max(w.abs());
-        w_min = w_min.min(w);
-    }
-    if !(most.is_finite() && above(w_min, 0.0)) {
-        return Ok(false);
-    }
-    let cut;
-    let held = if t0 == u0 && t1 == um {
-        nurb
-    } else {
-        let Some(c) = ignored(nurb.extract_seg(t0, t1))? else {
-            return Ok(false);
-        };
-        cut = c;
-        &cut
-    };
-    let Some(beziers) = ignored(held.decompose_bez())? else {
-        return Ok(false);
-    };
-    // the knot insertions that cut the interval out and the pieces apart: each is a convex
-    // combination (three roundings in its ratio, two in its sum), at most 3 (p + 1) deep,
-    // of homogeneous coordinates no larger than the curve's
-    let err = gamma(5 * (3 * held.degree() + 5)) * most;
-    let mut stack = Vec::new();
-    for bez in beziers.iter().rev() {
-        let (mut d, mut w, mut d_err) = (Vec::new(), Vec::new(), 0.0_f64);
-        for cp in bez.cpts() {
-            let wi = if cp.w == NOW { 1.0 } else { cp.w };
-            let (v, e) = level.homogeneous([cp.x, cp.y, cp.z], wi, err);
-            d.push(v);
-            w.push(wi);
-            d_err = d_err.max(e);
-        }
-        stack.push(GapPiece {
-            d,
-            w,
-            d_err,
-            w_err: err,
-            depth: 0,
-        });
-    }
+    stack.reverse();
     let mut halvings = 0;
     while let Some(piece) = stack.pop() {
         if piece.end_beyond(band) {
@@ -475,6 +547,84 @@ fn edge_parts(curve: &Curve, ivl: &Extent1d, level: &PlaneLevel, band: f64) -> R
         stack.push(left);
     }
     Ok(false)
+}
+
+/// The gap `level` of the curve over `ivl` in its Bézier pieces, in parameter order (see
+/// [`edge_parts`]). `None` for a curve not held as a B-spline, an interval outside the curve's,
+/// or weights not all positive.
+///
+/// # Errors
+///
+/// Unported or cancelled calls of the B-spline's cutting.
+fn gap_pieces(curve: &Curve, ivl: &Extent1d, level: &PlaneLevel) -> Result<Option<Vec<GapPiece>>> {
+    let base = match curve.kind() {
+        CurveKind::BSpline(c) => c,
+        CurveKind::Ellipse(c) => c.base(),
+        CurveKind::Hyperbola(c) => c.base(),
+        CurveKind::Parabola(c) => c.base(),
+        _ => return Ok(None),
+    };
+    let Some(nurb) = base.nurb.as_ref() else {
+        return Ok(None);
+    };
+    let (u0, um) = nurb.param_bounds();
+    let (t0, t1) = (ivl.min(), ivl.max());
+    if !(u0 <= t0 && t0 < t1 && t1 <= um) {
+        return Ok(None);
+    }
+    let mut most = 0.0_f64;
+    let mut w_min = f64::INFINITY;
+    for cp in nurb.cpts() {
+        if cp.z == NOZ {
+            return Ok(None);
+        }
+        let w = if cp.w == NOW { 1.0 } else { cp.w };
+        most = most
+            .max(cp.x.abs())
+            .max(cp.y.abs())
+            .max(cp.z.abs())
+            .max(w.abs());
+        w_min = w_min.min(w);
+    }
+    if !(most.is_finite() && above(w_min, 0.0)) {
+        return Ok(None);
+    }
+    let cut;
+    let held = if t0 == u0 && t1 == um {
+        nurb
+    } else {
+        let Some(c) = ignored(nurb.extract_seg(t0, t1))? else {
+            return Ok(None);
+        };
+        cut = c;
+        &cut
+    };
+    let Some(beziers) = ignored(held.decompose_bez())? else {
+        return Ok(None);
+    };
+    // the knot insertions that cut the interval out and the pieces apart: each is a convex
+    // combination (three roundings in its ratio, two in its sum), at most 3 (p + 1) deep,
+    // of homogeneous coordinates no larger than the curve's
+    let err = gamma(5 * (3 * held.degree() + 5)) * most;
+    let mut pieces = Vec::new();
+    for bez in beziers.iter() {
+        let (mut d, mut w, mut d_err) = (Vec::new(), Vec::new(), 0.0_f64);
+        for cp in bez.cpts() {
+            let wi = if cp.w == NOW { 1.0 } else { cp.w };
+            let (v, e) = level.homogeneous([cp.x, cp.y, cp.z], wi, err);
+            d.push(v);
+            w.push(wi);
+            d_err = d_err.max(e);
+        }
+        pieces.push(GapPiece {
+            d,
+            w,
+            d_err,
+            w_err: err,
+            depth: 0,
+        });
+    }
+    Ok(Some(pieces))
 }
 
 /// Whether an end of the line edge over `ivl` lies past `band` from the plane `level`: the gap
@@ -546,6 +696,38 @@ impl GapPiece {
             .iter()
             .zip(&self.w)
             .all(|(&d, &w)| PlaneLevel::upper(d, self.d_err, w, self.w_err) <= band)
+    }
+
+    /// The piece run the other way.
+    fn reversed(mut self) -> Self {
+        self.d.reverse();
+        self.w.reverse();
+        self
+    }
+
+    /// The side (`true` where the gap is positive) an end of the piece is proved past `band`
+    /// on, when the whole piece is proved not to reach past the band on the other side.
+    fn side_beyond(&self, band: f64) -> Option<bool> {
+        let positive = [
+            (self.d.first(), self.w.first()),
+            (self.d.last(), self.w.last()),
+        ]
+        .into_iter()
+        .find_map(|end| match end {
+            (Some(&d), Some(&w))
+                if above(PlaneLevel::lower(d, self.d_err, w, self.w_err), band) =>
+            {
+                Some(d > 0.0)
+            }
+            _ => None,
+        })?;
+        self.d
+            .iter()
+            .zip(&self.w)
+            .all(|(&d, &w)| {
+                (d > 0.0) == positive || PlaneLevel::upper(d, self.d_err, w, self.w_err) <= band
+            })
+            .then_some(positive)
     }
 
     /// Its two halves at the middle of its parameter (de Casteljau): each of the degree's
