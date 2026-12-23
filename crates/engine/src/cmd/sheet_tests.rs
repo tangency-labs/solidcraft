@@ -10949,6 +10949,67 @@ fn a_perforated_and_flanged_plate_saved_by_0_69_1_keeps_every_hole() {
     }
 }
 
+/// A field inside an outline keeps its holes too. In this design, saved by 0.69.1, a cut made after the field takes
+/// the corner of its outline (5 mm off the left of a 100 x 60 x 1 plate). 0.69.1 started the rows at the corner left:
+/// ten columns of six Ø2 holes, 10 mm apart, the first 2 mm inside it, at 7 mm. From the outline's own corner they
+/// would start at 2 mm, where the cut takes the first column.
+#[test]
+fn an_outlined_field_saved_by_0_69_1_keeps_every_hole_after_a_cut_at_its_corner() {
+    let want: Vec<Vec2> = (0..10).flat_map(|i| (0..6).map(move |j| Vec2::new(7.0 + 10.0 * f64::from(i), 2.0 + 10.0 * f64::from(j)))).collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/perforated-outline-then-cut-0.69.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file:?}: {said:?}");
+        let holes = hole_centres(&mut s);
+        assert!(holes.len() == want.len() && all_among(&want, &holes), "{file:?}: {holes:?}");
+        let left = 95.0 * 60.0 - want.len() as f64 * PI;
+        assert!(rel(volume(&mut s), left) < 1e-9, "{file:?}: {}", volume(&mut s));
+    }
+}
+
+/// An unfold about a point on another panel takes the flat from that panel, and a field stays where it is on the
+/// sheet, over the whole of it or inside an outline: the flat has the same holes, at the same places in its outline.
+#[test]
+fn a_field_keeps_its_holes_in_a_flat_taken_from_another_panel() {
+    for outlined in [false, true] {
+        let holes = |fixed: Option<[f64; 3]>| {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "sheet.manage_rules",
+                json!({"name": "Steel 1", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true}),
+            );
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "L"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 0], [70, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "L", "curves": ["l1", "l2"], "distance": 50}));
+            let mut field = json!({"diameter": 2, "pitch": 10, "margin": 2, "pattern": "square"});
+            if outlined {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 5], "p1": [65, 45]}));
+                run(&mut s, "sketch.finish", json!({}));
+                field["sketch"] = json!("Outline");
+            }
+            run(&mut s, "sheet.perforate", field);
+            if let Some(at) = fixed {
+                run(&mut s, "sheet.unfold", json!({"fixed": at}));
+            }
+            let outline = flat(&mut s)["outline"].to_string();
+            let loops: Vec<Vec<[f64; 2]>> = serde_json::from_str(&outline).unwrap_or_else(|e| panic!("{e}: {outline}"));
+            let low = |k: usize| loops.iter().flatten().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+            let corner = Vec2::new(low(0), low(1));
+            hole_centres(&mut s).into_iter().map(|h| h - corner).collect::<Vec<_>>()
+        };
+        let folded = holes(None);
+        let on_the_wall = holes(Some([-0.5, 20.0, -25.0]));
+        assert_eq!(folded.len(), if outlined { 16 } else { 50 });
+        assert!(on_the_wall.len() == folded.len() && all_among(&folded, &on_the_wall), "{folded:?} {on_the_wall:?}");
+    }
+}
+
 /// A 100 x 60 x 0.8 sheet with a field of Ø4 holes on an 8 mm staggered grid, 2 from the edges, its holes in
 /// the flat pattern only (`annotate`) or cut into the solid too (`model`): the session and the field's hole count.
 fn perforated_plate(cut: &str) -> (Session, usize) {

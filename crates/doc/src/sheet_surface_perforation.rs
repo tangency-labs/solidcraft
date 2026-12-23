@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use cad_values::{Loop2, Region2, Vec2};
-use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
+use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Rigid3, Surface};
 use solidcraft_geom::Aabb2;
 
 use crate::sheet::{PerforationRows, SheetPerforation};
@@ -36,21 +36,56 @@ impl SurfaceSheet {
         lower_left(&crate::sheet::perforated_box(&self.regions, &self.zones_before(p.feature), p.outline.as_deref()))
     }
 
+    /// The corner that the start of field `p`'s rows is measured from: that of its outline, or for a
+    /// field over the whole sheet that of the panel the flat is taken from.
+    fn start_corner(&self, p: &SheetPerforation) -> Result<Option<Vec2>> {
+        if p.outline.is_some() { Ok(self.field_corner(p)) } else { self.rows_corner() }
+    }
+
     /// Where the rows of a new field `p` lie in the flat: the first hole is margin clear of the
-    /// corner of the field's outline or, for a field over the whole sheet, of the point `start`
-    /// along and across the rows from the corner of the panel the flat is taken from. With no
-    /// `start` (a design from before fields kept one, until it is opened) they start from the
-    /// flat's own corner, as such a field's did.
+    /// point `start` along and across the rows from the field's corner (see
+    /// [`Self::start_corner`]). With no `start` (a design from before fields kept one, until it is
+    /// opened) they start from the lower left corner of what the field spans.
     pub(crate) fn perforation_rows(&self, p: &SheetPerforation, start: Option<[f64; 2]>) -> Result<PerforationRows> {
-        let corner = match start.filter(|_| p.outline.is_none()) {
-            Some([u, v]) => self.rows_corner()?.map(|c| c + Vec2::new(u, v)),
+        let corner = match start {
+            Some([u, v]) => self.start_corner(p)?.map(|c| c + Vec2::new(u, v)),
             None => None,
         };
         let clear = p.diameter / 2.0 + p.margin;
         let read = corner
             .or_else(|| self.field_corner(p))
             .map_or(PerforationRows::default(), |c| PerforationRows { at: c + Vec2::new(clear, clear), ..PerforationRows::default() });
-        Ok(read.turned_over(as_read))
+        Ok(read.moved(as_read))
+    }
+
+    /// The start (see [`Self::perforation_rows`]) that lays the rows of field `feature`, made on this
+    /// sheet with none, where the lower left corner of the finished flat `last` had them. Read along
+    /// and across the rows, so it holds whichever panel either flat is taken from. None where the
+    /// field, or a corner, is gone.
+    pub(crate) fn start_as_before(&self, last: &SurfaceSheet, feature: u64) -> Option<[f64; 2]> {
+        let made = self.perforations.iter().find(|p| p.feature == feature)?;
+        let now = last.perforations.iter().find(|p| p.feature == feature)?;
+        let clear = now.diameter / 2.0 + now.margin;
+        let off = as_read(last.field_corner(now)? + Vec2::new(clear, clear)) - now.rows.at;
+        let from = self.field_corner(made)? - self.start_corner(made).ok()??;
+        Some([from.x + off.dot(now.rows.along), from.y + off.dot(now.rows.across)])
+    }
+
+    /// Takes the flat from the panel placed at `flat`. Each perforation field stays where it is on
+    /// the sheet: its rows and its outline go with the flat.
+    pub(crate) fn take_flat_from(&mut self, flat: Rigid3) {
+        let taken_from = self.places.iter().position(|p| *p == Some(self.flat));
+        let laid = |s: &Self| s.develop().ok()?.placements.get(taken_from?).copied().flatten();
+        let before = laid(self);
+        self.flat = flat;
+        let (Some(before), Some(after)) = (before, laid(self)) else { return };
+        let moved = before.inverse().then(&after);
+        for p in &mut self.perforations {
+            p.rows = p.rows.moved(|q| moved.point(q));
+            if let Some(outline) = &mut p.outline {
+                *outline = outline.iter().map(|r| moved.region(r)).collect();
+            }
+        }
     }
 }
 

@@ -2101,24 +2101,22 @@ impl Document {
 }
 
 impl Document {
-    /// This design with each perforation field over a whole sheet that keeps no start for its rows
-    /// (a design saved before fields kept one, whose rows started from the corner of the finished
-    /// flat) given the start that leaves its holes where `model`, this design's evaluation, has
-    /// that corner: from then on they stay on their panel, whatever changes the flat. None where
-    /// no field lacks one.
+    /// This design with each perforation field that keeps no start for its rows (a design saved
+    /// before fields kept one, whose rows started from the corner of the finished flat, or of its
+    /// outline's part of it) given the start that leaves its holes where `model`, this design's
+    /// evaluation, has that corner: from then on they stay on their panel, whatever changes the
+    /// flat. None where no field lacks one.
     pub fn with_perforation_starts(&self, model: &Model) -> Option<Document> {
         let mut out: Option<Document> = None;
         let last = model.state();
         for f in &self.features {
-            let FeatureKind::SheetPerforate { start: None, sketch: None, .. } = &f.kind else { continue };
-            let made = |s: &crate::SurfaceSheet| s.perforations.iter().find(|p| p.feature == f.id).and_then(|p| s.field_corner(p));
-            let Some((body, corner)) = last.surface_sheets.iter().find_map(|s| Some((&s.body, made(s)?))) else { continue };
-            // The panel as the field is laid out on it: a bend made later moves its corner.
-            let before = model.state_before(f.id);
-            let Some(Ok(Some(from))) = before.surface_sheets.iter().find(|s| &s.body == body).map(crate::SurfaceSheet::rows_corner) else { continue };
+            let FeatureKind::SheetPerforate { start: None, .. } = &f.kind else { continue };
+            let Some(sheet) = last.surface_sheets.iter().find(|s| s.perforations.iter().any(|p| p.feature == f.id)) else { continue };
+            // The sheet the field was laid out on: a bend or a cut made later moves its corner.
+            let made = model.result(f.id).and_then(|r| r.state.surface_sheets.iter().find(|s| s.body == sheet.body));
+            let Some(from) = made.and_then(|s| s.start_as_before(sheet, f.id)) else { continue };
             if let Some(FeatureKind::SheetPerforate { start, .. }) = out.get_or_insert_with(|| self.clone()).feature_mut(f.id).map(|x| &mut x.kind) {
-                let Vec2 { x, y } = corner - from;
-                *start = Some([x, y]);
+                *start = Some(from);
             }
         }
         out
@@ -3095,7 +3093,8 @@ pub(super) fn sheet_eval(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    sk.flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    sk.take_flat_from(flat);
                 }
                 sk.unfolded = !*refold;
             }

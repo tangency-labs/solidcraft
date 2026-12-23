@@ -3551,10 +3551,11 @@ pub enum FeatureKind {
         /// pattern, its DXF and the measured mass only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cut: Option<String>,
-        /// Where the rows of a field over the whole sheet start from the lower left corner of the
-        /// panel the flat is taken from: along the rows and across them (mm). A new field's start
-        /// there. None only until a design saved before fields kept it is opened: its rows then
-        /// start where they did (see `Document::with_perforation_starts`).
+        /// Where the field's rows start from the lower left corner of its outline or, for a field
+        /// over the whole sheet, of the panel the flat is taken from: along the rows and across
+        /// them (mm). A new field's start there. None only until a design saved before fields kept
+        /// it is opened: its rows then start where they did (see
+        /// `Document::with_perforation_starts`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<[f64; 2]>,
     },

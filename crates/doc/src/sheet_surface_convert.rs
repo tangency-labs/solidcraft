@@ -5252,7 +5252,7 @@ impl SurfaceSheet {
             p.region = r(&p.region);
         }
         for p in &mut out.perforations {
-            p.rows = p.rows.turned_over(f);
+            p.rows = p.rows.moved(f);
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }

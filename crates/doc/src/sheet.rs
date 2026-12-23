@@ -826,9 +826,10 @@ impl Default for PerforationRows {
 }
 
 impl PerforationRows {
-    /// The rows with the flat turned over by `f`, a mirror through its origin.
-    pub(crate) fn turned_over(&self, f: impl Fn(Vec2) -> Vec2) -> Self {
-        Self { at: f(self.at), along: f(self.along), across: f(self.across) }
+    /// The rows with the flat moved by `f`: turned over, or taken from another panel.
+    pub(crate) fn moved(&self, f: impl Fn(Vec2) -> Vec2) -> Self {
+        let way = |v: Vec2| f(v) - f(Vec2::ZERO);
+        Self { at: f(self.at), along: way(self.along), across: way(self.across) }
     }
 }
 

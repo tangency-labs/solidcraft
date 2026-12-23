@@ -3364,7 +3364,7 @@ impl SurfaceSheet {
         }
         self.labels = self.labels.iter().map(r).collect();
         for p in &mut self.perforations {
-            p.rows = p.rows.turned_over(f);
+            p.rows = p.rows.moved(f);
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }

@@ -2601,9 +2601,7 @@ fn has_unsettled_sheet_feature(doc: &Document) -> bool {
     doc.features.iter().any(|f| {
         matches!(
             f.kind,
-            FeatureKind::SheetFold { stays: None, .. }
-                | FeatureKind::SheetJog { stays: None, .. }
-                | FeatureKind::SheetPerforate { start: None, sketch: None, .. }
+            FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. } | FeatureKind::SheetPerforate { start: None, .. }
         )
     })
 }
