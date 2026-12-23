@@ -28,7 +28,7 @@ use crate::order::{self, Order};
 use crate::session::{read_body, run};
 use crate::{Error, Result};
 
-/// The gap (mm) below which [`GapFace::corner_line`] asks for no tighter bound: a hundredth of the
+/// The gap (mm) below which [`GapFace::holds`] asks for no tighter bound: a hundredth of the
 /// zone of the finest tolerance a file states (1e-7 mm is held within 5e-8).
 const LINE_GAP_FLOOR: f64 = 5e-10;
 
@@ -296,8 +296,24 @@ impl GapFace {
             points: vec![from, to],
         };
         let zone = zone_tolerance(tolerance);
-        let gap = self.same_parameter_gap(curve, interval, &line, LINE_GAP_FLOOR, [zone, zone])?;
-        Ok(gap.is_some_and(|g| g <= zone).then_some(line))
+        Ok(self.holds(curve, interval, &line, zone)?.then_some(line))
+    }
+
+    /// Whether the image of `pcurve` on the face's surface is proved within `within` (mm) of
+    /// `curve` at every parameter of `interval` ([`Self::same_parameter_gap`]).
+    ///
+    /// # Errors
+    /// Those of [`Self::same_parameter_gap`].
+    pub fn holds(
+        &self,
+        curve: &Record,
+        interval: [f64; 2],
+        pcurve: &Curve2,
+        within: f64,
+    ) -> Result<bool> {
+        let gap =
+            self.same_parameter_gap(curve, interval, pcurve, LINE_GAP_FLOOR, [within, within])?;
+        Ok(gap.is_some_and(|g| g <= within))
     }
 }
 
