@@ -13270,4 +13270,24 @@ Shape { geometry Box { size 2 2 2 } }",
         let vol = body["volume_mm3"].as_f64().unwrap();
         assert!((vol - 28984.071852553825).abs() < 1e-3, "volume {vol}: {measured}");
     }
+
+    /// `plate-under-doubled-side-0.70.0.sc`, saved by the 0.70.0 release with its model: a
+    /// 40 x 20 rectangle, a second line on its top side from (10, 20), and a circle of radius 4
+    /// at (10, 16.000003), with every region extruded 1 mm. 0.70.0 lost the disc's region and
+    /// built the plate with a hole; this version builds the whole plate. Opening it beside a window
+    /// shows the saved plate at once, says it came out differently, and Undo shows the rebuilt one.
+    #[test]
+    fn a_circle_touching_a_doubled_side_saved_by_0_70_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-under-doubled-side-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        let plate = |s: &Session| volumes(s).into_iter().find(|(n, _)| n == "Plate").unwrap().1;
+        assert!((plate(&opened) - (800.0 - 16.0 * std::f64::consts::PI)).abs() < 1e-3, "kept 0.70.0's: {}", plate(&opened));
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((plate(&opened) - 800.0).abs() < 1e-3, "rebuilt: {}", plate(&opened));
+    }
 }
