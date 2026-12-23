@@ -2438,6 +2438,7 @@ mod tests {
                     .unwrap();
                 let mut cb = DefaultStitchCallback::new();
                 let mut s = Stitch::new(&mut cb, 1e-3, true, true);
+                s.state_squeezed_gaps = true;
                 s.edit_squeeze_edge(&mut k, &mut b, Some(short), keep)
                     .unwrap();
                 assert_ends_stated(&k, &b, &case);
@@ -2464,6 +2465,7 @@ mod tests {
             let mut cb = DefaultStitchCallback::new();
             let mut s = Stitch::new(&mut cb, 1e-3, true, true);
             s.squeeze_small_edges = true;
+            s.state_squeezed_gaps = true;
             s.do_stitching(&mut k, &mut b, None, None, MinGapRequest::default())
                 .unwrap();
             // (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1 + gap), and the far end (1, 1 + gap)

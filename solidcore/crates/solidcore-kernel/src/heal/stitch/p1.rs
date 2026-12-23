@@ -1067,6 +1067,10 @@ pub struct Stitch<'c> {
     /// edges are not squeezed). For sheets that are each the image of a face of one valid
     /// body (the offset executive's), whose vertices an edge joins are two by construction.
     pub(crate) keep_edge_ends: bool,
+    /// Not upstream (#37170): after a squeeze, the kept vertex's tolerance grows to state
+    /// the gap to the edge ends moved onto it (default `FALSE`; the Sew at a requested gap
+    /// limit sets it). Construction stitches leave the squeeze as upstream's.
+    pub(crate) state_squeezed_gaps: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1350,22 +1354,25 @@ impl<'c> Stitch<'c> {
         // Not upstream (#37170): the other vertex's edges now end at `keep`, a squeezed
         // edge's length away, and `keep` must state that gap.
         let gone = match e {
-            Some(e) => edge::other_vertex(b, e, Some(keep))?,
-            None => None,
+            Some(e) if self.state_squeezed_gaps => edge::other_vertex(b, e, Some(keep))?,
+            _ => None,
         };
         let moved = match gone {
-            Some(gone) => {
+            Some(gone) => Some(
                 vertex::point(b, keep)?.distance(vertex::point(b, gone)?)
-                    + vertex::tolerance(b, gone)?
-            }
-            None => 0.0,
+                    + vertex::tolerance(b, gone)?,
+            ),
+            None => None,
         };
         if let Some(edits) = self.edits.as_deref_mut() {
             edits.squeeze_edge(k, b, e, keep)?;
         } else {
             squeeze_edge_to(k, b, e, keep)?;
         }
-        vertex::cover_squeezed_ends(k, b, keep, moved)
+        if let Some(moved) = moved {
+            vertex::cover_squeezed_ends(k, b, keep, moved)?;
+        }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_split_edge(
@@ -1462,6 +1469,7 @@ impl<'c> Stitch<'c> {
             remove_laminar_slivers: false,
             strict_tolerance: false,
             keep_edge_ends: false,
+            state_squeezed_gaps: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }
