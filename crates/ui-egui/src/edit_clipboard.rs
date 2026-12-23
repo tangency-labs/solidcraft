@@ -377,7 +377,9 @@ pub fn copy(app: &mut SolveApp) -> bool {
         return true;
     }
     if features.is_empty() {
-        let why = tr!(app, "clipboard.select_to_copy").to_string();
+        // Copy takes whole bodies; a face is copied by offsetting it by nothing (#37194).
+        let face = app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. }));
+        let why = if face { tr!(app, "clipboard.copy_face") } else { tr!(app, "clipboard.select_to_copy") }.to_string();
         return copy_failed(app, Some(&why));
     }
     let Ok(out) = app.run("timeline.copy", json!({ "features": features })) else { return copy_failed(app, None) };
