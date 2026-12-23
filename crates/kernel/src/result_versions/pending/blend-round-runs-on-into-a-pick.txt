@@ -1,0 +1,1 @@
+blend: a fillet whose round runs on into another picked edge rounds that edge too, or is refused naming it, instead of leaving it sharp (#37198)
