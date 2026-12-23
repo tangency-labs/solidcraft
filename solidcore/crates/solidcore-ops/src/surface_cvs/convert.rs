@@ -43,6 +43,7 @@
 
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, OrientedEdge, Surface};
 
+use solidcore::curve::from_parameters::zone_tolerance;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::topology::brep::sheet::sheet_on;
 
@@ -192,14 +193,14 @@ fn side_line(
 }
 
 /// Whether the kernel's check ([`Body::check`], every test) takes the face `f`, on its whole box, as a
-/// sheet of its own at `tolerance`: the check a body with the face on it gets, its tests of the
+/// sheet of its own at the zone the kernel gives a body of `tolerance` ([`zone_tolerance`]): the check a body with the face on it gets, its tests of the
 /// surface among them (no corner whose two directions are parallel, no side nearly a point and not
 /// one), decided on the net before the face is put on it.
 fn net_passes(f: &Face, tolerance: f64) -> crate::Result<bool> {
     let ((u, v), net) = untrimmed_face(f)?;
     let surface = BSplineSurface::from_gw_nurb(&kernel_surface(u, v, net)?);
     let sheet = run("surface_cvs::convert_faces", |k| {
-        Ok(sheet_on(k, surface.into(), tolerance)
+        Ok(sheet_on(k, surface.into(), zone_tolerance(tolerance))
             .map(|(b, _)| b)
             .map_err(status))
     })??;
@@ -213,12 +214,11 @@ fn net_passes(f: &Face, tolerance: f64) -> crate::Result<bool> {
 /// that fails the check as it comes (an import) may still be converted, as long as the conversion
 /// adds nothing to it. `before` is checked only where `after` fails.
 fn stays_valid(before: &Brep, after: &Body, unchecked: &[usize]) -> Result<(), ConvertRefusal> {
-    let now = after.check(CheckLevel::All)?;
-    if now.is_valid() {
+    if after.check(CheckLevel::All)?.is_valid() {
         return Ok(());
     }
     let (was, _) = Body::from_record_unchecked(before, true, unchecked)?;
-    let tests = now.failing_more_than(&was.check(CheckLevel::All)?);
+    let tests = after.fails_beyond(&was, CheckLevel::All)?;
     if tests.is_empty() {
         return Ok(());
     }
