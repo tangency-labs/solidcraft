@@ -12,7 +12,6 @@ use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2}
 
 use crate::Aabb2;
 use crate::det;
-use crate::interval::Interval;
 use crate::prelude::*;
 use crate::ring::Ring;
 
@@ -220,7 +219,7 @@ pub fn circle_crossings_on_cubic(
     points
 }
 
-/// Crossings of two cubics that have the same endpoints and a common end tangent.
+/// Crossings of two cubics that have the same endpoints.
 /// The order at each end is for travel *away* from that end. Greater means
 /// the first curve is on the left of the second.
 pub struct CubicCrossings {
@@ -249,6 +248,8 @@ fn at_x(curve: &Seg2, x: f64) -> f64 {
 /// Calculate bounds for dy/dx on the cubic span. Return an error if
 /// rounding prevents us from determining the sign of the minimum.
 fn slopes(curve: &Seg2) -> Result<Option<(f64, f64)>, &'static str> {
+    use crate::interval::Interval;
+
     let Seg2::Cubic { p0, p1, p2, p3 } = *curve else {
         return Ok(None);
     };
@@ -322,6 +323,9 @@ fn control_axis(a: &Seg2, b: &Seg2, chord: Vec2) -> Option<Vec2> {
 }
 
 /// Compare the cubics at equal positions along a common axis.
+/// With `Some(max_tangent_distance)`, require the unit tangents at one
+/// common end to be within that distance. Use `None` to check a boundary
+/// that meets an existing pair at both ends, regardless of its tangents.
 /// Return `Ok(None)` for other pairs, including two straight spans on the
 /// same chord or a pair with no strictly increasing projection on the axes tested.
 /// Each pair of spans that the search examines uses one unit of the
@@ -330,7 +334,7 @@ pub fn cubic_crossings(
     a: &Seg2,
     b: &Seg2,
     tol: f64,
-    angle_tol: f64,
+    max_tangent_distance: Option<f64>,
     budget: &mut usize,
 ) -> Result<Option<CubicCrossings>, &'static str> {
     if !matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. })) {
@@ -344,15 +348,20 @@ pub fn cubic_crossings(
     };
     if b.start() != origin
         || a.end() != b.end()
-        || (a.start_tangent().dist(b.start_tangent()) > angle_tol
-            && a.end_tangent().dist(b.end_tangent()) > angle_tol)
+        || max_tangent_distance.is_some_and(|limit| {
+            a.start_tangent().dist(b.start_tangent()) > limit
+                && a.end_tangent().dist(b.end_tangent()) > limit
+        })
     {
         return Ok(None);
     }
     let Some(axis) = (a.end() - origin).normalized() else {
         return Ok(None);
     };
-    if !tol.is_finite() || tol <= 0. || !angle_tol.is_finite() || angle_tol < 0. {
+    if !tol.is_finite()
+        || tol <= 0.
+        || max_tangent_distance.is_some_and(|d| !d.is_finite() || d < 0.)
+    {
         return Err("invalid tolerance");
     }
     if cubic_on_chord(a) && cubic_on_chord(&b) {
@@ -2724,7 +2733,7 @@ mod tests {
         // Rounding the differences and products first gives a positive value.
         let a = curve(1.098362019492345, 1., 0.10922342645561452);
         assert_eq!(slopes(&a), Err("unresolved projection"));
-        let crossings = |y| cubic_crossings(&a, &curve(0.25, y, 0.75), 1e-6, 1e-6, &mut 4096);
+        let crossings = |y| cubic_crossings(&a, &curve(0.25, y, 0.75), 1e-6, Some(1e-6), &mut 4096);
         assert!(matches!(crossings(1.), Err("unresolved projection")));
         // With the curves on opposite sides, the mean tangent gives a valid axis.
         let result = crossings(-1.).unwrap().unwrap();
@@ -2749,7 +2758,7 @@ mod tests {
             for dx in [0., 16_777_216.] {
                 let shift = |s: &Seg2| s.map_controls(|p| p + Vec2::new(dx, 0.));
                 let mut budget = 50_000;
-                let result = cubic_crossings(&shift(&a), &shift(&b), 1e-6, 1e-6, &mut budget)
+                let result = cubic_crossings(&shift(&a), &shift(&b), 1e-6, Some(1e-6), &mut budget)
                     .unwrap()
                     .unwrap();
                 assert!(result.start.is_lt());
@@ -2780,7 +2789,7 @@ mod tests {
             p3: p(48., 0.),
         };
         let mut budget = 4096;
-        let result = cubic_crossings(&a, &b, 1e-6, 1e-6, &mut budget)
+        let result = cubic_crossings(&a, &b, 1e-6, Some(1e-6), &mut budget)
             .unwrap()
             .unwrap();
         assert_eq!(result.points.len(), 1);
@@ -2789,7 +2798,7 @@ mod tests {
         assert!((0.5..0.75).contains(&s));
         assert!(hit.dist(a.point_at(s + s * s * (1. - s) / 2.)) < 1e-12);
         assert!(hit.dist(b.point_at(s)) < 1e-12);
-        assert!(cubic_crossings(&a, &b, 1e-6, 1e-6, &mut 0).is_err());
+        assert!(cubic_crossings(&a, &b, 1e-6, Some(1e-6), &mut 0).is_err());
         // The middle control edge goes back, but x'/3 stays positive:
         // 33(1-t)² - 2t(1-t) + 16t². The order changes near the end.
         let a = Seg2::Cubic {
@@ -2804,7 +2813,7 @@ mod tests {
             p2: p(40., 0.),
             p3: p(48., 0.),
         };
-        let result = cubic_crossings(&a, &b, 1e-6, 1e-6, &mut budget)
+        let result = cubic_crossings(&a, &b, 1e-6, Some(1e-6), &mut budget)
             .unwrap()
             .unwrap();
         assert_eq!(result.points.len(), 1);
@@ -2822,7 +2831,7 @@ mod tests {
             &curve(0., 8., 24.),
             &curve(12., 4., 30.),
             1e-6,
-            1e-6,
+            Some(1e-6),
             &mut budget,
         )
         .unwrap()

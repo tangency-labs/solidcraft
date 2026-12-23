@@ -254,6 +254,97 @@ fn a_circle_crossing_both_splines_near_their_common_end_keeps_the_point_pick() {
     assert_eq!(body.classify_point(cad_values::Vec3::new(2.5, 4., -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
 }
 
+fn plate_with_splines(half: f64, splines: &[[[f64; 2]; 4]]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 2. * half, "width": 2. * half, "height": 10, "corner": [-half, -half, -10]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for points in splines {
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    s
+}
+
+fn check_cut_and_reopen(s: &Session, initial: f64, area: f64) {
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for model in [s, &reopened] {
+        assert_eq!(last_error(model), None);
+        let volumes = exact_volumes(model);
+        assert_eq!(volumes.len(), 1);
+        let removed = initial - volumes[0];
+        assert!((removed - 2. * area).abs() < 1e-5, "{removed}");
+    }
+}
+
+#[test]
+fn a_default_cut_takes_all_five_regions_between_three_splines() {
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], [7.683674446354387, 6.145670644887353], [15.329648908531311, -0.3664970638591232], [20., 0.]],
+            [[0., 0.], [7.476961456381819, 5.980334390304878], [15.349121947685777, -0.41042615553087153], [20., 0.]],
+            [[0., 0.], [6.037840337017549, 6.145670644887353], [15.340619904042525, -0.3876179587687896], [20., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    cut_material(&mut s);
+    assert_eq!(s.model.state().sketches[0].profiles.len(), 5);
+    // Integrate y dx along the top (3, 1) and bottom (2, 3, 2) boundaries.
+    // They change curves at x = 6.9013488785 and x = 8.7600788735, 17.8095978995 respectively.
+    check_cut_and_reopen(&s, 3_600_000., 2.376_154_704_658);
+}
+
+#[test]
+fn a_point_above_three_splines_follows_the_upper_boundary() {
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], [8.268689638224533, -0.1385332121687095], [9.984939970636184, 5.13520074181543], [20., 0.]],
+            [[0., 0.], [10.166481045963886, -0.17032871438769973], [10.012276427752612, 5.150846731018764], [20., 0.]],
+            [[0., 0.], [11.136992390416284, -0.1385332121687095], [9.999779616882623, 5.182922225975418], [20., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [5.7386671218919165, 27.57110032914099], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", cut_at([6.870740991348077, 6.354521566009585]));
+    let profiles = &s.model.state().sketches[0].profiles;
+    assert_eq!(profiles.len(), 8);
+    // Between x = 0 and the first crossing the integral of the gap between splines 3 and 1 is 0.000099231317.
+    assert!(profiles.iter().any(|p| (p.area - 0.000_099_231_317).abs() < 1e-10));
+    // The upper boundary switches from spline 3 to 1 at x = 0.3711968268 and back at 12.3411127971.
+    // Subtract its integral of y dx from the area of the triangle.
+    check_cut_and_reopen(&s, 3_600_000., 10. * 27.57110032914099 - 24.182_713_060_158);
+}
+
+#[test]
+fn a_cut_around_two_splines_keeps_all_three_lenses() {
+    use solidcraft_geom::Seg2Geom;
+
+    let mut s = plate_with_splines(
+        3000.,
+        &[
+            [[0., 0.], [76.1562353387839, -6.865830649153235], [106.18492498073562, 52.75180294741338], [200., 0.]],
+            [[200., 0.], [106.02624126554448, 52.86216662531951], [62.672368850880076, -5.65019881822168], [0., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points": [[-400, -400], [600, -400], [600, 600], [-400, 600]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = [83.60683234749882, 11.772918088186435];
+    run(&mut s, "solid.extrude", cut_at(pick));
+    let profiles = &s.model.state().sketches[0].profiles;
+    let square = profiles.iter().find(|p| p.contains(cad_values::Vec2::new(pick[0], pick[1]))).unwrap();
+    assert_eq!(square.region.holes.len(), 3);
+    for hole in &square.region.holes {
+        assert_eq!(hole.segs.len(), 2);
+        assert_eq!(hole.segs[0].end(), hole.segs[1].start());
+        assert_eq!(hole.segs[1].end(), hole.segs[0].start());
+    }
+    assert!(profiles.iter().any(|p| (p.area - 0.000_035_984_066).abs() < 1e-10));
+    // The cubics cross at x = 138.771198304 and 199.017187487. Integrate the difference
+    // of their heights on each of the three intervals, reversing the sign in the middle.
+    let holes = 172.955_113_409_48 + 4.710_391_173_03 + 0.000_035_984_066;
+    check_cut_and_reopen(&s, 360_000_000., 1_000_000. - holes);
+}
+
 fn extruded_lens(h: f64, g: f64) -> Session {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));

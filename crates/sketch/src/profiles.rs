@@ -38,6 +38,8 @@ const TANGENT_JOIN_TOL: f64 = ISLAND_MARGIN * 0.5;
 /// How near (mm) an end must lie to another curve's line or circle to count as on it for
 /// [`TANGENT_JOIN_TOL`]: well above the solver's residual, well below any visible gap.
 const ON_CARRIER_TOL: f64 = MERGE_TOL * 0.1;
+/// Maximum residual (mm) when refining the intersection of two exact segments.
+const CROSSING_RESIDUAL: f64 = 1e-11;
 /// How far apart (radians) the tangents of two curves leaving a corner may be and still count as
 /// one direction, so that their curvature says which turns first. Curves the solver holds
 /// tangent differ by about 1e-7 there.
@@ -322,7 +324,12 @@ fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
 /// gets the whole segment; one that runs over part of it (cut by a crossing) gets the exact
 /// sub-segment, its ends moved to the true crossing with the neighbouring segment. Where that
 /// crossing cannot be found the loop keeps the polyline pieces.
-fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Vec<Seg2> {
+fn restore_exact(
+    segs: Vec<Seg2>,
+    tags: &[Option<(Piece, bool)>],
+    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    cubic_nodes: &CurveEndIndex<'_>,
+) -> Vec<Seg2> {
     let n = segs.len();
     if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
         return segs;
@@ -410,7 +417,7 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
             }
         }
     }
-    runs.into_iter().flat_map(Run::into_segs).collect()
+    runs.into_iter().flat_map(|run| run.into_segs(cubic_nodes)).collect()
 }
 
 /// How a cut of a curve merges with the cuts next to it, in order of precedence.
@@ -516,13 +523,27 @@ impl Run {
             }
         }
     }
-    fn into_segs(self) -> Vec<Seg2> {
+    fn into_segs(self, cubic_nodes: &CurveEndIndex<'_>) -> Vec<Seg2> {
         match self {
             Run::Plain(v) => v,
             Run::Exact { seg, t0, t1, plain, chords, .. } => {
                 let head = plain.first().filter(|_| chords.0).copied();
                 let tail = plain.last().filter(|_| chords.1).copied();
-                head.into_iter().chain([exact_part(seg, t0, t1)]).chain(tail).collect()
+                let mut part = exact_part(seg, t0, t1);
+                // Two lenses touch at one graph vertex. Splitting each cubic independently
+                // rounds that vertex differently and can leave the cut open. Keep the shared
+                // point only where the exact segment agrees with it to the refinement residual.
+                if let Seg2::Cubic { p0, p3, .. } = &mut part {
+                    for (end, node) in [(p0, plain.first().map(Seg2::start)), (p3, plain.last().map(Seg2::end))] {
+                        if let Some(p) = node
+                            && end.dist(p) < CROSSING_RESIDUAL
+                            && cubic_nodes.contains(p)
+                        {
+                            *end = p;
+                        }
+                    }
+                }
+                head.into_iter().chain([part]).chain(tail).collect()
             }
         }
     }
@@ -1003,7 +1024,7 @@ fn refine_crossing(a: &Run, b: &Run, p: Vec2) -> Option<(Vec2, f64, f64)> {
     tb = local_param(&sb, p, tb);
     for _ in 0..50 {
         let f = sa.point_at(ta) - sb.point_at(tb);
-        if f.len() < 1e-11 {
+        if f.len() < CROSSING_RESIDUAL {
             let pt = match (a, b) {
                 (Run::Exact { .. }, _) | (Run::Plain(_), Run::Plain(_)) => sa.point_at(ta),
                 (_, Run::Exact { .. }) => sb.point_at(tb),
@@ -2353,7 +2374,7 @@ fn paired_cubics(
                 if *first == *second || *first == second.reversed() {
                     continue;
                 }
-                match cubic_crossings(first, second, MERGE_TOL, TANGENT_ANGLE_TOL, &mut remaining) {
+                match cubic_crossings(first, second, MERGE_TOL, Some(TANGENT_ANGLE_TOL), &mut remaining) {
                     Ok(Some(pair)) => {
                         pairs.insert(pair_key(ci, cj), pair);
                     }
@@ -2373,7 +2394,7 @@ fn paired_boundary_cuts(
     sk: &Sketch,
     curves: &[usize],
     paired: &HashSet<usize>,
-    already_paired: impl Fn(usize, usize) -> bool,
+    pairs: &mut std::collections::HashMap<(usize, usize), CubicCrossings>,
     cubics: &std::collections::HashMap<usize, Seg2>,
     failed: &HashSet<usize>,
     crossed: &mut std::collections::HashMap<usize, Vec<Vec2>>,
@@ -2413,6 +2434,7 @@ fn paired_boundary_cuts(
     let mut near = Vec::new();
     let mut candidates = ISLAND_PAIR_BUDGET;
     let mut remaining = MAX_EDGES;
+    let mut subdivisions = MAX_EDGES;
     for &ci in curves.iter().filter(|i| paired.contains(i) || failed.contains(i)) {
         let seg = *cubics.get(&ci)?;
         let reach = hull(&seg)?;
@@ -2431,7 +2453,7 @@ fn paired_boundary_cuts(
             // A second pair can cross this one between samples. Test
             // each combination once. An unresolved curve is never
             // in the boundary tree, so only this order can find it.
-            if paired.contains(&i) && (i == ci || already_paired(ci, i) || (ci > i && !failed.contains(&ci))) {
+            if paired.contains(&i) && (i == ci || pairs.contains_key(&pair_key(ci, i)) || (ci > i && !failed.contains(&ci))) {
                 continue;
             }
             if (paired.contains(&i) || matches!(other, Seg2::Line { .. })) && !cubic_crossing_candidate(&seg, &other, MERGE_TOL) {
@@ -2447,6 +2469,17 @@ fn paired_boundary_cuts(
                 _ => hits.iter().map(|hit| Vec2::new(hit.on_a[0], hit.on_a[1])).collect(),
             };
             points.retain(|&p| other.distance_to(p) <= MERGE_TOL);
+            // A third cubic can share both ends without sharing a tangent. Compare its
+            // order at the ends too. Each change of order gives a crossing the general
+            // curve query can miss. Keep its other contacts, including tangencies.
+            // A straight span can be an analytic line. It needs its cuts in `points`.
+            if !failed.contains(&ci) && cubics.contains_key(&i) && !cubic_on_chord(&seg) && !cubic_on_chord(&other) {
+                let (first, second) = if ci < i { (&seg, &other) } else { (&other, &seg) };
+                if let Ok(Some(pair)) = cubic_crossings(first, second, MERGE_TOL, None, &mut subdivisions) {
+                    points.retain(|p| !pair.points.iter().any(|q| q.dist(*p) <= ON_CARRIER_TOL));
+                    pairs.insert(pair_key(ci, i), pair);
+                }
+            }
             if failed.contains(&ci) {
                 points.retain(|p| p.dist(seg.start()) > MERGE_TOL && p.dist(seg.end()) > MERGE_TOL);
                 if !points.is_empty() {
@@ -2477,20 +2510,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let mut unresolved = HashSet::new();
     let mut cubics = std::collections::HashMap::new();
     let mut pairs = paired_cubics(sk, curves, &mut unresolved, &mut straight, &mut cubics);
+    // Only the original tangent pairs need the boundary search. It adds the order
+    // of other cubics to `pairs` without changing which boundaries must be checked.
     let mut paired_curves: HashSet<_> = pairs.keys().flat_map(|&(i, j)| [i, j]).collect();
     let mut crossed = std::collections::HashMap::new();
-    let boundary_cuts =
-        paired_boundary_cuts(sk, curves, &paired_curves, |i, j| pairs.contains_key(&pair_key(i, j)), &cubics, &unresolved, &mut crossed)
-            .unwrap_or_else(|| {
-                // Keep the ordinary graph and its profile order. Partial cuts
-                // cannot establish which boundaries the splines crossed.
-                pairs.clear();
-                crossed.clear();
-                paired_curves.clear();
-                straight.fill(false);
-                unresolved.extend(curves.iter().copied());
-                std::collections::HashMap::new()
-            });
+    let boundary_cuts = paired_boundary_cuts(sk, curves, &paired_curves, &mut pairs, &cubics, &unresolved, &mut crossed).unwrap_or_else(|| {
+        // Keep the ordinary graph and its profile order. Partial cuts
+        // cannot establish which boundaries the splines crossed.
+        pairs.clear();
+        crossed.clear();
+        paired_curves.clear();
+        straight.fill(false);
+        unresolved.extend(curves.iter().copied());
+        std::collections::HashMap::new()
+    });
     let paired = |i: usize, j: usize| !pairs.is_empty() && pairs.contains_key(&pair_key(i, j));
     for &ci in curves {
         if conic_lies_on_its_chord(sk, ci, MERGE_TOL)
@@ -3311,13 +3344,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
                 let leaving =
                     outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
-                let order = |a: Option<usize>, b: usize| {
+                let pair_of = |a: usize, b: usize| {
                     if pairs.is_empty() {
                         return None;
                     }
-                    let i = edges.get(a.unwrap_or(twin) / 2)?.curve;
+                    let i = edges.get(a / 2)?.curve;
                     let j = edges.get(b / 2)?.curve;
-                    let pair = pairs.get(&pair_key(i, j))?;
+                    Some((i, j, pairs.get(&pair_key(i, j))?))
+                };
+                let order = |a: Option<usize>, b: usize| {
+                    let (i, j, pair) = pair_of(a.unwrap_or(twin), b)?;
                     let first = exact.get(&i.min(j))?.first()?;
                     let p = seg.end();
                     let cmp = if p == first.start() {
@@ -3329,9 +3365,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     };
                     Some(if i < j { cmp } else { cmp.reverse() })
                 };
-                // At a proven crossing even a small angle separates the two
-                // branches. The tangent tie-break applies at a common end.
-                let next = if !pairs.is_empty() && cubic_nodes.contains(seg.end()) {
+                // A contact can be a touch. Order tangent branches by curvature unless
+                // the projection proves that the two cubics change sides here.
+                let touches = |(s, o): (Seg2, usize)| {
+                    let turn = clockwise_turn(back, &s);
+                    turn.min(TAU - turn) <= TANGENT_ANGLE_TOL
+                        && !pair_of(twin, o).is_some_and(|(_, _, pair)| pair.points.iter().any(|p| p.dist(seg.end()) <= ON_CARRIER_TOL))
+                };
+                let next = if !pairs.is_empty() && cubic_nodes.contains(seg.end()) && !leaving.clone().any(touches) {
                     let turn = |s: &Seg2| clockwise_turn(back, s);
                     leaving.min_by(|(a, _), (b, _)| turn(a).total_cmp(&turn(b))).map(|(_, i)| i)
                 } else {
@@ -3376,7 +3417,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut coverage_tags, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &exact), ENDPOINT_JOIN_TOL) };
+            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &exact, &cubic_nodes), ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
@@ -5326,6 +5367,49 @@ mod tests {
             let disc = [inside, outside].map(|i| &profiles[i]);
             assert!(disc.iter().all(|p| p.region.outer.segs.iter().any(|s| matches!(s, Seg2::Cubic { .. }))));
             assert!((disc[0].area + disc[1].area - std::f64::consts::PI * r * r).abs() < 1e-12);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_copies_of_a_straight_spline_keep_the_cuts_from_a_tangent_pair() {
+        let mut sk = Sketch::new();
+        for y in [-1., -2.] {
+            cubic(&mut sk, [(0., 0.), (1., 1.), (2., y), (3., 0.)]);
+        }
+        for x in [1., 0.5] {
+            cubic(&mut sk, [(0., 0.), (x, 0.), (3. - x, 0.), (3., 0.)]);
+        }
+        let result = find_profiles_checked(&sk);
+        assert!(result.unresolved_curves.is_empty());
+        let mut areas: Vec<_> = result.profiles.iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        // x = 3t. Integrate 3t(1-t)(1-kt) dx for k = 2 and 3, splitting at t = 1/k.
+        assert_eq!(areas.len(), 4);
+        for (area, expected) in areas.into_iter().zip([5. / 36., 41. / 288., 9. / 32., 175. / 288.]) {
+            assert!((area - expected).abs() < 1e-12, "{area}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_third_cubic_touching_the_middle_of_a_spline_keeps_both_pockets() {
+        let mut sk = Sketch::new();
+        for y in [2., -2.] {
+            cubic(&mut sk, [(0., 0.), (2., y), (4., 2.), (6., 0.)]);
+        }
+        cubic(&mut sk, [(0., 0.), (1., 2.), (5., 2.), (6., 0.)]);
+        let result = find_profiles_checked(&sk);
+        assert!(result.unresolved_curves.is_empty());
+        let profiles = &result.profiles;
+        assert_eq!(profiles.len(), 3);
+        // The integrals of y dx are 6, 0 and 6.6. The touch at (3, 1.5)
+        // divides the difference between the first and third into equal halves.
+        let [left, right, middle] = [(1.5, 1.2), (4.5, 1.2), (3., 1.)].map(|(x, y)| profile_at_point(profiles, Vec2::new(x, y)).unwrap());
+        assert_ne!(left, right);
+        assert!((profiles[middle].area - 6.).abs() < 1e-12);
+        for i in [left, right] {
+            assert!((profiles[i].area - 0.3).abs() < 1e-12);
         }
     }
 
