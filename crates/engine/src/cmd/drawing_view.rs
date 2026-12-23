@@ -1131,10 +1131,21 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         && let Some(view) = d.views.get_mut(at).map(Arc::make_mut)
     {
         match label {
+            Some(parts) if !view.needs_letter() && parts.letter.as_ref().is_some_and(|letter| !letter.is_empty()) => {
+                return Err(bad(EDIT, NO_LETTER));
+            }
             Some(parts) => type_over(titled(view), parts),
             None if view.needs_letter() => return Err(bad(EDIT, KEEPS_LABEL)),
             None => view.label = None,
         }
+    }
+    // A title prints its view's name: one with neither name would print nothing.
+    if (set.label.is_some() || set.name.is_some())
+        && let Some(view) = d.view(id)
+        && view.label.as_ref().is_some_and(|label| label.is_title() && label.shown && label.name.is_empty())
+        && view.name.is_empty()
+    {
+        return Err(bad(EDIT, UNNAMED_TITLE));
     }
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
@@ -1199,10 +1210,16 @@ fn turned_apart(d: &mut Drawing, id: u64) -> Result<()> {
     Ok(())
 }
 
-/// `parts` typed over `label`, each part only when given.
 /// Why a label can't be taken off its view: the view needs its letter.
 const KEEPS_LABEL: &str =
     "its label names it (a view placed apart from its projection place, a section, a detail or a turned view): hide it with `shown: false` instead";
+
+/// Why a view that needs no letter can't be given one: its label is a title, which has none.
+const NO_LETTER: &str =
+    "it needs no letter (a base view, or one in its projection place): its label is a title, with no `letter`; place it apart to give it one";
+
+/// Why a title needs a name: it prints its view's name and nothing else.
+const UNNAMED_TITLE: &str = "a title prints its view's name: give the view a `name`, or the label one";
 
 /// `view`'s label, made a title ([`ViewLabel::title`]) when the view needs no letter: a new one when
 /// it has none, else the one it kept from when it was placed apart, its letter given up.
@@ -1212,10 +1229,12 @@ fn titled(view: &mut View) -> &mut ViewLabel {
     if !needs && !label.is_title() {
         label.letter.clear();
         label.show_letter = false;
+        label.titled = true;
     }
     label
 }
 
+/// `parts` typed over `label`, each part only when given.
 fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
     let texts = [
         (&mut label.letter, &parts.letter),

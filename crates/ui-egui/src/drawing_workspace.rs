@@ -2545,7 +2545,8 @@ mod tests {
     }
 
     /// A view that needs no letter has a Title tick on its panel (#13044): ticked and OK, the view is
-    /// titled, one undo step; unticked, the title goes. A view placed apart, which its letter names,
+    /// titled, one undo step, and a view nobody named takes the name the app gives it, which the title
+    /// prints; unticked, the title goes. A view placed apart, which its letter names,
     /// has none: its label is always drawn.
     #[test]
     fn a_views_panel_titles_a_view_that_needs_no_letter() {
@@ -2574,6 +2575,11 @@ mod tests {
             h.step(&json!({"widget": "OK"})).unwrap();
             h.frames(2);
             assert_eq!((titled(&h), h.app.session.undo.len()), (want, steps + step));
+            if want.is_some() {
+                // Nobody named it: it takes the name its Name field shows greyed, which the title prints.
+                let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+                assert!(drawing.label_text(base).is_some_and(|text| !text.is_empty() && text == drawing.view(base).unwrap().name));
+            }
         }
         edit(&mut h.app, apart, egui::pos2(400.0, 300.0));
         h.frames(4);

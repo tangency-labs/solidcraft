@@ -4435,6 +4435,30 @@ fn a_base_view_takes_a_title_above_or_below_it() {
     assert_eq!(inspect_view(&mut s, front)["label"]["text"], "FRONT VIEW", "undone");
 }
 
+/// A title (#13044) needs a name to print, and a view that needs no letter takes none: both are
+/// refused, changing nothing. A titled view placed apart takes a letter, and lined up again it gives
+/// the letter up and is a title once more, printing its name.
+#[test]
+fn a_title_needs_a_name_and_comes_back_when_lined_up_again() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (_, right) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "right"}));
+    let before = s.drawing("test").unwrap().clone();
+    assert!(edit_refused(&mut s, right, json!({"label": {"shown": true}})).contains("a title prints its view's name"));
+    for letter in [json!({"letter": "Q"}), json!({"letter": "A", "name": "FRONT"})] {
+        assert!(edit_refused(&mut s, front, json!({"label": letter})).contains("it needs no letter"), "{letter}");
+    }
+    assert_eq!(*s.drawing("test").unwrap(), before);
+    edit_view(&mut s, right, json!({"name": "RIGHT", "label": {"shown": true}}));
+    let label = |s: &mut Session| inspect_view(s, right)["label"].clone();
+    assert_eq!((label(&mut s)["letter"].clone(), label(&mut s)["text"].clone()), (json!(""), json!("RIGHT")));
+    edit_view(&mut s, right, json!({"place": {"at": [350.0, 150.0]}}));
+    assert_eq!(label(&mut s)["letter"], "A", "placed apart, it takes a letter");
+    edit_view(&mut s, right, json!({"place": {"aligned": 300.0}}));
+    assert_eq!((label(&mut s)["letter"].clone(), label(&mut s)["text"].clone()), (json!(""), json!("RIGHT")), "lined up again, a title");
+    assert!(s.drawing("test").unwrap().view(right).unwrap().label.as_ref().is_some_and(|label| label.titled));
+}
+
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
 /// the session, and the front view's, the right view's and that view's ids.
 fn lined_up_views(projection: Projection) -> (Session, [u64; 3]) {

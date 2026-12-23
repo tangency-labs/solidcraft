@@ -648,8 +648,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
-    if edit.name.trim() != name {
-        settings.insert("name".into(), json!(edit.name.trim()));
+    // A title prints the view's name: ticked on a view nobody has named, it is given the name the
+    // Name field shows greyed.
+    let titling = edit.title == Some(true) && title != Some(true);
+    let named = if titling && edit.name.trim().is_empty() { given_name.as_str() } else { edit.name.trim() };
+    if named != name {
+        settings.insert("name".into(), json!(named));
     }
     if edit.title != title {
         settings.insert("label".into(), if edit.title == Some(true) { json!({"shown": true}) } else { Value::Null });

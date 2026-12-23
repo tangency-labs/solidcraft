@@ -217,6 +217,11 @@ pub struct ViewLabel {
     /// none: on its drawing's side of the view ([`LabelSide`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f64; 2]>,
+    /// Whether it began as a title ([`ViewLabel::title`]): placed apart, its view takes a letter
+    /// ([`Drawing::give_letter`]), and lined up again it gives the letter up and is a title again. A
+    /// label made with its letter keeps it, hidden, while its view is lined up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titled: bool,
 }
 
 impl ViewLabel {
@@ -231,6 +236,7 @@ impl ViewLabel {
             show_scale: true,
             shown: true,
             offset: None,
+            titled: false,
         }
     }
 
@@ -238,7 +244,7 @@ impl ViewLabel {
     /// with no letter, taking none from the drawing's sequence, which prints the view's name, and its
     /// scale when that isn't its sheet's.
     pub fn title() -> ViewLabel {
-        ViewLabel { show_letter: false, ..ViewLabel::new(String::new()) }
+        ViewLabel { show_letter: false, titled: true, ..ViewLabel::new(String::new()) }
     }
 
     /// Whether it is a title ([`ViewLabel::title`]): it has no letter.
@@ -1337,10 +1343,21 @@ impl Drawing {
 
     /// Gives view `id` its letter when it needs one ([`View::needs_letter`]) and has none (or a title),
     /// or holds one another view holds (a copy): the next of [`ViewLetters::next`], the one rule every
-    /// command that places a view apart calls. Its label's words, name and place are kept; a title's
-    /// letter is shown from then on. Nothing for a view the drawing hasn't.
+    /// command that places or lines up a view calls. Its label's words, name and place are kept; a
+    /// title's letter is shown from then on, and taken back when the view is lined up again
+    /// ([`ViewLabel::titled`]). Nothing for a view the drawing hasn't.
     pub fn give_letter(&mut self, id: u64) -> Result<()> {
         let Some(view) = self.view(id) else { return Ok(()) };
+        // Lined up again, a label that began as a title gives its letter up and is one again.
+        if !view.needs_letter() && view.label.as_ref().is_some_and(|label| label.titled && !label.is_title()) {
+            let Some(label) = self.view_index(id).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut).and_then(|view| view.label.as_mut())
+            else {
+                return Ok(());
+            };
+            label.letter.clear();
+            label.show_letter = false;
+            return Ok(());
+        }
         let held = |letter: &str| self.views.iter().any(|other| other.id != id && other.label.as_ref().is_some_and(|label| label.letter == letter));
         if !view.needs_letter() || view.label.as_ref().is_some_and(|label| !label.is_title() && !held(&label.letter)) {
             return Ok(());
