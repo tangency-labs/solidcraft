@@ -447,7 +447,7 @@ fn the_finish_field_reads_the_finish_property_then_the_free_one() {
 #[test]
 fn unknown_fields_and_overrides_are_refused() {
     let mut block = default_block();
-    let CellKind::Text(text) = &mut block.cells[8].kind else { panic!("the mass cell has text") };
+    let CellKind::Text(text) = &mut block.cells[10].kind else { panic!("the mass cell has text") };
     text.content = Content(vec![field(Source::Component, "weight")]);
     assert_eq!(check_block(&block).unwrap_err().to_string(), "cell `mass`: the component has no field `weight`");
     let mut d = drawing();

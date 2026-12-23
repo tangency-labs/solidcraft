@@ -2721,9 +2721,6 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     const TYPED: [&str; 5] = ["Plate", "Bolt", "First issue", "JS", "AB"];
     /// Allowed: the drawing's language as its Language cell writes it, an identifier.
     const LANGUAGE_CELL: &str = "QPS-PLOC";
-    /// Allowed: design data a sheet reads, printed as the screen shows it: the default material's
-    /// name, in the Material cell and the parts list's MATERIAL.
-    const DESIGN_DATA: [(&str, &str); 1] = [("Default", "design data: the screen doesn't translate it either")];
     /// Allowed: unit symbols.
     const SYMBOLS: [&str; 3] = ["x", "mm", "kg"];
 
@@ -2802,14 +2799,8 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     // each a named follow-up of #19884 (review.md, "Slice 3 build (G2)"). None is left: a new one goes
     // here with its reason.
     let to_translate: [(&str, &str); 0] = [];
-    let listed: Vec<&str> = to_translate
-        .iter()
-        .chain(&DESIGN_DATA)
-        .map(|(phrase, _)| *phrase)
-        .chain(TYPED)
-        .chain(sizes.iter().copied())
-        .chain([pattern, LANGUAGE_CELL])
-        .collect();
+    let listed: Vec<&str> =
+        to_translate.iter().map(|(phrase, _)| *phrase).chain(TYPED).chain(sizes.iter().copied()).chain([pattern, LANGUAGE_CELL]).collect();
     let (mut wrapped, mut found, mut stray) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
     let mut walk = |at: &str, groups: &[Group]| {
         for group in groups {
@@ -2852,6 +2843,8 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
             json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"}),
         );
         run(&mut s, "component.activate", json!({"component": "root"}));
+        // One of the library's, in the Material cell and the parts list's MATERIAL.
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
     }
     run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [0, 20, 0]}));
     for name in template::BUILT_INS {
@@ -2947,7 +2940,7 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let elsewhere = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
     let here = |id: &str| id != ballooned && !elsewhere.iter().any(|start| id.starts_with(start));
     let messages = MESSAGES.iter().filter(|(id, _)| here(id)).map(|(_, english)| *english);
-    let printed: BTreeSet<String> = messages.chain([UNTITLED.0]).map(str::to_string).collect();
+    let printed: BTreeSet<String> = messages.chain([UNTITLED.0, "Steel"]).map(str::to_string).collect();
     assert_eq!(wrapped, printed, "every built-in word and default name a sheet prints, in the drawing's language");
     let unseen: Vec<&&str> = listed.iter().filter(|phrase| !found.contains(*phrase)).collect();
     assert!(unseen.is_empty(), "on a list but never printed, so its entry goes: {unseen:?}");

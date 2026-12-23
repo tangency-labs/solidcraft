@@ -13,13 +13,14 @@ use std::sync::Arc;
 
 use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::bom::Tree;
+use solidcraft_doc::bom::{self, Tree, Unmade};
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
+use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::{ModelState, ids};
-use solidcraft_geom::cell::Warning;
+use solidcraft_geom::cell::{Part, Warning};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::{Aabb2, EPS};
@@ -411,6 +412,49 @@ fn cut_cells(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String>
     laid.notes.into_iter().filter(|(_, note)| *note == Note::Fit(Warning::Clipped)).map(|(cell, _)| cell).collect()
 }
 
+/// Why a mass is empty, by the bodies that have no material to weigh them by: nothing when each has one.
+fn no_material(unmade: &Unmade) -> Option<String> {
+    let body = |(body, material): &(String, Option<String>)| match material {
+        Some(material) => format!("{body} (its {material} isn't in the design or has no density)"),
+        None => body.clone(),
+    };
+    let named: Vec<String> = unmade.bodies.iter().map(body).collect();
+    let more = if unmade.more > 0 { format!(" and {} more", unmade.more) } else { String::new() };
+    (!named.is_empty()).then(|| format!("no usable material on {}{more}", named.join(", ")))
+}
+
+/// The parts lists on `sheets` that show masses or materials and leave some out, each once: the first row that
+/// does, and the bodies in it.
+fn lists_without_material(s: &Session, d: &Drawing, sheets: &[u64], tree: &mut Tree<'_>) -> Vec<Finding> {
+    fn first(tree: &mut Tree<'_>, rows: &[bom::Row]) -> Option<Unmade> {
+        rows.iter().find_map(|row| Some(tree.unmade_in_row(row)).filter(|unmade| !unmade.is_empty()).or_else(|| first(tree, &row.children)))
+    }
+    if d.prints_as_saved {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for table in d.tables.iter().filter(|table| sheets.contains(&table.sheet)) {
+        let Kind::PartsList(list) = &table.kind else { continue };
+        let shows = |key: &str| {
+            let mut parts = table.table.columns.iter().flat_map(|column| &column.content.0);
+            parts.any(|part| matches!(part, Part::Field { key: read, .. } if read == key))
+        };
+        let Some(field) = ["mass", "material"].into_iter().find(|key| shows(key)) else { continue };
+        if !s.drawn(d, list.of.source).is_ok_and(|on| std::ptr::eq(on, s)) {
+            continue;
+        }
+        let Ok(listed) = bom::list_with(tree, &list.request(), false) else { continue };
+        if let Some(why) = first(tree, &listed.rows).as_ref().and_then(no_material) {
+            let why = format!("a row's {field} has no value: {why}");
+            out.push(Finding {
+                field: Some(format!("row.{field}")),
+                ..finding(FindingKind::EmptyField, table.sheet, object(CheckedKind::Table, table.id), why)
+            });
+        }
+    }
+    out
+}
+
 /// The title block fields on `sheets` with no value, the cells whose typed text hides one or whose text
 /// is cut to fit ([`cut_cells`]), the placed symbols' fields with no value, and the rows of their parts lists that no balloon points
 /// at: one tree for the drawing, so each component is weighed and listed once.
@@ -420,6 +464,7 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
         let mut cells = Vec::new();
+        let no_material = no_material(&title_block_text::unmade_on(s, &mut tree, d, at));
         title_block_text::shown_with(s, &mut tree, d, at, |cell, content, values| {
             let block = object(CheckedKind::TitleBlock, sheet.id);
             cells.push(cell.clone());
@@ -432,7 +477,11 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
                 Some(_) => {}
                 // Read only here: the sheet itself never needs them.
                 None => out.extend(values.empty_fields(content).into_iter().map(|field| {
-                    let why = format!("{field} has no value");
+                    let made = ["component.mass", "component.material"].contains(&field.as_str());
+                    let why = match no_material.as_ref().filter(|_| made) {
+                        Some(why) => format!("{field} has no value: {why}"),
+                        None => format!("{field} has no value"),
+                    };
                     Finding { cell: Some(cell.name.clone()), field: Some(field), ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why) }
                 })),
             }
@@ -458,6 +507,7 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
             out.push(Finding { field: Some(field), ..finding(FindingKind::EmptyField, sheet, object(CheckedKind::Symbol, placed.id), why) });
         }
     }
+    out.extend(lists_without_material(s, d, sheets, &mut tree));
     // A parts list that can't be made has no rows to count.
     for (table, rows) in super::drawing::ballooned(s, d, &mut tree) {
         let Some(sheet) = d.tables.by_id(table).map(|t| t.sheet).filter(|sheet| sheets.contains(sheet)) else { continue };

@@ -21,7 +21,7 @@
 
 use cad_values::Vec2;
 use solidcraft_doc::Document;
-use solidcraft_doc::bom::{Mass, Tree};
+use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
@@ -189,9 +189,11 @@ impl<'a> SheetValues<'a> {
         let id = documents.map(|documents| documents.component);
         let weighed = id.filter(|_| weighs && matches!(design, Some(Some(design)) if std::ptr::eq(design, s)));
         let (mass, materials) = weighed.and_then(|id| tree.component(id).ok()).unzip();
-        let grams = mass.and_then(|mass| if let Mass::Grams(grams) = mass { Some(grams) } else { None });
+        let unmade = weighed.map(|id| unmade(tree, d, id)).unwrap_or_default();
+        // A mass with a body of no material in it is a guess: it isn't printed (#22084).
+        let grams = mass.filter(|_| unmade.is_empty()).and_then(|mass| if let Mass::Grams(grams) = mass { Some(grams) } else { None });
         let named = |m: Vec<String>| m.iter().map(|name| crate::paper_words::material_name(d, name)).collect::<Vec<_>>().join("; ");
-        let material = materials.filter(|m| !m.is_empty()).map(named);
+        let material = materials.map(|m| crate::paper_words::materials(d, m, &unmade)).filter(|m| !m.is_empty()).map(named);
         let sheet = match (design, id) {
             (Some(Some(design)), Some(id)) if sheets => Some(sheet_metal(design, d, id)),
             _ => None,
@@ -226,6 +228,20 @@ impl<'a> SheetValues<'a> {
         let file_name = self.file_name.as_deref();
         answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), file_name, answers: None })
     }
+}
+
+/// The bodies of component `id` that keep drawing `d` from printing its mass: none in a drawing that prints as
+/// saved.
+fn unmade(tree: &mut Tree<'_>, d: &Drawing, id: u64) -> Unmade {
+    if d.prints_as_saved { Unmade::default() } else { tree.unmade_in(id) }
+}
+
+/// The bodies with no material in what sheet `at` of `d` documents: why its mass, or its material too, is
+/// empty.
+pub(crate) fn unmade_on(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Unmade {
+    let documents = d.sheets.get(at).and_then(|sheet| sheet.documents);
+    let own = documents.filter(|documents| s.drawn(d, documents.source).is_ok_and(|design| std::ptr::eq(design, s)));
+    own.map(|documents| unmade(tree, d, documents.component)).unwrap_or_default()
 }
 
 /// Component `id` of the design (0: the design itself) as a title block's fields read it, with

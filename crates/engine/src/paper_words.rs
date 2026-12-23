@@ -27,6 +27,8 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use solidcraft_doc::DEFAULT_MATERIAL;
+use solidcraft_doc::bom::Unmade;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::hardware_catalog::HardwareKind;
 use solidcraft_doc::sheet::BendWords;
@@ -145,6 +147,24 @@ pub(crate) fn material_name<'t>(d: &Drawing, name: &'t str) -> Cow<'t, str> {
     Cow::Borrowed(own.and_then(|(_, id)| translated(&d.language, id)).unwrap_or(name))
 }
 
+/// What drawing `d` prints for `made_of`, the materials of what a mass counts (#22084), `unmade` being the
+/// bodies in it with no material: nothing where a body has none, as the default one isn't a material anyone
+/// makes a part of; and a material the design hasn't got, or that has no density, by the name assigned. A
+/// material typed for the part stands for its bodies' and stays. A drawing that prints as saved says "Default".
+pub(crate) fn materials(d: &Drawing, made_of: Vec<String>, unmade: &Unmade) -> Vec<String> {
+    if d.prints_as_saved || !made_of.iter().any(|name| name == DEFAULT_MATERIAL) {
+        return made_of;
+    }
+    let Some(assigned) = &unmade.materials else { return Vec::new() };
+    let mut named: Vec<String> = made_of.into_iter().filter(|name| name != DEFAULT_MATERIAL).collect();
+    for name in assigned {
+        if !named.contains(name) {
+            named.push(name.clone());
+        }
+    }
+    named
+}
+
 /// Finish `text` as drawing `d` prints it (#22084): one of [`COMMON_FINISHES`], in whichever language it
 /// was picked, in the drawing's language, or in English where that has no word for it; any other text
 /// as typed.
@@ -258,8 +278,8 @@ pub(crate) const PSEUDO_CLOSE: char = '›';
 /// paper words and default names they read (French a through hole's word too), a few materials and
 /// finishes, two German finishes with the same words; Chinese with the
 /// words a zh-CN drawing printed in English in 0.57.0 (#19884) and a through hole's word, and Traditional Chinese with a paper word;
-/// Hebrew, right to left, with one name; and [`PSEUDO`] with every one of [`MESSAGES`] and the
-/// default names, made from them. One list, installed once per process, so tests running side by side agree; the system
+/// Hebrew, right to left, with one name; and [`PSEUDO`] with every one of [`MESSAGES`], the
+/// library's materials and the default names, made from them. One list, installed once per process, so tests running side by side agree; the system
 /// language is pinned to English first, as the app's own tests pin it.
 #[cfg(test)]
 pub(crate) fn install_test_catalogs() {
@@ -308,6 +328,7 @@ pub(crate) fn install_test_catalogs() {
     let locales = LOCALES.get_or_init(|| {
         let numbered = NUMBERED_NAMES.map(|(prefix, id)| (id, format!("{prefix}{NUMBER}")));
         let english = MESSAGES.iter().map(|(id, english)| (*id, english.to_string())).chain([(UNTITLED.1, UNTITLED.0.to_string())]).chain(numbered);
+        let english = english.chain(MATERIAL_NAMES.map(|(name, id)| (id, name.to_string())));
         let wrapped: BTreeMap<&str, String> = english.map(|(id, english)| (id, format!("{PSEUDO_OPEN}{english}{PSEUDO_CLOSE}"))).collect();
         let json = serde_json::to_string(&wrapped).unwrap_or_default();
         let pseudo = WRAPPED.get_or_init(|| Catalog::new(PSEUDO, "Pseudo", Box::leak(json.into_boxed_str())));
@@ -434,7 +455,7 @@ mod tests {
     /// Every material of SolidCraft's library but the one a body has by default has its message (#22084).
     #[test]
     fn every_library_material_has_its_message() {
-        use solidcraft_doc::{DEFAULT_MATERIAL, MATERIALS};
+        use solidcraft_doc::MATERIALS;
         let library: Vec<&str> = MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != DEFAULT_MATERIAL).collect();
         assert_eq!(MATERIAL_NAMES.map(|(name, _)| name).as_slice(), library);
         let ids: std::collections::BTreeSet<&str> = MATERIAL_NAMES.iter().map(|(_, id)| *id).collect();

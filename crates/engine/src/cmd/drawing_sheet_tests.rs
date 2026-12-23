@@ -589,7 +589,7 @@ fn a_title_blocks_cells_read_the_model() {
         assert!(refusal.contains(why), "{refusal}");
     }
     let mut weight = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
-    weight["cells"][8]["kind"]["text"]["content"] = json!([{"field": {"source": "component", "key": "weight"}}]);
+    weight["cells"][10]["kind"]["text"]["content"] = json!([{"field": {"source": "component", "key": "weight"}}]);
     let refusal = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": weight}));
     assert!(refusal.contains("cell `mass`: the component has no field `weight`"), "{refusal}");
     assert_eq!(s.undo.len(), steps, "nothing refused changed the drawing");

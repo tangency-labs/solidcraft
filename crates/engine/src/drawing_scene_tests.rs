@@ -1350,6 +1350,8 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new_body"}));
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
 
     // Back and forth between the sheets, each is its own.
@@ -1770,6 +1772,8 @@ fn a_title_blocks_text_follows_the_model_state_alone() {
     let without_tower = s.model.clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new_body"}));
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     settled(&mut s, sheet);
     let shown = |s: &Session| s.drawing_scenes.last.as_ref().unwrap().cells.clone();

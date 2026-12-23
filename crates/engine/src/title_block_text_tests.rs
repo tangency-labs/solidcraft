@@ -317,7 +317,7 @@ fn library_materials_and_common_finishes_print_in_the_drawings_language_all_over
             let items = scene.groups.iter().filter(move |g| g.kind == kind).flat_map(|g| &g.items);
             items.filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect::<Vec<_>>()
         };
-        [words(ObjectKind::TitleBlock), words(ObjectKind::Table), words(ObjectKind::Note)]
+        [words(ObjectKind::TitleBlock), words(ObjectKind::PartsList), words(ObjectKind::Note)]
     };
     for (material, finish, in_french, in_german) in [
         ("Steel", "Eloxiert, schwarz", ["Acier", "Anodisation, noire"], ["Stahl", "Eloxiert, schwarz"]),
@@ -1262,31 +1262,119 @@ fn mass_cell_both_shows_grams_and_kilograms() {
     assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA");
 }
 
-/// A 12.4 g body at the default density (100 x 10 x (12.4 / 1.29) mm at 1.29 g/cm³) formats
-/// starting with "12.4 g" (preserving any PR #75 default-density marker), and assigning "Steel"
-/// (75.5 g) updates material to "Steel" and clears any default-density warning.
+/// A part with no material chosen has no material and no mass on its sheet (#22084), as the default one says
+/// nothing of a real part: "Default" and a weight at 1.29 g/cm³ would mislead. With a material, both show.
 #[test]
-fn mass_cell_preserves_default_density_marker_until_material_assigned() {
+fn a_part_without_a_material_prints_neither_a_material_nor_a_mass() {
     let (mut s, _sheet) = mass_drawing(100.0, 10.0, 12.4 / 1.29, None);
-    assert_eq!(inspect_cell_on(&mut s, 0, "material"), "Default");
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("g"))}));
-    let unassigned_inspect = inspect_cell_on(&mut s, 0, "mass");
-    let unassigned_paper = paper_cell_runs_on(&s, 0, "mass");
-    assert!(unassigned_inspect.starts_with("12.4 g"), "{unassigned_inspect}");
-    assert!(unassigned_paper.starts_with("12.4 g"), "{unassigned_paper}");
-    assert_eq!(inspect_cell_on(&mut s, 0, "material"), "Default");
+    for name in ["mass", "material"] {
+        assert_eq!((inspect_cell_on(&mut s, 0, name), paper_cell_runs_on(&s, 0, name)), (String::new(), String::new()), "{name}");
+    }
+    // A mass typed over the cell is the user's word.
+    typed(&mut s, json!({"mass": "about 12 g"}));
+    assert_eq!(inspect_cell_on(&mut s, 0, "mass"), "about 12 g");
+    typed(&mut s, json!({"mass": null}));
 
     let drawing_id = solidcraft_doc::ids::encode(s.drawing("test").unwrap().id);
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "material.assign", json!({"bodies": ["Part"], "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing_id}));
-
-    let steel_inspect = inspect_cell_on(&mut s, 0, "mass");
-    let steel_paper = paper_cell_runs_on(&s, 0, "mass");
-    assert_eq!(steel_inspect, "75.5 g");
-    assert_eq!(steel_paper, "75.5 g");
-    assert!(!steel_inspect.to_ascii_lowercase().contains("default"), "{steel_inspect}");
+    assert_eq!((inspect_cell_on(&mut s, 0, "mass"), paper_cell_runs_on(&s, 0, "mass")), ("75.5 g".into(), "75.5 g".into()));
     assert_eq!(inspect_cell_on(&mut s, 0, "material"), "Steel");
+}
+
+/// What the title block, a parts list and Check Drawing say of an assembly by what its bodies are made of
+/// (#22084): with one of them of no material the whole has neither a material nor a mass, its row in the list
+/// has neither, and Check Drawing names it. A material typed for the part prints, and still gives no mass; one
+/// the design hasn't got prints by its name, and Check Drawing says so. A body left out of the mass is not
+/// asked. With a material on each, everything shows and nothing is found.
+#[test]
+fn a_body_without_a_material_empties_the_mass_and_is_named_by_the_check() {
+    let mut s = Session::default();
+    for (name, x) in [("Plate", 0), ("Cover", 200)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 40, "corner": [x, 0, 0], "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let drawing = solidcraft_doc::ids::encode(s.drawing("test").unwrap().id);
+    let model = |s: &mut Session, id: &str, p: Value| {
+        run(s, "drawing.close", json!({}));
+        run(s, id, p);
+        run(s, "drawing.open", json!({"drawing": drawing}));
+    };
+    // The title block's material and mass; how often each word stands in the list; what the check says.
+    let printed = |s: &mut Session, words: &[&str]| {
+        let cells = ["material", "mass"].map(|name| inspect_cell_on(s, 0, name));
+        let d = s.drawing("test").unwrap().clone();
+        let scene = build(s, &d, d.sheets[0].id).unwrap().scene;
+        let table = scene.groups.iter().filter(|g| g.kind == ObjectKind::PartsList).flat_map(|g| &g.items);
+        let texts: Vec<&str> = table.filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None }).collect();
+        let counts: Vec<usize> = words.iter().map(|word| texts.iter().filter(|text| *text == word).count()).collect();
+        (cells, counts)
+    };
+    let found = |s: &mut Session| -> Vec<(String, String)> {
+        let check = run(s, "drawing.check", json!({}));
+        let empty = check["findings"].as_array().unwrap().iter().filter(|f| f["why"].as_str().unwrap().contains("no usable material"));
+        empty.map(|f| (f["field"].as_str().unwrap().to_owned(), f["why"].as_str().unwrap().rsplit(": ").next().unwrap().to_owned())).collect()
+    };
+    let fields =
+        |why: &str| ["component.mass", "component.material", "row.mass"].map(|field| (field.to_owned(), format!("no usable material on {why}")));
+    let sorted = |mut all: Vec<(String, String)>| {
+        all.sort();
+        all
+    };
+    // 100 x 50 x 40 mm of steel is 1.57 kg, and 0.26 kg at the default density.
+    assert_eq!(printed(&mut s, &["Steel", "Default", "1.57", "0.26"]), ([String::new(), String::new()], vec![1, 0, 1, 0]));
+    assert_eq!(sorted(found(&mut s)), sorted(fields("Cover").to_vec()));
+    // A material typed for the part prints, and it still has no mass.
+    model(&mut s, "component.metadata.set", json!({"component": "Cover", "material": "Powder, grade 2"}));
+    assert_eq!(printed(&mut s, &["Powder, grade 2", "0.26"]), (["Steel; Powder, grade 2".into(), String::new()], vec![1, 0]));
+    model(&mut s, "component.metadata.set", json!({"component": "Cover", "material": null}));
+    // One the design hasn't got: its name prints, no mass does.
+    run(&mut s, "drawing.close", json!({}));
+    s.doc_mut().materials.insert("Cover".into(), "Gone alloy".into());
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(printed(&mut s, &["Gone alloy", "0.26"]), (["Steel; Gone alloy".into(), String::new()], vec![1, 0]));
+    let why = "no usable material on Cover (its Gone alloy isn't in the design or has no density)";
+    assert_eq!(sorted(found(&mut s)), [("component.mass".to_owned(), why.to_owned()), ("row.mass".to_owned(), why.to_owned())]);
+    // Left out of the mass, a body without a material keeps nothing from printing.
+    run(&mut s, "drawing.close", json!({}));
+    s.doc_mut().materials.remove("Cover");
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    model(&mut s, "body.mass", json!({"body": "Cover", "include": false}));
+    assert_eq!((printed(&mut s, &[]).0, found(&mut s)), (["Steel".into(), "1.57 kg".into()], Vec::new()));
+    model(&mut s, "body.mass", json!({"body": "Cover", "include": true}));
+    model(&mut s, "material.assign", json!({"bodies": ["Cover"], "material": "Brass"}));
+    assert_eq!((printed(&mut s, &["Steel", "Brass"]), found(&mut s)), ((["Steel; Brass".into(), "3.27 kg".into()], vec![1, 1]), Vec::new()));
+    // Of many bodies the first few are named.
+    let mut s = Session::default();
+    for (at, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [at * 20, 0, 0], "body_name": name, "operation": "new"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let check = run(&mut s, "drawing.check", json!({})).to_string();
+    assert!(check.contains("component.mass has no value: no usable material on A, B, C and 2 more\""), "{check}");
+}
+
+/// A drawing saved by 0.69.0 prints "Default" and the mass at the default density, as that release did, and
+/// Check Drawing finds nothing in it, until its language is set (#22084).
+#[test]
+fn a_drawing_saved_by_0_69_0_keeps_its_default_material_and_mass_until_its_language_is_set() {
+    let (mut s, ..) = saved_by_0_69_0(|_| {});
+    let source = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sources[0].id);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": 0}}));
+    let [material, mass] = ["material", "mass"].map(|name| inspect_cell_on(&mut s, 0, name));
+    assert!(material == "Default" && mass.ends_with(" kg"), "{material} {mass}");
+    let empty = |s: &mut Session| run(s, "drawing.check", json!({})).to_string().contains("no usable material");
+    assert!(!empty(&mut s));
+    run(&mut s, "drawing.set", json!({"language": "en"}));
+    assert_eq!(["material", "mass"].map(|name| inspect_cell_on(&mut s, 0, name)), [String::new(), String::new()]);
+    assert!(empty(&mut s));
 }
 
 /// Saving and reopening a design preserves each sheet's mass-unit option and rendered mass text.

@@ -223,6 +223,9 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
     names_in(d.words_language(), &mut listed.rows);
+    if !d.prints_as_saved {
+        made_of_nothing(&mut tree, d, &mut listed.rows);
+    }
     materials_in(d, &mut listed.rows, &mut HashMap::new());
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
     let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), d.decimal_marker(), &hardware, &|kind| {
@@ -250,6 +253,19 @@ fn names_in(language: &str, rows: &mut [bom::Row]) {
             *name = printed;
         }
         names_in(language, &mut row.children);
+    }
+}
+
+/// `rows` and the rows under them without the masses no material was chosen for (#22084), and without
+/// "Default" for a material, as [`crate::paper_words::materials`] says.
+fn made_of_nothing(tree: &mut Tree<'_>, d: &Drawing, rows: &mut [bom::Row]) {
+    for row in rows {
+        let unmade = tree.unmade_in_row(row);
+        row.materials = crate::paper_words::materials(d, std::mem::take(&mut row.materials), &unmade);
+        if !unmade.is_empty() {
+            row.mass = bom::Mass::NotAsked;
+        }
+        made_of_nothing(tree, d, &mut row.children);
     }
 }
 
