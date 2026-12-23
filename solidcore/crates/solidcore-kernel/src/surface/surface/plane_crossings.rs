@@ -36,7 +36,7 @@ pub(super) struct Crossing {
 fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
     let (p, cpts, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());
     let rational = nurb.is_rational();
-    let mut heights = Vec::with_capacity(cpts.len());
+    let mut heights = Vec::new();
     for q in cpts {
         let w = if rational { q.w } else { 1.0 };
         // the height times the weight: the numerator, whose zeros are the height's
