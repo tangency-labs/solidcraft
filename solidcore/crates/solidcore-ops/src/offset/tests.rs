@@ -3926,6 +3926,54 @@ fn a_split_dome_with_a_pole_beside_its_rim_shells_like_the_whole_one() {
     assert!(rel(volume(&b), 124.0 * PI) < 1e-9, "{}", volume(&b));
 }
 
+/// A cylinder of radius 4 and height 10 closed by a dome, the dome split upright through the axis
+/// and shelled 2 inward, open at the whole dome (#36820). The ball's own seam runs across one of
+/// the halves, and the pieces were joined on the ball of the piece picked first only: picked in
+/// the other order, the rim was cut off flat at z = 10, 402.12 (128 pi). Whichever piece comes
+/// first, the side's offset r 2 meets the dome's sphere h = sqrt(16 - 4) above the edge:
+///
+/// V = 160 pi + 128 pi / 3 - 4 pi (8 + h) - pi (4 - h)^2 (12 - (4 - h)) / 3 = pi (128 + 16 sqrt 3),
+///
+/// 489.186.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_dome_split_through_its_axis_shells_the_same_in_any_pick_order() {
+    all_fixes();
+    let v = PI * (128.0 + 16.0 * 3.0f64.sqrt());
+    for degrees in [30.0, 45.0] {
+        let (s, c) = det::sin_cos(degrees * PI / 180.0);
+        let split = || {
+            let ball = make_sphere([0.0, 0.0, 10.0], 4.0).unwrap();
+            let side = make_cylinder([0.0; 3], 4.0, 10.0).unwrap();
+            let pin = crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            dome_split(pin, ([0.0; 3], [-s, c, 0.0], [0.0, 0.0, 1.0]))
+        };
+        let count = {
+            let b = split();
+            past_the_side(&b, &order(&b)).len()
+        };
+        assert!(count >= 2, "{degrees}: {count} faces");
+        for first in 0..count {
+            let b = split();
+            let o = order(&b);
+            let mut dome = past_the_side(&b, &o);
+            dome.rotate_left(first);
+            if let Err(e) = shell(&b, &o, &dome, -2.0) {
+                panic!("{degrees}, piece {first} first: {e:?}");
+            }
+            assert!(b.is_manifold_solid().unwrap(), "{degrees}, {first}");
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+            assert!(
+                rel(volume(&b), v) < 1e-9,
+                "{degrees}, piece {first} first: {} {v}",
+                volume(&b)
+            );
+        }
+    }
+}
+
 /// The capsule's dome split at z = 11 and cut off flat at z = 12, shelled 1 inward and open at
 /// both bands and the flat (#33991). The side's offset meets the dome's sphere at z = 13, above
 /// the flat: the bands joined do not reach the crossing either, so they stay two faces and the

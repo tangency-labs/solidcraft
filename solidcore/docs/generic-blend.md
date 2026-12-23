@@ -1237,6 +1237,15 @@ given.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
   default.** Common practice offers setback corners as an option the user sets up. The corners
   the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  Among them is a round on the edge between two flat walls that leans on a flat face, smaller than
+  the two equal rounds it meets there, all of one convexity: the two go first, and the smaller round
+  runs on along their mitre to where their rails cross. That is the corner the rolling ball leaves,
+  where the Setback takes off more. It keeps the Setback where the equal rounds use up the wall
+  edge, where the selection also holds a corner built the other way round, its odd round first, and
+  where a swept turn is asked. A round along the mitre that does not build is refused (from about
+  three quarters of the equal rounds' radius on at some drafts, where the check for a round that
+  breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
+  than the ball does, without a word.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
