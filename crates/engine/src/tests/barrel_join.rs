@@ -67,7 +67,8 @@ fn grazing_barrel(session: &mut Session, (p, r, height, x): Grazing) {
 
 /// The body's volume, checked valid and meshed closed.
 fn meshed_volume(session: &Session, want: f64) {
-    let body = &session.model.state().body("B").unwrap().body;
+    let state = session.model.state();
+    let body = &state.body("B").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(4e-3)).unwrap().measure().volume;
     assert!(rel(mesh, want) < 1e-2, "meshed {mesh} against {want}");
