@@ -769,9 +769,9 @@ impl EvalSurface {
     /// along the knot at `uv` in the direction `run`, the face on its left seen from the natural
     /// normal `S_u × S_v`. The spans either side can bend differently, and the one past the
     /// boundary is no part of the face. A knot that crosses the boundary has the face on both
-    /// sides: it is read on the side where the line along `along` (the tangent the caller reads
-    /// the shape along) is in the face. The ends of a direction the spline closes along are a knot
-    /// too. `None` where no knot runs along the boundary (to rounding, [`BOUNDARY_ROUNDING`]),
+    /// sides: it is read as [`Self::partials`] reads it, so two faces that meet along the boundary
+    /// read it alike. `along` is the tangent the caller reads the shape along. The ends of a
+    /// direction the spline closes along are a knot too. `None` where no knot runs along the boundary (to rounding, [`BOUNDARY_ROUNDING`]),
     /// where `along` runs along the boundary, where the kept span has no tangent plane, and on any
     /// other surface.
     #[must_use]
@@ -790,17 +790,21 @@ impl EvalSurface {
         // The parameter step along the caller's line, turned to run into the face.
         let into = parameter_step(su, sv, along)?.map(|x| x * inwards.signum());
         let [u, v] = n.onto_knots(self.wrap(uv))?;
-        let at = [n.knot_at(0, u, into[0]), n.knot_at(1, v, into[1])];
+        let [ku, kv] = [n.knot_at(0, u, into[0]), n.knot_at(1, v, into[1])];
         // The boundary runs along a knot of u where it does not move in u, and the same for v.
         let [ru, rv] = parameter_step(su, sv, run)?;
-        let kept = |knot: Option<f64>, moved: f64| knot.is_some() && moved.abs() <= PARALLEL;
-        if !(kept(at[0], ru * su.len()) || kept(at[1], rv * sv.len())) {
+        let ku = ku.filter(|_| (ru * su.len()).abs() <= PARALLEL);
+        let kv = kv.filter(|_| (rv * sv.len()).abs() <= PARALLEL);
+        if ku.is_none() && kv.is_none() {
             return None;
         }
-        let side = |x: f64| if x < 0.0 { Side::Right } else { Side::Left };
+        let side = |knot: Option<f64>, x: f64| match knot {
+            Some(_) if x < 0.0 => Side::Right,
+            _ => Side::Left,
+        };
         n.partials(
-            [at[0].unwrap_or(u), at[1].unwrap_or(v)],
-            [side(into[0]), side(into[1])],
+            [ku.unwrap_or(u), kv.unwrap_or(v)],
+            [side(ku, into[0]), side(kv, into[1])],
         )
         .filter(|d| parameter_step(d[1][0], d[0][1], along).is_some())
     }

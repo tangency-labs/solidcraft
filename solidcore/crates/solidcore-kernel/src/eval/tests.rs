@@ -2740,6 +2740,36 @@ fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
     }
 }
 
+/// A second knot that crosses the boundary is read alike from both sides of it. The sheet
+/// `(x(u) + v, f(v), v)`, `x` through -1, 0 and 2 at `u` = -1, 0 and 1 and `f` 0 below `v = 0` and
+/// `v^2` above it, has skew parameter lines: into the face at lower `u`, `v` grows, and into the
+/// one at higher `u` it falls. `S_u` is that of each face's own side; `S_vv` jumps from 0 to
+/// `(0, 2, 0)` along `v = 0`, inside both faces, and is the plain reading's for both.
+#[test]
+fn partials_kept_read_a_knot_across_the_boundary_alike_from_both_sides() {
+    let sheet = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .iter()
+            .map(|x| {
+                [(-1.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (1.0, 1.0)]
+                    .map(|(v, f)| [x + v, f, v])
+                    .to_vec()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (run, along) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(1.0, 0.0, -1.0));
+    let plain = sheet.partials(0.0, 0.0).unwrap()[0][2];
+    assert_eq!(plain, Vec3::new(0.0, 2.0, 0.0));
+    for (run, speed) in [(run, 1.0), (-run, 2.0)] {
+        let d = sheet.partials_kept([0.0, 0.0], run, along).unwrap();
+        assert_eq!(d[1][0], Vec3::new(speed, 0.0, 0.0), "{run:?}");
+        assert_eq!(d[0][2], plain, "{run:?}");
+    }
+}
+
 /// Spline knots retain their own domain when a trim window is unwrapped by a period.
 #[test]
 fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
