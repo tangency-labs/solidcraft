@@ -20,7 +20,8 @@
 //!    edge's, stays as it was.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
 //!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
-//!    they are curved the patch meets them tangent (G1). Extending the neighbours is not done.
+//!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
+//!    are the edges of one flat face with holes. Extending the neighbours is not done.
 //!
 //! Past step 0, nothing is moved: a face rebuilt keeps its surface, a sewn edge keeps its curve (SMLib keeps
 //! one of the pair), a patch is a new face. What was done comes back in [`RepairReport`].
@@ -314,11 +315,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
     // unpaired free edges that lie within its stitch tolerance.
     let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
-    for l in &loops_of(current.record(), &remaining) {
+    let loops = loops_of(current.record(), &remaining);
+    for l in &loops {
         report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        let (patched, post_gap) = patch_holes(current, &mut report.holes, opts.gap)?;
+        let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap)?;
         current = patched;
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
@@ -919,11 +921,34 @@ fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::Gap
 }
 
 /// `body` with each hole patched (Patch on its loop, at its continuity) and the patches sewn in
-/// along the hole's own edges; a hole whose patch fails keeps why.
-fn patch_holes(body: Body, holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
+/// along the hole's own edges; a hole whose patch fails keeps why. `loops` are the holes' edges, one
+/// for one. A flat loop around others in its plane bounds one face with them
+/// ([`crate::fill::holed_loops`]): a patch on each loop alone would cover the inner ones twice.
+fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
     let mut patches = Vec::new();
     let mut tol = body.tolerance();
-    for h in holes.iter_mut() {
+    let edges: Vec<Vec<usize>> = loops.iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect();
+    let mut together = std::collections::HashSet::new();
+    for group in crate::fill::holed_loops(&body, &edges)? {
+        let made = crate::fill::patch_holed_loop(&body, &group);
+        for &k in &group.loops {
+            together.insert(k);
+            let Some(h) = holes.get_mut(k) else { continue };
+            h.continuity = Continuity::G0;
+            match &made {
+                Ok(_) => h.patched = true,
+                Err(e) => h.why = Some(e.to_string()),
+            }
+        }
+        if let Ok(p) = made {
+            tol = tol.max(largest_tolerance(p.record()));
+            patches.push(p);
+        }
+    }
+    for (k, h) in holes.iter_mut().enumerate() {
+        if together.contains(&k) {
+            continue;
+        }
         let spec = crate::PatchSpec { continuity: h.continuity, ..crate::PatchSpec::default() };
         match crate::patch_edges_with(&body, &h.edges, &spec) {
             Ok(p) => {
@@ -1020,6 +1045,83 @@ mod tests {
         assert!(report.closed && report.modelling, "{report:?}");
         assert_eq!(report.faces, [5, 6]);
         assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+    }
+
+    /// `solid` without its faces at `gone`, repaired with its holes patched: the solid again, each
+    /// missing face one face. The area is checked too: a face covered twice adds to it.
+    #[track_caller]
+    fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
+        let want = measure(solid).unwrap();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
+        let open = copy_faces(solid, &kept).unwrap();
+        assert_eq!(open.face_count() + gone.len(), solid.face_count());
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert_eq!(report.holes.len(), holes, "{report:?}");
+        assert!(report.holes.iter().all(|h| h.patched && h.why.is_none() && h.continuity == Continuity::G0), "{report:?}");
+        assert!(report.closed && report.modelling && report.check.is_none(), "{report:?}");
+        assert_eq!(fixed.face_count(), solid.face_count());
+        let got = measure(&fixed).unwrap();
+        assert!((got.volume - want.volume).abs() < 1e-6 * want.volume, "volume {} against {}", got.volume, want.volume);
+        assert!((got.area - want.area).abs() < 1e-6 * want.area, "area {} against {}", got.area, want.area);
+    }
+
+    /// A point inside face `f`, off its edges: the middle of its largest display triangle.
+    fn on_face(body: &Body, f: usize) -> Vec3 {
+        let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-4)).unwrap();
+        let of = m.triangles.iter().zip(&m.tri_face).filter(|(_, g)| **g as usize == f).filter_map(|(t, _)| m.tri(t));
+        let [a, b, c] = of.max_by(|x, y| (x[1] - x[0]).cross(x[2] - x[0]).len().total_cmp(&(y[1] - y[0]).cross(y[2] - y[0]).len())).unwrap();
+        (a + b + c) / 3.0
+    }
+
+    fn cut(a: &Body, b: &Body) -> Body {
+        crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    fn bore(x: f64, y: f64, z: f64, r: f64, h: f64) -> Body {
+        crate::cylinder(Vec3::new(x, y, z), Vec3::Z, r, h).unwrap()
+    }
+
+    /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and
+    /// a dome in it: 3689.35 mm³ instead of 20·20·10 − 9π·10 = 3717.26.
+    #[test]
+    fn a_missing_flat_face_with_holes_comes_back_as_one_face() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let plate = cut(&block, &bore(10.0, 10.0, -1.0, 3.0, 12.0));
+        let v = measure(&plate).unwrap().volume;
+        assert!((v - (4000.0 - 90.0 * std::f64::consts::PI)).abs() < 1e-6, "{v}");
+        comes_back(&plate, &[[1.0, 1.0, 0.0]], 2);
+        // Both ends gone: the bore is a piece of its own.
+        comes_back(&plate, &[[1.0, 1.0, 0.0], [1.0, 1.0, 10.0]], 4);
+        // Two holes, one of them blind and square.
+        let two = cut(&cut(&block, &bore(5.0, 5.0, -1.0, 2.0, 12.0)), &box_solid(Vec3::new(11.0, 11.0, -1.0), Vec3::new(16.0, 17.0, 6.0)).unwrap());
+        comes_back(&two, &[[1.0, 1.0, 0.0]], 3);
+        // A round tube, and a hole a hair from its outer rim.
+        let tube = cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(0.0, 0.0, -1.0, 6.0, 12.0));
+        comes_back(&tube, &[[8.0, 0.0, 0.0]], 2);
+        comes_back(&cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(8.99, 0.0, -1.0, 1.0, 12.0)), &[[0.0, 0.0, 0.0]], 2);
+        // Round tubes with thin walls, the bore's seam turned from the outside's: the bore was read as
+        // outside the rim round it, and both were covered.
+        for (wall, turn) in [(1.8, 0.19635), (1.0, 0.1), (0.5, 1.0)] {
+            let core = transform(&bore(0.0, 0.0, -1.0, 100.0 - wall, 32.0), Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap();
+            let tube = cut(&bore(0.0, 0.0, 0.0, 100.0, 30.0), &core);
+            comes_back(&tube, &[[100.0 - wall / 2.0, 0.0, 0.0]], 2);
+        }
+        // Turned about x by the angle whose cosine is 0.8, and away from the origin.
+        let turned = transform(&plate, Vec3::ZERO, Vec3::ZERO, Vec3::X, (0.6_f64).det_asin()).unwrap();
+        let away = transform(&turned, Vec3::new(100.0, 200.0, 300.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        comes_back(&away, &[[101.0, 200.8, 300.6]], 2);
+    }
+
+    /// A missing flat face around a pin that stands in its bore: the pin's end is a face of its own.
+    #[test]
+    fn a_pin_in_a_missing_faces_bore_gets_its_own_end() {
+        let plate = cut(&box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap(), &bore(10.0, 10.0, -1.0, 6.0, 8.0));
+        let pinned = crate::boolean(&plate, &bore(10.0, 10.0, 0.0, 3.0, 8.0), crate::BoolOp::Union).unwrap().unwrap();
+        let v = measure(&pinned).unwrap().volume;
+        assert!((v - (4000.0 - 7.0 * 27.0 * std::f64::consts::PI)).abs() < 1e-6, "{v}");
+        comes_back(&pinned, &[[1.0, 1.0, 0.0]], 2);
+        comes_back(&pinned, &[[1.0, 1.0, 0.0], [10.0, 10.0, 0.0]], 3);
     }
 
     /// Repair Part says "nothing to repair" only of a part SMLib's check ran on and passed: a
